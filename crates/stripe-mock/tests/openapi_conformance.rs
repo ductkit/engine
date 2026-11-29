@@ -40,7 +40,9 @@ const BUSY_RATES: &str = "[actions]\n\
 /// every Connect charge pattern, application fees on half the connected accounts'
 /// payments, 120 days of history at a quarter of the rates (long enough for subscription
 /// schedules of two or three phases of 1-3 months to end, at about the volume of 30 days at
-/// full rate), one snapshot and one thin destination taking every event.
+/// full rate), one snapshot and one thin destination taking every event. Events that share
+/// a second list in shuffled order and 1% turn visible late (up to 10 minutes), so no
+/// check may rely on the order within a second or on when an event becomes visible.
 /// Accounts disconnect slowly enough that controlled ones stay connected, so their external
 /// accounts and persons are reachable.
 fn busy_config(snap: &str, thin: &str) -> String {
@@ -53,6 +55,8 @@ fn busy_config(snap: &str, thin: &str) -> String {
          application_fee = {{ probability = 0.5, percent = 10.0 }}\n\
          [history]\nduration = \"120d\"\nscale = 0.25\n\
          {BUSY_RATES}\
+         [events]\nsame_second_shuffle = true\n\
+         late_tail = {{ probability = 0.01, min = \"30s\", max = \"10m\" }}\n\
          [[destinations]]\nname = \"snap\"\nurl = \"{snap}\"\npayload = \"snapshot\"\n\
          enabled_events = [\"*\"]\nconnect = true\n\
          [[destinations]]\nname = \"thin\"\nurl = \"{thin}\"\npayload = \"thin\"\n\
