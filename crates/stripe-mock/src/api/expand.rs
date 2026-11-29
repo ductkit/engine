@@ -24,6 +24,9 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "schedule",
             "discounts",
             "pending_setup_intent",
+            "application",
+            "default_source",
+            "on_behalf_of",
         ],
         ObjectType::Invoice => &[
             "customer",
@@ -31,11 +34,16 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "parent.subscription_details.subscription",
             "payments",
             "discounts",
+            "application",
+            "default_source",
+            "latest_revision",
+            "on_behalf_of",
         ],
         ObjectType::Customer => &[
             "invoice_settings.default_payment_method",
             "discount.promotion_code",
             "discount.source.coupon",
+            "default_source",
         ],
         ObjectType::Price => &["product"],
         ObjectType::SubscriptionItem => &["price.product", "discounts"],
@@ -44,9 +52,17 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
         // `null` (see `lookup`).
         ObjectType::InvoiceLineItem => &["discounts", "subscription"],
         ObjectType::Product => &["default_price"],
-        // Each new type's `expandable_fields` whose target is modelled (not `application`
-        // or `on_behalf_of`: accounts are platform-scope, and `application` is not a type).
-        ObjectType::PaymentIntent => &["customer", "latest_charge", "payment_method"],
+        // `application`, `on_behalf_of`, `default_source` and `latest_revision` are always
+        // `null` (no Connect application is named, nothing is charged on behalf of an
+        // account, legacy sources and invoice revisions are not modelled); Stripe accepts
+        // their expand, so the mock does.
+        ObjectType::PaymentIntent => &[
+            "customer",
+            "latest_charge",
+            "payment_method",
+            "application",
+            "on_behalf_of",
+        ],
         ObjectType::Charge => &[
             "balance_transaction",
             "customer",
@@ -57,6 +73,8 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "application_fee",
             "source_transfer",
             "transfer_data.destination",
+            "application",
+            "on_behalf_of",
         ],
         ObjectType::Refund => &[
             "balance_transaction",
@@ -67,11 +85,12 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "payment_method",
             "source_transfer_reversal",
             "transfer_reversal",
+            "application",
         ],
         ObjectType::Dispute => &["charge", "payment_intent"],
         ObjectType::BalanceTransaction => &["source"],
         ObjectType::PaymentMethod => &["customer"],
-        ObjectType::SetupIntent => &["customer", "payment_method"],
+        ObjectType::SetupIntent => &["customer", "payment_method", "application", "on_behalf_of"],
         ObjectType::CheckoutSession => &[
             "customer",
             "invoice",
@@ -115,7 +134,7 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
         ObjectType::PromotionCode => &["customer", "promotion.coupon"],
         ObjectType::InvoiceItem => &["customer", "invoice", "discounts"],
         ObjectType::CreditNote => &["customer", "invoice"],
-        ObjectType::SubscriptionSchedule => &["customer", "subscription"],
+        ObjectType::SubscriptionSchedule => &["customer", "subscription", "application"],
         ObjectType::Account
         | ObjectType::Person
         | ObjectType::Coupon

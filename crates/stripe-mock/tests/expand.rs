@@ -138,41 +138,19 @@ async fn connect_money_expand_paths_are_validated() {
     }
 }
 
-/// Schema-expandable fields the mock doesn't expand, each with why: the target is not a
-/// modelled type, or it is a platform-scope object a connected scope can't reach.
+/// Schema-expandable fields the mock refuses (a 400), each with why. A field the mock never
+/// sets is not here: Stripe accepts its expand and returns `null`, so the mock does too.
 const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[
-    (ObjectType::Subscription, "application", APPLICATION),
-    (ObjectType::Invoice, "application", APPLICATION),
-    (ObjectType::PaymentIntent, "application", APPLICATION),
-    (ObjectType::Charge, "application", APPLICATION),
-    (ObjectType::Refund, "application", APPLICATION),
-    (ObjectType::SetupIntent, "application", APPLICATION),
     (
         ObjectType::ApplicationFee,
         "application",
-        "Connect applications are not a modelled type; the `ca_` ID stays a string",
-    ),
-    (ObjectType::SubscriptionSchedule, "application", APPLICATION),
-    (ObjectType::Subscription, "on_behalf_of", ON_BEHALF_OF),
-    (ObjectType::Invoice, "on_behalf_of", ON_BEHALF_OF),
-    (ObjectType::PaymentIntent, "on_behalf_of", ON_BEHALF_OF),
-    (ObjectType::Charge, "on_behalf_of", ON_BEHALF_OF),
-    (ObjectType::SetupIntent, "on_behalf_of", ON_BEHALF_OF),
-    (ObjectType::Customer, "default_source", SOURCES),
-    (ObjectType::Subscription, "default_source", SOURCES),
-    (ObjectType::Invoice, "default_source", SOURCES),
-    (
-        ObjectType::Invoice,
-        "latest_revision",
-        "invoice revisions are not modelled; always null",
+        "no endpoint serves the Connect application its `ca_` ID names",
     ),
     (ObjectType::Discount, "customer", NO_DISCOUNT_ENDPOINT),
     (ObjectType::Discount, "promotion_code", NO_DISCOUNT_ENDPOINT),
 ];
-const APPLICATION: &str = "Connect applications are not a modelled type; always null";
-const ON_BEHALF_OF: &str = "the mock never charges on behalf of a connected account; always null";
-const SOURCES: &str = "legacy sources are not modelled (payment methods are); always null";
-const NO_DISCOUNT_ENDPOINT: &str = "no endpoint serves a discount at the top level, so its      paths start from the parent (`customer.discount.promotion_code`; spec 7.3)";
+/// Its paths start from the parent instead (`customer.discount.promotion_code`; spec 7.3).
+const NO_DISCOUNT_ENDPOINT: &str = "no endpoint serves a discount at the top level";
 
 /// Every field the pinned schema marks expandable on a modelled type is accepted one
 /// level down (or as the start of a longer path), unless [`NOT_EXPANDABLE`] says why not.

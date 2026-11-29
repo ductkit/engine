@@ -850,6 +850,24 @@ async fn busy_connect_run_conforms() {
         (ObjectType::SubscriptionItem, "discounts"),
         // Subscriptions never wait on a setup intent (no `default_incomplete` with SCA).
         (ObjectType::Subscription, "pending_setup_intent"),
+        // Always `null`: no Connect application is named, nothing is charged on behalf of
+        // an account, and legacy sources and invoice revisions are not modelled.
+        (ObjectType::Subscription, "application"),
+        (ObjectType::Invoice, "application"),
+        (ObjectType::PaymentIntent, "application"),
+        (ObjectType::Charge, "application"),
+        (ObjectType::Refund, "application"),
+        (ObjectType::SetupIntent, "application"),
+        (ObjectType::SubscriptionSchedule, "application"),
+        (ObjectType::Subscription, "on_behalf_of"),
+        (ObjectType::Invoice, "on_behalf_of"),
+        (ObjectType::PaymentIntent, "on_behalf_of"),
+        (ObjectType::Charge, "on_behalf_of"),
+        (ObjectType::SetupIntent, "on_behalf_of"),
+        (ObjectType::Customer, "default_source"),
+        (ObjectType::Subscription, "default_source"),
+        (ObjectType::Invoice, "default_source"),
+        (ObjectType::Invoice, "latest_revision"),
     ];
     // Paths whose objects live only in connected accounts: direct charges' fees, `py_`
     // payments and `pyr_` refunds, external accounts, and the controlled accounts' payout
@@ -2018,7 +2036,8 @@ async fn previous_attributes_reconstruct_the_previous_version() {
         thin_checked += 1;
     }
     println!(
-        "{checked} events with previous_attributes checked, {thin_checked} thin pairs          ({unreachable} in disconnected accounts skipped)"
+        "{checked} events with previous_attributes checked, {thin_checked} thin pairs \
+         ({unreachable} in disconnected accounts skipped)"
     );
     assert!(checked > 0 && thin_checked > 0);
 }
