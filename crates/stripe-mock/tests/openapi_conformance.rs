@@ -1862,3 +1862,159 @@ async fn payment_lists_survive_faults() {
         assert!(stale > 0, "{lists:?}: no stale read observed");
     }
 }
+
+/// `object` with `previous` laid over it: an object value over an object merges key by
+/// key (one level, as `previous_attributes` diffs), anything else replaces. A `null` for
+/// a key `prior` lacks at that level means the key did not exist before, so it is removed.
+fn apply_previous(object: &Value, previous: &Value, prior: &Value) -> Value {
+    let mut out = object.clone();
+    for (k, pv) in previous.as_object().unwrap() {
+        let merge = pv.is_object() && out.get(k).is_some_and(Value::is_object);
+        if merge {
+            for (ik, iv) in pv.as_object().unwrap() {
+                let inner = out[k].as_object_mut().unwrap();
+                if iv.is_null() && prior[k].get(ik).is_none() {
+                    inner.remove(ik);
+                } else {
+                    inner.insert(ik.clone(), iv.clone());
+                }
+            }
+        } else if pv.is_null() && prior.get(k).is_none() {
+            out.as_object_mut().unwrap().remove(k);
+        } else {
+            out[k] = pv.clone();
+        }
+    }
+    out
+}
+
+#[test]
+fn apply_previous_merges_one_level_and_removes_new_keys() {
+    let object = serde_json::json!({"a": 2, "m": {"x": 2, "y": 1, "n": 1}, "new": 1});
+    let previous = serde_json::json!({"a": 1, "m": {"x": 1, "n": null}, "new": null});
+    let prior = serde_json::json!({"a": 1, "m": {"x": 1, "y": 1}});
+    assert_eq!(apply_previous(&object, &previous, &prior), prior);
+}
+
+/// Every snapshot event that carries `previous_attributes` (updates, and the kinds that
+/// change state, such as `invoice.paid`) turns its `data.object` back into the version
+/// before it, and its thin pair's `changes` names the same keys with the same values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn previous_attributes_reconstruct_the_previous_version() {
+    use ductkit_stripe_mock::EventFormat;
+
+    let snap = Receiver::start(|_| (200, Duration::ZERO));
+    let thin = Receiver::start(|_| (200, Duration::ZERO));
+    let m = busy_run(&snap, &thin).await;
+    let log = m.truth_log();
+    let by_seq: BTreeMap<u64, &StateUpdate> = log.iter().map(|u| (u.seq, u)).collect();
+    let by_version: BTreeMap<(Option<&str>, ObjectType, &str, u64), &Value> = log
+        .iter()
+        .map(|u| {
+            let key = (
+                u.account.as_deref(),
+                u.object_type,
+                u.object_id.as_str(),
+                u.version,
+            );
+            (key, &u.state)
+        })
+        .collect();
+    let timeline: BTreeMap<String, _> = m
+        .event_timeline()
+        .into_iter()
+        .filter(|e| e.format == EventFormat::Snapshot)
+        .map(|e| (e.id.clone(), e))
+        .collect();
+
+    let connected: BTreeSet<String> = m
+        .accounts()
+        .into_iter()
+        .filter(|a| a.connected)
+        .map(|a| a.id)
+        .collect();
+
+    let mut seen = BTreeSet::new();
+    let (mut checked, mut thin_checked, mut unreachable) = (0, 0, 0);
+    for r in snap.requests() {
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        let id = body["id"].as_str().unwrap().to_string();
+        let Some(previous) = body["data"].get("previous_attributes") else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let kind = body["type"].as_str().unwrap();
+        let e = &timeline[&id];
+        let u = by_seq[&e.truth_seq];
+        let at = |v: u64| (u.account.as_deref(), u.object_type, u.object_id.as_str(), v);
+        let prev = by_version
+            .get(&at(u.version - 1))
+            .unwrap_or_else(|| panic!("{kind} {id}: no version before {}", u.version));
+        let object = &body["data"]["object"];
+        assert_eq!(
+            object, &u.state,
+            "{kind} {id}: data.object is the new version"
+        );
+        let rebuilt = apply_previous(object, previous, prev);
+        if &rebuilt != *prev {
+            let differ: BTreeSet<&String> = prev
+                .as_object()
+                .unwrap()
+                .keys()
+                .chain(rebuilt.as_object().unwrap().keys())
+                .filter(|k| prev.get(*k) != rebuilt.get(*k))
+                .collect();
+            panic!(
+                "{kind} {} ({id}): previous_attributes {previous} do not rebuild the \
+                 previous version; keys that differ: {differ:?}",
+                u.object_id
+            );
+        }
+        for k in previous.as_object().unwrap().keys() {
+            assert_ne!(
+                prev.get(k),
+                u.state.get(k),
+                "{kind} {id}: {k} is in previous_attributes but did not change"
+            );
+        }
+
+        checked += 1;
+
+        // The thin pair, retrieved in the event's own context: only the full event carries
+        // `changes` (spec 8.2). A disconnected account's events are out of reach.
+        if e.account.as_ref().is_some_and(|a| !connected.contains(a)) {
+            unreachable += 1;
+            continue;
+        }
+        let path = format!("/v2/core/events/{}", e.pair_id);
+        let headers = scope_headers(e.account.as_deref(), true);
+        let (status, t) = get_json(&m, &path, &headers).await;
+        assert_eq!(status, 200, "{path}: {t}");
+        let changes = &t["changes"];
+        assert!(
+            changes["before"].is_object() && changes["after"].is_object(),
+            "{kind} {id}: {path} has no changes: {t}"
+        );
+        let keys =
+            |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+        for side in ["before", "after"] {
+            assert_eq!(
+                keys(&changes[side]),
+                keys(previous),
+                "{path} ({kind} {id}): changes.{side} keys"
+            );
+        }
+        for (k, after) in changes["after"].as_object().unwrap() {
+            assert_eq!(after, &object[k], "{path}: changes.after.{k}");
+            let before = prev.get(k).unwrap_or(&Value::Null);
+            assert_eq!(&changes["before"][k], before, "{path}: changes.before.{k}");
+        }
+        thin_checked += 1;
+    }
+    println!(
+        "{checked} events with previous_attributes checked, {thin_checked} thin pairs          ({unreachable} in disconnected accounts skipped)"
+    );
+    assert!(checked > 0 && thin_checked > 0);
+}
