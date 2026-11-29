@@ -23,6 +23,7 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "items.data.price.product",
             "schedule",
             "discounts",
+            "pending_setup_intent",
         ],
         ObjectType::Invoice => &[
             "customer",
@@ -37,7 +38,12 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
             "discount.source.coupon",
         ],
         ObjectType::Price => &["product"],
-        ObjectType::SubscriptionItem => &["price.product"],
+        ObjectType::SubscriptionItem => &["price.product", "discounts"],
+        // Reached through an invoice's `lines` sub-list (`data.discounts`). A deleted
+        // discount stays its ID: `line_item.discounts` allows neither the tombstone nor
+        // `null` (see `lookup`).
+        ObjectType::InvoiceLineItem => &["discounts", "subscription"],
+        ObjectType::Product => &["default_price"],
         // Each new type's `expandable_fields` whose target is modelled (not `application`
         // or `on_behalf_of`: accounts are platform-scope, and `application` is not a type).
         ObjectType::PaymentIntent => &["customer", "latest_charge", "payment_method"],
@@ -110,9 +116,7 @@ pub(crate) fn allowed(t: ObjectType) -> &'static [&'static str] {
         ObjectType::InvoiceItem => &["customer", "invoice", "discounts"],
         ObjectType::CreditNote => &["customer", "invoice"],
         ObjectType::SubscriptionSchedule => &["customer", "subscription"],
-        ObjectType::Product
-        | ObjectType::InvoiceLineItem
-        | ObjectType::Account
+        ObjectType::Account
         | ObjectType::Person
         | ObjectType::Coupon
         | ObjectType::Discount
@@ -212,7 +216,8 @@ fn lookup(
         return None;
     }
     // Only `invoice.discounts` allows `deleted_discount`, the tombstone (phase 9 ruling
-    // Q2). `subscription.discounts` and `invoiceitem.discounts` allow neither it nor
+    // Q2). The other `discounts` (subscription, subscription item, invoice item and line
+    // item) allow neither it nor
     // `null`, so there a deleted discount stays an ID, as a deleted coupon does.
     if u.kind == ChangeKind::Deleted && t == ObjectType::Discount {
         return (parent == Some(ObjectType::Invoice)).then(|| u.state.clone());

@@ -137,3 +137,66 @@ async fn connect_money_expand_paths_are_validated() {
         assert_eq!(s, 400, "{bad}: {v}");
     }
 }
+
+/// Schema-expandable fields the mock doesn't expand, each with why: the target is not a
+/// modelled type, or it is a platform-scope object a connected scope can't reach.
+const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[
+    (ObjectType::Subscription, "application", APPLICATION),
+    (ObjectType::Invoice, "application", APPLICATION),
+    (ObjectType::PaymentIntent, "application", APPLICATION),
+    (ObjectType::Charge, "application", APPLICATION),
+    (ObjectType::Refund, "application", APPLICATION),
+    (ObjectType::SetupIntent, "application", APPLICATION),
+    (
+        ObjectType::ApplicationFee,
+        "application",
+        "Connect applications are not a modelled type; the `ca_` ID stays a string",
+    ),
+    (ObjectType::SubscriptionSchedule, "application", APPLICATION),
+    (ObjectType::Subscription, "on_behalf_of", ON_BEHALF_OF),
+    (ObjectType::Invoice, "on_behalf_of", ON_BEHALF_OF),
+    (ObjectType::PaymentIntent, "on_behalf_of", ON_BEHALF_OF),
+    (ObjectType::Charge, "on_behalf_of", ON_BEHALF_OF),
+    (ObjectType::SetupIntent, "on_behalf_of", ON_BEHALF_OF),
+    (ObjectType::Customer, "default_source", SOURCES),
+    (ObjectType::Subscription, "default_source", SOURCES),
+    (ObjectType::Invoice, "default_source", SOURCES),
+    (
+        ObjectType::Invoice,
+        "latest_revision",
+        "invoice revisions are not modelled; always null",
+    ),
+    (ObjectType::Discount, "customer", NO_DISCOUNT_ENDPOINT),
+    (ObjectType::Discount, "promotion_code", NO_DISCOUNT_ENDPOINT),
+];
+const APPLICATION: &str = "Connect applications are not a modelled type; always null";
+const ON_BEHALF_OF: &str = "the mock never charges on behalf of a connected account; always null";
+const SOURCES: &str = "legacy sources are not modelled (payment methods are); always null";
+const NO_DISCOUNT_ENDPOINT: &str = "no endpoint serves a discount at the top level, so its      paths start from the parent (`customer.discount.promotion_code`; spec 7.3)";
+
+/// Every field the pinned schema marks expandable on a modelled type is accepted one
+/// level down (or as the start of a longer path), unless [`NOT_EXPANDABLE`] says why not.
+#[test]
+fn expand_allowlist_covers_schema_expandable_fields() {
+    use ductkit_stripe_mock::{expand_paths, stripe::expandable_fields};
+    let mut missing = Vec::new();
+    for t in ObjectType::ALL {
+        let paths = expand_paths(t);
+        for f in expandable_fields(t.as_str()) {
+            let prefix = format!("{f}.");
+            let expanded = paths.iter().any(|p| p == f || p.starts_with(&prefix));
+            let excluded = NOT_EXPANDABLE.iter().any(|(et, ef, _)| *et == t && ef == f);
+            if !expanded && !excluded {
+                missing.push(format!("{t:?} {f}"));
+            }
+        }
+    }
+    let stale: Vec<_> = NOT_EXPANDABLE
+        .iter()
+        .filter(|(t, f, _)| !expandable_fields(t.as_str()).contains(f))
+        .collect();
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "not expandable: {missing:#?}\nexcluded but not in the schema: {stale:#?}"
+    );
+}

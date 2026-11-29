@@ -482,6 +482,34 @@ async fn check_scope(
             if !expands(ctx, &owner, *t, &u.state, path) || expanded.contains(&(*t, *path)) {
                 continue;
             }
+            // A line item has no retrieve: it expands through its invoice's `lines`.
+            if *t == ObjectType::InvoiceLineItem {
+                let invoice = u.state["invoice"].as_str().unwrap();
+                let list = format!("/v1/invoices/{invoice}/lines");
+                let v = fetch(
+                    m,
+                    served,
+                    &format!("{list}?limit=100&expand[]=data.{path}"),
+                    scope,
+                )
+                .await;
+                let item = v["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l["id"] == id.as_str())
+                    .unwrap_or_else(|| panic!("{list}: no {id}"));
+                let got = match at_path(item, path) {
+                    Value::Array(a) => a.first().unwrap_or(&Value::Null),
+                    got => got,
+                };
+                assert!(got.is_object(), "{list} expand data.{path}: {got}");
+                if let Some(want) = id_at(&u.state, path) {
+                    assert_eq!(got["id"], want, "{list} expand data.{path}");
+                }
+                expanded.insert((*t, *path));
+                continue;
+            }
             let (base, at) = retrieve_at(*t, id, &u.state, scope).unwrap();
             let v = fetch(m, served, &format!("{base}?expand[]={path}"), at.as_deref()).await;
             // A list of IDs (`discounts`) is checked by its first item.
@@ -813,6 +841,11 @@ async fn busy_connect_run_conforms() {
         // Discounts apply to invoices and their lines, never to an invoice item, whose
         // `discounts` stays `[]` (ruling Q2).
         (ObjectType::InvoiceItem, "discounts"),
+        // Item-level discounts are not modelled: a subscription item's `discounts` stays
+        // `[]` (discounts apply to the subscription, its invoices and their lines).
+        (ObjectType::SubscriptionItem, "discounts"),
+        // Subscriptions never wait on a setup intent (no `default_incomplete` with SCA).
+        (ObjectType::Subscription, "pending_setup_intent"),
     ];
     // Paths whose objects live only in connected accounts: direct charges' fees, `py_`
     // payments and `pyr_` refunds, external accounts, and the controlled accounts' payout
