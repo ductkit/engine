@@ -9,6 +9,7 @@ Guidance for Claude Code when working in this repository.
 - `crates/core` (package `ductkit-core`, imported as `ductkit_core`) — library with the core logic. Other crates depend on it.
 - `crates/sync` (package `ductkit-sync`) — the `sync` CLI binary, built on `ductkit-core`.
 - `crates/stripe-mock` (package `ductkit-stripe-mock`) — the Stripe mock test fixture; see `docs/stripe-mock-spec.md`.
+- `crates/stripe-schema` (package `ductkit-stripe-schema`) — committed field index of the pinned Stripe spec (`lookup` checks that a field path exists and what type it has); generated from the vendored OpenAPI spec, no dependency on the mock crate.
 
 Packages are prefixed `ductkit-` because bare `core` clashes with Rust's built-in `core` crate; directory names stay short.
 
@@ -29,6 +30,12 @@ Regenerate the Stripe types in `crates/stripe-mock/src/stripe/generated/` from t
 
 ```sh
 DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-mock --test openapi_codegen
+```
+
+Regenerate the Stripe schema index in `crates/stripe-schema/index/` from the same spec:
+
+```sh
+DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-schema --test index_codegen -j 4
 ```
 
 Run the standalone Stripe mock (flags and control API: `docs/stripe-mock-spec.md` sections 3 and 11):
