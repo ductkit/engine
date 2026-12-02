@@ -79,10 +79,11 @@ These are the engine's contract. Each is a pure function or a trait contract, te
    - The engine keeps a permanent tombstone (entity key and time) in its datastore for every confirmed delete, whatever the table's delete mode, and checks it before writing. In a soft-delete table the row is also marked with `deleted_at` if it exists; no stub row is inserted for an entity that was never written.
    - A delete is **confirmed** by a deleted stub from Stripe (`deleted: true`), or by a "not found" for an entity that a delete event has named. The registry says which event types are real deletes (`customer.subscription.deleted` is a cancel, not a delete).
    - A "not found" with no delete event is only **provisional**, because a stale read of a just-created entity also returns "not found". The engine writes nothing, and fetches again after a configurable delay. A second "not found" removes or marks the row but stores a revocable tombstone: a later fetch that returns the entity live, with a newer `fetched_at`, restores it.
+   - The mirror case is rechecked the same way: a delete event has named the entity but the fetch returns it live, which is almost certainly a stale read. The engine fetches again after the delay and writes what it then finds.
 5. **Notification sequence.** The notification store gives each notification a sequence number on receipt and keeps one pending record per entity with the latest sequence. After processing, the engine acknowledges the sequence it started with. The record is cleared only if no newer sequence arrived meanwhile; otherwise the entity is processed again.
 6. **Effects before acknowledgements.** A notification is acknowledged, and a cursor advanced, only after the target confirmed the write. Everything is at-least-once and every target operation is idempotent, so a repeat is harmless.
 7. **Fenced engine state.** Every write to the datastore and every acknowledgement carries the instance's fencing token. The store rejects a token older than the newest it has seen.
-8. **Lease deadline on target writes.** The lock is a lease with an expiry. Every target write carries a deadline of `expiry − margin`, and the database applies the write only if its own clock is before the deadline, in the same atomic statement. The agent also drops requests that arrive past the deadline. A new lease holder waits one margin before its first target write unless the previous holder released cleanly. The engine measures the difference between the database clock and its own, and raises an error instead of writing when it exceeds half the margin.
+8. **Lease deadline on target writes.** The lock is a lease with an expiry. Every target write carries a deadline of `expiry − margin`, and the database applies the write only if its own clock is before the deadline, in the same atomic statement. The agent also drops requests that arrive past the deadline. A new lease holder waits one margin before its first target write unless the previous holder released cleanly, meaning it released while its lease was still unexpired. A request for the lock while any unexpired lease exists is refused, even from the instance that holds it, which must renew instead. The engine measures the difference between the database clock and its own, and raises an error instead of writing when it exceeds half the margin.
 9. **One entity at a time.** Within an instance, operations on one entity never overlap.
 10. **Convergence needs sweeps.** The guard does not catch a stale read (a later fetch returning older data), and silent changes produce no notification. Two settings narrow the stale-read window without closing it:
     - **Refetch wait** (on by default, small): a notification is processed only once it is this old, so most of Stripe's read lag has passed. It costs delay, not API calls.
@@ -131,7 +132,9 @@ The engine's view of the user's database. Operations are logical, not SQL, so do
   - mark deleted: key, `deleted_at`, `fetched_at`, generation;
   - hard delete: key.
   
-  Each reports its outcome: inserted, updated, confirmed unchanged, skipped as older, or rejected past deadline. An upsert compares the new snapshot with the stored one inside the same write: if they are equal it only moves `fetched_at` (and the generation), and leaves the changed-at column alone.
+  Each reports its outcome: inserted, updated, confirmed unchanged, skipped as older, or rejected past deadline. An upsert compares the new snapshot with the stored one inside the same write. If they are equal it still rewrites the mapped columns, `fetched_at` and the generation, and leaves the snapshot and the changed-at column alone. The columns must be rewritten because after a mapping change the snapshot of an unchanged entity is equal while its mapped columns are not.
+- The changed-at column is stamped with the database's own clock at the time of the write, not with the engine's fetch time. A row written late (a slow backfill page, a retry) would otherwise carry an old value and be missed by a reader picking up rows newer than its last run.
+- Timestamps cross this trait at microsecond precision. A driver for a coarser database truncates further.
 - **Scan leftovers.** Page through the keys of rows in a table whose generation is below a given one, or whose `fetched_at` is before a given time. Returns keys only.
 - **Now.** The database's clock, for the skew check.
 
@@ -159,10 +162,10 @@ The engine renews well before expiry. If it cannot renew, it stops all work befo
 Two sides, so webhook ingest can run without the engine.
 
 - **Publish** (not fenced; used by ingest and the event poller): a batch of `{account, type, id, source, observed_at, delete_seen}`. The store assigns the sequence and merges into the entity's pending record. `delete_seen` is set when the source was a real delete event, and stays set on the record once any notification set it (rule 4).
-- **Pending** (engine): up to N due records, each with its entity and current sequence; long-polls when empty.
+- **Pending** (engine): up to N due records, each with its entity and current sequence, plus the time the next record becomes due. The query can exclude entity types, accounts and individual entities, so halted types, disconnected accounts and entities already being processed do not crowd out the rest. The long-poll wakes only on a publish; the engine sleeps on its own clock until the next-due time.
 - **Acknowledge** (fenced): a batch of `(entity, sequence)`; clears per rule 5.
-- **Defer** (fenced): retry an entity later, recording the attempt and error.
-- **Park** (fenced): after too many attempts the record is set aside with its error. It stays visible in status and can be retried by a control command. One bad entity never halts the pipeline.
+- **Defer** (fenced): a batch; retry an entity later, recording the attempt and error. Each item carries the sequence the engine started from and is ignored if a newer notification has arrived since. A new notification makes an error-deferred record due at once, but does not shorten the wait of a record deferred for a delete recheck (rule 4).
+- **Park** (fenced): a batch, with sequences like defer. After too many attempts the record is set aside with its error. It stays visible in status and can be retried by a control command. One bad entity never halts the pipeline.
 - **Stats:** pending count, oldest pending age, parked count.
 - **Receiver heartbeat** (not fenced): record that a receiver is alive; read the longest silence since a given time.
 
@@ -433,6 +436,21 @@ Several engine instances may attach for the same route; the lease decides which 
 17. *(confirmed)* When connected-account polling is on, accounts are polled in rotation.
 18. *(confirmed)* With it off, every scope is backfilled when the platform's cursor falls out of retention or the webhook receiver's heartbeat shows a silence past a threshold.
 19. *(confirmed)* The event poller's set of already-seen event IDs is held in memory only.
+
+**Changed while building stage 1 (2026-12-02), to confirm**
+
+These came out of code review after the design was approved. Each corrects or extends the text above.
+
+1. An upsert with an unchanged snapshot still rewrites the mapped columns (section 7.3). The approved wording would have left new columns empty after a mapping change.
+2. The changed-at column uses the database's clock at write time (section 7.3).
+3. Timestamps cross the target trait at microsecond precision (section 7.3).
+4. Defer and park are batch calls that carry a sequence; pending takes exclusions and returns the next-due time (section 7.6).
+5. A new notification does not shorten a delete recheck's wait (section 7.6).
+6. A delete event followed by a live fetch is rechecked before anything is written (rule 4).
+7. A lock request is refused while any unexpired lease exists, the holder's own included; a release after expiry is not a clean handover (rule 8).
+8. The settings cache serves the last settings only through transient provider errors; permanent errors surface (section 9.7).
+9. Settings reject a secret reference that looks like a secret value (`sk_`, `rk_`, `whsec_`).
+10. A MongoDB target would declare its fields in a collection schema validator, so the same validation contract applies to every driver. To revisit when MongoDB is designed.
 
 **Open, not blocking**
 
