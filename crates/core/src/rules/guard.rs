@@ -96,6 +96,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_or_tied_identical_fetch_is_older_not_a_touch() {
+        let s = json!({"a": 1});
+        for fetched_at in [5, 4] {
+            assert_eq!(
+                decide_upsert(row(&s, 5, false), t(fetched_at), &json!({"a": 1}), false),
+                UpsertDecision::SkipOlder
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_row_is_skipped_as_deleted_even_for_an_older_fetch() {
+        let s = json!({"a": 1});
+        assert_eq!(
+            decide_upsert(row(&s, 5, true), t(4), &json!({"a": 2}), false),
+            UpsertDecision::SkipDeleted
+        );
+    }
+
+    #[test]
     fn an_equal_snapshot_only_touches() {
         let s = json!({"a": 1});
         assert_eq!(
