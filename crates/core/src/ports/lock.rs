@@ -18,13 +18,15 @@ pub struct Lease {
     pub token: FencingToken,
     pub acquired_at: Timestamp,
     pub expires_at: Timestamp,
-    /// False when the previous lease ended by expiry rather than by `release`.
+    /// False when the previous lease ended by expiry rather than by a `release` made
+    /// while it was still unexpired.
     pub previous_released_cleanly: bool,
 }
 
 #[async_trait]
 pub trait Lock: Send + Sync {
-    /// `None` when another holder's lease is unexpired.
+    /// `None` while any unexpired, unreleased lease exists for the pipeline, the same
+    /// holder's included (a holder extends its lease with `renew`).
     async fn acquire(
         &self,
         pipeline: &PipelineId,
@@ -33,7 +35,9 @@ pub trait Lock: Send + Sync {
     ) -> Result<Option<Lease>, PortError>;
     /// Same token, later `expires_at`. `Fenced` if the lease is no longer the holder's.
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease, PortError>;
-    /// Ok even if the lease was already lost; never disturbs the current holder.
+    /// Ok even if the lease was already lost; never disturbs the current holder. Marks
+    /// the lease cleanly released only if it was still unexpired: after expiry the call
+    /// is `Ok`, but the next `acquire` reports `previous_released_cleanly = false`.
     async fn release(&self, lease: &Lease) -> Result<(), PortError>;
 }
 

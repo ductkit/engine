@@ -346,6 +346,19 @@ async fn a_rejected_write_does_not_lower_the_bar<D: Datastore>(cx: &Cx<'_, D>) {
     cx.store.write(t3, &[]).await.unwrap();
 }
 
+/// What one job of the half-applied probe saw.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// The writer's result.
+    Wrote,
+    /// The reader saw both keys equal on every read until the writer was done.
+    Consistent,
+    /// The reader saw the two keys differ.
+    Torn(Vec<u8>, Vec<u8>),
+    /// The reader ran out of reads before the writer was done: the probe proved nothing.
+    CapReached,
+}
+
 /// Best effort: a writer flips two keys together while a reader reads both in one call.
 /// Needs a multi-threaded runtime to mean anything.
 async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
@@ -367,7 +380,7 @@ async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
         .await
         .unwrap();
     let done = AtomicBool::new(false);
-    let writer: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
+    let writer: Job<'_, Probe> = Box::pin(async {
         // Sets `done` when the writer finishes or panics, so the reader always stops.
         let _signal = DoneOnDrop(&done);
         for _ in 0..FLIPS {
@@ -378,23 +391,29 @@ async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
                     .unwrap();
             }
         }
-        None
+        Probe::Wrote
     });
-    let reader: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
+    let reader: Job<'_, Probe> = Box::pin(async {
         // The cap is a second safety; the writer's guard normally ends the loop.
         for _ in 0..MAX_READS {
             let finished = done.load(Ordering::SeqCst);
             let mut got = cx.store.get(&[k(&a), k(&b)]).await.unwrap().into_iter();
             let (x, y) = (got.next().unwrap().unwrap(), got.next().unwrap().unwrap());
             if x != y {
-                return Some((x, y));
+                return Probe::Torn(x, y);
             }
             if finished {
-                break;
+                return Probe::Consistent;
             }
         }
-        None
+        Probe::CapReached
     });
     let results = super::in_parallel(vec![writer, reader]).await;
-    assert_eq!(results[1], None, "a reader saw a half-applied batch");
+    match &results[1] {
+        Probe::Torn(x, y) => panic!("a reader saw a half-applied batch: {x:?} and {y:?}"),
+        Probe::CapReached => panic!(
+            "the reader reached its cap of {MAX_READS} reads before the writer was done: the probe proved nothing"
+        ),
+        probe => assert_eq!(probe, &Probe::Consistent),
+    }
 }

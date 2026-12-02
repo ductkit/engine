@@ -108,9 +108,12 @@ impl Lock for MemoryLock {
 
     async fn release(&self, lease: &Lease) -> Result<(), PortError> {
         self.faults.check().await?;
+        let now = self.clock.now();
         let mut pipelines = self.pipelines.lock().unwrap();
+        // Only a lease released while still unexpired counts as a clean handover.
         if let Some(h) = pipelines.get_mut(&lease.pipeline)
             && h.token == lease.token
+            && h.expires_at > now
         {
             h.released = true;
         }

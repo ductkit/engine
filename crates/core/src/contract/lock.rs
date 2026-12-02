@@ -36,7 +36,7 @@ where
     release_of_a_lost_lease_is_ok_and_harmless(&cx).await;
     stale_lease_of_the_same_holder_is_not_the_current_one(&cx).await;
     concurrent_acquires_grant_exactly_one_lease(&cx).await;
-    release_after_expiry_without_takeover_is_clean(&cx).await;
+    release_after_expiry_is_not_clean(&cx).await;
 }
 
 struct Cx<'a, L, F> {
@@ -358,7 +358,7 @@ where
     assert_eq!(granted, 1, "exactly one concurrent acquire may win");
 }
 
-async fn release_after_expiry_without_takeover_is_clean<L: Lock, F, Fut>(cx: &Cx<'_, L, F>)
+async fn release_after_expiry_is_not_clean<L: Lock, F, Fut>(cx: &Cx<'_, L, F>)
 where
     F: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
@@ -366,10 +366,13 @@ where
     let p = cx.pipeline();
     let a = cx.must_acquire(&p, "a").await;
     cx.advance(TTL + secs!(1)).await;
-    cx.lock.release(&a).await.unwrap();
+    cx.lock
+        .release(&a)
+        .await
+        .expect("a release after expiry is Ok");
     let b = cx.must_acquire(&p, "b").await;
     assert!(
-        b.previous_released_cleanly,
-        "releasing an expired lease nobody has taken over counts as a clean release"
+        !b.previous_released_cleanly,
+        "a lease released only after it expired was not handed over cleanly, even with no takeover"
     );
 }
