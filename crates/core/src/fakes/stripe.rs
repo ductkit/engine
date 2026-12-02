@@ -95,17 +95,12 @@ impl FakeStripe {
     }
 }
 
-/// The items after `cursor` (by `id_of`), at most `limit`, and the cursor for the rest.
-fn page_of<T>(
-    items: Vec<T>,
-    cursor: Option<&str>,
+/// At most `limit` of `rest`, and the cursor for what remains.
+fn take_page<T>(
+    mut rest: Vec<T>,
     limit: u32,
     id_of: impl Fn(&T) -> String,
 ) -> (Vec<T>, Option<String>) {
-    let start = cursor
-        .and_then(|c| items.iter().position(|i| id_of(i) == c).map(|p| p + 1))
-        .unwrap_or(0);
-    let mut rest: Vec<T> = items.into_iter().skip(start).collect();
     let more = rest.len() > limit as usize;
     rest.truncate(limit as usize);
     let next = if more { rest.last().map(&id_of) } else { None };
@@ -163,9 +158,14 @@ impl StripeApi for FakeStripe {
             })
             .cloned()
             .collect();
-        let (items, next_cursor) = page_of(items, req.cursor.as_deref(), req.limit, |o| {
-            o["id"].as_str().unwrap_or_default().to_string()
-        });
+        let id_of = |o: &serde_json::Value| o["id"].as_str().unwrap_or_default().to_string();
+        // Items are in id order, so "after the cursor" needs no lookup and still holds
+        // when the cursor's object has been deleted.
+        let rest: Vec<_> = items
+            .into_iter()
+            .filter(|o| req.cursor.as_deref().is_none_or(|c| id_of(o).as_str() > c))
+            .collect();
+        let (items, next_cursor) = take_page(rest, req.limit, id_of);
         Ok(Page { items, next_cursor })
     }
 
@@ -189,9 +189,18 @@ impl StripeApi for FakeStripe {
                 .cmp(&a.created)
                 .then_with(|| b.event_id.cmp(&a.event_id))
         });
-        let (events, next_cursor) = page_of(hints, req.cursor.as_deref(), req.limit, |h| {
-            h.event_id.clone()
-        });
+        let start = match req.cursor.as_deref() {
+            None => 0,
+            Some(c) => hints
+                .iter()
+                .position(|h| h.event_id == c)
+                .map(|p| p + 1)
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Invalid, format!("unknown cursor {c}"))
+                })?,
+        };
+        let rest = hints.split_off(start);
+        let (events, next_cursor) = take_page(rest, req.limit, |h| h.event_id.clone());
         Ok(EventPage {
             events,
             next_cursor,
@@ -328,6 +337,54 @@ mod tests {
         };
         assert_eq!(
             s.retrieve(&req).await.unwrap_err().kind,
+            PortErrorKind::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_cursor_survives_deletion_of_its_object() {
+        let s = FakeStripe::new(AccountId("acct_p".into()));
+        let scope = Scope::Platform;
+        for i in 1..=5 {
+            s.put(
+                &scope,
+                EntityType::Customer,
+                json!({ "id": format!("cus_{i}"), "object": "customer" }),
+            );
+        }
+        let first = s
+            .list(&list(EntityType::Customer, None, None, 2))
+            .await
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(cursor, "cus_2");
+        s.delete(&scope, EntityType::Customer, "cus_2", false);
+        let second = s
+            .list(&list(EntityType::Customer, None, Some(cursor), 10))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = second
+            .items
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cus_3", "cus_4", "cus_5"]);
+        assert_eq!(second.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn events_with_an_unknown_cursor_are_invalid() {
+        use crate::ports::stripe::{EventStream, EventsRequest};
+        let s = FakeStripe::new(AccountId("acct_p".into()));
+        let req = EventsRequest {
+            scope: Scope::Platform,
+            stream: EventStream::V1,
+            created_gte: None,
+            cursor: Some("evt_gone".into()),
+            limit: 10,
+        };
+        assert_eq!(
+            s.events(&req).await.unwrap_err().kind,
             PortErrorKind::Invalid
         );
     }

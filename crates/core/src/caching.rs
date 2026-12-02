@@ -1,6 +1,6 @@
 //! Caching wrappers for the secrets and configuration ports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +19,28 @@ fn is_fresh(fetched_at: Timestamp, now: Timestamp, ttl: Duration) -> bool {
         .unwrap_or(Timestamp::MAX_UTC)
 }
 
-/// Serves each secret from memory until `ttl` has passed on the clock.
+#[derive(Default)]
+struct SecretCache {
+    entries: HashMap<SecretRef, (Timestamp, Secret)>,
+    /// Versions reported rejected, per reference, until a `get` returns another version.
+    rejected: HashMap<SecretRef, HashSet<SecretVersion>>,
+}
+
+impl SecretCache {
+    fn is_rejected(&self, r: &SecretRef, version: &SecretVersion) -> bool {
+        self.rejected
+            .get(r)
+            .is_some_and(|set| set.contains(version))
+    }
+}
+
+/// Serves each secret from memory until `ttl` has passed on the clock. A version
+/// reported rejected is never cached or served from the cache.
 pub struct CachingSecrets<S> {
     inner: S,
     clock: Arc<dyn Clock>,
     ttl: Duration,
-    cache: Mutex<HashMap<SecretRef, (Timestamp, Secret)>>,
+    cache: Mutex<SecretCache>,
 }
 
 impl<S: Secrets> CachingSecrets<S> {
@@ -33,7 +49,7 @@ impl<S: Secrets> CachingSecrets<S> {
             inner,
             clock,
             ttl,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(SecretCache::default()),
         }
     }
 }
@@ -44,17 +60,22 @@ impl<S: Secrets> Secrets for CachingSecrets<S> {
         let now = self.clock.now();
         {
             let cache = self.cache.lock().unwrap();
-            if let Some((fetched_at, secret)) = cache.get(r)
+            if let Some((fetched_at, secret)) = cache.entries.get(r)
                 && is_fresh(*fetched_at, now, self.ttl)
+                && !cache.is_rejected(r, &secret.version)
             {
                 return Ok(secret.clone());
             }
         }
         let secret = self.inner.get(r).await?;
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(r.clone(), (now, secret.clone()));
+        let mut cache = self.cache.lock().unwrap();
+        if cache.is_rejected(r, &secret.version) {
+            // The caller still gets what the provider said, but it is not kept.
+            cache.entries.remove(r);
+        } else {
+            cache.rejected.remove(r);
+            cache.entries.insert(r.clone(), (now, secret.clone()));
+        }
         Ok(secret)
     }
 
@@ -63,8 +84,15 @@ impl<S: Secrets> Secrets for CachingSecrets<S> {
         r: &SecretRef,
         version: &SecretVersion,
     ) -> Result<(), PortError> {
-        self.cache.lock().unwrap().remove(r);
-        self.inner.report_rejected(r, version).await
+        let result = self.inner.report_rejected(r, version).await;
+        let mut cache = self.cache.lock().unwrap();
+        cache.entries.remove(r);
+        cache
+            .rejected
+            .entry(r.clone())
+            .or_default()
+            .insert(version.clone());
+        result
     }
 }
 
@@ -122,7 +150,7 @@ mod tests {
     use crate::settings::{SecretRef, Settings, SettingsVersion};
     use async_trait::async_trait;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     fn settings() -> Settings {
@@ -156,15 +184,82 @@ mod tests {
         assert_eq!(inner.gets(), 3);
     }
 
-    /// A provider that fails on demand.
+    /// A secrets provider whose `get` reads its answer at once but returns it only
+    /// when the gate has a permit.
+    struct Gated {
+        inner: StaticSecrets,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl Secrets for Gated {
+        async fn get(&self, r: &SecretRef) -> Result<Secret, PortError> {
+            let answer = self.inner.get(r).await?;
+            self.gate.acquire().await.unwrap().forget();
+            Ok(answer)
+        }
+
+        async fn report_rejected(
+            &self,
+            r: &SecretRef,
+            version: &crate::ports::secrets::SecretVersion,
+        ) -> Result<(), PortError> {
+            self.inner.report_rejected(r, version).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_version_that_arrives_late_is_returned_but_not_cached() {
+        let inner = StaticSecrets::new();
+        inner.set("k", &["v1"]);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let c = Arc::new(CachingSecrets::new(
+            Gated {
+                inner: inner.clone(),
+                gate: gate.clone(),
+            },
+            Arc::new(FakeClock::new(t(0))),
+            Duration::from_secs(60),
+        ));
+        let r = SecretRef("k".into());
+
+        // A get is in flight: the provider has answered v1 but not yet returned it.
+        let late = {
+            let (c, r) = (c.clone(), r.clone());
+            tokio::spawn(async move { c.get(&r).await.unwrap() })
+        };
+        while inner.gets() < 1 {
+            tokio::task::yield_now().await;
+        }
+        // v1 is rejected meanwhile, and the provider moves on to v2.
+        let v1 = crate::ports::secrets::SecretVersion("1".into());
+        c.report_rejected(&r, &v1).await.unwrap();
+        inner.set("k", &["v2"]);
+        gate.add_permits(1);
+        let late = late.await.unwrap();
+        assert_eq!(late.values[0].expose(), "v1"); // the provider is the authority
+        assert_eq!(late.version, v1);
+
+        // Not cached: the next get asks the provider again and sees v2.
+        gate.add_permits(1);
+        assert_eq!(c.get(&r).await.unwrap().values[0].expose(), "v2");
+        assert_eq!(inner.gets(), 2);
+        // v2 is cached normally.
+        c.get(&r).await.unwrap();
+        assert_eq!(inner.gets(), 2);
+    }
+
+    /// A provider that fails on demand and counts its calls.
     struct Flaky {
         inner: StaticConfig,
         failing: Arc<AtomicBool>,
+        calls: Arc<AtomicU64>,
     }
 
     #[async_trait]
     impl ConfigProvider for Flaky {
         async fn current(&self) -> Result<Arc<VersionedSettings>, PortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if self.failing.load(Ordering::SeqCst) {
                 return Err(PortError::new(PortErrorKind::Unavailable, "down"));
             }
@@ -176,17 +271,20 @@ mod tests {
     async fn caching_config_serves_the_last_value_through_an_outage() {
         let inner = StaticConfig::new(settings());
         let failing = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
         let clock = FakeClock::new(t(0));
         let c = CachingConfig::new(
             Flaky {
                 inner: inner.clone(),
                 failing: failing.clone(),
+                calls: calls.clone(),
             },
             Arc::new(clock.clone()),
             Duration::from_secs(10),
         );
         let first = c.current().await.unwrap();
         c.current().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(inner.fetches(), 1);
         assert_eq!(first.version, SettingsVersion("1".into()));
 
@@ -201,9 +299,22 @@ mod tests {
         let through_outage = c.current().await.unwrap();
         assert!(Arc::ptr_eq(&second, &through_outage));
         assert_eq!(inner.fetches(), 2);
+        // Every call after the ttl still tries the inner provider first.
+        let tried = calls.load(Ordering::SeqCst);
+        assert_eq!(tried, 3);
+        let again = c.current().await.unwrap();
+        assert!(Arc::ptr_eq(&second, &again));
+        assert_eq!(calls.load(Ordering::SeqCst), tried + 1);
+        let and_again = c.current().await.unwrap();
+        assert!(Arc::ptr_eq(&second, &and_again));
+        assert_eq!(calls.load(Ordering::SeqCst), tried + 2);
 
         let cold = CachingConfig::new(
-            Flaky { inner, failing },
+            Flaky {
+                inner,
+                failing,
+                calls,
+            },
             Arc::new(clock),
             Duration::from_secs(10),
         );
