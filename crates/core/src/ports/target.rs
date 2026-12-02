@@ -92,6 +92,10 @@ pub struct ApplyBatch {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RowOp {
+    /// Write a fetched object, as `rules::guard::decide_upsert` decides. Insert and
+    /// Update write every column. On an equal snapshot (`TouchOnly`, outcome `Unchanged`)
+    /// the target still writes every mapped column from `columns`, plus `fetched_at` and
+    /// the generation, and leaves the snapshot and changed-at alone.
     Upsert {
         table: TableRef,
         key: RowKey,

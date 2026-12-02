@@ -385,7 +385,7 @@ fn sample_columns(mapping: &Mapping, at: i64, snapshot: &Value) -> Vec<(String, 
         .iter()
         .map(|c| {
             let v = match c.ty {
-                ColumnType::Text => ColumnValue::Text(format!("contract {snapshot}")),
+                ColumnType::Text => ColumnValue::Text(format!("contract {at} {snapshot}")),
                 ColumnType::BigInt => ColumnValue::BigInt(at),
                 ColumnType::Double => ColumnValue::Double(at as f64 + 0.5),
                 ColumnType::Boolean => ColumnValue::Boolean(at % 2 == 0),
@@ -441,24 +441,35 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
             SkippedOlder,
         )
         .await;
+        // Equal to `first` with key order aside; its mapped column values differ from
+        // the stored ones (they depend on the write time), as after a mapping change.
+        let reordered = json!({"b": 2, "a": 1});
+        let (mapping, _) = cx.side(soft);
+        assert_ne!(
+            sample_columns(mapping, 21, &reordered),
+            sample_columns(mapping, 10, &first),
+            "contract precondition: each mapping has at least one mapped column"
+        );
         assert_eq!(
-            cx.apply_one(cx.upsert(soft, &k, 20, 2, json!({"b": 2, "a": 1}), false))
+            cx.apply_one(cx.upsert(soft, &k, 21, 2, reordered.clone(), false))
                 .await,
             Unchanged,
-            "Upsert: an equal snapshot (key order aside) only touches"
+            "Upsert: an equal snapshot (key order aside) is Unchanged"
         );
         cx.check(
             "Upsert touch sets fetched_at and generation",
             soft,
             &k,
-            row(false, 20, 2),
+            row(false, 21, 2),
         )
         .await;
+        // `Want` compares snapshots as JSON values, so `reordered` matches the stored
+        // `first`; the columns are the ones the touching op carried.
         cx.content(
-            "Upsert touch leaves columns, snapshot and changed_at alone",
+            "Upsert touch rewrites the mapped columns but leaves snapshot and changed_at alone",
             soft,
             &k,
-            Want::new(10, first.clone(), 20, 2).changed(10),
+            Want::new(21, reordered, 21, 2).changed(10),
         )
         .await;
         let second = json!({"a": 2});

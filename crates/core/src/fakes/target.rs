@@ -253,6 +253,7 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
                 }
                 UpsertDecision::TouchOnly => {
                     let row = rows.get_mut(&slot).expect("decided on an existing row");
+                    row.columns = columns.clone();
                     row.fetched_at = *fetched_at;
                     row.generation = *generation;
                     RowOutcome::Unchanged

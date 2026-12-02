@@ -14,6 +14,10 @@ pub struct ExistingRow<'a> {
 pub enum UpsertDecision {
     Insert,
     Update,
+    /// The snapshot is unchanged. The target still rewrites every mapped column from the
+    /// op (a mapping change may have added or re-pathed columns), and sets `fetched_at`
+    /// and the generation; it leaves the snapshot and changed-at alone. The outcome is
+    /// `Unchanged`.
     TouchOnly,
     SkipOlder,
     SkipDeleted,

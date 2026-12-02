@@ -46,8 +46,8 @@ db.customers.findOneAndUpdate(
                        { $ne: ["$snapshot", S] } ] },
         then: { $mergeObjects: ["$$ROOT", FULL] } },
     ],
-    // TouchOnly: same snapshot, newer fetch
-    default: { $mergeObjects: ["$$ROOT", { fetched_at: F, generation: G }] } } } } ],
+    // TouchOnly: same snapshot, newer fetch; the mapped columns are still rewritten
+    default: { $mergeObjects: ["$$ROOT", TOUCH] } } } } ],
   { upsert: true, returnDocument: "before" }
 )
 ```
@@ -59,9 +59,12 @@ FULL = { email: "a@b.c", created: ISODate("..."), /* every mapped column */
          snapshot: S, fetched_at: F, generation: G,
          changed_at: F,        // only when the mapping has a changed-at column
          deleted_at: null }    // only for soft-delete mappings: clears it on revive
+
+TOUCH = { email: "a@b.c", created: ISODate("..."), /* every mapped column */
+          fetched_at: F, generation: G }
 ```
 
-The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-older, update-when-deleted, touch-on-equal-snapshot, update. `changed_at` is in `FULL` (insert, update) and not in the touch branch, so it moves only when the snapshot changes.
+The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-older, update-when-deleted, touch-on-equal-snapshot, update. `changed_at` and `snapshot` are in `FULL` (insert, update) and not in `TOUCH`, so changed-at moves only when the snapshot changes. `TOUCH` still carries every mapped column, so an entity unchanged in Stripe picks up new or re-pathed columns after a mapping change.
 
 **Outcome.** The command returns the document as it was before the update. The driver feeds that pre-image to the same `decide_upsert` and maps the decision: `null` pre-image is `Inserted`; otherwise `Updated`, `Unchanged` (TouchOnly), `SkippedOlder`, `SkippedDeleted`. The update is atomic on one document, so the pre-image is exactly what the pipeline saw; nothing is added to the user's document to carry the outcome. A concurrent first insert of the same key loses on the unique index with E11000; the driver re-runs the identical command, which then takes the update path (the idempotence rules make that safe).
 
