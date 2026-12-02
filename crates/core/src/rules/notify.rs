@@ -17,6 +17,8 @@ pub struct PendingRecord {
     pub deferred_until: Option<Timestamp>,
     /// The error, when parked.
     pub parked: Option<String>,
+    /// The error of the last failed attempt (a deferral with an error, or a park).
+    pub last_error: Option<String>,
 }
 
 pub struct Incoming<'a> {
@@ -25,7 +27,9 @@ pub struct Incoming<'a> {
     pub delete_seen: bool,
 }
 
-/// Folds a notification into the pending record for its key.
+/// Folds a notification into the pending record for its key. A new notification
+/// unparks the record and clears an error deferral, but keeps a recheck deferral: it
+/// must not shorten the provisional-delete delay.
 pub fn merge(existing: Option<PendingRecord>, incoming: &Incoming<'_>, seq: Seq) -> PendingRecord {
     match existing {
         None => PendingRecord {
@@ -38,12 +42,13 @@ pub fn merge(existing: Option<PendingRecord>, incoming: &Incoming<'_>, seq: Seq)
             attempts: 0,
             deferred_until: None,
             parked: None,
+            last_error: None,
         },
         Some(r) => PendingRecord {
             seq,
             last_observed_at: r.last_observed_at.max(incoming.observed_at),
             delete_seen: r.delete_seen || incoming.delete_seen,
-            deferred_until: None,
+            deferred_until: if r.recheck { r.deferred_until } else { None },
             parked: None,
             ..r
         },
@@ -66,6 +71,7 @@ pub fn ack(existing: PendingRecord, acked: Seq) -> AckOutcome {
         attempts: 0,
         deferred_until: None,
         recheck: false,
+        last_error: None,
         ..existing
     })
 }
@@ -177,5 +183,59 @@ mod tests {
         );
         assert!(is_due(&r, t(1), t(10)));
         assert!(!is_due(&r, t(0), t(10)));
+    }
+
+    fn incoming(k: &EntityKey, observed_at: i64) -> Incoming<'_> {
+        Incoming {
+            key: k,
+            observed_at: t(observed_at),
+            delete_seen: false,
+        }
+    }
+
+    #[test]
+    fn a_new_notification_keeps_the_recheck_delay() {
+        let k = key("cus_1");
+        let mut r = merge(None, &incoming(&k, 1), Seq(1));
+        r.recheck = true;
+        r.deferred_until = Some(t(50));
+        let r = merge(Some(r), &incoming(&k, 2), Seq(2));
+        assert_eq!(
+            (r.deferred_until, r.recheck, r.seq),
+            (Some(t(50)), true, Seq(2))
+        );
+        assert!(!is_due(&r, t(10), t(49)));
+        assert!(is_due(&r, t(10), t(50)));
+    }
+
+    #[test]
+    fn a_new_notification_clears_an_error_deferral() {
+        let k = key("cus_1");
+        let mut r = merge(None, &incoming(&k, 1), Seq(1));
+        r.deferred_until = Some(t(50));
+        r.attempts = 2;
+        let r = merge(Some(r), &incoming(&k, 2), Seq(2));
+        assert_eq!((r.deferred_until, r.recheck), (None, false));
+    }
+
+    #[test]
+    fn last_error_starts_empty_survives_a_merge_and_is_reset_by_a_partial_ack() {
+        let k = key("cus_1");
+        let r = merge(None, &incoming(&k, 1), Seq(1));
+        assert_eq!(r.last_error, None);
+        let mut r = r;
+        r.last_error = Some("boom".into());
+        r.recheck = true;
+        r.deferred_until = Some(t(50));
+        r.attempts = 3;
+        let r = merge(Some(r), &incoming(&k, 2), Seq(2));
+        assert_eq!(r.last_error.as_deref(), Some("boom"));
+        let AckOutcome::StillPending(r) = ack(r, Seq(1)) else {
+            panic!("must stay pending")
+        };
+        assert_eq!(
+            (r.last_error, r.recheck, r.deferred_until, r.attempts),
+            (None, false, None, 0)
+        );
     }
 }

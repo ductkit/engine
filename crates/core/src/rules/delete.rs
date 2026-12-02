@@ -56,6 +56,8 @@ pub fn decide_delete(input: &DeleteInput) -> DeleteDecision {
             WriteLive { revive: true }
         }
         (Some(Tombstone::Revocable { .. }), Live | NotFound) => Ignore,
+        // A delete event but a live answer: Stripe may not have caught up yet.
+        (None, Live) if input.delete_seen && !input.is_recheck => RecheckLater,
         (None, Live) => WriteLive { revive: false },
         (None, NotFound) if input.is_recheck => ProvisionalDelete,
         (None, NotFound) => RecheckLater,
@@ -161,6 +163,28 @@ mod tests {
     fn a_live_fetch_with_no_tombstone_writes_live() {
         assert_eq!(
             decide_delete(&input(FetchOutcome::Live, None)),
+            DeleteDecision::WriteLive { revive: false }
+        );
+    }
+
+    #[test]
+    fn a_live_fetch_after_a_delete_event_is_rechecked() {
+        let i = DeleteInput {
+            delete_seen: true,
+            ..input(FetchOutcome::Live, None)
+        };
+        assert_eq!(decide_delete(&i), DeleteDecision::RecheckLater);
+    }
+
+    #[test]
+    fn a_live_recheck_after_a_delete_event_writes_live() {
+        let i = DeleteInput {
+            delete_seen: true,
+            is_recheck: true,
+            ..input(FetchOutcome::Live, None)
+        };
+        assert_eq!(
+            decide_delete(&i),
             DeleteDecision::WriteLive { revive: false }
         );
     }
