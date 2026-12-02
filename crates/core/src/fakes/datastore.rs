@@ -108,7 +108,7 @@ mod tests {
         contract::datastore::run(&MemoryDatastore::new(), FencingToken(1)).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_contract_runs_against_a_used_store() {
         let s = MemoryDatastore::new();
         s.write(FencingToken(7), &[put("old", b"x")]).await.unwrap();

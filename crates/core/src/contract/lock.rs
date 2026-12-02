@@ -16,6 +16,8 @@ use crate::ports::lock::{Lease, Lock};
 
 const TTL: Duration = Duration::from_secs(30);
 
+/// Needs a multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`) for its
+/// concurrency probes.
 /// Runs every contract block. `advance(d)` moves the lock's time forward by `d`.
 pub async fn run<L: Lock, F, Fut>(lock: &L, advance: F)
 where

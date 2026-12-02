@@ -19,6 +19,8 @@ use crate::error::PortErrorKind;
 use crate::ids::FencingToken;
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 
+/// Needs a multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`) for its
+/// concurrency probes.
 /// Runs every contract block. `first_token` must be above every token the store has seen.
 pub async fn run<D: Datastore>(store: &D, first_token: FencingToken) {
     let cx = Cx::new(store, first_token);
@@ -348,6 +350,15 @@ async fn a_rejected_write_does_not_lower_the_bar<D: Datastore>(cx: &Cx<'_, D>) {
 /// Needs a multi-threaded runtime to mean anything.
 async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
     const FLIPS: usize = 300;
+    const MAX_READS: usize = 1_000_000;
+
+    struct DoneOnDrop<'a>(&'a AtomicBool);
+    impl Drop for DoneOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     let p = cx.prefix();
     let (a, b) = (format!("{p}a"), format!("{p}b"));
     let token = cx.token();
@@ -357,6 +368,8 @@ async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
         .unwrap();
     let done = AtomicBool::new(false);
     let writer: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
+        // Sets `done` when the writer finishes or panics, so the reader always stops.
+        let _signal = DoneOnDrop(&done);
         for _ in 0..FLIPS {
             for v in [b"B", b"A"] {
                 cx.store
@@ -365,11 +378,11 @@ async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
                     .unwrap();
             }
         }
-        done.store(true, Ordering::SeqCst);
         None
     });
     let reader: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
-        loop {
+        // The cap is a second safety; the writer's guard normally ends the loop.
+        for _ in 0..MAX_READS {
             let finished = done.load(Ordering::SeqCst);
             let mut got = cx.store.get(&[k(&a), k(&b)]).await.unwrap().into_iter();
             let (x, y) = (got.next().unwrap().unwrap(), got.next().unwrap().unwrap());
@@ -377,9 +390,10 @@ async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
                 return Some((x, y));
             }
             if finished {
-                return None;
+                break;
             }
         }
+        None
     });
     let results = super::in_parallel(vec![writer, reader]).await;
     assert_eq!(results[1], None, "a reader saw a half-applied batch");
