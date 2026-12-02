@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::{FakeClock, Faults};
+use crate::contract::target::{InspectedRow, RowInspector};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, Generation};
 use crate::mapping::{ColumnValue, Mapping};
@@ -92,6 +93,21 @@ fn named_columns(m: &Mapping) -> Vec<String> {
     .flatten()
     .chain(m.columns.iter().map(|c| c.column.clone()))
     .collect()
+}
+
+#[async_trait]
+impl RowInspector for MemoryTarget {
+    async fn row(&self, table: &TableRef, key: &RowKey) -> Option<InspectedRow> {
+        let r = MemoryTarget::row(self, &table.table, key)?;
+        Some(InspectedRow {
+            columns: r.columns,
+            snapshot: r.snapshot,
+            fetched_at: r.fetched_at,
+            changed_at: table.changed_at_column.as_ref().map(|_| r.changed_at),
+            generation: r.generation,
+            deleted_at: r.deleted_at,
+        })
+    }
 }
 
 fn no_table(table: &str) -> PortError {
@@ -359,7 +375,7 @@ mod tests {
         let (soft, hard) = (soft_mapping(), hard_mapping());
         target.create_table(&soft);
         target.create_table(&hard);
-        crate::contract::target::run(&target, &soft, &hard).await;
+        crate::contract::target::run(&target, &target, &soft, &hard).await;
     }
 
     #[tokio::test]
