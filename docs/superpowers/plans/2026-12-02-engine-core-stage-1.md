@@ -838,7 +838,8 @@ pub async fn run<T: Target>(target: &T, mapping_soft: &Mapping, mapping_hard: &M
 - **HardDelete.** Row → `Deleted`; none → `NotFound`.
 - **Restamp.** Row → `Unchanged`, with `fetched_at` (only forwards) and generation set; none → `NotFound`.
 - **Scan.** Returns rows where `generation < below_generation` **or** `fetched_at < fetched_before` (a `None` criterion matches nothing; both `None` returns nothing), ordered by (account, id), starting after `after`, at most `limit`, with `next` set when more remain.
-- **Idempotence.** Applying the same batch twice gives, the second time, only `SkippedOlder`, `Unchanged` or `NotFound`, and identical row contents.
+- **Idempotence.** Applying the same batch twice gives, the second time, only `SkippedOlder`, `Unchanged`, `NotFound` or `SkippedDeleted` (an upsert replayed onto a row the same batch soft-deleted), and identical row contents.
+- **Row contents.** The port has no row read, by design. The suite reads rows back through a test-only `RowInspector` that each driver's tests implement out of band, and asserts mapped column values, snapshot, `fetched_at`, changed-at, generation and deleted-at after each operation.
 - **Validate.** A missing table, a missing reserved or mapped column, each reported per table; a valid table reports no problems.
 - **Now** is non-decreasing across calls.
 
