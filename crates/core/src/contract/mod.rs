@@ -2,6 +2,7 @@
 
 pub mod datastore;
 pub mod lock;
+pub mod notify;
 pub mod target;
 
 use std::future::Future;

@@ -2,4 +2,5 @@
 
 pub mod datastore;
 pub mod lock;
+pub mod notify;
 pub mod target;
