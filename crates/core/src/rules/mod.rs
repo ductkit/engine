@@ -7,4 +7,4 @@ pub mod lease;
 pub mod notify;
 
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;

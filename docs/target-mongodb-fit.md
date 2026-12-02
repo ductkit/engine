@@ -1,0 +1,148 @@
+# Target contract: fit check for MongoDB
+
+Design section 7.3 asks for proof, before the `Target` trait is frozen, that every operation (including the fetch-time guard, the snapshot comparison and the deadline) can be one atomic MongoDB command. This document is that proof. Contract: `crates/core/src/ports/target.rs`, suite: `crates/core/src/contract/target.rs`.
+
+**Result: every operation is one atomic command.** Two points need care and are called out below: the upsert's deadline (it uses an aborting expression, 2.1) and the label on a no-match (3.1). Nothing here was run against a live server (none is available in this build); a MongoDB driver must pass the contract suite before these shapes are trusted.
+
+## 1. Document layout
+
+One collection per mapped table, one document per row. The reserved and mapped columns are top-level fields named exactly as in the mapping. Below, `account`, `id`, `fetched_at`, `generation`, `snapshot`, `changed_at` and `deleted_at` stand for the mapping's configured column names.
+
+- Unique index on `{ account: 1, id: 1 }`. A missing index is reported as `KeyNotUnique`. The compound index also gives the `(account, id)` scan order.
+- Timestamps are BSON dates (millisecond precision; the driver truncates, and the contract suite uses whole seconds).
+- `snapshot` is stored as the **canonical JSON string** of the snapshot (object keys sorted recursively, numbers written as serde_json writes them). This matters: MongoDB's `$eq` on embedded documents is key-order sensitive, and on numbers it treats `1` and `1.0` as equal, while the guard (`decide_upsert`) treats key order as irrelevant and `1` and `1.0` as different. A canonical string makes plain string equality agree with the guard exactly.
+- A soft-deleted row has a non-null `deleted_at`. A hard-delete mapping has no `deleted_at` field and `deleted` is always false.
+- Values inside pipelines are wrapped as `{ $literal: v }` so a string starting with `$` is not read as a field path. The wrapper is left out below for readability.
+
+Notation: `K = { account: "acct_1", id: "cus_1" }`, `F` = the op's `fetched_at`, `G` = generation, `S` = canonical snapshot string, `D` = batch deadline, `DA` = `deleted_at`.
+
+## 2. Upsert (all five decisions)
+
+One `findOneAndUpdate` with `upsert: true`, `returnDocument: "before"`, and an update pipeline. Filter is just `K` (equality on both indexed fields, so an inserted document starts as `K`).
+
+```js
+db.customers.findOneAndUpdate(
+  K,
+  [ { $replaceWith: { $switch: { branches: [
+      // deadline: abort the whole command (see 2.1)
+      { case: { $gte: ["$$NOW", D] },
+        then: { $toInt: "DUCTKIT_PAST_DEADLINE" } },
+
+      // Insert: the document was just created from K and has no fetched_at
+      { case: { $eq: [{ $type: "$fetched_at" }, "missing"] },
+        then: { $mergeObjects: ["$$ROOT", FULL] } },
+
+      // SkipDeleted: deleted and not reviving.  (revive is a constant per op,
+      // so for revive=true this clause is simply left out of the pipeline)
+      { case: { $ne: [{ $ifNull: ["$deleted_at", null] }, null] },   // only emitted when revive = false
+        then: "$$ROOT" },
+
+      // SkipOlder: ties count as older
+      { case: { $lte: [F, "$fetched_at"] },
+        then: "$$ROOT" },
+
+      // Update: a revived row, or a changed snapshot
+      { case: { $or: [ { $ne: [{ $ifNull: ["$deleted_at", null] }, null] },
+                       { $ne: ["$snapshot", S] } ] },
+        then: { $mergeObjects: ["$$ROOT", FULL] } },
+    ],
+    // TouchOnly: same snapshot, newer fetch
+    default: { $mergeObjects: ["$$ROOT", { fetched_at: F, generation: G }] } } } } ],
+  { upsert: true, returnDocument: "before" }
+)
+```
+
+where
+
+```js
+FULL = { email: "a@b.c", created: ISODate("..."), /* every mapped column */
+         snapshot: S, fetched_at: F, generation: G,
+         changed_at: F,        // only when the mapping has a changed-at column
+         deleted_at: null }    // only for soft-delete mappings: clears it on revive
+```
+
+The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-older, update-when-deleted, touch-on-equal-snapshot, update. `changed_at` is in `FULL` (insert, update) and not in the touch branch, so it moves only when the snapshot changes.
+
+**Outcome.** The command returns the document as it was before the update. The driver feeds that pre-image to the same `decide_upsert` and maps the decision: `null` pre-image is `Inserted`; otherwise `Updated`, `Unchanged` (TouchOnly), `SkippedOlder`, `SkippedDeleted`. The update is atomic on one document, so the pre-image is exactly what the pipeline saw; nothing is added to the user's document to carry the outcome. A concurrent first insert of the same key loses on the unique index with E11000; the driver re-runs the identical command, which then takes the update path (the idempotence rules make that safe).
+
+### 2.1 Deadline for an upsert
+
+`$$NOW` in the pipeline is the server time of the command. Past the deadline the first branch evaluates `$toInt` on a non-numeric string, which raises a conversion error (code 241, message containing `DUCTKIT_PAST_DEADLINE`). A write error aborts the statement, including the insert half of an upsert, so nothing is created or changed. The driver maps exactly that error to `PastDeadline` and every other error to a `PortError`. The check and the write are one command because the check is inside it.
+
+A filter-based check does not work for upserts: if the filter fails because of the deadline, MongoDB tries to insert, either creating the row or failing with a duplicate key. The aborting expression is what makes the deadline atomic for an insert. This is the one place the design leans on engine behavior that is observable but unusual, so the MongoDB driver's tests must include a past-deadline upsert on a missing key and assert the collection is still empty. If that ever fails to hold, the fallback is a multi-document transaction (needs a replica set) or a change to the contract; it would not require changing the other operations.
+
+## 3. MarkDeleted
+
+One `findOneAndUpdate`, no upsert, deadline in the filter, `returnDocument: "before"`:
+
+```js
+db.customers.findOneAndUpdate(
+  { account: "acct_1", id: "cus_1", $expr: { $lt: ["$$NOW", D] } },
+  [ { $replaceWith: { $cond: [
+        { $ne: [{ $ifNull: ["$deleted_at", null] }, null] },       // already deleted
+        { $mergeObjects: ["$$ROOT", { fetched_at: { $max: ["$fetched_at", F] }, generation: G }] },
+        { $mergeObjects: ["$$ROOT", { deleted_at: DA, generation: G,
+                                      fetched_at: { $max: ["$fetched_at", F] },
+                                      changed_at: DA }] }          // changed_at only when mapped
+  ] } } ],
+  { returnDocument: "before" }
+)
+```
+
+There is no fetched-at guard: a delete applies whatever the row's `fetched_at` is. Outcome from the pre-image: already had `deleted_at` is `Unchanged`; otherwise `Deleted`; no pre-image is `NotFound` or `PastDeadline` (3.1).
+
+### 3.1 Telling NotFound from PastDeadline
+
+With the deadline in the filter, "no document matched" has two causes. The driver then asks the server for its time (`aggregate` on the database: `[{ $documents: [{}] }, { $project: { now: "$$NOW" } }]`) and reports `PastDeadline` if it is at or past `D`, else `NotFound`. Both labels mean nothing changed, so the label never affects data. Time only moves forward, so the answer is never `NotFound` for a command that really ran past the deadline; the only error is a conservative `PastDeadline` when the deadline passed between the command and this check.
+
+## 4. HardDelete
+
+```js
+db.customers.deleteOne({ account: "acct_1", id: "cus_1", $expr: { $lt: ["$$NOW", D] } })
+```
+
+`deletedCount: 1` is `Deleted`; `0` is `NotFound` or `PastDeadline` by 3.1.
+
+## 5. Restamp
+
+```js
+db.customers.findOneAndUpdate(
+  { account: "acct_1", id: "cus_1", $expr: { $lt: ["$$NOW", D] } },
+  [ { $set: { fetched_at: { $max: ["$fetched_at", F] }, generation: G } } ],
+  { returnDocument: "before" }
+)
+```
+
+A pre-image means `Unchanged` (`fetched_at` only moves forward, the generation is set); none means `NotFound` or `PastDeadline` by 3.1.
+
+## 6. Deadline summary
+
+| Op | Where the deadline is checked | Past deadline |
+|---|---|---|
+| Upsert | first pipeline branch, aborts the command | write error, mapped to `PastDeadline` |
+| MarkDeleted, HardDelete, Restamp | `$expr` in the filter, same command | no match, resolved by 3.1 |
+
+## 7. Scan leftovers (read only)
+
+```js
+db.customers.find(
+  { $and: [
+      { $or: [ { generation: { $lt: G } }, { fetched_at: { $lt: T } } ] },   // only the given criteria
+      { $or: [ { account: { $gt: "acct_1" } },
+               { account: "acct_1", id: { $gt: "cus_1" } } ] } ] },           // only when `after` is given
+  { projection: { account: 1, id: 1, deleted_at: 1 } }
+).sort({ account: 1, id: 1 }).limit(limit + 1)
+```
+
+When neither criterion is given the driver returns an empty page without querying. A row is `deleted` when `deleted_at` is non-null. If `limit + 1` documents come back, the page is the first `limit` and `next` is the last returned key.
+
+## 8. Validate (read only)
+
+MongoDB has no column catalogue. `listCollections` gives `MissingTable`; `listIndexes` gives `KeyNotUnique` when there is no unique index on the account and id fields. `MissingColumn` and `IncompatibleColumn` can be reported only when the collection has a `$jsonSchema` validator that names the fields; without one a MongoDB driver reports no column problems, since a missing field is created by the first write.
+
+## 9. Differences the MongoDB driver must handle, none changing the contract
+
+- Millisecond date precision (callers and the suite use whole seconds).
+- Snapshot stored as canonical string (section 1), so the stored snapshot is not queryable as a sub-document unless the user adds a second field.
+- E11000 on a concurrent first insert is retried once.
+- Idempotent retries (contract): upsert repeats as `SkippedOlder`, MarkDeleted as `Unchanged`, HardDelete as `NotFound`, Restamp as `Unchanged`.

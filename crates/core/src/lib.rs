@@ -1,10 +1,13 @@
 //! Core library for the ductkit engine.
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod contract;
 pub mod error;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fakes;
 pub mod ids;
 pub mod mapping;
+pub mod ports;
 pub mod registry;
 pub mod rules;
 pub mod settings;

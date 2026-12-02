@@ -1,11 +1,12 @@
 //! Projection of a fetched entity into column values.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ColumnType, Mapping};
 use crate::time::Timestamp;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ColumnValue {
     Null,
     Text(String),
