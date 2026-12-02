@@ -276,6 +276,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "ductkit-stripe-schema",
  "serde",
  "serde_json",
  "thiserror",
