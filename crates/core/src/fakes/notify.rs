@@ -11,10 +11,13 @@ use super::Faults;
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{EntityKey, FencingToken, Seq};
 use crate::ports::notify::{
-    DeferReason, Notification, NotificationSink, NotificationSource, NotificationStats,
-    PendingQuery,
+    DeferItem, Notification, NotificationSink, NotificationSource, NotificationStats, ParkItem,
+    PendingPage, PendingQuery,
 };
-use crate::rules::notify::{AckOutcome, Incoming, PendingRecord, ack, is_due, merge};
+use crate::rules::notify::{
+    AckOutcome, Incoming, PendingRecord, ack, apply_defer, apply_park, becomes_due_at, is_due,
+    merge,
+};
 use crate::time::Timestamp;
 
 #[derive(Default)]
@@ -39,16 +42,29 @@ impl State {
         Ok(())
     }
 
-    fn due(&self, query: &PendingQuery) -> Vec<PendingRecord> {
-        let mut due: Vec<_> = self
+    fn page(&self, query: &PendingQuery) -> PendingPage {
+        let (before, now) = (query.first_pending_before, query.now);
+        let (mut due, waiting): (Vec<_>, Vec<_>) = self
             .records
             .values()
-            .filter(|r| is_due(r, query.first_pending_before, query.now))
-            .cloned()
-            .collect();
+            .filter(|r| !query.excludes(&r.key))
+            .partition(|r| is_due(r, before, now));
         due.sort_by_key(|r| (r.first_pending_at, r.seq));
         due.truncate(query.limit as usize);
-        due
+        PendingPage {
+            records: due.into_iter().cloned().collect(),
+            next_due_at: waiting
+                .into_iter()
+                .filter_map(|r| becomes_due_at(r, before, now))
+                .min(),
+        }
+    }
+
+    /// Replaces the record of `key`, if there is one, with `f` of it.
+    fn update(&mut self, key: &EntityKey, f: impl FnOnce(PendingRecord) -> PendingRecord) {
+        if let Some(r) = self.records.remove(key) {
+            self.records.insert(key.clone(), f(r));
+        }
     }
 }
 
@@ -105,18 +121,18 @@ impl NotificationSink for MemoryNotifications {
 
 #[async_trait]
 impl NotificationSource for MemoryNotifications {
-    async fn pending(&self, query: &PendingQuery) -> Result<Vec<PendingRecord>, PortError> {
+    async fn pending(&self, query: &PendingQuery) -> Result<PendingPage, PortError> {
         self.faults.check().await?;
         // Register for wake-ups before looking, so a publish in between is not missed.
         let mut woken = std::pin::pin!(self.published.notified());
         woken.as_mut().enable();
-        let due = self.state.lock().unwrap().due(query);
-        if !due.is_empty() || query.wait.is_zero() {
-            return Ok(due);
+        let page = self.state.lock().unwrap().page(query);
+        if !page.records.is_empty() || query.wait.is_zero() {
+            return Ok(page);
         }
         // The wait only bounds a long-poll, so it uses real time.
         let _ = tokio::time::timeout(query.wait, woken).await;
-        Ok(self.state.lock().unwrap().due(query))
+        Ok(self.state.lock().unwrap().page(query))
     }
 
     async fn ack(&self, token: FencingToken, items: &[(EntityKey, Seq)]) -> Result<(), PortError> {
@@ -134,37 +150,22 @@ impl NotificationSource for MemoryNotifications {
         Ok(())
     }
 
-    async fn defer(
-        &self,
-        token: FencingToken,
-        key: &EntityKey,
-        until: Timestamp,
-        reason: DeferReason,
-    ) -> Result<(), PortError> {
+    async fn defer(&self, token: FencingToken, items: &[DeferItem]) -> Result<(), PortError> {
         self.faults.check().await?;
         let mut state = self.state.lock().unwrap();
         state.fence(token)?;
-        if let Some(r) = state.records.get_mut(key) {
-            r.deferred_until = Some(until);
-            match reason {
-                DeferReason::Error(_) => r.attempts += 1,
-                DeferReason::Recheck => r.recheck = true,
-            }
+        for item in items {
+            state.update(&item.key, |r| apply_defer(r, item));
         }
         Ok(())
     }
 
-    async fn park(
-        &self,
-        token: FencingToken,
-        key: &EntityKey,
-        error: &str,
-    ) -> Result<(), PortError> {
+    async fn park(&self, token: FencingToken, items: &[ParkItem]) -> Result<(), PortError> {
         self.faults.check().await?;
         let mut state = self.state.lock().unwrap();
         state.fence(token)?;
-        if let Some(r) = state.records.get_mut(key) {
-            r.parked = Some(error.to_owned());
+        for item in items {
+            state.update(&item.key, |r| apply_park(r, item));
         }
         Ok(())
     }
@@ -245,13 +246,28 @@ mod tests {
         }
     }
 
-    fn due_at(at: Timestamp) -> PendingQuery {
+    fn query(before: Timestamp, now: Timestamp, wait: Duration) -> PendingQuery {
         PendingQuery {
-            first_pending_before: at,
-            now: at,
+            first_pending_before: before,
+            now,
             limit: 10,
-            wait: Duration::ZERO,
+            wait,
+            exclude_kinds: vec![],
+            exclude_accounts: vec![],
+            exclude_keys: vec![],
         }
+    }
+
+    fn due_at(at: Timestamp) -> PendingQuery {
+        query(at, at, Duration::ZERO)
+    }
+
+    fn park(key: &EntityKey, error: &str) -> [ParkItem; 1] {
+        [ParkItem {
+            key: key.clone(),
+            seq: Seq(u64::MAX),
+            error: error.into(),
+        }]
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -264,7 +280,7 @@ mod tests {
         let n = MemoryNotifications::new();
         let k = key("cus_old");
         n.publish(&[note(&k, t(1), false)]).await.unwrap();
-        n.park(FencingToken(7), &k, "old").await.unwrap();
+        n.park(FencingToken(7), &park(&k, "old")).await.unwrap();
         contract::notify::run(&n, FencingToken(8)).await;
         contract::notify::run(&n, FencingToken(8 + contract::notify::TOKENS_PER_RUN)).await;
     }
@@ -274,17 +290,17 @@ mod tests {
         let n = MemoryNotifications::new();
         let k = key("cus_1");
         n.publish(&[note(&k, t(1), false)]).await.unwrap();
-        let first = n.pending(&due_at(t(10))).await.unwrap().remove(0);
+        let first = n.pending(&due_at(t(10))).await.unwrap().records.remove(0);
         n.publish(&[note(&k, t(2), true)]).await.unwrap();
         n.ack(FencingToken(1), &[(k.clone(), first.seq)])
             .await
             .unwrap();
-        let again = n.pending(&due_at(t(10))).await.unwrap();
+        let again = n.pending(&due_at(t(10))).await.unwrap().records;
         assert_eq!(again.len(), 1);
         assert!(again[0].seq > first.seq);
         assert!(again[0].delete_seen);
         n.ack(FencingToken(1), &[(k, again[0].seq)]).await.unwrap();
-        assert!(n.pending(&due_at(t(10))).await.unwrap().is_empty());
+        assert!(n.pending(&due_at(t(10))).await.unwrap().records.is_empty());
     }
 
     #[tokio::test]
@@ -304,7 +320,7 @@ mod tests {
         let n = MemoryNotifications::new();
         let k = key("cus_1");
         n.publish(&[note(&k, t(1), false)]).await.unwrap();
-        n.park(FencingToken(5), &k, "boom").await.unwrap();
+        n.park(FencingToken(5), &park(&k, "boom")).await.unwrap();
         assert_eq!(
             n.unpark(FencingToken(4), None).await.unwrap_err().kind,
             PortErrorKind::Fenced
@@ -319,14 +335,11 @@ mod tests {
         n.publish(&[note(&key("cus_1"), t(100), false)])
             .await
             .unwrap();
-        let q = |before| PendingQuery {
-            first_pending_before: before,
-            now: t(101),
-            limit: 10,
-            wait: Duration::ZERO,
-        };
-        assert!(n.pending(&q(t(99))).await.unwrap().is_empty());
-        assert_eq!(n.pending(&q(t(100))).await.unwrap().len(), 1);
+        let q = |before| query(before, t(101), Duration::ZERO);
+        let young = n.pending(&q(t(99))).await.unwrap();
+        assert!(young.records.is_empty());
+        assert_eq!(young.next_due_at, Some(t(102)));
+        assert_eq!(n.pending(&q(t(100))).await.unwrap().records.len(), 1);
     }
 
     #[tokio::test]
@@ -334,14 +347,10 @@ mod tests {
         let n = MemoryNotifications::new();
         let n2 = n.clone();
         let waiter = tokio::spawn(async move {
-            n2.pending(&PendingQuery {
-                first_pending_before: t(10),
-                now: t(10),
-                limit: 1,
-                wait: Duration::from_secs(30),
-            })
-            .await
-            .unwrap()
+            n2.pending(&query(t(10), t(10), Duration::from_secs(30)))
+                .await
+                .unwrap()
+                .records
         });
         tokio::task::yield_now().await;
         n.publish(&[note(&key("cus_1"), t(1), false)])

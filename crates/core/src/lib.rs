@@ -25,8 +25,8 @@ pub use ports::control::{Command, ControlRequest, ControlSource};
 pub use ports::datastore::{Datastore, StoreKey, StoreOp};
 pub use ports::lock::{Lease, Lock};
 pub use ports::notify::{
-    DeferReason, Notification, NotificationSink, NotificationSource, NotificationStats,
-    PendingQuery, Source,
+    DeferItem, DeferReason, Notification, NotificationSink, NotificationSource, NotificationStats,
+    ParkItem, PendingPage, PendingQuery, Source,
 };
 pub use ports::observer::{Delivery, Event, EventKind, Observer};
 pub use ports::secrets::{Secret, SecretValue, SecretVersion, Secrets};

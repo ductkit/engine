@@ -10,9 +10,11 @@
 //!   writer while a block runs;
 //! - `unpark(None)` unparks every record, other tenants' included, so this suite should
 //!   not be pointed at a store whose parked records matter;
-//! - the "refetch wait" blocks bound `pending` at a moment in 1970. If the store holds
-//!   other records that old, and so already due, `pending` returns at once and those
-//!   blocks FAIL.
+//! - the "refetch wait" and `next_due_at` blocks bound `pending` at a moment in 1970.
+//!   If the store holds other records that old, `pending` returns at once or reports
+//!   their due time, and those blocks FAIL;
+//! - the exclusion blocks exclude whole entity types and accounts, which hides other
+//!   tenants' records of them from those queries (harmless: nothing is changed).
 //!
 //! No two runs may use one store at the same time. Each block clears (acknowledges)
 //! its own records when it ends, so a run leaves nothing pending behind.
@@ -21,7 +23,9 @@
 //!
 //! - timestamps round-trip at microsecond precision (the suite relies on sub-second
 //!   parts to tell its records from others');
-//! - `ack` accepts any `Seq` up to and including `u64::MAX` without error;
+//! - `ack`, `defer` and `park` accept any `Seq` up to and including `u64::MAX` without
+//!   error (the suite defers and parks with `u64::MAX` where the sequence is not the
+//!   point);
 //! - one run consumes at most [`TOKENS_PER_RUN`] fencing tokens, `first_token` upwards,
 //!   so the next run on the same store may start at `first_token + TOKENS_PER_RUN`.
 //!
@@ -37,16 +41,18 @@ use std::time::{Duration, Instant};
 use chrono::TimeZone;
 
 use super::Job;
-use crate::error::PortErrorKind;
+use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Seq};
 use crate::ports::notify::{
-    DeferReason, Notification, NotificationSink, NotificationSource, PendingQuery, Source,
+    DeferItem, DeferReason, Notification, NotificationSink, NotificationSource, ParkItem,
+    PendingPage, PendingQuery, Source,
 };
 use crate::rules::notify::PendingRecord;
 use crate::time::Timestamp;
 
-/// The most fencing tokens one `run` consumes.
-pub const TOKENS_PER_RUN: u64 = 100;
+/// The most fencing tokens one `run` consumes. Token use is deterministic, so this is
+/// the measured count; re-measure it when blocks change.
+pub const TOKENS_PER_RUN: u64 = 92;
 
 /// Runs every contract block. `first_token` must be above every token the store has seen.
 pub async fn run<N: NotificationSink + NotificationSource>(store: &N, first_token: FencingToken) {
@@ -70,6 +76,11 @@ pub async fn run<N: NotificationSink + NotificationSource>(store: &N, first_toke
         ack_of_unknown_entities_or_future_sequences_is_not_an_error,
         a_cleared_record_starts_afresh,
         defer_counts_errors_and_marks_rechecks,
+        defer_and_park_yield_to_a_newer_notification,
+        defer_and_park_apply_per_item_in_a_batch,
+        last_error_is_recorded_and_cleared,
+        pending_excludes_kinds_accounts_and_keys,
+        next_due_at_is_the_earliest_waiting_record,
         park_hides_a_record_and_unpark_restores_it,
         unpark_of_every_record,
         stats_count_unparked_and_parked_records,
@@ -122,6 +133,19 @@ fn far() -> Timestamp {
     chrono::Utc.timestamp_opt(FAR_SECS, 0).unwrap()
 }
 
+/// A query with the given bounds and no exclusions.
+fn query(before: Timestamp, now: Timestamp, limit: u32, wait: Duration) -> PendingQuery {
+    PendingQuery {
+        first_pending_before: before,
+        now,
+        limit,
+        wait,
+        exclude_kinds: vec![],
+        exclude_accounts: vec![],
+        exclude_keys: vec![],
+    }
+}
+
 struct Cx<'a, N> {
     store: &'a N,
     /// Distinctive per run, so a shared store never collides.
@@ -160,9 +184,14 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
 
     /// A fresh entity key.
     fn key(&self) -> EntityKey {
+        self.key_in(&AccountId("acct_contract".into()), EntityType::Customer)
+    }
+
+    /// A fresh entity key of the given account and type.
+    fn key_in(&self, account: &AccountId, kind: EntityType) -> EntityKey {
         let key = EntityKey {
-            account: AccountId("acct_contract".into()),
-            kind: EntityType::Customer,
+            account: account.clone(),
+            kind,
             id: format!(
                 "{}-{}",
                 self.tag,
@@ -171,6 +200,11 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
         };
         self.created.lock().unwrap().push(key.clone());
         key
+    }
+
+    /// An account of this run's own.
+    fn account(&self, suffix: &str) -> AccountId {
+        AccountId(format!("acct_{}_{suffix}", self.tag))
     }
 
     /// Acknowledges everything the suite has published so far, so that a block leaves
@@ -213,15 +247,36 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
 
     /// Every record visible to a query with the given bounds, whoever owns it.
     async fn due(&self, before: Timestamp, now: Timestamp) -> Vec<PendingRecord> {
-        self.store
-            .pending(&PendingQuery {
-                first_pending_before: before,
-                now,
-                limit: ALL,
-                wait: Duration::ZERO,
-            })
+        self.page(&query(before, now, ALL, Duration::ZERO))
             .await
-            .unwrap()
+            .records
+    }
+
+    async fn page(&self, query: &PendingQuery) -> PendingPage {
+        self.store.pending(query).await.unwrap()
+    }
+
+    /// Defers one record from any sequence (`u64::MAX`, so the sequence never stops it).
+    async fn defer(
+        &self,
+        token: FencingToken,
+        key: &EntityKey,
+        until: Timestamp,
+        reason: DeferReason,
+    ) -> Result<(), PortError> {
+        let item = defer_item(key, Seq(u64::MAX), until, reason);
+        self.store.defer(token, &[item]).await
+    }
+
+    /// Parks one record from any sequence.
+    async fn park(
+        &self,
+        token: FencingToken,
+        key: &EntityKey,
+        error: &str,
+    ) -> Result<(), PortError> {
+        let item = park_item(key, Seq(u64::MAX), error);
+        self.store.park(token, &[item]).await
     }
 
     /// The record of `key`, if it is unparked and not deferred past year 2190.
@@ -286,6 +341,23 @@ fn note(key: &EntityKey, at: Timestamp, delete_seen: bool) -> Notification {
 
 fn error(text: &str) -> DeferReason {
     DeferReason::Error(text.into())
+}
+
+fn defer_item(key: &EntityKey, seq: Seq, until: Timestamp, reason: DeferReason) -> DeferItem {
+    DeferItem {
+        key: key.clone(),
+        seq,
+        until,
+        reason,
+    }
+}
+
+fn park_item(key: &EntityKey, seq: Seq, error: &str) -> ParkItem {
+    ParkItem {
+        key: key.clone(),
+        seq,
+        error: error.into(),
+    }
 }
 
 fn secs(s: u64) -> Duration {
@@ -376,12 +448,11 @@ where
     cx.publish(&[note(&a, tm.at(1), false), note(&b, tm.at(1), false)])
         .await;
     for k in [&a, &b] {
-        cx.store
-            .defer(cx.token(), k, tm.at(500), error("x"))
+        cx.defer(cx.token(), k, tm.at(500), error("x"))
             .await
             .unwrap();
     }
-    cx.store.park(cx.token(), &b, "boom").await.unwrap();
+    cx.park(cx.token(), &b, "boom").await.unwrap();
     assert!(
         cx.view(&b).await.is_none(),
         "a parked record is not pending"
@@ -421,8 +492,7 @@ where
     );
 
     cx.publish(&[note(&deferred, tm.at(1), false)]).await;
-    cx.store
-        .defer(cx.token(), &deferred, tm.at(200), DeferReason::Recheck)
+    cx.defer(cx.token(), &deferred, tm.at(200), DeferReason::Recheck)
         .await
         .unwrap();
     assert!(
@@ -435,7 +505,7 @@ where
     );
 
     cx.publish(&[note(&parked, tm.at(1), false)]).await;
-    cx.store.park(cx.token(), &parked, "boom").await.unwrap();
+    cx.park(cx.token(), &parked, "boom").await.unwrap();
     assert!(
         !cx.is_due(&parked, tm.at(10), far()).await,
         "a parked record is never due"
@@ -493,18 +563,9 @@ where
     let all = cx.due(far(), far()).await;
     assert!(all.len() >= 4);
     for limit in [0, 1, 3] {
-        let got = cx
-            .store
-            .pending(&PendingQuery {
-                first_pending_before: far(),
-                now: far(),
-                limit,
-                wait: Duration::ZERO,
-            })
-            .await
-            .unwrap();
+        let got = cx.page(&query(far(), far(), limit, Duration::ZERO)).await;
         assert_eq!(
-            got,
+            got.records,
             all[..limit as usize],
             "a limit of {limit} returns the oldest-first prefix"
         );
@@ -527,12 +588,7 @@ where
 {
     let tm = cx.times();
     let [young, due] = cx.keys();
-    let query = |wait| PendingQuery {
-        first_pending_before: epoch(100),
-        now: epoch(100),
-        limit: ALL,
-        wait,
-    };
+    let query = |wait| query(epoch(100), epoch(100), ALL, wait);
 
     // A publish ends the wait; the store looks once more with the same bounds, and the
     // record published is too young for them.
@@ -547,7 +603,7 @@ where
         "a publish must end the wait early, not leave it to run its 30 seconds"
     );
     assert!(
-        got.unwrap().iter().all(|r| r.key != young),
+        got.unwrap().records.iter().all(|r| r.key != young),
         "after the wake-up the store looks once more and applies the same bounds"
     );
 
@@ -559,7 +615,7 @@ where
         cx.publish(&[note(&due, epoch(50), false)]).await;
     });
     assert!(
-        got.unwrap().iter().any(|r| r.key == due),
+        got.unwrap().records.iter().any(|r| r.key == due),
         "a record published during the wait is returned"
     );
     assert!(started.elapsed() < secs(10));
@@ -569,7 +625,7 @@ where
     let [ready] = cx.keys();
     cx.publish(&[note(&ready, epoch(60), false)]).await;
     let started = Instant::now();
-    let got = cx.store.pending(&query(secs(30))).await.unwrap();
+    let got = cx.store.pending(&query(secs(30))).await.unwrap().records;
     assert!(
         started.elapsed() < secs(5),
         "pending must not wait when something is already due"
@@ -598,12 +654,10 @@ where
     // `a` gets an attempt and a recheck, then a second notification during processing.
     cx.publish(&[note(&a, tm.at(1), false)]).await;
     let first = cx.seq(&a).await;
-    cx.store
-        .defer(cx.token(), &a, tm.at(2), error("x"))
+    cx.defer(cx.token(), &a, tm.at(2), error("x"))
         .await
         .unwrap();
-    cx.store
-        .defer(cx.token(), &a, tm.at(2), DeferReason::Recheck)
+    cx.defer(cx.token(), &a, tm.at(2), DeferReason::Recheck)
         .await
         .unwrap();
     cx.publish(&[note(&a, tm.at(7), true)]).await;
@@ -680,8 +734,7 @@ where
     let tm = cx.times();
     let a = cx.key();
     cx.publish(&[note(&a, tm.at(1), true)]).await;
-    cx.store
-        .defer(cx.token(), &a, tm.at(2), error("x"))
+    cx.defer(cx.token(), &a, tm.at(2), error("x"))
         .await
         .unwrap();
     let old = cx.seq(&a).await;
@@ -711,12 +764,10 @@ where
         .await;
     let seq = cx.seq(&a).await;
 
-    cx.store
-        .defer(cx.token(), &a, tm.at(100), error("first"))
+    cx.defer(cx.token(), &a, tm.at(100), error("first"))
         .await
         .unwrap();
-    cx.store
-        .defer(cx.token(), &a, tm.at(200), error("second"))
+    cx.defer(cx.token(), &a, tm.at(200), error("second"))
         .await
         .unwrap();
     let r = cx.view(&a).await.unwrap();
@@ -731,8 +782,7 @@ where
     assert!(!cx.is_due(&a, tm.at(10), tm.at(199)).await);
     assert!(cx.is_due(&a, tm.at(10), tm.at(200)).await);
 
-    cx.store
-        .defer(cx.token(), &a, tm.at(300), DeferReason::Recheck)
+    cx.defer(cx.token(), &a, tm.at(300), DeferReason::Recheck)
         .await
         .unwrap();
     let r = cx.view(&a).await.unwrap();
@@ -743,17 +793,395 @@ where
     let o = cx.view(&other).await.unwrap();
     assert_eq!((o.attempts, o.deferred_until, o.recheck), (0, None, false));
 
-    cx.store
-        .defer(cx.token(), &missing, tm.at(5), error("x"))
+    cx.defer(cx.token(), &missing, tm.at(5), error("x"))
         .await
         .expect("a deferral of a missing entity is Ok");
-    cx.store
-        .defer(cx.token(), &missing, tm.at(5), DeferReason::Recheck)
+    cx.defer(cx.token(), &missing, tm.at(5), DeferReason::Recheck)
         .await
         .unwrap();
     assert!(
         cx.view(&missing).await.is_none(),
         "a deferral of a missing entity creates nothing"
+    );
+}
+
+async fn defer_and_park_yield_to_a_newer_notification<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let tm = cx.times();
+    let [a, b] = cx.keys();
+    cx.publish(&[note(&a, tm.at(1), false), note(&b, tm.at(1), false)])
+        .await;
+    let (old_a, old_b) = (cx.seq(&a).await, cx.seq(&b).await);
+    // A newer notification arrives while the engine works from `old_a` and `old_b`.
+    cx.publish(&[note(&a, tm.at(2), false), note(&b, tm.at(2), false)])
+        .await;
+    let (new_a, new_b) = (cx.seq(&a).await, cx.seq(&b).await);
+    let token = cx.token();
+    for reason in [error("stale"), DeferReason::Recheck] {
+        cx.store
+            .defer(token, &[defer_item(&a, old_a, tm.at(500), reason)])
+            .await
+            .unwrap();
+    }
+    cx.store
+        .park(token, &[park_item(&b, old_b, "stale")])
+        .await
+        .unwrap();
+    for (k, seq) in [(&a, new_a), (&b, new_b)] {
+        let r = cx
+            .view(k)
+            .await
+            .expect("a defer or park from an older sequence leaves the record pending");
+        assert_eq!(
+            (r.seq, r.attempts, r.deferred_until, r.recheck),
+            (seq, 0, None, false),
+            "a defer or park from an older sequence does nothing: the newer notification wins"
+        );
+        assert_eq!((r.parked, r.last_error), (None, None));
+    }
+
+    cx.store
+        .defer(token, &[defer_item(&a, new_a, tm.at(500), error("now"))])
+        .await
+        .unwrap();
+    let r = cx.view(&a).await.unwrap();
+    assert_eq!(
+        (r.attempts, r.deferred_until, r.last_error.as_deref()),
+        (1, Some(tm.at(500)), Some("now")),
+        "a defer from the current sequence applies"
+    );
+    let higher_a = Seq(new_a.0 + 1_000);
+    cx.store
+        .defer(
+            token,
+            &[defer_item(&a, higher_a, tm.at(600), DeferReason::Recheck)],
+        )
+        .await
+        .unwrap();
+    let r = cx.view(&a).await.unwrap();
+    assert_eq!(
+        (r.attempts, r.deferred_until, r.recheck),
+        (1, Some(tm.at(600)), true),
+        "a defer from a higher sequence applies"
+    );
+
+    let (_, parked, _) = cx.stats().await;
+    cx.store
+        .park(token, &[park_item(&b, new_b, "now")])
+        .await
+        .unwrap();
+    assert!(
+        cx.view(&b).await.is_none(),
+        "a park from the current sequence applies"
+    );
+    cx.store
+        .park(token, &[park_item(&a, higher_a, "higher")])
+        .await
+        .unwrap();
+    assert!(
+        cx.view(&a).await.is_none(),
+        "a park from a higher sequence applies"
+    );
+    assert_eq!(cx.stats().await.1, parked + 2);
+}
+
+async fn defer_and_park_apply_per_item_in_a_batch<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let tm = cx.times();
+    let [a, b, stale, missing] = cx.keys();
+    cx.publish(&[
+        note(&a, tm.at(1), false),
+        note(&b, tm.at(1), false),
+        note(&stale, tm.at(1), false),
+    ])
+    .await;
+    let old = cx.seq(&stale).await;
+    cx.publish(&[note(&stale, tm.at(2), false)]).await;
+    let (sa, sb, ss) = (cx.seq(&a).await, cx.seq(&b).await, cx.seq(&stale).await);
+    let token = cx.token();
+
+    cx.store
+        .defer(
+            token,
+            &[
+                defer_item(&a, sa, tm.at(300), error("ea")),
+                defer_item(&missing, Seq(1), tm.at(300), error("em")),
+                defer_item(&stale, old, tm.at(300), error("es")),
+                defer_item(&b, sb, tm.at(400), DeferReason::Recheck),
+            ],
+        )
+        .await
+        .unwrap();
+    let r = cx.view(&a).await.unwrap();
+    assert_eq!(
+        (r.attempts, r.deferred_until, r.last_error.as_deref()),
+        (1, Some(tm.at(300)), Some("ea")),
+        "a batch defer applies each known, current item"
+    );
+    let r = cx.view(&b).await.unwrap();
+    assert_eq!(
+        (r.attempts, r.deferred_until, r.recheck),
+        (0, Some(tm.at(400)), true),
+        "each item with its own time and reason"
+    );
+    let r = cx.view(&stale).await.unwrap();
+    assert_eq!(
+        (r.seq, r.attempts, r.deferred_until, r.last_error),
+        (ss, 0, None, None),
+        "a stale item in a batch does nothing"
+    );
+    assert!(
+        cx.view(&missing).await.is_none(),
+        "an unknown item in a batch creates nothing"
+    );
+
+    let (pending, parked, _) = cx.stats().await;
+    cx.store
+        .park(
+            token,
+            &[
+                park_item(&a, sa, "pa"),
+                park_item(&missing, Seq(1), "pm"),
+                park_item(&stale, old, "ps"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(
+        cx.view(&a).await.is_none(),
+        "a batch park applies each known, current item"
+    );
+    let r = cx
+        .view(&stale)
+        .await
+        .expect("a stale item in a batch park leaves the record pending");
+    assert_eq!((r.parked, r.last_error), (None, None));
+    assert!(
+        cx.view(&missing).await.is_none(),
+        "an unknown item in a batch park creates nothing"
+    );
+    assert_eq!(
+        (cx.stats().await.0, cx.stats().await.1),
+        (pending - 1, parked + 1),
+        "exactly one record was parked"
+    );
+    cx.store
+        .defer(token, &[])
+        .await
+        .expect("an empty batch defer is Ok");
+    cx.store
+        .park(token, &[])
+        .await
+        .expect("an empty batch park is Ok");
+}
+
+async fn last_error_is_recorded_and_cleared<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let tm = cx.times();
+    let [a] = cx.keys();
+    let token = cx.token();
+    cx.publish(&[note(&a, tm.at(1), false)]).await;
+    assert_eq!(
+        cx.view(&a).await.unwrap().last_error,
+        None,
+        "a new record has no last error"
+    );
+    cx.defer(token, &a, tm.at(2), error("first")).await.unwrap();
+    assert_eq!(
+        cx.view(&a).await.unwrap().last_error.as_deref(),
+        Some("first"),
+        "a defer with an error records it"
+    );
+    cx.defer(token, &a, tm.at(2), DeferReason::Recheck)
+        .await
+        .unwrap();
+    assert_eq!(
+        cx.view(&a).await.unwrap().last_error.as_deref(),
+        Some("first"),
+        "a recheck deferral keeps the last error"
+    );
+    cx.publish(&[note(&a, tm.at(3), false)]).await;
+    assert_eq!(
+        cx.view(&a).await.unwrap().last_error.as_deref(),
+        Some("first"),
+        "a new notification keeps the last error"
+    );
+
+    cx.park(token, &a, "parked").await.unwrap();
+    cx.store
+        .unpark(token, Some(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let r = cx.view(&a).await.unwrap();
+    assert_eq!(
+        (r.parked, r.last_error.as_deref()),
+        (None, Some("parked")),
+        "a park records its error as the last error, and unpark keeps it"
+    );
+
+    let s1 = cx.seq(&a).await;
+    cx.publish(&[note(&a, tm.at(4), false)]).await;
+    cx.ack(token, &a, s1).await;
+    assert_eq!(
+        cx.view(&a).await.unwrap().last_error,
+        None,
+        "an ack that leaves the record pending clears the last error"
+    );
+}
+
+async fn pending_excludes_kinds_accounts_and_keys<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let tm = cx.times();
+    let (x, y) = (cx.account("x"), cx.account("y"));
+    let a = cx.key_in(&x, EntityType::Customer);
+    let b = cx.key_in(&x, EntityType::Invoice);
+    let c = cx.key_in(&y, EntityType::Customer);
+    let d = cx.key_in(&x, EntityType::Customer);
+    for (i, k) in [&a, &b, &c, &d].into_iter().enumerate() {
+        cx.publish(&[note(k, tm.at(i as i64), false)]).await;
+    }
+    let mine = async |q: PendingQuery| -> Vec<EntityKey> {
+        cx.page(&q)
+            .await
+            .records
+            .into_iter()
+            .map(|r| r.key)
+            .filter(|k| [&a, &b, &c, &d].contains(&k))
+            .collect()
+    };
+    let all = || query(far(), far(), ALL, Duration::ZERO);
+    assert_eq!(
+        mine(all()).await,
+        [a.clone(), b.clone(), c.clone(), d.clone()]
+    );
+    assert_eq!(
+        mine(PendingQuery {
+            exclude_kinds: vec![EntityType::Invoice],
+            ..all()
+        })
+        .await,
+        [a.clone(), c.clone(), d.clone()],
+        "an excluded entity type is never returned"
+    );
+    assert_eq!(
+        mine(PendingQuery {
+            exclude_accounts: vec![y.clone()],
+            ..all()
+        })
+        .await,
+        [a.clone(), b.clone(), d.clone()],
+        "an excluded account is never returned"
+    );
+    assert_eq!(
+        mine(PendingQuery {
+            exclude_keys: vec![d.clone()],
+            ..all()
+        })
+        .await,
+        [a.clone(), b.clone(), c.clone()],
+        "an excluded entity is never returned"
+    );
+    assert_eq!(
+        mine(PendingQuery {
+            exclude_kinds: vec![EntityType::Invoice],
+            exclude_accounts: vec![y.clone()],
+            exclude_keys: vec![d.clone()],
+            ..all()
+        })
+        .await,
+        std::slice::from_ref(&a),
+        "exclusions combine"
+    );
+
+    // Excluded records do not use up the limit. Bounded in 1970, nothing but these two
+    // records is due.
+    let [e, f] = cx.keys();
+    cx.publish(&[note(&e, epoch(70), false), note(&f, epoch(80), false)])
+        .await;
+    let page = cx
+        .page(&PendingQuery {
+            exclude_keys: vec![e.clone()],
+            ..query(epoch(100), far(), 1, Duration::ZERO)
+        })
+        .await;
+    assert_eq!(
+        page.records.iter().map(|r| &r.key).collect::<Vec<_>>(),
+        [&f],
+        "the limit applies after the exclusions"
+    );
+}
+
+async fn next_due_at_is_the_earliest_waiting_record<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let [young, deferred, both] = cx.keys();
+    let token = cx.token();
+    // A refetch wait of 100 seconds, bounded in 1970 where no real record lives.
+    let q = |exclude_keys: Vec<EntityKey>| PendingQuery {
+        exclude_keys,
+        ..query(epoch(100), epoch(200), ALL, Duration::ZERO)
+    };
+
+    cx.publish(&[note(&young, epoch(150), false)]).await;
+    let page = cx.page(&q(vec![])).await;
+    assert!(page.records.iter().all(|r| r.key != young));
+    assert_eq!(
+        page.next_due_at,
+        Some(epoch(250)),
+        "a too-young record is due once it has waited out the refetch wait"
+    );
+
+    // Old enough, but deferred until 220.
+    cx.publish(&[note(&deferred, epoch(50), false)]).await;
+    cx.defer(token, &deferred, epoch(220), DeferReason::Recheck)
+        .await
+        .unwrap();
+    assert_eq!(
+        cx.page(&q(vec![])).await.next_due_at,
+        Some(epoch(220)),
+        "a deferred record is due when its deferral ends"
+    );
+    assert_eq!(
+        cx.page(&q(vec![deferred.clone()])).await.next_due_at,
+        Some(epoch(250)),
+        "an excluded record does not count"
+    );
+
+    // Too young until 260 and deferred until 230: the later of the two.
+    cx.publish(&[note(&both, epoch(160), false)]).await;
+    cx.defer(token, &both, epoch(230), error("x"))
+        .await
+        .unwrap();
+    assert_eq!(
+        cx.page(&q(vec![young.clone(), deferred.clone()]))
+            .await
+            .next_due_at,
+        Some(epoch(260)),
+        "the later of coming of age and the end of the deferral"
+    );
+
+    cx.park(token, &young, "boom").await.unwrap();
+    assert_eq!(
+        cx.page(&q(vec![deferred.clone()])).await.next_due_at,
+        Some(epoch(260)),
+        "a parked record never becomes due and does not count"
+    );
+
+    assert_eq!(
+        cx.page(&query(far(), far(), ALL, Duration::ZERO))
+            .await
+            .next_due_at,
+        None,
+        "None when every record is due or parked"
     );
 }
 
@@ -771,22 +1199,19 @@ where
     .await;
     // Two failed attempts on `a`: unparking must zero them.
     for _ in 0..2 {
-        cx.store
-            .defer(cx.token(), &a, tm.at(2), error("x"))
+        cx.defer(cx.token(), &a, tm.at(2), error("x"))
             .await
             .unwrap();
     }
     let seq_a = cx.seq(&a).await;
     let (pending, parked, _) = cx.stats().await;
 
-    cx.store.park(cx.token(), &a, "boom").await.unwrap();
-    cx.store.park(cx.token(), &b, "bang").await.unwrap();
-    cx.store
-        .park(cx.token(), &b, "bang again")
+    cx.park(cx.token(), &a, "boom").await.unwrap();
+    cx.park(cx.token(), &b, "bang").await.unwrap();
+    cx.park(cx.token(), &b, "bang again")
         .await
         .expect("parking a parked record is Ok");
-    cx.store
-        .park(cx.token(), &missing, "x")
+    cx.park(cx.token(), &missing, "x")
         .await
         .expect("parking a missing entity is Ok");
     assert!(cx.due_of(&[&a, &b], far(), far()).await.is_empty());
@@ -849,8 +1274,8 @@ where
         note(&c, tm.at(1), false),
     ])
     .await;
-    cx.store.park(cx.token(), &a, "x").await.unwrap();
-    cx.store.park(cx.token(), &b, "y").await.unwrap();
+    cx.park(cx.token(), &a, "x").await.unwrap();
+    cx.park(cx.token(), &b, "y").await.unwrap();
     assert_eq!(cx.stats().await.1, parked + 2);
     let changed = cx.store.unpark(cx.token(), None).await.unwrap();
     assert!(changed >= 2, "unpark(None) counts every record it unparked");
@@ -889,7 +1314,7 @@ where
         "the oldest pending time is the earliest first_pending_at"
     );
 
-    cx.store.park(cx.token(), &old, "boom").await.unwrap();
+    cx.park(cx.token(), &old, "boom").await.unwrap();
     let (p, q, oldest) = cx.stats().await;
     assert_eq!((p, q), (pending + 2, parked + 1));
     assert_ne!(
@@ -907,8 +1332,7 @@ where
         "an acknowledged record is gone"
     );
 
-    cx.store
-        .defer(cx.token(), &a, tm.at(900), error("x"))
+    cx.defer(cx.token(), &a, tm.at(900), error("x"))
         .await
         .unwrap();
     assert_eq!(
@@ -938,11 +1362,8 @@ where
     let seq = cx.seq(a).await;
     let errs = [
         cx.store.ack(token, &[(a.clone(), seq)]).await.unwrap_err(),
-        cx.store
-            .defer(token, a, tm.at(5), error("x"))
-            .await
-            .unwrap_err(),
-        cx.store.park(token, a, "boom").await.unwrap_err(),
+        cx.defer(token, a, tm.at(5), error("x")).await.unwrap_err(),
+        cx.park(token, a, "boom").await.unwrap_err(),
         cx.store
             .unpark(token, Some(std::slice::from_ref(b)))
             .await
@@ -976,7 +1397,7 @@ where
     cx.publish(&[note(&a, tm.at(1), false), note(&b, tm.at(1), false)])
         .await;
     let (low, high) = (cx.token(), cx.token());
-    cx.store.park(high, &b, "boom").await.unwrap();
+    cx.park(high, &b, "boom").await.unwrap();
     stale_calls(cx, low, &a, &b).await;
     // The parked record is still parked after all that.
     assert_eq!(
@@ -999,13 +1420,11 @@ where
         ("ack of nothing", cx.store.ack(low, &[]).await),
         (
             "defer of a missing entity",
-            cx.store
-                .defer(low, &missing, far(), DeferReason::Recheck)
-                .await,
+            cx.defer(low, &missing, far(), DeferReason::Recheck).await,
         ),
         (
             "park of a missing entity",
-            cx.store.park(low, &missing, "x").await,
+            cx.park(low, &missing, "x").await,
         ),
         (
             "unpark of nothing",
@@ -1037,11 +1456,10 @@ where
         .ack(token, &[])
         .await
         .expect("an equal token is accepted");
-    cx.store
-        .defer(token, &a, tm.at(2), error("x"))
+    cx.defer(token, &a, tm.at(2), error("x"))
         .await
         .expect("an equal token is accepted by every engine call");
-    cx.store.park(token, &a, "x").await.unwrap();
+    cx.park(token, &a, "x").await.unwrap();
     assert_eq!(
         cx.store
             .unpark(token, Some(std::slice::from_ref(&a)))
@@ -1062,11 +1480,10 @@ where
     let (t1, t2, t3, t4) = (cx.token(), cx.token(), cx.token(), cx.token());
     // Each kind of call raises the bar for every other kind.
     cx.store.ack(t1, &[]).await.unwrap();
-    cx.store
-        .defer(t2, &missing, far(), DeferReason::Recheck)
+    cx.defer(t2, &missing, far(), DeferReason::Recheck)
         .await
         .unwrap();
-    cx.store.park(t3, &missing, "x").await.unwrap();
+    cx.park(t3, &missing, "x").await.unwrap();
     cx.store.unpark(t4, Some(&[])).await.unwrap();
     let seq = cx.seq(&a).await;
     for stale in [t1, t2, t3] {
@@ -1079,15 +1496,14 @@ where
             PortErrorKind::Fenced
         );
         assert_eq!(
-            cx.store
-                .defer(stale, &a, far(), DeferReason::Recheck)
+            cx.defer(stale, &a, far(), DeferReason::Recheck)
                 .await
                 .unwrap_err()
                 .kind,
             PortErrorKind::Fenced
         );
         assert_eq!(
-            cx.store.park(stale, &a, "x").await.unwrap_err().kind,
+            cx.park(stale, &a, "x").await.unwrap_err().kind,
             PortErrorKind::Fenced
         );
         assert_eq!(
@@ -1285,11 +1701,10 @@ where
         match raiser {
             "ack" => cx.store.ack(high, &[]).await.unwrap(),
             "defer" => cx
-                .store
                 .defer(high, &missing, far(), DeferReason::Recheck)
                 .await
                 .unwrap(),
-            "park" => cx.store.park(high, &missing, "x").await.unwrap(),
+            "park" => cx.park(high, &missing, "x").await.unwrap(),
             _ => {
                 cx.store.unpark(high, Some(&[])).await.unwrap();
             }
@@ -1298,11 +1713,9 @@ where
             ("ack", cx.store.ack(low, &[]).await),
             (
                 "defer",
-                cx.store
-                    .defer(low, &missing, far(), DeferReason::Recheck)
-                    .await,
+                cx.defer(low, &missing, far(), DeferReason::Recheck).await,
             ),
-            ("park", cx.store.park(low, &missing, "x").await),
+            ("park", cx.park(low, &missing, "x").await),
             ("unpark", cx.store.unpark(low, Some(&[])).await.map(|_| ())),
         ];
         for (call, result) in stale {

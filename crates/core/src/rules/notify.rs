@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ports::notify::{DeferItem, DeferReason, ParkItem};
 use crate::{EntityKey, Seq, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +82,55 @@ pub fn is_due(record: &PendingRecord, first_pending_before: Timestamp, now: Time
     record.parked.is_none()
         && record.first_pending_at <= first_pending_before
         && record.deferred_until.is_none_or(|d| d <= now)
+}
+
+/// Applies a deferral to the record of its key, unless a newer notification arrived
+/// since the engine read the record (the stored `seq` is above `item.seq`): then the
+/// record is returned as it is.
+pub fn apply_defer(record: PendingRecord, item: &DeferItem) -> PendingRecord {
+    if record.seq > item.seq {
+        return record;
+    }
+    match &item.reason {
+        DeferReason::Error(error) => PendingRecord {
+            deferred_until: Some(item.until),
+            attempts: record.attempts.saturating_add(1),
+            last_error: Some(error.clone()),
+            ..record
+        },
+        DeferReason::Recheck => PendingRecord {
+            deferred_until: Some(item.until),
+            recheck: true,
+            ..record
+        },
+    }
+}
+
+/// Parks the record of its key, under the same condition as `apply_defer`.
+pub fn apply_park(record: PendingRecord, item: &ParkItem) -> PendingRecord {
+    if record.seq > item.seq {
+        return record;
+    }
+    PendingRecord {
+        parked: Some(item.error.clone()),
+        last_error: Some(item.error.clone()),
+        ..record
+    }
+}
+
+/// When the record becomes due under a query with these bounds: the later of
+/// `first_pending_at + (now - first_pending_before)` and `deferred_until` (when set).
+/// `None` for a parked record, which never becomes due.
+pub fn becomes_due_at(
+    record: &PendingRecord,
+    first_pending_before: Timestamp,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    if record.parked.is_some() {
+        return None;
+    }
+    let of_age = record.first_pending_at + (now - first_pending_before);
+    Some(record.deferred_until.map_or(of_age, |d| d.max(of_age)))
 }
 
 #[cfg(test)]
@@ -216,6 +266,96 @@ mod tests {
         r.attempts = 2;
         let r = merge(Some(r), &incoming(&k, 2), Seq(2));
         assert_eq!((r.deferred_until, r.recheck), (None, false));
+    }
+
+    fn pending(k: &EntityKey, seq: u64) -> PendingRecord {
+        merge(None, &incoming(k, 1), Seq(seq))
+    }
+
+    fn defer_item(k: &EntityKey, seq: u64, until: i64, reason: DeferReason) -> DeferItem {
+        DeferItem {
+            key: k.clone(),
+            seq: Seq(seq),
+            until: t(until),
+            reason,
+        }
+    }
+
+    #[test]
+    fn a_deferral_with_an_error_counts_an_attempt_and_records_the_error() {
+        let k = key("cus_1");
+        let r = apply_defer(
+            pending(&k, 5),
+            &defer_item(&k, 5, 50, DeferReason::Error("boom".into())),
+        );
+        assert_eq!(
+            (
+                r.deferred_until,
+                r.attempts,
+                r.last_error.as_deref(),
+                r.recheck
+            ),
+            (Some(t(50)), 1, Some("boom"), false)
+        );
+    }
+
+    #[test]
+    fn a_recheck_deferral_is_not_an_attempt() {
+        let k = key("cus_1");
+        let mut r = pending(&k, 5);
+        r.last_error = Some("old".into());
+        let r = apply_defer(r, &defer_item(&k, 9, 50, DeferReason::Recheck));
+        assert_eq!(
+            (
+                r.deferred_until,
+                r.attempts,
+                r.recheck,
+                r.last_error.as_deref()
+            ),
+            (Some(t(50)), 0, true, Some("old"))
+        );
+    }
+
+    #[test]
+    fn a_deferral_from_an_older_sequence_does_nothing() {
+        let k = key("cus_1");
+        let r = pending(&k, 5);
+        for reason in [DeferReason::Error("boom".into()), DeferReason::Recheck] {
+            assert_eq!(apply_defer(r.clone(), &defer_item(&k, 4, 50, reason)), r);
+        }
+    }
+
+    #[test]
+    fn a_park_records_the_error_unless_a_newer_notification_arrived() {
+        let k = key("cus_1");
+        let item = |seq| ParkItem {
+            key: k.clone(),
+            seq: Seq(seq),
+            error: "boom".into(),
+        };
+        let r = pending(&k, 5);
+        assert_eq!(apply_park(r.clone(), &item(4)), r);
+        for seq in [5, 6] {
+            let parked = apply_park(r.clone(), &item(seq));
+            assert_eq!(
+                (parked.parked.as_deref(), parked.last_error.as_deref()),
+                (Some("boom"), Some("boom"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_becomes_due_when_old_enough_and_no_longer_deferred() {
+        let k = key("cus_1");
+        let mut r = merge(None, &incoming(&k, 100), Seq(1));
+        // A refetch wait of 30 seconds: due at 130.
+        assert_eq!(becomes_due_at(&r, t(70), t(100)), Some(t(130)));
+        r.deferred_until = Some(t(120));
+        assert_eq!(becomes_due_at(&r, t(70), t(100)), Some(t(130)));
+        r.deferred_until = Some(t(150));
+        assert_eq!(becomes_due_at(&r, t(70), t(100)), Some(t(150)));
+        r.parked = Some("boom".into());
+        assert_eq!(becomes_due_at(&r, t(70), t(100)), None);
     }
 
     #[test]
