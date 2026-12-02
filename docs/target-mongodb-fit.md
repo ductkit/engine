@@ -26,7 +26,7 @@ db.customers.findOneAndUpdate(
   [ { $replaceWith: { $switch: { branches: [
       // deadline: abort the whole command (see 2.1)
       { case: { $gte: ["$$NOW", D] },
-        then: { $toInt: "DUCTKIT_PAST_DEADLINE" } },
+        then: { $toInt: { $concat: ["DUCTKIT_PAST_DEADLINE:", { $toString: "$$NOW" }] } } },
 
       // Insert: the document was just created from K and has no fetched_at
       { case: { $eq: [{ $type: "$fetched_at" }, "missing"] },
@@ -67,9 +67,18 @@ The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-old
 
 ### 2.1 Deadline for an upsert
 
-`$$NOW` in the pipeline is the server time of the command. Past the deadline the first branch evaluates `$toInt` on a non-numeric string, which raises a conversion error (code 241, message containing `DUCTKIT_PAST_DEADLINE`). A write error aborts the statement, including the insert half of an upsert, so nothing is created or changed. The driver maps exactly that error to `PastDeadline` and every other error to a `PortError`. The check and the write are one command because the check is inside it.
+**Unverified against a live MongoDB server.** Nothing in this document has been run; the aborting expression below is the least certain part.
 
-A filter-based check does not work for upserts: if the filter fails because of the deadline, MongoDB tries to insert, either creating the row or failing with a duplicate key. The aborting expression is what makes the deadline atomic for an insert. This is the one place the design leans on engine behavior that is observable but unusual, so the MongoDB driver's tests must include a past-deadline upsert on a missing key and assert the collection is still empty. If that ever fails to hold, the fallback is a multi-document transaction (needs a replica set) or a change to the contract; it would not require changing the other operations.
+`$$NOW` in the pipeline is the server time of the command. Past the deadline the first branch evaluates `$toInt` on a string that is not a number, which raises a conversion error (code 241, message containing `DUCTKIT_PAST_DEADLINE`). A write error aborts the statement, including the insert half of an upsert, so nothing is created or changed. The driver maps exactly that error to `PastDeadline` and every other error to a `PortError`. The check and the write are one command because the check is inside it.
+
+**The input to `$toInt` is deliberately not a constant.** MongoDB's expression optimizer folds operators whose inputs are all constants, and `$switch` optimizes every branch's `then`, not only the branch that is taken. `{ $toInt: "DUCTKIT_PAST_DEADLINE" }` with a literal string could therefore raise the conversion error while the pipeline is being optimized, before any `case` is evaluated, and every upsert would fail with code 241 and be reported as `PastDeadline`. Building the string from `$$NOW` (`$concat` with `$toString: "$$NOW"`) makes the input depend on a runtime variable, so it cannot be folded and the error is raised only when the branch is evaluated. The driver matches the code and the `DUCTKIT_PAST_DEADLINE` marker; the appended time is just noise.
+
+A filter-based check does not work for upserts: if the filter fails because of the deadline, MongoDB tries to insert, either creating the row or failing with a duplicate key. The aborting expression is what makes the deadline atomic for an insert. This is the one place the design leans on engine behavior that is observable but unusual, so the MongoDB driver's tests must include both:
+
+- a **past-deadline** upsert on a missing key, asserting the error maps to `PastDeadline` and the collection is still empty; and
+- a **before-deadline** upsert on the same key shape, asserting it returns `Inserted` and the row exists. This guards against the constant-folding failure above, which the past-deadline test alone would not reveal (it would pass while every upsert was refused).
+
+If either does not hold, the fallback is a multi-document transaction (needs a replica set) or a change to the contract; it would not require changing the other operations.
 
 ## 3. MarkDeleted
 
@@ -138,11 +147,17 @@ When neither criterion is given the driver returns an empty page without queryin
 
 ## 8. Validate (read only)
 
-MongoDB has no column catalogue. `listCollections` gives `MissingTable`; `listIndexes` gives `KeyNotUnique` when there is no unique index on the account and id fields. `MissingColumn` and `IncompatibleColumn` can be reported only when the collection has a `$jsonSchema` validator that names the fields; without one a MongoDB driver reports no column problems, since a missing field is created by the first write.
+MongoDB has no column catalogue, so the contract's Validate line is met through a precondition: the user creates a `$jsonSchema` validator on the collection that names the reserved and mapped fields (the user's equivalent of DDL, which they own). The driver reads it with `listCollections` (the `options.validator.$jsonSchema`) and `listIndexes`, and reports per table:
+
+- `MissingTable` when the collection does not exist;
+- `MissingColumn` for each reserved or mapped field that the validator's `properties` does not name; with no validator at all, every column is missing;
+- `IncompatibleColumn { column, expected, found }` when the validator's `bsonType` for a field cannot hold the mapped column type (`found` is that `bsonType`);
+- `KeyNotUnique` when there is no unique index on (account, id).
 
 ## 9. Differences the MongoDB driver must handle, none changing the contract
 
+- The `$jsonSchema` validator precondition of section 8: without it `validate` reports every column missing, as the contract requires.
 - Millisecond date precision (callers and the suite use whole seconds).
 - Snapshot stored as canonical string (section 1), so the stored snapshot is not queryable as a sub-document unless the user adds a second field.
 - E11000 on a concurrent first insert is retried once.
-- Idempotent retries (contract): upsert repeats as `SkippedOlder`, MarkDeleted as `Unchanged`, HardDelete as `NotFound`, Restamp as `Unchanged`.
+- Idempotent retries (contract): upsert repeats as `SkippedOlder`, MarkDeleted as `Unchanged`, HardDelete as `NotFound`, Restamp as `Unchanged`; an upsert replayed onto a row the same batch soft-deleted gives `SkippedDeleted`.

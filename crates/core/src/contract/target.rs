@@ -463,17 +463,17 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
         .await;
         let second = json!({"a": 2});
         assert_eq!(
-            cx.apply_one(cx.upsert(soft, &k, 30, 2, second.clone(), false))
+            cx.apply_one(cx.upsert(soft, &k, 30, 3, second.clone(), false))
                 .await,
             Updated,
             "Upsert: a different snapshot updates"
         );
-        cx.check("Upsert update", soft, &k, row(false, 30, 2)).await;
+        cx.check("Upsert update", soft, &k, row(false, 30, 3)).await;
         cx.content(
             "Upsert update sets every column, the snapshot and changed_at",
             soft,
             &k,
-            Want::new(30, second, 30, 2),
+            Want::new(30, second, 30, 3),
         )
         .await;
     }
@@ -820,7 +820,7 @@ async fn idempotence<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         .await;
     let ops = vec![
         cx.upsert(true, &s1, 10, 1, json!({"a": 1}), false),
-        cx.upsert(true, &s1, 20, 1, json!({"a": 2}), false),
+        cx.upsert(true, &s1, 20, 2, json!({"a": 2}), false),
         cx.mark_deleted(&s2, 100, 20, 2),
         cx.restamp(true, &s3, 30, 3),
         cx.upsert(false, &h1, 10, 1, json!({"a": 1}), false),
@@ -840,7 +840,7 @@ async fn idempotence<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         ]
     };
     let check_all = || async {
-        cx.check("Idempotence s1", true, &s1, row(false, 20, 1))
+        cx.check("Idempotence s1", true, &s1, row(false, 20, 2))
             .await;
         cx.check("Idempotence s2", true, &s2, row(true, 20, 2))
             .await;
