@@ -6,6 +6,7 @@ pub mod fakes;
 pub mod ids;
 pub mod mapping;
 pub mod registry;
+pub mod rules;
 pub mod settings;
 pub mod time;
 
