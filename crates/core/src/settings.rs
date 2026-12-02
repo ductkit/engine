@@ -1,0 +1,470 @@
+//! Settings: the user's configuration for one sync pipeline.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AccountId, EntityType};
+use crate::mapping::{self, Mapping, MappingProblem};
+use crate::registry::{self, List};
+
+mod duration;
+
+/// A reference to a secret held by the secrets store; never the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SecretRef(pub String);
+
+/// An opaque version label of a stored settings document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SettingsVersion(pub String);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub stripe: StripeSettings,
+    #[serde(default)]
+    pub connect: ConnectSettings,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub schedule: Schedule,
+    #[serde(default)]
+    pub lease: LeaseSettings,
+    #[serde(default)]
+    pub thresholds: Thresholds,
+    #[serde(default)]
+    pub webhooks: WebhookSettings,
+    pub mappings: BTreeMap<EntityType, Mapping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StripeSettings {
+    pub key: SecretRef,
+    #[serde(default)]
+    pub expected_account: Option<AccountId>,
+    #[serde(default)]
+    pub sources: Sources,
+}
+
+/// Which change sources are on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sources {
+    pub webhooks: bool,
+    pub poll_v1: bool,
+    pub poll_v2: bool,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            webhooks: true,
+            poll_v1: true,
+            poll_v2: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConnectSettings {
+    pub enabled: bool,
+    pub poll_events: bool,
+    pub poll_share: f64,
+}
+
+impl Default for ConnectSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_events: false,
+            poll_share: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub api_rps: f64,
+    pub events_rps: f64,
+    pub backfill_reserved_share: f64,
+    pub worker_concurrency: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            api_rps: 25.0,
+            events_rps: 5.0,
+            backfill_reserved_share: 0.2,
+            worker_concurrency: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Schedule {
+    #[serde(with = "duration")]
+    pub poll_interval: Duration,
+    #[serde(with = "duration")]
+    pub settle_age: Duration,
+    #[serde(with = "duration::option")]
+    pub sweep_interval: Option<Duration>,
+    #[serde(with = "duration")]
+    pub refetch_wait: Duration,
+    #[serde(with = "duration::option")]
+    pub confirm_refetch_after: Option<Duration>,
+    #[serde(with = "duration")]
+    pub delete_recheck_after: Duration,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(5),
+            settle_age: Duration::from_secs(10),
+            sweep_interval: Some(Duration::from_secs(24 * 3600)),
+            refetch_wait: Duration::from_secs(2),
+            confirm_refetch_after: None,
+            delete_recheck_after: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LeaseSettings {
+    #[serde(with = "duration")]
+    pub duration: Duration,
+    #[serde(with = "duration")]
+    pub margin: Duration,
+}
+
+impl Default for LeaseSettings {
+    fn default() -> Self {
+        Self {
+            duration: Duration::from_secs(30),
+            margin: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Thresholds {
+    #[serde(with = "duration")]
+    pub offline_backfill_after: Duration,
+    #[serde(with = "duration")]
+    pub receiver_silence_backfill_after: Duration,
+    pub max_entity_attempts: u32,
+    pub max_task_restarts: u32,
+    pub halt_pipeline_on_type_error: bool,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            offline_backfill_after: Duration::from_secs(7 * 24 * 3600),
+            receiver_silence_backfill_after: Duration::from_secs(60 * 3600),
+            max_entity_attempts: 10,
+            max_task_restarts: 5,
+            halt_pipeline_on_type_error: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebhookSettings {
+    pub signing_secrets: Vec<SecretRef>,
+    #[serde(with = "duration")]
+    pub tolerance: Duration,
+}
+
+impl Default for WebhookSettings {
+    fn default() -> Self {
+        Self {
+            signing_secrets: Vec::new(),
+            tolerance: Duration::from_secs(300),
+        }
+    }
+}
+
+/// One thing wrong with a settings document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsProblem {
+    /// `field` is the dotted settings path, e.g. `limits.api_rps`.
+    OutOfRange {
+        field: &'static str,
+        reason: &'static str,
+    },
+    NoChangeSource,
+    Mapping {
+        kind: EntityType,
+        problem: MappingProblem,
+    },
+    MissingParentMapping {
+        kind: EntityType,
+        parent: EntityType,
+    },
+    DuplicateTable {
+        table: String,
+    },
+}
+
+impl Settings {
+    /// Checks the settings; an empty result means they are valid.
+    pub fn validate(&self) -> Vec<SettingsProblem> {
+        let mut problems = Vec::new();
+        let mut out_of_range = |field, reason| {
+            problems.push(SettingsProblem::OutOfRange { field, reason });
+        };
+
+        // Written so that NaN is rejected too.
+        if self.limits.api_rps.is_nan() || self.limits.api_rps <= 0.0 {
+            out_of_range("limits.api_rps", "must be greater than 0");
+        }
+        if self.limits.events_rps.is_nan() || self.limits.events_rps <= 0.0 {
+            out_of_range("limits.events_rps", "must be greater than 0");
+        }
+        if self.limits.worker_concurrency < 1 {
+            out_of_range("limits.worker_concurrency", "must be at least 1");
+        }
+        if !(0.0..=1.0).contains(&self.limits.backfill_reserved_share) {
+            out_of_range("limits.backfill_reserved_share", "must be between 0 and 1");
+        }
+        if !(0.0..=1.0).contains(&self.connect.poll_share) {
+            out_of_range("connect.poll_share", "must be between 0 and 1");
+        }
+        if self.lease.margin.is_zero() {
+            out_of_range("lease.margin", "must be greater than 0");
+        } else if self.lease.margin * 2 >= self.lease.duration {
+            out_of_range(
+                "lease.margin",
+                "twice the margin must be less than the lease duration",
+            );
+        }
+        let sources = &self.stripe.sources;
+        if !(sources.webhooks || sources.poll_v1 || sources.poll_v2) {
+            problems.push(SettingsProblem::NoChangeSource);
+        }
+        if sources.webhooks && self.webhooks.signing_secrets.is_empty() {
+            problems.push(SettingsProblem::OutOfRange {
+                field: "webhooks.signing_secrets",
+                reason: "at least one signing secret is required when webhooks are on",
+            });
+        }
+
+        let mut tables = HashSet::new();
+        let mut reported = HashSet::new();
+        for (&kind, mapping) in &self.mappings {
+            for problem in mapping::validate(kind, mapping) {
+                problems.push(SettingsProblem::Mapping { kind, problem });
+            }
+            if let List::OfParent { parent, .. } = registry::info(kind).list
+                && !self.mappings.contains_key(&parent)
+            {
+                problems.push(SettingsProblem::MissingParentMapping { kind, parent });
+            }
+            if !tables.insert(mapping.table.as_str()) && reported.insert(mapping.table.as_str()) {
+                problems.push(SettingsProblem::DuplicateTable {
+                    table: mapping.table.clone(),
+                });
+            }
+        }
+        problems
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ApiVersion;
+    use serde_json::{Value, json};
+
+    fn mapping_json(table: &str, columns: Value) -> Value {
+        json!({
+            "table": table,
+            "api_version": "2026-11-18.endive",
+            "columns": columns,
+            "account_column": "account",
+            "id_column": "id",
+            "fetched_at_column": "fetched_at",
+            "changed_at_column": null,
+            "generation_column": "generation",
+            "snapshot_column": "snapshot",
+            "delete": "hard",
+        })
+    }
+
+    fn customer_mapping_json() -> Value {
+        mapping_json(
+            "customers",
+            json!([
+                { "path": "email", "column": "email", "type": "text" },
+                { "path": "created", "column": "created", "type": "timestamp" },
+            ]),
+        )
+    }
+
+    fn line_item_mapping(table: &str) -> Mapping {
+        serde_json::from_value(mapping_json(
+            table,
+            json!([{ "path": "description", "column": "description", "type": "text" }]),
+        ))
+        .unwrap()
+    }
+
+    fn invoice_mapping(table: &str) -> Mapping {
+        serde_json::from_value(mapping_json(
+            table,
+            json!([{ "path": "currency", "column": "currency", "type": "text" }]),
+        ))
+        .unwrap()
+    }
+
+    fn minimal() -> Settings {
+        serde_json::from_value(json!({
+            "stripe": { "key": "env:STRIPE_KEY", "sources": { "webhooks": false, "poll_v1": true, "poll_v2": false } },
+            "mappings": { "customer": customer_mapping_json() } }))
+        .unwrap()
+    }
+
+    #[test]
+    fn defaults_are_the_documented_ones() {
+        let s = minimal();
+        assert_eq!(s.limits.api_rps, 25.0);
+        assert_eq!(s.schedule.settle_age, Duration::from_secs(10));
+        assert_eq!(s.schedule.sweep_interval, Some(Duration::from_secs(86_400)));
+        assert_eq!(s.schedule.confirm_refetch_after, None);
+        assert_eq!(
+            s.thresholds.receiver_silence_backfill_after,
+            Duration::from_secs(60 * 3600)
+        );
+        assert!(!s.connect.enabled && !s.connect.poll_events);
+        assert!(s.validate().is_empty());
+    }
+
+    #[test]
+    fn durations_parse_units_and_reject_garbage() {
+        let s: Schedule = serde_json::from_value(
+            json!({ "poll_interval": "250ms", "settle_age": "2m", "sweep_interval": null }),
+        )
+        .unwrap();
+        assert_eq!(s.poll_interval, Duration::from_millis(250));
+        assert_eq!(s.settle_age, Duration::from_secs(120));
+        assert_eq!(s.sweep_interval, None);
+        assert!(
+            serde_json::from_value::<Schedule>(json!({ "poll_interval": "5 minutes" })).is_err()
+        );
+        assert!(serde_json::from_value::<Schedule>(json!({ "poll_interval": 5 })).is_err());
+    }
+
+    #[test]
+    fn durations_round_trip() {
+        let s = Settings {
+            schedule: Schedule {
+                poll_interval: Duration::from_millis(1500),
+                ..Schedule::default()
+            },
+            ..minimal()
+        };
+        let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let ok = json!({ "stripe": { "key": "k" }, "mappings": {} });
+        assert!(serde_json::from_value::<Settings>(ok.clone()).is_ok()); // `sources` defaults too
+        let mut bad = ok;
+        bad["bogus"] = json!(1);
+        assert!(serde_json::from_value::<Settings>(bad).is_err());
+    }
+
+    #[test]
+    fn validation_reports_each_problem() {
+        let mut s = minimal();
+        s.lease.margin = Duration::from_secs(20); // margin * 2 >= duration
+        s.connect.poll_share = 1.5;
+        s.stripe.sources = Sources {
+            webhooks: false,
+            poll_v1: false,
+            poll_v2: false,
+        };
+        let p = s.validate();
+        assert!(p.iter().any(|x| matches!(
+            x,
+            SettingsProblem::OutOfRange {
+                field: "lease.margin",
+                ..
+            }
+        )));
+        assert!(p.iter().any(|x| matches!(
+            x,
+            SettingsProblem::OutOfRange {
+                field: "connect.poll_share",
+                ..
+            }
+        )));
+        assert!(p.contains(&SettingsProblem::NoChangeSource));
+    }
+
+    #[test]
+    fn webhooks_need_a_signing_secret() {
+        let mut s = minimal();
+        s.stripe.sources.webhooks = true;
+        assert!(s.validate().iter().any(|x| matches!(
+            x,
+            SettingsProblem::OutOfRange {
+                field: "webhooks.signing_secrets",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn the_helper_mappings_are_valid() {
+        assert!(mapping::validate(EntityType::InvoiceLineItem, &line_item_mapping("l")).is_empty());
+        assert!(mapping::validate(EntityType::Invoice, &invoice_mapping("i")).is_empty());
+    }
+
+    #[test]
+    fn a_child_mapping_needs_its_parent_and_tables_are_unique() {
+        let mut s = minimal();
+        s.mappings
+            .insert(EntityType::InvoiceLineItem, line_item_mapping("lines"));
+        assert!(
+            s.validate()
+                .contains(&SettingsProblem::MissingParentMapping {
+                    kind: EntityType::InvoiceLineItem,
+                    parent: EntityType::Invoice
+                })
+        );
+        s.mappings
+            .insert(EntityType::Invoice, invoice_mapping("customers"));
+        assert!(s.validate().contains(&SettingsProblem::DuplicateTable {
+            table: "customers".into()
+        }));
+    }
+
+    #[test]
+    fn mapping_problems_carry_their_type() {
+        let mut s = minimal();
+        s.mappings
+            .get_mut(&EntityType::Customer)
+            .unwrap()
+            .api_version = ApiVersion("x".into());
+        assert!(matches!(
+            &s.validate()[..],
+            [SettingsProblem::Mapping {
+                kind: EntityType::Customer,
+                problem: MappingProblem::UnsupportedVersion { .. }
+            }]
+        ));
+    }
+}
