@@ -2,14 +2,14 @@
 
 Design section 7.3 asks for proof, before the `Target` trait is frozen, that every operation (including the fetch-time guard, the snapshot comparison and the deadline) can be one atomic MongoDB command. This document is that proof. Contract: `crates/core/src/ports/target.rs`, suite: `crates/core/src/contract/target.rs`.
 
-**Result: every operation is one atomic command.** Two points need care and are called out below: the upsert's deadline (it uses an aborting expression, 2.1) and the label on a no-match (3.1). Nothing here was run against a live server (none is available in this build); a MongoDB driver must pass the contract suite before these shapes are trusted.
+**Result: every operation is expressible as one atomic command (unverified against a live server).** Two points need care and are called out below: the upsert's deadline (it uses an aborting expression, 2.1) and the label on a no-match (3.1). Nothing here was run against a live server (none is available in this build); a MongoDB driver must pass the contract suite before these shapes are trusted.
 
 ## 1. Document layout
 
 One collection per mapped table, one document per row. The reserved and mapped columns are top-level fields named exactly as in the mapping. Below, `account`, `id`, `fetched_at`, `generation`, `snapshot`, `changed_at` and `deleted_at` stand for the mapping's configured column names.
 
 - Unique index on `{ account: 1, id: 1 }`. A missing index is reported as `KeyNotUnique`. The compound index also gives the `(account, id)` scan order.
-- Timestamps are BSON dates (millisecond precision; the driver truncates, and the contract suite uses whole seconds).
+- Timestamps are BSON dates, millisecond precision. The port carries microseconds and lets a driver truncate finer values, so the driver truncates every incoming timestamp (`fetched_at`, `deleted_at`) to milliseconds before it builds the pipeline AND before it feeds the same value to the Rust-side `decide_upsert` (2, Outcome). Both sides then compare the same millisecond values, and two fetches that differ only below a millisecond tie (a tie is older).
 - `snapshot` is stored as the **canonical JSON string** of the snapshot (object keys sorted recursively, numbers written as serde_json writes them). This matters: MongoDB's `$eq` on embedded documents is key-order sensitive, and on numbers it treats `1` and `1.0` as equal, while the guard (`decide_upsert`) treats key order as irrelevant and `1` and `1.0` as different. A canonical string makes plain string equality agree with the guard exactly.
 - A soft-deleted row has a non-null `deleted_at`. A hard-delete mapping has no `deleted_at` field and `deleted` is always false.
 - Values inside pipelines are wrapped as `{ $literal: v }` so a string starting with `$` is not read as a field path. The wrapper is left out below for readability.
@@ -57,14 +57,14 @@ where
 ```js
 FULL = { email: "a@b.c", created: ISODate("..."), /* every mapped column */
          snapshot: S, fetched_at: F, generation: G,
-         changed_at: F,        // only when the mapping has a changed-at column
+         changed_at: "$$NOW",  // only when the mapping has a changed-at column
          deleted_at: null }    // only for soft-delete mappings: clears it on revive
 
 TOUCH = { email: "a@b.c", created: ISODate("..."), /* every mapped column */
           fetched_at: F, generation: G }
 ```
 
-The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-older, update-when-deleted, touch-on-equal-snapshot, update. `changed_at` and `snapshot` are in `FULL` (insert, update) and not in `TOUCH`, so changed-at moves only when the snapshot changes. `TOUCH` still carries every mapped column, so an entity unchanged in Stripe picks up new or re-pathed columns after a mapping change.
+The branch order is the order of `decide_upsert`: insert, skip-deleted, skip-older, update-when-deleted, touch-on-equal-snapshot, update. `changed_at` and `snapshot` are in `FULL` (insert, update) and not in `TOUCH`, so changed-at moves only when the snapshot changes. Its value is `$$NOW`, the server's clock at the write, which is the clock `now` reads (3.1), not the op's `fetched_at`. `TOUCH` still carries every mapped column, so an entity unchanged in Stripe picks up new or re-pathed columns after a mapping change.
 
 **Outcome.** The command returns the document as it was before the update. The driver feeds that pre-image to the same `decide_upsert` and maps the decision: `null` pre-image is `Inserted`; otherwise `Updated`, `Unchanged` (TouchOnly), `SkippedOlder`, `SkippedDeleted`. The update is atomic on one document, so the pre-image is exactly what the pipeline saw; nothing is added to the user's document to carry the outcome. A concurrent first insert of the same key loses on the unique index with E11000; the driver re-runs the identical command, which then takes the update path (the idempotence rules make that safe).
 
@@ -95,13 +95,13 @@ db.customers.findOneAndUpdate(
         { $mergeObjects: ["$$ROOT", { fetched_at: { $max: ["$fetched_at", F] }, generation: G }] },
         { $mergeObjects: ["$$ROOT", { deleted_at: DA, generation: G,
                                       fetched_at: { $max: ["$fetched_at", F] },
-                                      changed_at: DA }] }          // changed_at only when mapped
+                                      changed_at: "$$NOW" }] }     // changed_at only when mapped
   ] } } ],
   { returnDocument: "before" }
 )
 ```
 
-There is no fetched-at guard: a delete applies whatever the row's `fetched_at` is. Outcome from the pre-image: already had `deleted_at` is `Unchanged`; otherwise `Deleted`; no pre-image is `NotFound` or `PastDeadline` (3.1).
+There is no fetched-at guard: a delete applies whatever the row's `fetched_at` is. `changed_at` is `$$NOW`, the server's clock at the write, not `DA`; on an already-deleted row it and `deleted_at` are left alone and `fetched_at` only moves forwards. Outcome from the pre-image: already had `deleted_at` is `Unchanged`; otherwise `Deleted`; no pre-image is `NotFound` or `PastDeadline` (3.1).
 
 ### 3.1 Telling NotFound from PastDeadline
 
@@ -160,7 +160,7 @@ MongoDB has no column catalogue, so the contract's Validate line is met through 
 ## 9. Differences the MongoDB driver must handle, none changing the contract
 
 - The `$jsonSchema` validator precondition of section 8: without it `validate` reports every column missing, as the contract requires.
-- Millisecond date precision (callers and the suite use whole seconds).
+- Millisecond date precision: the driver truncates timestamps to milliseconds before both the pipeline and `decide_upsert` (section 1).
 - Snapshot stored as canonical string (section 1), so the stored snapshot is not queryable as a sub-document unless the user adds a second field.
 - E11000 on a concurrent first insert is retried once.
 - Idempotent retries (contract): upsert repeats as `SkippedOlder`, MarkDeleted as `Unchanged`, HardDelete as `NotFound`, Restamp as `Unchanged`; an upsert replayed onto a row the same batch soft-deleted gives `SkippedDeleted`.

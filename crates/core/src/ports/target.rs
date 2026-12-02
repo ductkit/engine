@@ -9,6 +9,15 @@ use crate::mapping::{ColumnType, ColumnValue, DeleteMode, Mapping};
 use crate::time::Timestamp;
 
 /// The user's database. Operations are logical, not SQL, so document stores fit.
+///
+/// Timestamps cross this port at microsecond precision: a driver may truncate finer
+/// values (on write and when comparing), so two values that differ only below a
+/// microsecond tie.
+///
+/// Where an op sets changed-at (an upsert giving `Inserted` or `Updated`, a
+/// `MarkDeleted` giving `Deleted`), its value is the target's clock at the time of the
+/// write (the clock `now` reads), not the op's `fetched_at` or `deleted_at`. Every other
+/// outcome leaves changed-at alone.
 #[async_trait]
 pub trait Target: Send + Sync {
     /// Read-only check of each mapping's table and columns, one report per mapping.
@@ -93,7 +102,8 @@ pub struct ApplyBatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RowOp {
     /// Write a fetched object, as `rules::guard::decide_upsert` decides. Insert and
-    /// Update write every column. On an equal snapshot (`TouchOnly`, outcome `Unchanged`)
+    /// Update write every column and set changed-at from the target's clock. On an
+    /// equal snapshot (`TouchOnly`, outcome `Unchanged`)
     /// the target still writes every mapped column from `columns`, plus `fetched_at` and
     /// the generation, and leaves the snapshot and changed-at alone.
     Upsert {
@@ -105,6 +115,10 @@ pub enum RowOp {
         generation: Generation,
         revive: bool,
     },
+    /// Soft-delete a row whatever its `fetched_at`. A live row gets `deleted_at`, the
+    /// generation and changed-at (the target's clock) and gives `Deleted`; an already
+    /// deleted row keeps `deleted_at` and changed-at and gives `Unchanged`. Either way
+    /// `fetched_at` only moves forwards.
     MarkDeleted {
         table: TableRef,
         key: RowKey,

@@ -145,7 +145,8 @@ impl Target for MemoryTarget {
     async fn apply(&self, batch: &ApplyBatch) -> Result<Vec<RowOutcome>, PortError> {
         self.faults.check().await?;
         let mut tables = self.tables.lock().unwrap();
-        let past_deadline = self.clock.now() >= batch.deadline;
+        let now = self.clock.now();
+        let past_deadline = now >= batch.deadline;
         batch
             .ops
             .iter()
@@ -158,7 +159,7 @@ impl Target for MemoryTarget {
                 Ok(if past_deadline {
                     RowOutcome::PastDeadline
                 } else {
-                    apply_op(rows, key, op)
+                    apply_op(rows, key, op, micros(now))
                 })
             })
             .collect()
@@ -213,7 +214,13 @@ fn op_target(op: &RowOp) -> (&TableRef, &RowKey) {
     }
 }
 
-fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
+/// Cut to microseconds, the precision timestamps cross the `Target` port at.
+fn micros(t: Timestamp) -> Timestamp {
+    Timestamp::from_timestamp_micros(t.timestamp_micros()).expect("in range")
+}
+
+/// Applies one op. `now` is the target's clock at the write, already cut to microseconds.
+fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOutcome {
     let slot = slot(key);
     match op {
         RowOp::Upsert {
@@ -224,21 +231,22 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
             revive,
             ..
         } => {
+            let fetched_at = micros(*fetched_at);
             let decision = decide_upsert(
                 rows.get(&slot).map(|r| ExistingRow {
                     fetched_at: r.fetched_at,
                     deleted: r.deleted_at.is_some(),
                     snapshot: &r.snapshot,
                 }),
-                *fetched_at,
+                fetched_at,
                 snapshot,
                 *revive,
             );
             let fresh = || MemoryRow {
                 columns: columns.clone(),
                 snapshot: snapshot.clone(),
-                fetched_at: *fetched_at,
-                changed_at: *fetched_at,
+                fetched_at,
+                changed_at: now,
                 generation: *generation,
                 deleted_at: None,
             };
@@ -254,7 +262,7 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
                 UpsertDecision::TouchOnly => {
                     let row = rows.get_mut(&slot).expect("decided on an existing row");
                     row.columns = columns.clone();
-                    row.fetched_at = *fetched_at;
+                    row.fetched_at = fetched_at;
                     row.generation = *generation;
                     RowOutcome::Unchanged
                 }
@@ -271,13 +279,13 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
             None => RowOutcome::NotFound,
             Some(row) => {
                 let already_deleted = row.deleted_at.is_some();
-                row.fetched_at = row.fetched_at.max(*fetched_at);
+                row.fetched_at = row.fetched_at.max(micros(*fetched_at));
                 row.generation = *generation;
                 if already_deleted {
                     RowOutcome::Unchanged
                 } else {
-                    row.deleted_at = Some(*deleted_at);
-                    row.changed_at = *deleted_at;
+                    row.deleted_at = Some(micros(*deleted_at));
+                    row.changed_at = now;
                     RowOutcome::Deleted
                 }
             }
@@ -293,7 +301,7 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp) -> RowOutcome {
         } => match rows.get_mut(&slot) {
             None => RowOutcome::NotFound,
             Some(row) => {
-                row.fetched_at = row.fetched_at.max(*fetched_at);
+                row.fetched_at = row.fetched_at.max(micros(*fetched_at));
                 row.generation = *generation;
                 RowOutcome::Unchanged
             }
@@ -397,7 +405,8 @@ mod tests {
 
     #[tokio::test]
     async fn changed_at_moves_only_when_the_snapshot_changes() {
-        let target = MemoryTarget::new(FakeClock::new(t(0)));
+        let clock = FakeClock::new(t(100));
+        let target = MemoryTarget::new(clock.clone());
         target.create_table(&hard_mapping());
         let apply = |fetched_at: Timestamp, snapshot: Value| {
             let batch = ApplyBatch {
@@ -408,19 +417,91 @@ mod tests {
             async move { target.apply(&batch).await.unwrap()[0] }
         };
         let row = || target.row("customers", &row_key("cus_1")).unwrap();
+        let tick = || clock.advance(std::time::Duration::from_secs(10));
 
+        // changed-at is the target's clock at the write, not the op's fetched_at.
         assert_eq!(apply(t(1), json!({"a": 1})).await, RowOutcome::Inserted);
-        assert_eq!((row().changed_at, row().fetched_at), (t(1), t(1)));
+        assert_eq!((row().changed_at, row().fetched_at), (t(100), t(1)));
 
+        tick();
         assert_eq!(apply(t(2), json!({"a": 1})).await, RowOutcome::Unchanged);
-        assert_eq!((row().changed_at, row().fetched_at), (t(1), t(2)));
+        assert_eq!((row().changed_at, row().fetched_at), (t(100), t(2)));
 
+        tick();
         assert_eq!(apply(t(3), json!({"a": 2})).await, RowOutcome::Updated);
-        assert_eq!((row().changed_at, row().fetched_at), (t(3), t(3)));
+        assert_eq!((row().changed_at, row().fetched_at), (t(120), t(3)));
         assert_eq!(row().snapshot, json!({"a": 2}));
         assert_eq!(
             row().columns,
             vec![("email".to_string(), ColumnValue::Text("a@b.c".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn timestamps_are_kept_and_compared_at_microsecond_precision() {
+        let clock = FakeClock::new(t(100) + chrono::Duration::nanoseconds(700));
+        let target = MemoryTarget::new(clock);
+        target.create_table(&soft_mapping());
+        let table = TableRef::from(&soft_mapping());
+        let apply = |op: RowOp| {
+            let batch = ApplyBatch {
+                deadline: t(10_000),
+                ops: vec![op],
+            };
+            let target = target.clone();
+            async move { target.apply(&batch).await.unwrap()[0] }
+        };
+        let upsert = |fetched_at: Timestamp, snapshot: Value| RowOp::Upsert {
+            table: table.clone(),
+            key: row_key("cus_1"),
+            columns: vec![],
+            snapshot,
+            fetched_at,
+            generation: Generation(1),
+            revive: false,
+        };
+        let row = || target.row("customers_soft", &row_key("cus_1")).unwrap();
+        let base = t(1) + chrono::Duration::microseconds(5);
+
+        assert_eq!(
+            apply(upsert(
+                base + chrono::Duration::nanoseconds(300),
+                json!({"a": 1})
+            ))
+            .await,
+            RowOutcome::Inserted
+        );
+        assert_eq!(row().fetched_at, base, "fetched_at is cut to microseconds");
+        assert_eq!(
+            row().changed_at,
+            t(100),
+            "changed-at is cut to microseconds"
+        );
+
+        assert_eq!(
+            apply(upsert(
+                base + chrono::Duration::nanoseconds(900),
+                json!({"a": 2})
+            ))
+            .await,
+            RowOutcome::SkippedOlder,
+            "a fetch newer only below a microsecond ties, and a tie is older"
+        );
+        assert_eq!(row().snapshot, json!({"a": 1}));
+
+        let deleted_at = t(50) + chrono::Duration::nanoseconds(999);
+        let delete = RowOp::MarkDeleted {
+            table: table.clone(),
+            key: row_key("cus_1"),
+            deleted_at,
+            fetched_at: base,
+            generation: Generation(2),
+        };
+        assert_eq!(apply(delete).await, RowOutcome::Deleted);
+        assert_eq!(
+            row().deleted_at,
+            Some(t(50)),
+            "deleted_at is cut to microseconds"
         );
     }
 

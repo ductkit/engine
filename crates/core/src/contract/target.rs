@@ -39,7 +39,8 @@ pub trait RowInspector: Send + Sync {
 }
 
 /// Runs every contract block. Both mappings' tables must already exist in the target.
-/// At least one mapping must have a changed-at column, so that changed-at is exercised.
+/// `mapping_soft` must have a changed-at column, so that changed-at is exercised on
+/// inserts, updates and soft deletes.
 pub async fn run<T: Target, I: RowInspector>(
     target: &T,
     inspect: &I,
@@ -47,8 +48,8 @@ pub async fn run<T: Target, I: RowInspector>(
     mapping_hard: &Mapping,
 ) {
     assert!(
-        mapping_soft.changed_at_column.is_some() || mapping_hard.changed_at_column.is_some(),
-        "contract precondition: at least one of the two mappings must have a changed-at column"
+        mapping_soft.changed_at_column.is_some(),
+        "contract precondition: mapping_soft must have a changed-at column"
     );
     let cx = Cx::new(target, inspect, mapping_soft, mapping_hard).await;
     now_is_non_decreasing(&cx).await;
@@ -83,6 +84,22 @@ fn row(deleted: bool, fetched_at: i64, generation: u32) -> Option<Row> {
     })
 }
 
+/// The target's clock read just before and just after a write, cut to microseconds.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    lo: Timestamp,
+    hi: Timestamp,
+}
+
+/// What changed-at must be (checked only when the mapping has the column).
+#[derive(Debug, Clone, Copy)]
+enum Changed {
+    /// Set by the write: the target's clock at the time of the write.
+    In(Window),
+    /// Left alone: its value before the write.
+    Kept(Option<Timestamp>),
+}
+
 /// Full expected contents of a row.
 struct Want {
     /// Seconds of the write that set the mapped columns.
@@ -90,26 +107,21 @@ struct Want {
     snapshot: Value,
     fetched_at: i64,
     generation: u32,
-    changed_at: i64,
+    changed_at: Changed,
     deleted_at: Option<i64>,
 }
 
 impl Want {
-    /// A row written by an insert or update at `at`: changed_at = `at`, not deleted.
-    fn new(at: i64, snapshot: Value, fetched_at: i64, generation: u32) -> Self {
+    /// A row whose mapped columns were written at `at`, not deleted.
+    fn new(at: i64, snapshot: Value, fetched_at: i64, generation: u32, changed: Changed) -> Self {
         Want {
             at,
             snapshot,
             fetched_at,
             generation,
-            changed_at: at,
+            changed_at: changed,
             deleted_at: None,
         }
-    }
-
-    fn changed(mut self, changed_at: i64) -> Self {
-        self.changed_at = changed_at;
-        self
     }
 
     fn deleted(mut self, deleted_at: i64) -> Self {
@@ -175,6 +187,20 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
 
     async fn apply_one(&self, op: RowOp) -> RowOutcome {
         self.apply(vec![op]).await[0]
+    }
+
+    /// Applies one op, reading the target's clock around it.
+    async fn apply_timed(&self, op: RowOp) -> (RowOutcome, Window) {
+        let lo = micros(self.target.now().await.unwrap());
+        let outcome = self.apply_one(op).await;
+        let hi = self.target.now().await.unwrap();
+        (outcome, Window { lo, hi })
+    }
+
+    /// The stored changed-at, to check later that a write left it alone.
+    async fn changed_at(&self, soft: bool, key: &RowKey) -> Changed {
+        let row = self.inspect(soft, key).await.expect("the row exists");
+        Changed::Kept(row.changed_at)
     }
 
     async fn apply_past_deadline(&self, ops: Vec<RowOp>) -> Vec<RowOutcome> {
@@ -318,20 +344,38 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
     /// Asserts a row's full contents.
     async fn content(&self, msg: &str, soft: bool, key: &RowKey, want: Want) {
         let (mapping, _) = self.side(soft);
-        let mut expected = InspectedRow {
+        let expected = InspectedRow {
             columns: sample_columns(mapping, want.at, &want.snapshot),
             snapshot: want.snapshot,
-            fetched_at: ts(want.fetched_at),
-            changed_at: mapping
-                .changed_at_column
-                .as_ref()
-                .map(|_| ts(want.changed_at)),
+            fetched_at: micros(ts(want.fetched_at)),
+            changed_at: None,
             generation: Generation(want.generation),
             deleted_at: want.deleted_at.map(ts),
         };
-        expected.fetched_at = micros(expected.fetched_at);
-        let found = self.inspect(soft, key).await;
-        assert_eq!(found, Some(expected), "{msg}");
+        let Some(mut found) = self.inspect(soft, key).await else {
+            panic!("{msg}: the row is present");
+        };
+        match (mapping.changed_at_column.is_some(), want.changed_at) {
+            (false, _) => assert_eq!(
+                found.changed_at, None,
+                "{msg}: no changed-at without the column"
+            ),
+            (true, Changed::In(w)) => {
+                let c = found.changed_at.expect("a mapped changed-at is read back");
+                assert!(
+                    w.lo <= c && c <= w.hi,
+                    "{msg}: changed_at {c} is the target's clock at the write, within [{}, {}]",
+                    w.lo,
+                    w.hi
+                );
+            }
+            (true, Changed::Kept(before)) => assert_eq!(
+                found.changed_at, before,
+                "{msg}: changed_at keeps its previous value"
+            ),
+        }
+        found.changed_at = None;
+        assert_eq!(found, expected, "{msg}");
     }
 
     /// Applies `op`, expects `outcome`, and expects the row to be byte-for-byte as before.
@@ -411,18 +455,16 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     for soft in [true, false] {
         let k = cx.key(if soft { "up_soft" } else { "up_hard" });
         let first = json!({"a": 1, "b": 2});
-        assert_eq!(
-            cx.apply_one(cx.upsert(soft, &k, 10, 1, first.clone(), false))
-                .await,
-            Inserted,
-            "Upsert: no row inserts"
-        );
+        let (outcome, written) = cx
+            .apply_timed(cx.upsert(soft, &k, 10, 1, first.clone(), false))
+            .await;
+        assert_eq!(outcome, Inserted, "Upsert: no row inserts");
         cx.check("Upsert insert", soft, &k, row(false, 10, 1)).await;
         cx.content(
             "Upsert insert sets columns, snapshot, fetched_at, generation and changed_at",
             soft,
             &k,
-            Want::new(10, first.clone(), 10, 1),
+            Want::new(10, first.clone(), 10, 1, Changed::In(written)),
         )
         .await;
         cx.untouched(
@@ -450,6 +492,7 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
             sample_columns(mapping, 10, &first),
             "contract precondition: each mapping has at least one mapped column"
         );
+        let before = cx.changed_at(soft, &k).await;
         assert_eq!(
             cx.apply_one(cx.upsert(soft, &k, 21, 2, reordered.clone(), false))
                 .await,
@@ -469,22 +512,20 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
             "Upsert touch rewrites the mapped columns but leaves snapshot and changed_at alone",
             soft,
             &k,
-            Want::new(21, reordered, 21, 2).changed(10),
+            Want::new(21, reordered, 21, 2, before),
         )
         .await;
         let second = json!({"a": 2});
-        assert_eq!(
-            cx.apply_one(cx.upsert(soft, &k, 30, 3, second.clone(), false))
-                .await,
-            Updated,
-            "Upsert: a different snapshot updates"
-        );
+        let (outcome, written) = cx
+            .apply_timed(cx.upsert(soft, &k, 30, 3, second.clone(), false))
+            .await;
+        assert_eq!(outcome, Updated, "Upsert: a different snapshot updates");
         cx.check("Upsert update", soft, &k, row(false, 30, 3)).await;
         cx.content(
             "Upsert update sets every column, the snapshot and changed_at",
             soft,
             &k,
-            Want::new(30, second, 30, 3),
+            Want::new(30, second, 30, 3, Changed::In(written)),
         )
         .await;
     }
@@ -517,10 +558,11 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
         SkippedOlder,
     )
     .await;
+    let (outcome, written) = cx
+        .apply_timed(cx.upsert(true, &k, 60, 4, snap.clone(), true))
+        .await;
     assert_eq!(
-        cx.apply_one(cx.upsert(true, &k, 60, 4, snap.clone(), true))
-            .await,
-        Updated,
+        outcome, Updated,
         "Upsert: a newer fetch with revive updates a deleted row"
     );
     cx.check(
@@ -534,7 +576,7 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
         "Upsert revive rewrites the row and clears deleted_at",
         true,
         &k,
-        Want::new(60, snap, 60, 4),
+        Want::new(60, snap, 60, 4, Changed::In(written)),
     )
     .await;
 }
@@ -554,9 +596,9 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     let k = cx.key("md_older");
     cx.apply_one(cx.upsert(true, &k, 10, 1, snap.clone(), false))
         .await;
+    let (outcome, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 5, 2)).await;
     assert_eq!(
-        cx.apply_one(cx.mark_deleted(&k, 100, 5, 2)).await,
-        Deleted,
+        outcome, Deleted,
         "MarkDeleted: applies whatever the row's fetched_at"
     );
     cx.check(
@@ -567,12 +609,13 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     )
     .await;
     cx.content(
-        "MarkDeleted sets deleted_at, generation and changed_at = deleted_at",
+        "MarkDeleted sets deleted_at, generation, and changed_at from the target's clock",
         true,
         &k,
-        Want::new(10, snap.clone(), 10, 2).changed(100).deleted(100),
+        Want::new(10, snap.clone(), 10, 2, Changed::In(written)).deleted(100),
     )
     .await;
+    let before = cx.changed_at(true, &k).await;
     assert_eq!(
         cx.apply_one(cx.mark_deleted(&k, 110, 20, 3)).await,
         Unchanged,
@@ -589,14 +632,33 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         "MarkDeleted on a deleted row only restamps",
         true,
         &k,
-        Want::new(10, snap.clone(), 20, 3).changed(100).deleted(100),
+        Want::new(10, snap.clone(), 20, 3, before).deleted(100),
+    )
+    .await;
+    assert_eq!(
+        cx.apply_one(cx.mark_deleted(&k, 120, 15, 4)).await,
+        Unchanged,
+        "MarkDeleted: an already deleted row with an older fetch is Unchanged"
+    );
+    cx.check(
+        "MarkDeleted with an older fetch does not move fetched_at back",
+        true,
+        &k,
+        row(true, 20, 4),
+    )
+    .await;
+    cx.content(
+        "MarkDeleted with an older fetch on a deleted row sets the generation only",
+        true,
+        &k,
+        Want::new(10, snap.clone(), 20, 4, before).deleted(100),
     )
     .await;
 
     let k = cx.key("md_newer");
     cx.apply_one(cx.upsert(true, &k, 10, 1, snap.clone(), false))
         .await;
-    cx.apply_one(cx.mark_deleted(&k, 100, 30, 2)).await;
+    let (_, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 30, 2)).await;
     cx.check(
         "MarkDeleted takes the later fetched_at",
         true,
@@ -608,7 +670,7 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         "MarkDeleted with a later fetched_at",
         true,
         &k,
-        Want::new(10, snap, 30, 2).changed(100).deleted(100),
+        Want::new(10, snap, 30, 2, Changed::In(written)).deleted(100),
     )
     .await;
 }
@@ -649,6 +711,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check("Restamp inserts nothing", false, &k, None).await;
     cx.apply_one(cx.upsert(false, &k, 10, 1, snap.clone(), false))
         .await;
+    let before = cx.changed_at(false, &k).await;
     assert_eq!(
         cx.apply_one(cx.restamp(false, &k, 20, 2)).await,
         Unchanged,
@@ -665,7 +728,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         "Restamp leaves columns, snapshot and changed_at alone",
         false,
         &k,
-        Want::new(10, snap.clone(), 20, 2).changed(10),
+        Want::new(10, snap.clone(), 20, 2, before),
     )
     .await;
     cx.apply_one(cx.restamp(false, &k, 15, 3)).await;
@@ -680,7 +743,48 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         "Restamp backwards still sets generation only",
         false,
         &k,
-        Want::new(10, snap, 20, 3).changed(10),
+        Want::new(10, snap.clone(), 20, 3, before),
+    )
+    .await;
+
+    // A soft-deleted row: restamping keeps it deleted.
+    let k = cx.key("rs_deleted");
+    cx.apply_one(cx.upsert(true, &k, 10, 1, snap.clone(), false))
+        .await;
+    cx.apply_one(cx.mark_deleted(&k, 100, 10, 2)).await;
+    let before = cx.changed_at(true, &k).await;
+    assert_eq!(
+        cx.apply_one(cx.restamp(true, &k, 20, 3)).await,
+        Unchanged,
+        "Restamp: a soft-deleted row is Unchanged"
+    );
+    cx.check(
+        "Restamp on a soft-deleted row sets fetched_at and generation, keeps it deleted",
+        true,
+        &k,
+        row(true, 20, 3),
+    )
+    .await;
+    cx.content(
+        "Restamp on a soft-deleted row keeps deleted_at",
+        true,
+        &k,
+        Want::new(10, snap.clone(), 20, 3, before).deleted(100),
+    )
+    .await;
+    cx.apply_one(cx.restamp(true, &k, 15, 4)).await;
+    cx.check(
+        "Restamp on a soft-deleted row moves fetched_at only forwards",
+        true,
+        &k,
+        row(true, 20, 4),
+    )
+    .await;
+    cx.content(
+        "Restamp backwards on a soft-deleted row sets the generation only",
+        true,
+        &k,
+        Want::new(10, snap, 20, 4, before).deleted(100),
     )
     .await;
 }
