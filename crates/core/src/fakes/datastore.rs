@@ -103,7 +103,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn memory_datastore_passes_the_contract() {
         contract::datastore::run(&MemoryDatastore::new(), FencingToken(1)).await;
     }

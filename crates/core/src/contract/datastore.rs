@@ -3,11 +3,18 @@
 //! The store may be shared and non-empty: every key lives under a fresh, distinctive
 //! prefix, and fenced writes use `first_token`, `first_token + 1`, ... so the store may
 //! already have accepted any token below `first_token`.
+//!
+//! Not covered: all-or-nothing under a FAILURE part-way through a batch (a crash, a
+//! constraint error on the third op) cannot be provoked through the port. Through the
+//! port the suite only sees that a rejected write changes nothing and, best effort on a
+//! multi-threaded runtime, that a reader never sees half of a batch. Every
+//! implementation must test mid-batch failure in its own tests.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::Job;
 use crate::error::PortErrorKind;
 use crate::ids::FencingToken;
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
@@ -25,7 +32,9 @@ pub async fn run<D: Datastore>(store: &D, first_token: FencingToken) {
     a_lower_token_is_fenced_even_with_no_ops(&cx).await;
     an_equal_token_is_accepted(&cx).await;
     a_higher_token_becomes_the_new_highest(&cx).await;
-    reads_need_no_token(&cx).await;
+    a_rejected_write_does_not_lower_the_bar(&cx).await;
+    a_batch_is_never_seen_half_applied(&cx).await;
+    reads_take_no_token(&cx).await;
 }
 
 struct Cx<'a, D> {
@@ -310,12 +319,68 @@ async fn a_higher_token_becomes_the_new_highest<D: Datastore>(cx: &Cx<'_, D>) {
     assert_eq!(value(cx, &a).await, Some(b"2".to_vec()));
 }
 
-async fn reads_need_no_token<D: Datastore>(cx: &Cx<'_, D>) {
-    // `get` and `scan` take no token, so a reader that holds none, however stale, can
-    // still read what the latest writer wrote.
+async fn reads_take_no_token<D: Datastore>(cx: &Cx<'_, D>) {
+    // The API gives `get` and `scan` no token, so there is nothing a violation could
+    // break beyond reading back what was written; this only pins that they work.
     let p = cx.prefix();
     let a = format!("{p}a");
     cx.store.write(cx.token(), &[put(&a, b"1")]).await.unwrap();
     assert_eq!(value(cx, &a).await, Some(b"1".to_vec()));
     assert_eq!(scan_keys(cx, &p, None, 10).await, vec![a]);
+}
+
+async fn a_rejected_write_does_not_lower_the_bar<D: Datastore>(cx: &Cx<'_, D>) {
+    let (t1, t2, t3) = (cx.token(), cx.token(), cx.token());
+    cx.store.write(t3, &[]).await.unwrap();
+    assert_eq!(
+        cx.store.write(t1, &[]).await.unwrap_err().kind,
+        PortErrorKind::Fenced
+    );
+    assert_eq!(
+        cx.store.write(t2, &[]).await.unwrap_err().kind,
+        PortErrorKind::Fenced,
+        "a rejected write must not lower the highest token"
+    );
+    cx.store.write(t3, &[]).await.unwrap();
+}
+
+/// Best effort: a writer flips two keys together while a reader reads both in one call.
+/// Needs a multi-threaded runtime to mean anything.
+async fn a_batch_is_never_seen_half_applied<D: Datastore>(cx: &Cx<'_, D>) {
+    const FLIPS: usize = 300;
+    let p = cx.prefix();
+    let (a, b) = (format!("{p}a"), format!("{p}b"));
+    let token = cx.token();
+    cx.store
+        .write(token, &[put(&a, b"A"), put(&b, b"A")])
+        .await
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let writer: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
+        for _ in 0..FLIPS {
+            for v in [b"B", b"A"] {
+                cx.store
+                    .write(token, &[put(&a, v), put(&b, v)])
+                    .await
+                    .unwrap();
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        None
+    });
+    let reader: Job<'_, Option<(Vec<u8>, Vec<u8>)>> = Box::pin(async {
+        loop {
+            let finished = done.load(Ordering::SeqCst);
+            let mut got = cx.store.get(&[k(&a), k(&b)]).await.unwrap().into_iter();
+            let (x, y) = (got.next().unwrap().unwrap(), got.next().unwrap().unwrap());
+            if x != y {
+                return Some((x, y));
+            }
+            if finished {
+                return None;
+            }
+        }
+    });
+    let results = super::in_parallel(vec![writer, reader]).await;
+    assert_eq!(results[1], None, "a reader saw a half-applied batch");
 }

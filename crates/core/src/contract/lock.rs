@@ -9,6 +9,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::Job;
 use crate::error::PortErrorKind;
 use crate::ids::PipelineId;
 use crate::ports::lock::{Lease, Lock};
@@ -31,6 +32,9 @@ where
     release_frees_the_lock_cleanly(&cx).await;
     expiry_without_release_is_not_clean(&cx).await;
     release_of_a_lost_lease_is_ok_and_harmless(&cx).await;
+    stale_lease_of_the_same_holder_is_not_the_current_one(&cx).await;
+    concurrent_acquires_grant_exactly_one_lease(&cx).await;
+    release_after_expiry_without_takeover_is_clean(&cx).await;
 }
 
 struct Cx<'a, L, F> {
@@ -124,6 +128,17 @@ where
     assert!(
         cx.acquire(&p, "b").await.is_none(),
         "still blocked before the lease expires"
+    );
+    assert!(
+        cx.acquire(&p, "a").await.is_none(),
+        "the holder's own acquire is refused while its lease is unexpired (it must renew)"
+    );
+    let q = cx.pipeline();
+    let lease = cx.must_acquire(&q, "a").await;
+    cx.lock.renew(&lease, TTL).await.unwrap();
+    assert!(
+        cx.acquire(&q, "a").await.is_none(),
+        "the holder's own acquire is refused after a renew as well"
     );
 }
 
@@ -291,4 +306,68 @@ where
         "a stale release of b must not free c's lease"
     );
     assert!(c.token > b.token);
+}
+
+async fn stale_lease_of_the_same_holder_is_not_the_current_one<L: Lock, F, Fut>(cx: &Cx<'_, L, F>)
+where
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // Fencing is by token, not by holder name: `b` holds an old and a new lease.
+    let p = cx.pipeline();
+    let old_b = cx.must_acquire(&p, "b").await;
+    cx.advance(TTL + secs!(1)).await;
+    let new_b = cx.must_acquire(&p, "b").await;
+    assert!(new_b.token > old_b.token);
+    let err = cx.lock.renew(&old_b, TTL).await.unwrap_err();
+    assert_eq!(
+        err.kind,
+        PortErrorKind::Fenced,
+        "renew of an old lease is fenced even for the same holder name"
+    );
+    cx.lock.release(&old_b).await.expect("stale release is Ok");
+    assert!(
+        cx.acquire(&p, "c").await.is_none(),
+        "releasing an old lease must not free the new one"
+    );
+    cx.lock
+        .renew(&new_b, TTL)
+        .await
+        .expect("the new lease is undisturbed");
+}
+
+/// Best effort: needs a multi-threaded runtime to race for real.
+async fn concurrent_acquires_grant_exactly_one_lease<L: Lock, F, Fut>(cx: &Cx<'_, L, F>)
+where
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    const CONTENDERS: usize = 16;
+    let p = cx.pipeline();
+    let lock = cx.lock;
+    let jobs: Vec<Job<'_, Option<Lease>>> = (0..CONTENDERS)
+        .map(|i| {
+            let (p, holder) = (p.clone(), format!("h{i}"));
+            Box::pin(async move { lock.acquire(&p, &holder, TTL).await.unwrap() })
+                as Job<'_, Option<Lease>>
+        })
+        .collect();
+    let granted = super::in_parallel(jobs).await.into_iter().flatten().count();
+    assert_eq!(granted, 1, "exactly one concurrent acquire may win");
+}
+
+async fn release_after_expiry_without_takeover_is_clean<L: Lock, F, Fut>(cx: &Cx<'_, L, F>)
+where
+    F: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let p = cx.pipeline();
+    let a = cx.must_acquire(&p, "a").await;
+    cx.advance(TTL + secs!(1)).await;
+    cx.lock.release(&a).await.unwrap();
+    let b = cx.must_acquire(&p, "b").await;
+    assert!(
+        b.previous_released_cleanly,
+        "releasing an expired lease nobody has taken over counts as a clean release"
+    );
 }

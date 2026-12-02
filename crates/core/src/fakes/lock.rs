@@ -124,7 +124,7 @@ mod tests {
     use crate::fakes::{FakeClock, MemoryLock};
     use crate::rules::testutil::t;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn memory_lock_passes_the_contract() {
         let clock = FakeClock::new(t(0));
         let lock = MemoryLock::new(clock.clone());
