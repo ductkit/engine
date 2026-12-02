@@ -266,7 +266,7 @@ mod tests {
         n.publish(&[note(&k, t(1), false)]).await.unwrap();
         n.park(FencingToken(7), &k, "old").await.unwrap();
         contract::notify::run(&n, FencingToken(8)).await;
-        contract::notify::run(&n, FencingToken(100)).await;
+        contract::notify::run(&n, FencingToken(8 + contract::notify::TOKENS_PER_RUN)).await;
     }
 
     #[tokio::test]
@@ -287,7 +287,6 @@ mod tests {
         assert!(n.pending(&due_at(t(10))).await.unwrap().is_empty());
     }
 
-    // Review Focus 5
     #[tokio::test]
     async fn acks_for_unknown_entities_or_future_sequences_succeed() {
         let n = MemoryNotifications::new();

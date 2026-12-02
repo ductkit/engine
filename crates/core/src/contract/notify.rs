@@ -10,15 +10,28 @@
 //!   writer while a block runs;
 //! - `unpark(None)` unparks every record, other tenants' included, so this suite should
 //!   not be pointed at a store whose parked records matter;
-//! - the "refetch wait" blocks are weaker when other records are already due, because
-//!   `pending` then returns at once.
+//! - the "refetch wait" blocks bound `pending` at a moment in 1970. If the store holds
+//!   other records that old, and so already due, `pending` returns at once and those
+//!   blocks FAIL.
+//!
+//! No two runs may use one store at the same time. Each block clears (acknowledges)
+//! its own records when it ends, so a run leaves nothing pending behind.
+//!
+//! Requirements on a store, beyond the port's own contract:
+//!
+//! - timestamps round-trip at microsecond precision (the suite relies on sub-second
+//!   parts to tell its records from others');
+//! - `ack` accepts any `Seq` up to and including `u64::MAX` without error;
+//! - one run consumes at most [`TOKENS_PER_RUN`] fencing tokens, `first_token` upwards,
+//!   so the next run on the same store may start at `first_token + TOKENS_PER_RUN`.
 //!
 //! Needs a multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`) for its
-//! concurrency probe.
+//! concurrency probes.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
@@ -32,34 +45,52 @@ use crate::ports::notify::{
 use crate::rules::notify::PendingRecord;
 use crate::time::Timestamp;
 
+/// The most fencing tokens one `run` consumes.
+pub const TOKENS_PER_RUN: u64 = 100;
+
 /// Runs every contract block. `first_token` must be above every token the store has seen.
 pub async fn run<N: NotificationSink + NotificationSource>(store: &N, first_token: FencingToken) {
     let cx = Cx::new(store, first_token);
-    publish_assigns_increasing_sequences_in_batch_order(&cx).await;
-    publish_keeps_one_record_per_entity_and_merges(&cx).await;
-    publish_revives_a_deferred_or_parked_record(&cx).await;
-    pending_holds_back_young_deferred_and_parked_records(&cx).await;
-    pending_is_oldest_first_with_ties_by_sequence(&cx).await;
-    pending_stops_at_the_limit(&cx).await;
-    pending_with_no_wait_returns_at_once(&cx).await;
-    pending_waits_for_a_publish_and_looks_once_more(&cx).await;
-    ack_clears_what_it_covers_and_keeps_newer_notifications(&cx).await;
-    ack_of_unknown_entities_or_future_sequences_is_not_an_error(&cx).await;
-    a_cleared_record_starts_afresh(&cx).await;
-    defer_counts_errors_and_marks_rechecks(&cx).await;
-    park_hides_a_record_and_unpark_restores_it(&cx).await;
-    unpark_of_every_record(&cx).await;
-    stats_count_unparked_and_parked_records(&cx).await;
-    a_lower_token_is_fenced_and_changes_nothing(&cx).await;
-    a_lower_token_is_fenced_even_with_nothing_to_do(&cx).await;
-    an_equal_token_is_accepted(&cx).await;
-    a_higher_token_becomes_the_new_bar_for_every_engine_call(&cx).await;
-    a_rejected_call_does_not_lower_the_bar(&cx).await;
-    publish_and_heartbeat_take_no_token(&cx).await;
-    silence_with_no_heartbeats_is_the_whole_window(&cx).await;
-    silence_is_the_longest_gap_between_heartbeats(&cx).await;
-    silence_counts_only_heartbeats_inside_the_window(&cx).await;
-    concurrent_publishes_get_distinct_sequences_and_merge(&cx).await;
+    macro_rules! blocks {
+        ($($block:ident),* $(,)?) => {$(
+            $block(&cx).await;
+            cx.clear().await;
+        )*};
+    }
+    blocks!(
+        publish_assigns_increasing_sequences_in_batch_order,
+        publish_keeps_one_record_per_entity_and_merges,
+        publish_revives_a_deferred_or_parked_record,
+        pending_holds_back_young_deferred_and_parked_records,
+        pending_is_oldest_first_with_ties_by_sequence,
+        pending_stops_at_the_limit,
+        pending_with_no_wait_returns_at_once,
+        pending_waits_for_a_publish_and_looks_once_more,
+        ack_clears_what_it_covers_and_keeps_newer_notifications,
+        ack_of_unknown_entities_or_future_sequences_is_not_an_error,
+        a_cleared_record_starts_afresh,
+        defer_counts_errors_and_marks_rechecks,
+        park_hides_a_record_and_unpark_restores_it,
+        unpark_of_every_record,
+        stats_count_unparked_and_parked_records,
+        a_lower_token_is_fenced_and_changes_nothing,
+        a_lower_token_is_fenced_even_with_nothing_to_do,
+        an_equal_token_is_accepted,
+        a_higher_token_becomes_the_new_bar_for_every_engine_call,
+        each_engine_call_raises_the_bar_on_its_own,
+        a_rejected_call_does_not_lower_the_bar,
+        publish_and_heartbeat_take_no_token,
+        silence_with_no_heartbeats_is_the_whole_window,
+        silence_is_the_longest_gap_between_heartbeats,
+        silence_counts_only_heartbeats_inside_the_window,
+        concurrent_publishes_get_distinct_sequences_and_merge,
+        an_ack_never_swallows_a_newer_notification_under_races,
+    );
+    let used = cx.next_token.load(Ordering::Relaxed) - first_token.0;
+    assert!(
+        used <= TOKENS_PER_RUN,
+        "the suite used {used} tokens, more than TOKENS_PER_RUN"
+    );
 }
 
 /// Every record that is not parked, however young, and not deferred beyond year 2190.
@@ -99,6 +130,8 @@ struct Cx<'a, N> {
     next_token: AtomicU64,
     blocks: AtomicU64,
     entities: AtomicU64,
+    /// Every key made so far and not yet cleared.
+    created: Mutex<Vec<EntityKey>>,
 }
 
 impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
@@ -116,6 +149,7 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
             next_token: AtomicU64::new(first_token.0),
             blocks: AtomicU64::new(0),
             entities: AtomicU64::new(0),
+            created: Mutex::new(Vec::new()),
         }
     }
 
@@ -126,7 +160,7 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
 
     /// A fresh entity key.
     fn key(&self) -> EntityKey {
-        EntityKey {
+        let key = EntityKey {
             account: AccountId("acct_contract".into()),
             kind: EntityType::Customer,
             id: format!(
@@ -134,7 +168,20 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
                 self.tag,
                 self.entities.fetch_add(1, Ordering::Relaxed)
             ),
+        };
+        self.created.lock().unwrap().push(key.clone());
+        key
+    }
+
+    /// Acknowledges everything the suite has published so far, so that a block leaves
+    /// nothing pending behind, parked records included.
+    async fn clear(&self) {
+        let keys: Vec<_> = std::mem::take(&mut *self.created.lock().unwrap());
+        if keys.is_empty() {
+            return;
         }
+        let items: Vec<_> = keys.into_iter().map(|k| (k, Seq(u64::MAX))).collect();
+        self.store.ack(self.token(), &items).await.unwrap();
     }
 
     fn keys<const M: usize>(&self) -> [EntityKey; M] {
@@ -220,10 +267,18 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
     }
 }
 
+/// A notification whose source rotates through all of them.
 fn note(key: &EntityKey, at: Timestamp, delete_seen: bool) -> Notification {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let source = [
+        Source::Webhook,
+        Source::PollV1,
+        Source::PollV2,
+        Source::Control,
+    ][(NEXT.fetch_add(1, Ordering::Relaxed) % 4) as usize];
     Notification {
         key: key.clone(),
-        source: Source::Webhook,
+        source,
         observed_at: at,
         delete_seen,
     }
@@ -403,6 +458,21 @@ where
         vec![&p2, &p4, &p3, &p1],
         "oldest first_pending_at first; a tie goes to the lower sequence"
     );
+    // A tie must go by sequence, not by key: publish the larger key first.
+    let mut pair: [EntityKey; 2] = cx.keys();
+    pair.sort();
+    let [k1, k2] = pair;
+    cx.publish(&[note(&k2, tm.at(5), false)]).await;
+    cx.publish(&[note(&k1, tm.at(5), false)]).await;
+    assert_eq!(
+        cx.due_of(&[&k1, &k2], far(), far())
+            .await
+            .iter()
+            .map(|r| &r.key)
+            .collect::<Vec<_>>(),
+        vec![&k2, &k1],
+        "a tie goes to the lower sequence even when its key is the larger"
+    );
     let all = cx.due(far(), far()).await;
     assert!(
         all.windows(2)
@@ -494,6 +564,18 @@ where
     );
     assert!(started.elapsed() < secs(10));
     cx.ack(cx.token(), &due, Seq(u64::MAX)).await;
+
+    // A record already due is returned at once, without sitting out the wait.
+    let [ready] = cx.keys();
+    cx.publish(&[note(&ready, epoch(60), false)]).await;
+    let started = Instant::now();
+    let got = cx.store.pending(&query(secs(30))).await.unwrap();
+    assert!(
+        started.elapsed() < secs(5),
+        "pending must not wait when something is already due"
+    );
+    assert!(got.iter().any(|r| r.key == ready));
+    cx.ack(cx.token(), &ready, Seq(u64::MAX)).await;
 
     // With nothing coming, the wait is honoured and then the store answers.
     let started = Instant::now();
@@ -760,6 +842,7 @@ where
 {
     let tm = cx.times();
     let [a, b, c] = cx.keys();
+    let (_, parked, _) = cx.stats().await;
     cx.publish(&[
         note(&a, tm.at(1), false),
         note(&b, tm.at(1), false),
@@ -768,14 +851,13 @@ where
     .await;
     cx.store.park(cx.token(), &a, "x").await.unwrap();
     cx.store.park(cx.token(), &b, "y").await.unwrap();
+    assert_eq!(cx.stats().await.1, parked + 2);
     let changed = cx.store.unpark(cx.token(), None).await.unwrap();
     assert!(changed >= 2, "unpark(None) counts every record it unparked");
     assert_eq!(cx.due_of(&[&a, &b, &c], far(), far()).await.len(), 3);
-    assert_eq!(cx.stats().await.1, 0, "no record is left parked");
-    assert_eq!(
-        cx.store.unpark(cx.token(), None).await.unwrap(),
-        0,
-        "a second unpark has nothing to change"
+    assert!(
+        cx.stats().await.1 <= parked,
+        "unpark(None) leaves none of ours parked"
     );
 }
 
@@ -784,13 +866,18 @@ where
     N: NotificationSink + NotificationSource,
 {
     let tm = cx.times();
-    let [a, b, c] = cx.keys();
+    let [old, a, b] = cx.keys();
+    // Older than every window of the suite, with a sub-second part of this run's own.
+    let ancient = chrono::Utc
+        .timestamp_opt(40_000_000, (cx.random % 900_000) as u32 * 1_000)
+        .unwrap();
     let (pending, parked, _) = cx.stats().await;
 
-    cx.publish(&[note(&a, tm.at(10), false), note(&b, tm.at(20), false)])
+    cx.publish(&[note(&old, ancient, false), note(&a, tm.at(10), false)])
         .await;
-    cx.publish(&[note(&c, tm.at(30), false)]).await;
-    cx.publish(&[note(&a, tm.at(11), false)]).await;
+    cx.publish(&[note(&b, tm.at(20), false)]).await;
+    // A later observation of `old` moves its last_observed_at, not its first_pending_at.
+    cx.publish(&[note(&old, tm.at(30), false)]).await;
     let (p, q, oldest) = cx.stats().await;
     assert_eq!(
         (p, q),
@@ -798,19 +885,19 @@ where
         "one pending count per record"
     );
     assert!(
-        oldest.unwrap() <= tm.at(10),
-        "the oldest pending time is at most the earliest first_pending_at"
+        oldest.unwrap() <= ancient,
+        "the oldest pending time is the earliest first_pending_at"
     );
 
-    cx.store.park(cx.token(), &a, "boom").await.unwrap();
+    cx.store.park(cx.token(), &old, "boom").await.unwrap();
     let (p, q, oldest) = cx.stats().await;
     assert_eq!((p, q), (pending + 2, parked + 1));
     assert_ne!(
         oldest,
-        Some(tm.at(10)),
+        Some(ancient),
         "a parked record does not count towards the oldest pending time"
     );
-    assert!(oldest.unwrap() <= tm.at(20));
+    assert!(oldest.unwrap() <= tm.at(10));
 
     let seq_b = cx.seq(&b).await;
     cx.ack(cx.token(), &b, seq_b).await;
@@ -821,7 +908,7 @@ where
     );
 
     cx.store
-        .defer(cx.token(), &c, tm.at(900), error("x"))
+        .defer(cx.token(), &a, tm.at(900), error("x"))
         .await
         .unwrap();
     assert_eq!(
@@ -831,12 +918,15 @@ where
     );
 
     cx.store
-        .unpark(cx.token(), Some(std::slice::from_ref(&a)))
+        .unpark(cx.token(), Some(std::slice::from_ref(&old)))
         .await
         .unwrap();
     let (p, q, oldest) = cx.stats().await;
     assert_eq!((p, q), (pending + 2, parked));
-    assert!(oldest.unwrap() <= tm.at(10));
+    assert!(
+        oldest.unwrap() <= ancient,
+        "an unparked record counts again"
+    );
 }
 
 /// Everything a stale engine could do, with what each must leave alone.
@@ -1178,4 +1268,142 @@ where
         tm.at((JOBS * ROUNDS - 1) as i64),
         "last_observed_at is the latest observation"
     );
+}
+
+/// For each engine call in turn: that call with a high token, then every engine call
+/// with a lower one, and nothing in between. Tokens only rise from pair to pair, so a
+/// call that accepts a token without remembering it is exposed by its own pair.
+async fn each_engine_call_raises_the_bar_on_its_own<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    let tm = cx.times();
+    let [a, missing] = cx.keys();
+    cx.publish(&[note(&a, tm.at(1), false)]).await;
+    for raiser in ["ack", "defer", "park", "unpark"] {
+        let (low, high) = (cx.token(), cx.token());
+        match raiser {
+            "ack" => cx.store.ack(high, &[]).await.unwrap(),
+            "defer" => cx
+                .store
+                .defer(high, &missing, far(), DeferReason::Recheck)
+                .await
+                .unwrap(),
+            "park" => cx.store.park(high, &missing, "x").await.unwrap(),
+            _ => {
+                cx.store.unpark(high, Some(&[])).await.unwrap();
+            }
+        }
+        let stale = [
+            ("ack", cx.store.ack(low, &[]).await),
+            (
+                "defer",
+                cx.store
+                    .defer(low, &missing, far(), DeferReason::Recheck)
+                    .await,
+            ),
+            ("park", cx.store.park(low, &missing, "x").await),
+            ("unpark", cx.store.unpark(low, Some(&[])).await.map(|_| ())),
+        ];
+        for (call, result) in stale {
+            assert_eq!(
+                result.unwrap_err().kind,
+                PortErrorKind::Fenced,
+                "after {raiser} with a higher token, {call} with a lower one must be fenced"
+            );
+        }
+    }
+}
+
+/// The central rule in its racing form: a notification published while an entity is
+/// being processed must survive the ack of the earlier sequence.
+///
+/// Three publishers hammer one entity, publishing and reading it back and noting the
+/// highest sequence they ever saw (`seen`). One acker, the only job that ever clears
+/// anything, repeats: publish, read S1, publish again, read S2 (> S1, both its own
+/// publishes), note `h` = the highest sequence the publishers saw, `ack(S1)`, read.
+/// The record must still be pending with a sequence of at least max(S2, h): the second
+/// publish, and anything a publisher saw, completed before the ack began, and an ack
+/// of S1 cannot cover them. Because nobody else clears, no concurrent ack can excuse a
+/// missing record, so the check cannot fail falsely.
+///
+/// What this proves: an `ack` that decides on a stale read (read, release, clear) or
+/// clears unconditionally loses a notification that arrived before it began, whether
+/// or not a publisher raced it. It does NOT prove atomicity against a publish that
+/// lands strictly between an ack's read and its write: the port gives no way to know
+/// that a publish started after an ack began did or did not precede its write, so no
+/// assertion on that interleaving can be sound. The sequential part is deterministic;
+/// the racing publishers only add scheduling variety.
+///
+/// No job waits for another: publishers just stop, the acker runs a fixed number of
+/// rounds, and a publisher that panics still counts itself done on the way out.
+async fn an_ack_never_swallows_a_newer_notification_under_races<N>(cx: &Cx<'_, N>)
+where
+    N: NotificationSink + NotificationSource,
+{
+    const PUBLISHERS: usize = 3;
+    const PUBLISHES: usize = 300;
+    const ROUNDS: usize = 150;
+
+    struct Done<'a>(&'a AtomicUsize);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tm = cx.times();
+    let entity = cx.key();
+    let token = cx.token();
+    let seen = AtomicU64::new(0);
+    let finished = AtomicUsize::new(0);
+
+    let mut jobs: Vec<Job<'_, ()>> = Vec::new();
+    for _ in 0..PUBLISHERS {
+        let (entity, seen, finished, tm) = (&entity, &seen, &finished, &tm);
+        jobs.push(Box::pin(async move {
+            let _done = Done(finished);
+            for _ in 0..PUBLISHES {
+                cx.publish(&[note(entity, tm.at(1), false)]).await;
+                if let Some(r) = cx.view(entity).await {
+                    seen.fetch_max(r.seq.0, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+    {
+        let (entity, seen, tm) = (&entity, &seen, &tm);
+        jobs.push(Box::pin(async move {
+            for round in 0..ROUNDS {
+                cx.publish(&[note(entity, tm.at(2), false)]).await;
+                let s1 = cx.seq(entity).await;
+                cx.publish(&[note(entity, tm.at(3), true)]).await;
+                let s2 = cx.seq(entity).await;
+                assert!(s2 > s1, "round {round}: a publish renumbers the record");
+                let h = seen.load(Ordering::SeqCst);
+                cx.store.ack(token, &[(entity.clone(), s1)]).await.unwrap();
+                let left = cx.view(entity).await.unwrap_or_else(|| {
+                    panic!("round {round}: ack of {s1:?} swallowed a newer notification")
+                });
+                assert!(
+                    left.seq.0 >= s2.0.max(h),
+                    "round {round}: the record went back to {:?}, below {s2:?} / {h}",
+                    left.seq
+                );
+                assert!(left.delete_seen, "round {round}: the newer delete was lost");
+                cx.store
+                    .ack(token, &[(entity.clone(), left.seq)])
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    super::in_parallel(jobs).await;
+    assert_eq!(finished.load(Ordering::SeqCst), PUBLISHERS);
+
+    // After the join: a last publish is pending, with a sequence above all seen.
+    let top = seen.load(Ordering::SeqCst);
+    cx.publish(&[note(&entity, tm.at(4), false)]).await;
+    let last = cx.view(&entity).await.expect("the last publish is pending");
+    assert!(last.seq.0 > top);
 }
