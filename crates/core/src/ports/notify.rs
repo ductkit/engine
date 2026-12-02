@@ -24,7 +24,7 @@ pub enum Source {
 }
 
 /// A hint that one entity may have changed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
     pub key: EntityKey,
     pub source: Source,
@@ -43,7 +43,7 @@ pub trait NotificationSink: Send + Sync {
 }
 
 /// Which pending records to read.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingQuery {
     /// Only records whose `first_pending_at` is at or before this.
     pub first_pending_before: Timestamp,
@@ -82,7 +82,7 @@ pub struct PendingPage {
 }
 
 /// Why a record is being deferred.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DeferReason {
     /// The attempt failed: counts as an attempt.
     Error(String),
@@ -109,7 +109,7 @@ pub struct ParkItem {
     pub error: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationStats {
     /// Unparked records.
     pub pending: u64,
@@ -123,6 +123,9 @@ pub struct NotificationStats {
 /// Fenced exactly like `Datastore::write`: the store remembers the highest token any of
 /// `ack`, `defer`, `park` and `unpark` has presented; a lower token fails with `Fenced`
 /// and changes nothing, even for an empty batch.
+///
+/// One store instance serves one pipeline: the fence bar is per instance, so two
+/// pipelines sharing an instance would fence each other.
 #[async_trait]
 pub trait NotificationSource: Send + Sync {
     /// The due records (`rules::notify::is_due`) the query does not exclude, oldest

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::error::PortError;
+use crate::error::{ErrorClass, PortError};
 use crate::ports::config::{ConfigProvider, VersionedSettings};
 use crate::ports::secrets::{Secret, SecretVersion, Secrets};
 use crate::settings::SecretRef;
@@ -97,7 +97,8 @@ impl<S: Secrets> Secrets for CachingSecrets<S> {
 }
 
 /// Serves the settings from memory until `ttl` has passed on the clock. If the inner
-/// provider fails, the last value it gave is served, however old.
+/// provider fails with a transient error, the last value it gave is served, however
+/// old; a permanent error propagates even when a value is cached.
 pub struct CachingConfig<C> {
     inner: C,
     clock: Arc<dyn Clock>,
@@ -132,8 +133,8 @@ impl<C: ConfigProvider> ConfigProvider for CachingConfig<C> {
                 Ok(value)
             }
             Err(e) => match cached {
-                Some((_, value)) => Ok(value),
-                None => Err(e),
+                Some((_, value)) if e.class() == ErrorClass::Transient => Ok(value),
+                _ => Err(e),
             },
         }
     }
@@ -268,7 +269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caching_config_serves_the_last_value_through_an_outage() {
+    async fn caching_config_serves_the_last_value_through_a_transient_outage_only() {
         let inner = StaticConfig::new(settings());
         let failing = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicU64::new(0));
@@ -308,6 +309,17 @@ mod tests {
         let and_again = c.current().await.unwrap();
         assert!(Arc::ptr_eq(&second, &and_again));
         assert_eq!(calls.load(Ordering::SeqCst), tried + 2);
+
+        // A permanent error is not an outage: it propagates despite the cached value.
+        failing.store(false, Ordering::SeqCst);
+        inner
+            .faults()
+            .fail_next(1, PortError::new(PortErrorKind::Unauthorized, "revoked"));
+        assert_eq!(
+            c.current().await.unwrap_err().kind,
+            PortErrorKind::Unauthorized
+        );
+        failing.store(true, Ordering::SeqCst);
 
         let cold = CachingConfig::new(
             Flaky {

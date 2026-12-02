@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use crate::error::PortError;
 
 #[derive(Default)]
@@ -11,13 +13,35 @@ struct State {
     queued: VecDeque<PortError>,
 }
 
-/// Counts calls and fails the next N of them with a queued error.
-#[derive(Clone, Default)]
+/// Counts calls and fails the next N of them with a queued error. A gate can hold
+/// calls until released, deterministically: no clock and no real sleep.
+#[derive(Clone)]
 pub struct Faults {
     state: Arc<Mutex<State>>,
+    /// True while held.
+    gate: Arc<watch::Sender<bool>>,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            gate: Arc::new(watch::channel(false).0),
+        }
+    }
 }
 
 impl Faults {
+    /// Make every later `check` wait until `release`.
+    pub fn hold(&self) {
+        self.gate.send_replace(true);
+    }
+
+    /// Let held and later `check` calls through.
+    pub fn release(&self) {
+        self.gate.send_replace(false);
+    }
+
     /// Make the next `n` calls to `check` return `error`.
     pub fn fail_next(&self, n: u32, error: PortError) {
         let mut s = self.state.lock().unwrap();
@@ -31,11 +55,14 @@ impl Faults {
         self.state.lock().unwrap().calls
     }
 
-    /// Count the call; return the next queued error if any.
+    /// Count the call, wait while the gate is held, then return the next queued error
+    /// if any.
     pub async fn check(&self) -> Result<(), PortError> {
-        let mut s = self.state.lock().unwrap();
-        s.calls += 1;
-        match s.queued.pop_front() {
+        self.state.lock().unwrap().calls += 1;
+        let mut gate = self.gate.subscribe();
+        // The sender lives in `self`, so the channel cannot close while we wait.
+        let _ = gate.wait_for(|held| !*held).await;
+        match self.state.lock().unwrap().queued.pop_front() {
             Some(e) => Err(e),
             None => Ok(()),
         }

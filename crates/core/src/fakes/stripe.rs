@@ -146,7 +146,25 @@ impl StripeApi for FakeStripe {
             (Some(id), List::OfParent { parent, .. }) => {
                 Some((registry::info(parent).object, id.as_str()))
             }
-            _ => None,
+            (None, List::OfParent { .. }) => {
+                return Err(PortError::new(
+                    PortErrorKind::Invalid,
+                    format!(
+                        "{} is listed per parent: parent_id is required",
+                        req.kind.as_str()
+                    ),
+                ));
+            }
+            (Some(_), List::TopLevel { .. }) => {
+                return Err(PortError::new(
+                    PortErrorKind::Invalid,
+                    format!(
+                        "{} is listed at the top level: no parent_id",
+                        req.kind.as_str()
+                    ),
+                ));
+            }
+            (None, List::TopLevel { .. }) => None,
         };
         let items: Vec<serde_json::Value> = s
             .objects
@@ -326,6 +344,27 @@ mod tests {
         assert_eq!(ids, ["si_1", "si_3"]);
         assert_eq!(page.next_cursor, None);
         assert_eq!(s.requests().last().unwrap(), "list subscription_item");
+    }
+
+    #[tokio::test]
+    async fn a_list_needs_a_parent_exactly_when_the_type_is_listed_per_parent() {
+        let s = FakeStripe::new(AccountId("acct_p".into()));
+        assert_eq!(
+            s.list(&list(EntityType::SubscriptionItem, None, None, 10))
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Invalid,
+            "a child type without parent_id"
+        );
+        assert_eq!(
+            s.list(&list(EntityType::Customer, Some("cus_1"), None, 10))
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Invalid,
+            "a top-level type with a parent_id"
+        );
     }
 
     #[tokio::test]

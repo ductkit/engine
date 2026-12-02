@@ -1,11 +1,12 @@
 //! Control port: commands from an operator to the running engine.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::error::PortError;
 use crate::ids::{EntityKey, EntityType};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     Pause { reason: String },
     Resume,

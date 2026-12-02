@@ -12,6 +12,7 @@ pub use validate::{MappingProblem, validate};
 
 /// How one entity type is written to one user table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mapping {
     pub table: String,
     pub api_version: ApiVersion,
@@ -27,6 +28,7 @@ pub struct Mapping {
 
 /// One mapped column: the dotted entity path it reads and the column it fills.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColumnMap {
     pub path: String,
     pub column: String,
@@ -46,7 +48,7 @@ pub enum ColumnType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeleteMode {
     Hard,
     Soft { deleted_at_column: String },
@@ -257,6 +259,35 @@ mod tests {
         );
         assert!(project_row(&m, &json!({ "balance": 18446744073709551615u64 })).is_err());
         assert!(project_row(&m, &json!({ "balance": 1.5 })).is_err());
+    }
+
+    #[test]
+    fn a_misspelt_key_is_a_deserialize_error() {
+        let mut m = customer_mapping();
+        m.changed_at_column = Some("changed_at".into());
+        m.delete = DeleteMode::Soft {
+            deleted_at_column: "deleted_at".into(),
+        };
+        let good = serde_json::to_value(&m).unwrap();
+        assert_eq!(serde_json::from_value::<Mapping>(good.clone()).unwrap(), m);
+
+        let mut bad = good.clone();
+        let v = bad
+            .as_object_mut()
+            .unwrap()
+            .remove("changed_at_column")
+            .unwrap();
+        bad["changed_at_colum"] = v;
+        let err = serde_json::from_value::<Mapping>(bad).unwrap_err();
+        assert!(err.to_string().contains("changed_at_colum"), "{err}");
+
+        let mut bad = good.clone();
+        bad["columns"][0]["colum"] = json!("x");
+        assert!(serde_json::from_value::<Mapping>(bad).is_err());
+
+        let mut bad = good;
+        bad["delete"]["soft"]["deleted_at_colum"] = json!("x");
+        assert!(serde_json::from_value::<Mapping>(bad).is_err());
     }
 
     #[test]

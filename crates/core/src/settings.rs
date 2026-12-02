@@ -194,8 +194,9 @@ impl Default for WebhookSettings {
     }
 }
 
-/// One thing wrong with a settings document.
-#[derive(Debug, Clone, PartialEq)]
+/// One thing wrong with a settings document. `Serialize` only: `field` and `reason` are
+/// `&'static str`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum SettingsProblem {
     /// `field` is the dotted settings path, e.g. `limits.api_rps`.
     OutOfRange {
@@ -214,6 +215,17 @@ pub enum SettingsProblem {
     DuplicateTable {
         table: String,
     },
+    /// A secret reference at `field` (dotted path) looks like a secret value itself.
+    SecretRefLooksLikeSecret {
+        field: &'static str,
+    },
+}
+
+/// Prefixes of Stripe secret values: a reference starting with one is a pasted secret.
+const SECRET_PREFIXES: [&str; 3] = ["sk_", "rk_", "whsec_"];
+
+fn looks_like_secret(r: &SecretRef) -> bool {
+    SECRET_PREFIXES.iter().any(|p| r.0.starts_with(p))
 }
 
 impl Settings {
@@ -242,11 +254,28 @@ impl Settings {
         }
         if self.lease.margin.is_zero() {
             out_of_range("lease.margin", "must be greater than 0");
-        } else if self.lease.margin * 2 >= self.lease.duration {
+        } else if self
+            .lease
+            .margin
+            .checked_mul(2)
+            .is_none_or(|twice| twice >= self.lease.duration)
+        {
             out_of_range(
                 "lease.margin",
                 "twice the margin must be less than the lease duration",
             );
+        }
+        if self.schedule.poll_interval.is_zero() {
+            out_of_range("schedule.poll_interval", "must be greater than 0");
+        }
+        if self.schedule.sweep_interval.is_some_and(|d| d.is_zero()) {
+            out_of_range("schedule.sweep_interval", "must be greater than 0 when set");
+        }
+        if self.webhooks.tolerance.is_zero() {
+            out_of_range("webhooks.tolerance", "must be greater than 0");
+        }
+        if self.thresholds.max_entity_attempts == 0 {
+            out_of_range("thresholds.max_entity_attempts", "must be at least 1");
         }
         let sources = &self.stripe.sources;
         if !(sources.webhooks || sources.poll_v1 || sources.poll_v2) {
@@ -256,6 +285,16 @@ impl Settings {
             problems.push(SettingsProblem::OutOfRange {
                 field: "webhooks.signing_secrets",
                 reason: "at least one signing secret is required when webhooks are on",
+            });
+        }
+        if looks_like_secret(&self.stripe.key) {
+            problems.push(SettingsProblem::SecretRefLooksLikeSecret {
+                field: "stripe.key",
+            });
+        }
+        if self.webhooks.signing_secrets.iter().any(looks_like_secret) {
+            problems.push(SettingsProblem::SecretRefLooksLikeSecret {
+                field: "webhooks.signing_secrets",
             });
         }
 
@@ -412,6 +451,76 @@ mod tests {
             }
         )));
         assert!(p.contains(&SettingsProblem::NoChangeSource));
+    }
+
+    fn out_of_range(s: &Settings, field: &str) -> bool {
+        s.validate()
+            .iter()
+            .any(|p| matches!(p, SettingsProblem::OutOfRange { field: f, .. } if *f == field))
+    }
+
+    #[test]
+    fn zero_intervals_and_attempts_are_rejected() {
+        let mut s = minimal();
+        s.schedule.poll_interval = Duration::ZERO;
+        assert!(out_of_range(&s, "schedule.poll_interval"));
+
+        let mut s = minimal();
+        s.schedule.sweep_interval = Some(Duration::ZERO);
+        assert!(out_of_range(&s, "schedule.sweep_interval"));
+        s.schedule.sweep_interval = None;
+        assert!(s.validate().is_empty(), "no sweep at all is fine");
+
+        let mut s = minimal();
+        s.webhooks.tolerance = Duration::ZERO;
+        assert!(out_of_range(&s, "webhooks.tolerance"));
+
+        let mut s = minimal();
+        s.thresholds.max_entity_attempts = 0;
+        assert!(out_of_range(&s, "thresholds.max_entity_attempts"));
+    }
+
+    #[test]
+    fn a_margin_whose_double_overflows_is_out_of_range() {
+        let mut s = minimal();
+        s.lease.margin = Duration::MAX;
+        assert_eq!(
+            s.validate(),
+            vec![SettingsProblem::OutOfRange {
+                field: "lease.margin",
+                reason: "twice the margin must be less than the lease duration",
+            }]
+        );
+    }
+
+    #[test]
+    fn a_secret_pasted_as_a_reference_is_rejected() {
+        for value in ["sk_live_abc", "rk_test_abc", "whsec_abc"] {
+            let mut s = minimal();
+            s.stripe.key = SecretRef(value.into());
+            assert_eq!(
+                s.validate(),
+                vec![SettingsProblem::SecretRefLooksLikeSecret {
+                    field: "stripe.key"
+                }],
+                "{value}"
+            );
+            let mut s = minimal();
+            s.webhooks.signing_secrets = vec![SecretRef("env:WH".into()), SecretRef(value.into())];
+            assert_eq!(
+                s.validate(),
+                vec![SettingsProblem::SecretRefLooksLikeSecret {
+                    field: "webhooks.signing_secrets"
+                }],
+                "{value}"
+            );
+        }
+        let mut s = minimal();
+        s.stripe.key = SecretRef("env:sk_KEY".into());
+        assert!(
+            s.validate().is_empty(),
+            "a reference merely naming sk_ is fine"
+        );
     }
 
     #[test]

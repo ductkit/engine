@@ -20,6 +20,7 @@ pub use error::{ErrorClass, PortError, PortErrorKind};
 pub use ids::{
     AccountId, ApiVersion, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
+pub use mapping::{ColumnMap, ColumnType, ColumnValue, DeleteMode, Mapping};
 pub use ports::config::{ConfigProvider, VersionedSettings};
 pub use ports::control::{Command, ControlRequest, ControlSource};
 pub use ports::datastore::{Datastore, StoreKey, StoreOp};
@@ -38,6 +39,8 @@ pub use ports::target::{
     ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef,
     TableReport, Target, TargetProblem,
 };
+pub use rules::delete::Tombstone;
+pub use rules::notify::PendingRecord;
 pub use settings::{SecretRef, Settings, SettingsVersion};
 pub use time::{Clock, SystemClock, Timestamp};
 

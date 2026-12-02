@@ -2,6 +2,7 @@
 
 use crate::ids::{EntityKey, EntityType, Scope};
 use crate::ports::datastore::StoreKey;
+use crate::ports::stripe::EventStream;
 
 pub const PIPELINE_ACCOUNT: &str = "pipeline/account";
 pub const PIPELINE_STATE: &str = "pipeline/state";
@@ -16,11 +17,15 @@ pub fn tombstone(key: &EntityKey) -> StoreKey {
     ))
 }
 
-/// `cursor/{account|platform}/{stream}`
-pub fn event_cursor(scope: &Scope, stream: &str) -> StoreKey {
+/// `cursor/{account|platform}/{v1|v2}`
+pub fn event_cursor(scope: &Scope, stream: EventStream) -> StoreKey {
     let who = match scope {
         Scope::Platform => "platform",
         Scope::Connected(account) => account.0.as_str(),
+    };
+    let stream = match stream {
+        EventStream::V1 => "v1",
+        EventStream::V2 => "v2",
     };
     StoreKey(format!("cursor/{who}/{stream}"))
 }
@@ -61,12 +66,16 @@ mod tests {
     #[test]
     fn the_other_keys_follow_the_layout() {
         assert_eq!(
-            event_cursor(&Scope::Platform, "events").0,
-            "cursor/platform/events"
+            event_cursor(&Scope::Platform, EventStream::V1).0,
+            "cursor/platform/v1"
         );
         assert_eq!(
-            event_cursor(&Scope::Connected(AccountId("acct_1".into())), "events").0,
-            "cursor/acct_1/events"
+            event_cursor(
+                &Scope::Connected(AccountId("acct_1".into())),
+                EventStream::V2
+            )
+            .0,
+            "cursor/acct_1/v2"
         );
         assert_eq!(
             applied_mapping(EntityType::InvoiceLineItem).0,

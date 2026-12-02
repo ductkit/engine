@@ -21,6 +21,9 @@ pub enum StoreOp {
 ///
 /// The store remembers the highest token it has accepted. A `write` with a lower token
 /// fails with `Fenced` and changes nothing, even with no ops. Reads need no token.
+///
+/// One store instance serves one pipeline: the fence bar is per instance, so two
+/// pipelines sharing an instance would fence each other.
 #[async_trait]
 pub trait Datastore: Send + Sync {
     /// One entry per key, in the order of `keys`; `None` for a missing key.

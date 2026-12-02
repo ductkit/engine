@@ -3,12 +3,14 @@
 use std::collections::HashSet;
 
 use ductkit_stripe_schema::{FieldKind, Lookup, lookup};
+use serde::Serialize;
 
 use super::{ColumnType, DeleteMode, Mapping};
 use crate::ids::EntityType;
 use crate::registry;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Serialize` only: `EmptyName::what` is `&'static str`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum MappingProblem {
     /// A table, column or path that is empty; `what` names which.
     EmptyName {

@@ -2,7 +2,7 @@
 //! observers comes later.
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::PortError;
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId};
@@ -18,7 +18,7 @@ pub enum Delivery {
     BestEffort,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
     pub at: Timestamp,
@@ -27,8 +27,9 @@ pub struct Event {
 }
 
 impl Event {
-    /// "{account}/{type}/{id}@{fetched_at as microseconds}#{tag}": the same after a
-    /// repeat of the same work.
+    /// "{account}/{type}/{id}@{fetched_at as microseconds}#{tag}". NOT stable across a
+    /// crash repeat: the repeated work fetches again and so has a new `fetched_at`. A
+    /// work-based identity is decided in stage 3.
     pub fn entity_event_id(key: &EntityKey, fetched_at: Timestamp, tag: &str) -> String {
         format!(
             "{}/{}/{}@{}#{}",
@@ -43,7 +44,7 @@ impl Event {
 
 /// What happened. Carries keys and counts, never entity data.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     PipelineStarted,
@@ -52,6 +53,7 @@ pub enum EventKind {
     },
     LeaseLost,
     Paused {
+        /// Never contains entity data or secret values.
         reason: String,
     },
     Resumed,
@@ -61,6 +63,7 @@ pub enum EventKind {
     ErrorRaised {
         error_id: String,
         component: String,
+        /// Never contains entity data or secret values.
         message: String,
     },
     ErrorCleared {
@@ -78,6 +81,9 @@ pub enum EventKind {
         problems: u32,
     },
     SecretRejected {
+        secret: SecretRef,
+    },
+    SecretRotated {
         secret: SecretRef,
     },
     NotificationReceived {
@@ -174,6 +180,21 @@ mod tests {
             Event::entity_event_id(&k, t(5), "written"),
             Event::entity_event_id(&k, t(5), "fetched")
         );
+    }
+
+    #[test]
+    fn events_round_trip_through_serde() {
+        let e = Event {
+            id: "e1".into(),
+            at: t(1),
+            pipeline: PipelineId("p".into()),
+            kind: EventKind::SecretRotated {
+                secret: SecretRef("env:STRIPE_KEY".into()),
+            },
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["kind"]["type"], "secret_rotated");
+        assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
     }
 
     #[test]

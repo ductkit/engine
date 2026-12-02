@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc};
 
+use super::Faults;
 use crate::error::{PortError, PortErrorKind};
 use crate::ports::control::{Command, ControlRequest, ControlSource};
 
@@ -14,12 +15,23 @@ pub struct ControlHandle {
 
 /// The receiving side, handed to the engine.
 pub struct ChannelControl {
+    faults: Faults,
     rx: Mutex<mpsc::Receiver<ControlRequest>>,
 }
 
 pub fn control_channel() -> (ControlHandle, ChannelControl) {
     let (tx, rx) = mpsc::channel(16);
-    (ControlHandle { tx }, ChannelControl { rx: Mutex::new(rx) })
+    let control = ChannelControl {
+        faults: Faults::default(),
+        rx: Mutex::new(rx),
+    };
+    (ControlHandle { tx }, control)
+}
+
+impl ChannelControl {
+    pub fn faults(&self) -> &Faults {
+        &self.faults
+    }
 }
 
 impl ControlHandle {
@@ -39,6 +51,7 @@ impl ControlHandle {
 #[async_trait]
 impl ControlSource for ChannelControl {
     async fn next(&self) -> Result<ControlRequest, PortError> {
+        self.faults.check().await?;
         self.rx
             .lock()
             .await
@@ -75,5 +88,22 @@ mod tests {
             Err("already paused".into())
         );
         engine.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_injected_failure_surfaces_from_next() {
+        let (handle, source) = control_channel();
+        source
+            .faults()
+            .fail_next(1, PortError::new(PortErrorKind::Unavailable, "down"));
+        assert_eq!(
+            source.next().await.unwrap_err().kind,
+            PortErrorKind::Unavailable
+        );
+        let sender = tokio::spawn(async move { handle.send(Command::Resume).await });
+        let req = source.next().await.unwrap();
+        assert_eq!(req.command, Command::Resume);
+        req.reply.send(Ok(())).unwrap();
+        assert_eq!(sender.await.unwrap(), Ok(()));
     }
 }

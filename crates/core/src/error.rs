@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 /// Whether retrying an operation can help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -10,20 +12,27 @@ pub enum ErrorClass {
 }
 
 /// What went wrong in a port call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PortErrorKind {
     Unavailable,
     Timeout,
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
     Unauthorized,
     NotPermitted,
+    /// The lease was lost: the caller should go to standby. A normal outcome of a
+    /// handover, not an error condition to raise.
     Fenced,
     Invalid,
+    /// The Stripe account is no longer connected to the platform.
+    AccountDisconnected,
     Other,
 }
 
 /// Error returned by every port trait.
-#[derive(thiserror::Error, Debug, Clone, PartialEq)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[error("{kind:?}: {message}")]
 pub struct PortError {
     pub kind: PortErrorKind,
@@ -48,6 +57,7 @@ impl PortError {
             | PortErrorKind::NotPermitted
             | PortErrorKind::Fenced
             | PortErrorKind::Invalid
+            | PortErrorKind::AccountDisconnected
             | PortErrorKind::Other => ErrorClass::Permanent,
         }
     }
@@ -63,8 +73,27 @@ mod tests {
         for k in [Unavailable, Timeout, RateLimited { retry_after: None }] {
             assert_eq!(PortError::new(k, "x").class(), ErrorClass::Transient);
         }
-        for k in [Unauthorized, NotPermitted, Fenced, Invalid, Other] {
+        for k in [
+            Unauthorized,
+            NotPermitted,
+            Fenced,
+            Invalid,
+            AccountDisconnected,
+            Other,
+        ] {
             assert_eq!(PortError::new(k, "x").class(), ErrorClass::Permanent);
         }
+    }
+
+    #[test]
+    fn a_port_error_round_trips_through_serde() {
+        let e = PortError::new(
+            PortErrorKind::RateLimited {
+                retry_after: Some(Duration::from_millis(1500)),
+            },
+            "slow down",
+        );
+        let back: PortError = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
     }
 }
