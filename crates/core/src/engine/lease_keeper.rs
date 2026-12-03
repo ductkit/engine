@@ -5,8 +5,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::watch;
 
+use crate::engine::health::{Health, TaskName};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{FencingToken, PipelineId};
 use crate::ports::config::ConfigProvider;
@@ -26,15 +28,30 @@ pub enum LeaseStatus {
     },
 }
 
+/// What a unit of work needs from the lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permit {
+    pub token: FencingToken,
+    pub deadline: Timestamp,
+}
+
 impl LeaseStatus {
     /// The token, if held and `writable_from <= now < deadline`.
     pub fn token_at(&self, now: Timestamp) -> Option<FencingToken> {
+        self.permit_at(now).map(|permit| permit.token)
+    }
+
+    /// `Some` under the same condition as `token_at`.
+    pub fn permit_at(&self, now: Timestamp) -> Option<Permit> {
         match self {
             LeaseStatus::Held {
                 lease,
                 writable_from,
                 deadline,
-            } if *writable_from <= now && now < *deadline => Some(lease.token),
+            } if *writable_from <= now && now < *deadline => Some(Permit {
+                token: lease.token,
+                deadline: *deadline,
+            }),
             _ => None,
         }
     }
@@ -47,6 +64,9 @@ struct Held {
     lease: Lease,
     writable_from: Timestamp,
     deadline: Timestamp,
+    /// When the lease expires, on this engine's clock: the time before the last
+    /// acquire or renew call plus the duration.
+    expires: Timestamp,
     /// The lease duration last acquired or renewed with; bounds `release`.
     duration: Duration,
 }
@@ -59,6 +79,7 @@ pub struct LeaseKeeper {
     holder: String,
     status: watch::Sender<LeaseStatus>,
     held: Option<Held>,
+    health: Option<Health>,
 }
 
 impl LeaseKeeper {
@@ -75,7 +96,15 @@ impl LeaseKeeper {
             holder,
             status: watch::channel(LeaseStatus::Standby).0,
             held: None,
+            health: None,
         }
+    }
+
+    /// Report lock errors and successes to `health`. Without one the keeper reports
+    /// nowhere.
+    pub fn with_health(mut self, health: Health) -> Self {
+        self.health = Some(health);
+        self
     }
 
     pub fn status(&self) -> watch::Receiver<LeaseStatus> {
@@ -84,6 +113,13 @@ impl LeaseKeeper {
 
     /// One step. Takes the lease settings at call time (they apply at once, design 8).
     /// Returns how long to sleep before the next step.
+    ///
+    /// Do not cancel it: a lease granted during a dropped call is lost to an unclean
+    /// expiry. Each lock call in it is bounded.
+    ///
+    /// A lock call that timed out may still have been granted. The keeper then gets
+    /// `None` from `acquire` until that lease expires, and takes over after it as an
+    /// unclean handover.
     pub async fn tick(&mut self, lease: &LeaseSettings) -> Duration {
         match self.held.take() {
             None => self.acquire(lease).await,
@@ -92,6 +128,9 @@ impl LeaseKeeper {
     }
 
     async fn acquire(&mut self, settings: &LeaseSettings) -> Duration {
+        // The lease is timed on this engine's clock (design D3): the lock may run on
+        // another clock, so its own `acquired_at` and `expires_at` are not used.
+        let before = self.clock.now();
         let acquired = self
             .bounded(
                 settings.duration / 10,
@@ -99,22 +138,32 @@ impl LeaseKeeper {
                     .acquire(&self.pipeline, &self.holder, settings.duration),
             )
             .await;
+        let after = self.clock.now();
         match acquired {
             Ok(Some(lease)) => {
+                self.report_ok(after);
+                let expires = add(before, settings.duration);
                 let held = Held {
                     writable_from: first_write_not_before(
-                        lease.acquired_at,
+                        after,
                         settings.margin,
                         lease.previous_released_cleanly,
                     ),
-                    deadline: write_deadline(lease.expires_at, settings.margin),
+                    deadline: write_deadline(expires, settings.margin),
+                    expires,
                     lease,
                     duration: settings.duration,
                 };
                 self.hold(held);
                 self.until_deadline(settings.duration / 3)
             }
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                self.report_ok(after);
+                self.publish(LeaseStatus::Standby);
+                settings.duration / 4
+            }
+            Err(e) => {
+                self.report_error(after, &e);
                 self.publish(LeaseStatus::Standby);
                 settings.duration / 4
             }
@@ -126,7 +175,7 @@ impl LeaseKeeper {
         // successful renew.
         held.deadline = held
             .deadline
-            .min(write_deadline(held.lease.expires_at, settings.margin));
+            .min(write_deadline(held.expires, settings.margin));
         if self.clock.now() >= held.deadline {
             self.publish(LeaseStatus::Standby);
         } else {
@@ -134,7 +183,8 @@ impl LeaseKeeper {
         }
         // Past the deadline a renew can still win the lease back, so it gets the
         // full bound there.
-        let bound = match (held.deadline - self.clock.now()).to_std() {
+        let before = self.clock.now();
+        let bound = match (held.deadline - before).to_std() {
             Ok(left) if !left.is_zero() => left.min(settings.duration / 10),
             _ => settings.duration / 10,
         };
@@ -143,21 +193,40 @@ impl LeaseKeeper {
             .await;
         match renewed {
             Ok(lease) => {
-                held.deadline = write_deadline(lease.expires_at, settings.margin);
+                self.report_ok(self.clock.now());
+                held.expires = add(before, settings.duration);
+                held.deadline = write_deadline(held.expires, settings.margin);
                 held.lease = lease;
                 held.duration = settings.duration;
                 self.hold(held);
                 self.until_deadline(settings.duration / 3)
             }
             Err(e) if e.kind == PortErrorKind::Fenced => {
+                // Taken over: not a failure of the lock. Try to take it back at once.
                 self.publish(LeaseStatus::Standby);
-                settings.duration / 4
+                self.acquire(settings).await
             }
-            Err(_) => {
+            Err(e) => {
+                self.report_error(self.clock.now(), &e);
                 // Keep trying; the published status stops work at the deadline.
                 self.held = Some(held);
                 self.until_deadline(settings.duration / 10)
             }
+        }
+    }
+
+    fn report_ok(&self, at: Timestamp) {
+        if let Some(health) = &self.health {
+            health.ok(TaskName::LeaseKeeper, at);
+        }
+    }
+
+    fn report_error(&self, at: Timestamp, error: &PortError) {
+        if error.kind == PortErrorKind::Fenced {
+            return;
+        }
+        if let Some(health) = &self.health {
+            health.failed(TaskName::LeaseKeeper, at, error);
         }
     }
 
@@ -220,6 +289,7 @@ impl LeaseKeeper {
             // bounded, so shutdown waits at most one bound here and one in `release`.
             let next = match &last {
                 Some(lease) => self.tick(lease).await,
+                // No settings read yet: retry at a quarter of the default duration.
                 None => LeaseSettings::default().duration / 4,
             };
             tokio::select! {
@@ -242,6 +312,14 @@ impl LeaseKeeper {
                 .await;
         }
     }
+}
+
+/// `at + duration`, saturating at the end of time.
+fn add(at: Timestamp, duration: Duration) -> Timestamp {
+    TimeDelta::from_std(duration)
+        .ok()
+        .and_then(|delta| at.checked_add_signed(delta))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 fn held_status(held: &Held) -> LeaseStatus {
@@ -680,6 +758,176 @@ mod tests {
         let (lease, writable_from, _) = held(&b.status().borrow());
         assert!(lease.previous_released_cleanly);
         assert_eq!(writable_from, lease.acquired_at);
+    }
+
+    #[tokio::test]
+    async fn a_lock_clock_ahead_of_the_engine_still_gives_a_writable_window() {
+        let engine = FakeClock::new(t(0));
+        let lock = MemoryLock::new(FakeClock::new(t(3600)));
+        let mut k = LeaseKeeper::new(
+            Arc::new(lock),
+            Arc::new(engine.clone()),
+            PipelineId("p".into()),
+            "a".into(),
+        );
+        k.tick(&lease_settings()).await;
+        let status = k.status().borrow().clone();
+        let (lease, _, deadline) = held(&status);
+        assert_eq!(status.token_at(engine.now()), Some(lease.token));
+        assert_eq!(deadline, engine.now() + chrono::Duration::seconds(25));
+    }
+
+    #[tokio::test]
+    async fn a_slow_grant_shortens_the_window() {
+        let w = World::new();
+        let mut k = w.keeper("a");
+        w.lock.faults().hold();
+        let task = tokio::spawn(async move {
+            k.tick(&lease_settings()).await;
+            k
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        w.clock.advance(S(2));
+        w.lock.faults().release();
+        let k = finish(&w.clock, task, S(1)).await;
+        let (_, writable_from, deadline) = held(&k.status().borrow());
+        assert_eq!(deadline, t(25));
+        assert_eq!(writable_from, t(2));
+    }
+
+    #[tokio::test]
+    async fn a_fenced_renew_acquires_again_in_the_same_tick() {
+        let w = World::new();
+        let mut a = w.keeper("a");
+        a.tick(&lease_settings()).await;
+        let (first, _, _) = held(&a.status().borrow());
+        w.at(30);
+        let mut b = w.keeper("b");
+        b.tick(&lease_settings()).await;
+        b.release().await;
+
+        w.at(31);
+        a.tick(&lease_settings()).await;
+        let (lease, _, _) = held(&a.status().borrow());
+        assert!(lease.token > first.token);
+        assert_eq!(lease.holder, "a");
+    }
+
+    /// A lock that grants the lease in the inner lock and then never returns, while
+    /// `hang` is set.
+    struct GrantThenHang {
+        inner: MemoryLock,
+        hang: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Lock for GrantThenHang {
+        async fn acquire(
+            &self,
+            pipeline: &PipelineId,
+            holder: &str,
+            ttl: Duration,
+        ) -> Result<Option<Lease>, PortError> {
+            let granted = self.inner.acquire(pipeline, holder, ttl).await;
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            granted
+        }
+
+        async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease, PortError> {
+            self.inner.renew(lease, ttl).await
+        }
+
+        async fn release(&self, lease: &Lease) -> Result<(), PortError> {
+            self.inner.release(lease).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_timed_out_is_recovered_after_the_lease_expires() {
+        let w = World::new();
+        let hang = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut k = LeaseKeeper::new(
+            Arc::new(GrantThenHang {
+                inner: w.lock.clone(),
+                hang: hang.clone(),
+            }),
+            Arc::new(w.clock.clone()),
+            PipelineId("p".into()),
+            "a".into(),
+        );
+        let task = tokio::spawn(async move {
+            k.tick(&lease_settings()).await;
+            k
+        });
+        let mut k = finish(&w.clock, task, S(4)).await;
+        assert_eq!(*k.status().borrow(), LeaseStatus::Standby);
+        hang.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        for second in [10, 20, 29] {
+            w.at(second);
+            k.tick(&lease_settings()).await;
+            assert_eq!(*k.status().borrow(), LeaseStatus::Standby, "at {second}");
+        }
+        w.at(30);
+        k.tick(&lease_settings()).await;
+        let (lease, writable_from, _) = held(&k.status().borrow());
+        assert!(!lease.previous_released_cleanly);
+        assert_eq!(writable_from, t(35));
+    }
+
+    #[tokio::test]
+    async fn lock_errors_reach_health() {
+        let w = World::new();
+        let health = Health::default();
+        let mut k = w.keeper("a").with_health(health.clone());
+        w.lock
+            .faults()
+            .fail_next(1, PortError::new(PortErrorKind::Invalid, "bad ttl"));
+        k.tick(&lease_settings()).await;
+        let snapshot = health.snapshot();
+        let task = snapshot
+            .iter()
+            .find(|h| h.task == TaskName::LeaseKeeper)
+            .unwrap();
+        assert_eq!(task.consecutive_failures, 1);
+        assert!(task.last_error.is_some());
+
+        k.tick(&lease_settings()).await;
+        let snapshot = health.snapshot();
+        let task = snapshot
+            .iter()
+            .find(|h| h.task == TaskName::LeaseKeeper)
+            .unwrap();
+        assert_eq!(task.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn permit_at_matches_token_at() {
+        let w = World::new();
+        let mut a = w.keeper("a");
+        assert_eq!(a.status().borrow().permit_at(t(0)), None);
+        a.tick(&lease_settings()).await;
+        let status = a.status().borrow().clone();
+        let (lease, _, deadline) = held(&status);
+        for second in [-1, 0, 24, 25, 26] {
+            assert_eq!(
+                status.permit_at(t(second)),
+                status
+                    .token_at(t(second))
+                    .map(|token| Permit { token, deadline })
+            );
+        }
+        assert_eq!(
+            status.permit_at(t(0)),
+            Some(Permit {
+                token: lease.token,
+                deadline: t(25)
+            })
+        );
     }
 
     #[tokio::test]

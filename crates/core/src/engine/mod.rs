@@ -24,7 +24,7 @@ pub use crate::state::pipeline::{
 };
 pub use account::{AccountError, resolve_platform_account};
 pub use health::{Health, TaskHealth, TaskName};
-pub use lease_keeper::{LeaseKeeper, LeaseStatus};
+pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use throttle::{Lane, Throttle};
