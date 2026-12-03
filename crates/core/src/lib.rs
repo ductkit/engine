@@ -3,6 +3,7 @@
 pub mod caching;
 #[cfg(any(test, feature = "test-util"))]
 pub mod contract;
+pub mod engine;
 pub mod error;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fakes;
