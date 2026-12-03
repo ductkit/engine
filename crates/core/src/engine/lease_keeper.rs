@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::engine::health::{Health, TaskName};
 use crate::error::{PortError, PortErrorKind};
@@ -80,6 +80,19 @@ pub struct LeaseKeeper {
     status: watch::Sender<LeaseStatus>,
     held: Option<Held>,
     health: Option<Health>,
+    give_ups: mpsc::UnboundedReceiver<FencingToken>,
+    give_up: GiveUp,
+}
+
+/// Tells a keeper, running or not, to give up a token: see `LeaseKeeper::give_up`.
+#[derive(Clone)]
+pub struct GiveUp(mpsc::UnboundedSender<FencingToken>);
+
+impl GiveUp {
+    pub fn token(&self, token: FencingToken) {
+        // A keeper that has ended holds nothing to give up.
+        let _ = self.0.send(token);
+    }
 }
 
 impl LeaseKeeper {
@@ -89,6 +102,7 @@ impl LeaseKeeper {
         pipeline: PipelineId,
         holder: String,
     ) -> Self {
+        let (give_up, give_ups) = mpsc::unbounded_channel();
         Self {
             lock,
             clock,
@@ -97,6 +111,8 @@ impl LeaseKeeper {
             status: watch::channel(LeaseStatus::Standby).0,
             held: None,
             health: None,
+            give_ups,
+            give_up: GiveUp(give_up),
         }
     }
 
@@ -111,6 +127,33 @@ impl LeaseKeeper {
         self.status.subscribe()
     }
 
+    /// A handle that asks this keeper to give up a token, also once it runs.
+    pub fn give_up_handle(&self) -> GiveUp {
+        self.give_up.clone()
+    }
+
+    /// Stops using `token` if it is the one held: publishes `Standby` and forgets the
+    /// lease without releasing it, so it is not renewed and expires. The next tick
+    /// acquires again, which the lock refuses until the expiry; the new lease has a
+    /// higher token and, as the old one was not released cleanly, its holder waits one
+    /// margin before writing. For a token another writer has fenced (a session that
+    /// ended `Fenced` while the lock still showed it held), and for a lease that must
+    /// not be released cleanly because a write under it may still be in flight. The
+    /// lock port has no call to end a lease uncleanly, so it is left to expire.
+    pub fn give_up(&mut self, token: FencingToken) {
+        if self.held.as_ref().is_some_and(|h| h.lease.token == token) {
+            self.held = None;
+            self.publish(LeaseStatus::Standby);
+        }
+    }
+
+    /// Applies the give-ups sent through the handle so far.
+    fn take_give_ups(&mut self) {
+        while let Ok(token) = self.give_ups.try_recv() {
+            self.give_up(token);
+        }
+    }
+
     /// One step. Takes the lease settings at call time (they apply at once, design 8).
     /// Returns how long to sleep before the next step.
     ///
@@ -121,6 +164,7 @@ impl LeaseKeeper {
     /// `None` from `acquire` until that lease expires, and takes over after it as an
     /// unclean handover.
     pub async fn tick(&mut self, lease: &LeaseSettings) -> Duration {
+        self.take_give_ups();
         match self.held.take() {
             None => self.acquire(lease).await,
             Some(held) => self.renew(held, lease).await,
@@ -295,9 +339,13 @@ impl LeaseKeeper {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
+                // Acted on at the next tick, at once.
+                Some(token) = self.give_ups.recv() => self.give_up(token),
                 _ = self.clock.sleep(next) => {}
             }
         }
+        // A give-up sent before the shutdown keeps the lease from a clean release.
+        self.take_give_ups();
         self.release().await;
     }
 
@@ -903,6 +951,60 @@ mod tests {
             .find(|h| h.task == TaskName::LeaseKeeper)
             .unwrap();
         assert_eq!(task.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn a_given_up_token_is_left_to_expire_and_a_new_one_taken() {
+        let w = World::new();
+        let mut k = w.keeper("a");
+        k.tick(&lease_settings()).await;
+        let (first, _, _) = held(&k.status().borrow());
+        // Another token is ignored.
+        k.give_up(FencingToken(first.token.0 + 1));
+        held(&k.status().borrow());
+
+        k.give_up_handle().token(first.token);
+        w.at(10);
+        k.tick(&lease_settings()).await;
+        assert_eq!(*k.status().borrow(), LeaseStatus::Standby, "not renewed");
+        w.at(29);
+        k.tick(&lease_settings()).await;
+        assert_eq!(
+            *k.status().borrow(),
+            LeaseStatus::Standby,
+            "not yet expired"
+        );
+        w.at(30);
+        k.tick(&lease_settings()).await;
+        let (lease, writable_from, _) = held(&k.status().borrow());
+        assert!(lease.token > first.token);
+        assert!(!lease.previous_released_cleanly, "not released cleanly");
+        assert_eq!(writable_from, t(35));
+    }
+
+    #[tokio::test]
+    async fn a_give_up_before_shutdown_prevents_the_clean_release() {
+        let w = World::new();
+        let config = StaticConfig::new(settings());
+        let keeper = w.keeper("a");
+        let rx = keeper.status();
+        let give_up = keeper.give_up_handle();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(keeper.run(Arc::new(config), async move {
+            let _ = stopped.await;
+        }));
+        advance_until(&w.clock, &rx, |s| matches!(s, LeaseStatus::Held { .. })).await;
+        let (first, _, _) = held(&rx.borrow());
+        give_up.token(first.token);
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(*rx.borrow(), LeaseStatus::Standby);
+        let mut b = w.keeper("b");
+        b.tick(&lease_settings()).await;
+        assert_eq!(*b.status().borrow(), LeaseStatus::Standby, "not released");
+        w.at(30);
+        b.tick(&lease_settings()).await;
+        assert!(!held(&b.status().borrow()).0.previous_released_cleanly);
     }
 
     #[tokio::test]

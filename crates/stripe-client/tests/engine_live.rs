@@ -430,6 +430,7 @@ impl Harness {
             observers: Observers::new(PipelineId(PIPELINE.into()), clock.clone(), observers),
             clock,
             platform: platform(),
+            lease: Some(status.clone()),
         });
         Node {
             keeper,

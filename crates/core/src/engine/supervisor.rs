@@ -171,6 +171,7 @@ impl Engine {
             messages,
         } = self;
         let mut lease = keeper.status();
+        let give_up = keeper.give_up_handle();
         let (release, released) = oneshot::channel::<()>();
         let settings: Arc<dyn ConfigProvider> = ctx.gate.clone();
         ctx.health.set_running(TaskName::LeaseKeeper, true);
@@ -212,7 +213,9 @@ impl Engine {
 
         let mut coordinator = Coordinator::new(ctx.clone(), messages, lease.clone());
         tokio::pin!(shutdown);
-        // A token whose session ended `Fenced`: not used again, even if still held.
+        // A token whose session ended `Fenced`: not used again, even if still held. The
+        // keeper is told to give it up, so it takes a new token once the lease expires,
+        // or stays on standby if another holder has it.
         let mut fenced = None;
         loop {
             let permit = tokio::select! {
@@ -228,7 +231,19 @@ impl Engine {
             {
                 End::Shutdown => break,
                 End::Lost => fenced = None,
-                End::Fenced => fenced = Some(permit.token),
+                End::Fenced => {
+                    fenced = Some(permit.token);
+                    give_up.token(permit.token);
+                    let reason = PortError::new(
+                        PortErrorKind::Fenced,
+                        format!(
+                            "token {} was fenced; the lease is given up and taken again                              once it expires",
+                            permit.token.0
+                        ),
+                    );
+                    ctx.health
+                        .failed(TaskName::Session, ctx.clock.now(), &reason);
+                }
             }
         }
         // Commands that arrive from now on are dropped; their senders are told so.

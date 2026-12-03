@@ -222,6 +222,7 @@ pub(super) async fn work_loop(
         observers: ctx.observers.clone(),
         clock: ctx.clock.clone(),
         platform,
+        lease: Some(runner.lease.clone()),
     });
     // Every type is on `FIRST_GENERATION` until stage 4.
     let generations = BTreeMap::new();

@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::*;
-use crate::engine::lease_keeper::{LeaseKeeper, Permit};
+use crate::engine::lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 use crate::engine::observers::Observers;
 use crate::engine::worker::FIRST_GENERATION;
 use crate::error::{PortError, PortErrorKind};
@@ -20,6 +21,7 @@ use crate::ids::{
     AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
 use crate::mapping::{DeleteMode, Mapping};
+use crate::ports::lock::Lease;
 use crate::ports::notify::{
     DeferItem, Notification, NotificationSink, NotificationSource, NotificationStats, ParkItem,
     PendingPage, PendingQuery, Source,
@@ -227,6 +229,7 @@ impl World {
             ),
             clock,
             platform: platform(),
+            lease: None,
         })
     }
 
@@ -244,6 +247,13 @@ impl World {
             token: FencingToken(1),
             deadline: t(1_000_000),
         }
+    }
+
+    /// A worker that reads its permit from `lease` before each target call.
+    fn worker_with_lease(&self, lease: watch::Receiver<LeaseStatus>) -> Worker {
+        let mut worker = self.worker();
+        worker.deps.lease = Some(lease);
+        worker
     }
 
     /// A worker whose confirming refetches go to `sink`.
@@ -936,23 +946,85 @@ async fn a_newer_notification_during_processing_keeps_the_entity_pending() {
 }
 
 #[tokio::test]
-async fn a_write_past_the_lease_deadline_is_refused() {
+async fn a_past_deadline_write_is_retried_not_fenced() {
     let w = World::customers();
     w.put(EntityType::Customer, json!({"id": "cus_1"}));
     w.notify(&cus("cus_1")).await;
-    let permit = Permit {
+    let mut worker = w.worker();
+    let late = Permit {
         token: FencingToken(1),
         deadline: w.now(),
     };
-    let err = w
-        .worker()
-        .work_once(Some(permit), &w.ctx())
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, PortErrorKind::Fenced);
+    let err = worker.work_once(Some(late), &w.ctx()).await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Unavailable, "{err}");
     assert!(w.row(&cus("cus_1")).is_none());
-    assert_eq!(w.record(&cus("cus_1")).await.seq, Seq(1));
+    let record = w.record(&cus("cus_1")).await;
+    assert_eq!((record.seq, record.attempts), (Seq(1), 0));
     assert!(w.observer.events().is_empty());
+
+    // The step is retried under a permit with time left, by the same worker.
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.acked, 1);
+    assert!(w.row(&cus("cus_1")).is_some());
+}
+
+/// A lease held under `token` with `deadline`, as the keeper publishes it.
+fn held(token: u64, at: Timestamp, deadline: Timestamp) -> LeaseStatus {
+    LeaseStatus::Held {
+        lease: Lease {
+            pipeline: PipelineId("p".into()),
+            holder: "a".into(),
+            token: FencingToken(token),
+            acquired_at: at,
+            expires_at: deadline + S(5),
+            previous_released_cleanly: true,
+        },
+        writable_from: at,
+        deadline,
+    }
+}
+
+#[tokio::test]
+async fn a_unit_that_outlasts_its_first_permit_writes_under_the_renewed_lease() {
+    let w = World::customers();
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    let (lease, rx) = watch::channel(held(1, w.now(), w.now() + S(25)));
+    let permit = rx.borrow().permit_at(w.now()).unwrap();
+    let worker = w.worker_with_lease(rx);
+    w.stripe.faults().hold();
+    let task = w.spawn_unit(worker, permit);
+    until(|| w.stripe.faults().calls() == 1).await;
+
+    // The fetch outlasts the first permit; meanwhile the keeper renews.
+    w.advance(S(40));
+    lease.send_replace(held(1, w.now() - S(40), w.now() + S(25)));
+    w.stripe.faults().release();
+    let report = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(report.acked, 1);
+    assert!(w.row(&cus("cus_1")).is_some());
+}
+
+#[tokio::test]
+async fn a_unit_whose_token_is_gone_is_fenced() {
+    for later in [LeaseStatus::Standby, held(2, t(1000), t(2000))] {
+        let w = World::customers();
+        w.put(EntityType::Customer, json!({"id": "cus_1"}));
+        w.notify(&cus("cus_1")).await;
+        let (lease, rx) = watch::channel(held(1, w.now(), w.now() + S(25)));
+        let permit = rx.borrow().permit_at(w.now()).unwrap();
+        let worker = w.worker_with_lease(rx);
+        w.stripe.faults().hold();
+        let task = w.spawn_unit(worker, permit);
+        until(|| w.stripe.faults().calls() == 1).await;
+        lease.send_replace(later.clone());
+        w.stripe.faults().release();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Fenced, "{later:?}");
+        assert!(w.row(&cus("cus_1")).is_none());
+        assert_eq!(w.apply.calls(), 0, "no write was tried");
+        assert_eq!(w.stats().await.pending, 1);
+    }
 }
 
 #[tokio::test]
@@ -1071,8 +1143,9 @@ async fn a_stalled_holder_cannot_write_after_a_takeover() {
     assert_eq!(report.acked, 1);
 
     w.apply.release();
+    // The target refuses the late write; the step fails and nothing is acknowledged.
     let err = task.await.unwrap().unwrap_err();
-    assert_eq!(err.kind, PortErrorKind::Fenced);
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
     assert_eq!(w.row(&cus("cus_1")).unwrap().snapshot["version"], 2);
 }
 

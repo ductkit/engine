@@ -951,3 +951,111 @@ async fn a_halt_whose_save_keeps_failing_still_stops_the_loops() {
     assert!(rig.stripe.requests().is_empty(), "no retrieve");
     engine.shutdown(&rig).await;
 }
+
+/// Publishes a due notification for each of `ids`, of type `kind`, with its object stored
+/// in Stripe.
+fn publish_due(rig: &Rig, kind: EntityType, ids: &[String]) {
+    let notes: Vec<Notification> = ids
+        .iter()
+        .map(|id| {
+            rig.stripe.put(
+                &Scope::Platform,
+                kind,
+                json!({ "id": id, "object": kind.as_str() }),
+            );
+            Notification {
+                key: crate::ids::EntityKey {
+                    account: platform(),
+                    kind,
+                    id: id.clone(),
+                },
+                source: Source::Webhook,
+                observed_at: rig.clock.now(),
+                delete_seen: false,
+            }
+        })
+        .collect();
+    ready(rig.notes.publish(&notes)).unwrap();
+}
+
+/// The health of `task` in `engine`'s status snapshot.
+fn health_of(engine: &Instance, task: TaskName) -> Option<crate::engine::TaskHealth> {
+    engine
+        .status
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|h| h.task == task)
+}
+
+#[tokio::test]
+async fn a_unit_that_outlasts_the_lease_window_still_completes() {
+    // The default lease (30 s, margin 5 s) and one Stripe call a second: a unit of 40
+    // entities takes longer than the window left on the permit it starts with.
+    let rig = Rig::with(&[Customer], |s| s.limits.api_rps = 1.0);
+    let lease = crate::settings::LeaseSettings::default();
+    assert_eq!(
+        (rig.settings.lease.duration, rig.settings.lease.margin),
+        (lease.duration, lease.margin)
+    );
+    let ids: Vec<String> = (0..40).map(|i| format!("cus_{i:02}")).collect();
+    publish_due(&rig, Customer, &ids);
+    let engine = rig.start();
+    rig.until("every row", || {
+        ids.iter().all(|id| rig.row(Customer, id).is_some())
+    })
+    .await;
+    assert_eq!(rig.pending(), 0);
+    assert_eq!(rig.state().run_state(false), RunState::Running);
+    assert!(
+        !rig.kinds().contains(&EventKind::LeaseLost),
+        "{:?}",
+        rig.kinds()
+    );
+    assert_eq!(
+        rig.count(|k| matches!(k, EventKind::LeaseAcquired { .. })),
+        1
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_fenced_session_makes_the_keeper_take_a_new_token() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    // The store answers `Fenced` once, while the lock still shows token 1 held.
+    rig.state_writes.fail_next(
+        1,
+        PortError::new(PortErrorKind::Fenced, "a newer token wrote"),
+    );
+    assert!(
+        rig.command(&engine, Command::Pause { reason: "x".into() })
+            .await
+            .is_err()
+    );
+    rig.until("the reason is shown", || {
+        health_of(&engine, TaskName::Session)
+            .and_then(|h| h.last_error)
+            .is_some_and(|e| e.contains("token 1 was fenced"))
+    })
+    .await;
+
+    // The keeper gives the token up; once its lease expires it takes a new one.
+    rig.until("a new token", || {
+        rig.kinds().contains(&EventKind::LeaseAcquired {
+            token: FencingToken(2),
+        })
+    })
+    .await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(
+        health_of(&engine, TaskName::Session)
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    engine.shutdown(&rig).await;
+}

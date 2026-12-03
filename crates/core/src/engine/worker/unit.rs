@@ -11,10 +11,10 @@ use std::task::Poll;
 use std::time::Duration;
 
 use chrono::TimeDelta;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use super::{FIRST_GENERATION, Fetch, Step, TombstoneChange, fetch_entity, plan};
-use crate::engine::lease_keeper::Permit;
+use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
@@ -56,6 +56,10 @@ pub struct WorkerDeps {
     pub observers: Observers,
     pub clock: Arc<dyn Clock>,
     pub platform: AccountId,
+    /// The lease keeper's status. Before each target call the unit takes a fresh
+    /// permit from it for the token it started with; `None` keeps the permit the
+    /// unit was given (for tests that pass a fixed one).
+    pub lease: Option<watch::Receiver<LeaseStatus>>,
 }
 
 /// What one unit works with; it never changes during the unit (design 7.8).
@@ -162,10 +166,16 @@ impl Worker {
 
     /// One batch. `None` permit: does nothing and returns `Ok(None)`.
     ///
+    /// The unit keeps `permit`'s token for every fenced call, and takes a fresh permit
+    /// for that token from the lease just before each target call, so a unit may
+    /// outlast the window it started with while the keeper renews.
+    ///
     /// Returns an error, and acknowledges nothing, when Stripe rejects the key, the
     /// target's clock is off (`Unavailable`), a target call fails transiently, a write
-    /// reaches the lease deadline (`Fenced`), or a datastore, notification or required
-    /// observer call fails. Everything done before is safe to repeat.
+    /// reaches the lease deadline (`Unavailable`: retried with a fresh permit), the
+    /// lease no longer gives the token a permit or a store refuses it (`Fenced`), or a
+    /// datastore, notification or required observer call fails. Everything done before
+    /// is safe to repeat.
     pub async fn work_once(
         &mut self,
         permit: Option<Permit>,
@@ -194,6 +204,7 @@ impl Worker {
             .await?;
         let has_ops = items.iter().any(|i| matches!(i.fate, Fate::Write { .. }));
         if has_ops {
+            self.permit(permit)?;
             self.check_skew(now, ctx.settings, &mut report).await?;
         }
         self.apply(&mut items, permit, &mut report).await?;
@@ -204,6 +215,28 @@ impl Worker {
         self.confirm(&items, now, ctx.settings, &mut report).await?;
         self.settle(&items, permit.token, &mut report).await?;
         Ok(Some(report))
+    }
+
+    /// The permit for the unit's token now: `started` itself without a lease to read,
+    /// else the lease's current one. `Fenced` if the lease no longer gives the token a
+    /// permit (lost, past its deadline, or held under another token).
+    fn permit(&self, started: Permit) -> Result<Permit, PortError> {
+        let Some(lease) = &self.deps.lease else {
+            return Ok(started);
+        };
+        lease
+            .borrow()
+            .permit_at(self.deps.clock.now())
+            .filter(|permit| permit.token == started.token)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Fenced,
+                    format!(
+                        "the lease no longer gives token {} a permit",
+                        started.token.0
+                    ),
+                )
+            })
     }
 
     /// A datastore, notification or target call, bounded by `CALL_TIMEOUT`.
@@ -443,7 +476,7 @@ impl Worker {
 
         for slots in batches {
             let batch = ApplyBatch {
-                deadline: permit.deadline,
+                deadline: self.permit(permit)?.deadline,
                 ops: slots
                     .iter()
                     .map(|&(i, j)| op_at(items, i, j).1.clone())
@@ -461,8 +494,9 @@ impl Worker {
             match applied {
                 Ok(outcomes) if outcomes.len() == slots.len() => {
                     if outcomes.contains(&RowOutcome::PastDeadline) {
+                        // Late, not fenced: the step is retried with a fresh permit.
                         return Err(PortError::new(
-                            PortErrorKind::Fenced,
+                            PortErrorKind::Unavailable,
                             "a target write reached the lease deadline",
                         ));
                     }
