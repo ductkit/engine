@@ -1,0 +1,16 @@
+[package]
+name = "ductkit-store-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ductkit-core.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ductkit-core = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+tokio.workspace = true

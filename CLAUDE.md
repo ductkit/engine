@@ -10,6 +10,7 @@ Guidance for Claude Code when working in this repository.
 - `crates/sync` (package `ductkit-sync`) — the `sync` CLI binary, built on `ductkit-core`.
 - `crates/stripe-mock` (package `ductkit-stripe-mock`) — the Stripe mock test fixture; see `docs/stripe-mock-spec.md`.
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — committed field index of the pinned Stripe spec (`lookup` checks that a field path exists and what type it has); generated from the vendored OpenAPI spec, no dependency on the mock crate.
+- `crates/store-sqlite` (package `ductkit-store-sqlite`) — SQLite implementations of the engine's datastore, lock and notification-store ports.
 
 `ductkit-core` is laid out as `rules` (pure correctness rules), `ports` (the traits the engine calls: Stripe, secrets, configuration, observer, control, target, datastore, lock, notifications), `fakes` (in-memory implementations of every port), `contract` (suites a real implementation of a port must pass), `state` (key layout and tombstones), `mapping` (mapping validation and row projection) and `settings`, plus `caching` wrappers for secrets and configuration. `fakes` and `contract` are compiled only for tests or with the `test-util` feature, so other crates enable `ductkit-core`'s `test-util` feature (as a dev-dependency) to use them.
 
