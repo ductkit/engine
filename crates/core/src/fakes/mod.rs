@@ -9,6 +9,7 @@ pub mod lock;
 pub mod notify;
 pub mod observer;
 pub mod secrets;
+pub mod settings;
 pub mod stripe;
 pub mod target;
 

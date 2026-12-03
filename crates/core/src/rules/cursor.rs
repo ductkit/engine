@@ -33,6 +33,11 @@ impl SeenEvents {
         self.0.insert(event_id.to_owned(), created).is_none()
     }
 
+    /// Whether the event was inserted, without inserting it.
+    pub fn contains(&self, event_id: &str) -> bool {
+        self.0.contains_key(event_id)
+    }
+
     /// Drops entries created before `older_than` (the cursor).
     pub fn prune(&mut self, older_than: Timestamp) {
         self.0.retain(|_, created| *created >= older_than);
@@ -74,7 +79,9 @@ mod tests {
     #[test]
     fn seen_events_dedupe_and_prune() {
         let mut s = SeenEvents::default();
+        assert!(!s.contains("evt_1"));
         assert!(s.insert("evt_1", t(1)));
+        assert!(s.contains("evt_1"));
         assert!(!s.insert("evt_1", t(1)));
         assert!(s.insert("evt_2", t(5)));
         s.prune(t(3));

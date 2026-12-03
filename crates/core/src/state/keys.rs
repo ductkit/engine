@@ -17,17 +17,27 @@ pub fn tombstone(key: &EntityKey) -> StoreKey {
     ))
 }
 
-/// `cursor/{account|platform}/{v1|v2}`
-pub fn event_cursor(scope: &Scope, stream: EventStream) -> StoreKey {
-    let who = match scope {
+/// `platform`, or the connected account's ID.
+fn scope_segment(scope: &Scope) -> &str {
+    match scope {
         Scope::Platform => "platform",
         Scope::Connected(account) => account.0.as_str(),
-    };
+    }
+}
+
+/// `cursor/{account|platform}/{v1|v2}`
+pub fn event_cursor(scope: &Scope, stream: EventStream) -> StoreKey {
+    let who = scope_segment(scope);
     let stream = match stream {
         EventStream::V1 => "v1",
         EventStream::V2 => "v2",
     };
     StoreKey(format!("cursor/{who}/{stream}"))
+}
+
+/// `gap/{account|platform}` — a scope that needs a backfill (read by stage 4).
+pub fn gap_report(scope: &Scope) -> StoreKey {
+    StoreKey(format!("gap/{}", scope_segment(scope)))
 }
 
 /// `mapping/{type}`
@@ -76,6 +86,11 @@ mod tests {
             )
             .0,
             "cursor/acct_1/v2"
+        );
+        assert_eq!(gap_report(&Scope::Platform).0, "gap/platform");
+        assert_eq!(
+            gap_report(&Scope::Connected(AccountId("acct_1".into()))).0,
+            "gap/acct_1"
         );
         assert_eq!(
             applied_mapping(EntityType::InvoiceLineItem).0,
