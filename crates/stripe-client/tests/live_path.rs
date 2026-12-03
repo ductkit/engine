@@ -339,6 +339,7 @@ async fn polling_run(stream: EventStream) -> PollRun {
     let platform = resolve_platform_account(
         &*stripe,
         &*store,
+        &ls.clock,
         None,
         engine.token().expect("the only instance holds the lease"),
     )
@@ -507,7 +508,7 @@ async fn rate_limits_hold_under_polling() {
     let counted = Counting::new(http(&ls.mock), ls.clock.clone());
     let throttle = Throttle::new(throttle_clock, &settings.limits);
     let stripe = throttle.stripe(counted.clone(), Lane::Live);
-    resolve_platform_account(&*stripe, &*store, None, first_token)
+    resolve_platform_account(&*stripe, &*store, &ls.clock, None, first_token)
         .await
         .expect("account resolves");
 

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::engine::lease_keeper::LeaseStatus;
+use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, FencingToken, Scope};
 use crate::ports::config::{ConfigProvider, VersionedSettings};
@@ -98,7 +99,18 @@ impl EventPoller {
         }
     }
 
+    /// One Stripe, datastore or notification call, bounded by `CALL_TIMEOUT`.
+    async fn bounded<T>(
+        &self,
+        what: &str,
+        call: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
+        bounded(&*self.clock, CALL_TIMEOUT, what, call).await
+    }
+
     /// One poll of the platform scope. `None` token: does nothing and returns `Ok(None)`.
+    /// Each call it makes is bounded by `CALL_TIMEOUT`; a timeout ends the poll with a
+    /// transient `Timeout` error, before the cursor moves.
     pub async fn poll_once(
         &mut self,
         token: Option<FencingToken>,
@@ -118,10 +130,11 @@ impl EventPoller {
             polled_at: now,
         };
 
-        let Some(cursor) = read_json::<CursorRecord>(&*self.store, &cursor_key).await? else {
+        let read = read_json::<CursorRecord>(&*self.store, &cursor_key);
+        let Some(cursor) = self.bounded("cursor read", read).await? else {
             // Events from before the first start are the first backfill's.
-            self.store
-                .write(token, &[put_json(cursor_key, &fresh)])
+            let ops = [put_json(cursor_key, &fresh)];
+            self.bounded("cursor write", self.store.write(token, &ops))
                 .await?;
             return Ok(Some(PollReport {
                 published: 0,
@@ -141,14 +154,11 @@ impl EventPoller {
                 last_polled_at: cursor.polled_at,
                 stream: self.stream,
             };
-            self.store
-                .write(
-                    token,
-                    &[
-                        put_json(keys::gap_report(&scope), &report),
-                        put_json(cursor_key, &fresh),
-                    ],
-                )
+            let ops = [
+                put_json(keys::gap_report(&scope), &report),
+                put_json(cursor_key, &fresh),
+            ];
+            self.bounded("gap report write", self.store.write(token, &ops))
                 .await?;
             self.seen = SeenEvents::default();
             return Ok(Some(PollReport {
@@ -162,15 +172,15 @@ impl EventPoller {
         let mut published = 0;
         let mut page_cursor = None;
         loop {
+            let request = EventsRequest {
+                scope: scope.clone(),
+                stream: self.stream,
+                created_gte: cursor.created,
+                cursor: page_cursor,
+                limit: PAGE_LIMIT,
+            };
             let page = self
-                .stripe
-                .events(&EventsRequest {
-                    scope: scope.clone(),
-                    stream: self.stream,
-                    created_gte: cursor.created,
-                    cursor: page_cursor,
-                    limit: PAGE_LIMIT,
-                })
+                .bounded("events list", self.stripe.events(&request))
                 .await?;
             created.extend(page.events.iter().map(|h| h.created));
 
@@ -202,7 +212,7 @@ impl EventPoller {
                 });
             }
             if !batch.is_empty() {
-                self.sink.publish(&batch).await?;
+                self.bounded("publish", self.sink.publish(&batch)).await?;
                 // Marked only once published, so a failed publish is retried.
                 for (id, at) in batch_events {
                     self.seen.insert(id, at);
@@ -226,8 +236,8 @@ impl EventPoller {
         // That is safe: the datastore fences the write once another instance has
         // acquired with a higher token, and a write that lands late never skips events,
         // since (rule 6) it only moves the cursor to settled, already-published events.
-        self.store
-            .write(token, &[put_json(cursor_key, &record)])
+        let ops = [put_json(cursor_key, &record)];
+        self.bounded("cursor write", self.store.write(token, &ops))
             .await?;
         if let Some(new) = new {
             self.seen.prune(new);
@@ -317,6 +327,8 @@ fn put_json(key: StoreKey, value: &impl Serialize) -> StoreOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::CALL_TIMEOUT;
+    use crate::engine::testutil::finish;
     use crate::error::PortErrorKind;
     use crate::fakes::settings::with_mappings;
     use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore, MemoryNotifications, StaticConfig};
@@ -1088,5 +1100,86 @@ mod tests {
         assert!(w.stripe.faults().calls() >= 4);
         stop.send(()).unwrap();
         assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    /// A datastore whose writes never return.
+    struct HungWrites(MemoryDatastore);
+
+    #[async_trait::async_trait]
+    impl Datastore for HungWrites {
+        async fn get(&self, keys: &[StoreKey]) -> Result<Vec<Option<Vec<u8>>>, PortError> {
+            self.0.get(keys).await
+        }
+        async fn scan(
+            &self,
+            prefix: &StoreKey,
+            after: Option<&StoreKey>,
+            limit: u32,
+        ) -> Result<Vec<(StoreKey, Vec<u8>)>, PortError> {
+            self.0.scan(prefix, after, limit).await
+        }
+        async fn write(&self, _: FencingToken, _: &[StoreOp]) -> Result<(), PortError> {
+            std::future::pending().await
+        }
+    }
+
+    /// One poll in a task while the clock is driven. Expects it to end in a `Timeout`
+    /// exactly `CALL_TIMEOUT` after it began.
+    async fn times_out(w: &World, mut p: EventPoller) {
+        let start = w.clock.now();
+        let s = settings();
+        let task = tokio::spawn(async move { p.poll_once(Some(TOKEN), &s).await });
+        let err = finish(&w.clock, task, S(61)).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Timeout);
+        assert_eq!((w.clock.now() - start).to_std().unwrap(), CALL_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_hung_cursor_read_times_out() {
+        let w = World::new(100);
+        w.store.faults().hold();
+        times_out(&w, w.poller(EventStream::V1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_hung_events_call_times_out() {
+        let w = World::new(100);
+        let mut p = w.poller(EventStream::V1);
+        poll(&mut p, &settings()).await;
+        let before = w.cursor(EventStream::V1).await;
+        w.at(110);
+        w.stripe.faults().hold();
+        times_out(&w, p).await;
+        assert_eq!(w.cursor(EventStream::V1).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_hung_publish_times_out_and_the_cursor_stays() {
+        let w = World::new(100);
+        let mut p = w.poller(EventStream::V1);
+        poll(&mut p, &settings()).await;
+        let before = w.cursor(EventStream::V1).await;
+        w.at(130);
+        w.push(hint("evt_1", "customer.updated", "cus_1", t(105)));
+        w.notifications.faults().hold();
+        times_out(&w, p).await;
+        assert_eq!(w.cursor(EventStream::V1).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_hung_cursor_write_times_out() {
+        let w = World::new(100);
+        let mut first = w.poller(EventStream::V1);
+        poll(&mut first, &settings()).await;
+        w.at(110);
+        let p = EventPoller::new(
+            EventStream::V1,
+            platform(),
+            Arc::new(w.stripe.clone()),
+            Arc::new(w.notifications.clone()),
+            Arc::new(HungWrites(w.store.clone())),
+            Arc::new(w.clock.clone()),
+        );
+        times_out(&w, p).await;
     }
 }

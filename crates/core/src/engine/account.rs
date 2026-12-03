@@ -1,10 +1,12 @@
 //! Platform account resolution (design rule 2, decision 14).
 
+use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
 use crate::ids::{AccountId, FencingToken};
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::stripe::StripeApi;
 use crate::state::keys;
+use crate::time::Clock;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AccountError {
@@ -43,13 +45,16 @@ impl AccountError {
 }
 
 /// Design rule 2. Needs a writable lease: stores the ID on first run with `token`.
+/// Each Stripe and store call is bounded by `CALL_TIMEOUT` on `clock`; a timeout is a
+/// transient error and does not halt.
 pub async fn resolve_platform_account(
     stripe: &dyn StripeApi,
     store: &dyn Datastore,
+    clock: &dyn Clock,
     expected: Option<&AccountId>,
     token: FencingToken,
 ) -> Result<AccountId, AccountError> {
-    let resolved = match stripe.account().await {
+    let resolved = match bounded(clock, CALL_TIMEOUT, "account read", stripe.account()).await {
         Ok(fetched) => match expected {
             Some(expected) if *expected != fetched => {
                 return Err(AccountError::Mismatch {
@@ -66,8 +71,8 @@ pub async fn resolve_platform_account(
     };
 
     let key = StoreKey(keys::PIPELINE_ACCOUNT.to_string());
-    let stored = store
-        .get(std::slice::from_ref(&key))
+    let keys = std::slice::from_ref(&key);
+    let stored = bounded(clock, CALL_TIMEOUT, "account id read", store.get(keys))
         .await
         .map_err(AccountError::Store)?
         .into_iter()
@@ -90,10 +95,15 @@ pub async fn resolve_platform_account(
         }
         None => {
             let value = serde_json::to_vec(&resolved.0).expect("a string serializes");
-            store
-                .write(token, &[StoreOp::Put { key, value }])
-                .await
-                .map_err(AccountError::Store)?;
+            let ops = [StoreOp::Put { key, value }];
+            bounded(
+                clock,
+                CALL_TIMEOUT,
+                "account id write",
+                store.write(token, &ops),
+            )
+            .await
+            .map_err(AccountError::Store)?;
         }
     }
     Ok(resolved)
@@ -102,15 +112,22 @@ pub async fn resolve_platform_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{CALL_TIMEOUT, testutil::finish};
     use crate::error::PortErrorKind;
-    use crate::fakes::{FakeStripe, MemoryDatastore};
+    use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore};
     use crate::ports::datastore::{StoreKey, StoreOp};
+    use crate::rules::testutil::t;
     use crate::state::keys;
+    use std::time::Duration;
 
     const TOKEN: FencingToken = FencingToken(7);
 
     fn acct(id: &str) -> AccountId {
         AccountId(id.into())
+    }
+
+    fn clock() -> FakeClock {
+        FakeClock::new(t(0))
     }
 
     fn key() -> StoreKey {
@@ -127,15 +144,16 @@ mod tests {
     async fn the_fetched_account_is_stored_on_first_run() {
         let stripe = FakeStripe::new(acct("acct_A"));
         let store = MemoryDatastore::new();
-        let id = resolve_platform_account(&stripe, &store, None, TOKEN)
+        let id = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
             .await
             .unwrap();
         assert_eq!(id, acct("acct_A"));
         assert_eq!(stored(&store).await, Some(serde_json::json!("acct_A")));
         // A later start for the same account agrees with the stored ID.
-        let again = resolve_platform_account(&stripe, &store, Some(&acct("acct_A")), TOKEN)
-            .await
-            .unwrap();
+        let again =
+            resolve_platform_account(&stripe, &store, &clock(), Some(&acct("acct_A")), TOKEN)
+                .await
+                .unwrap();
         assert_eq!(again, acct("acct_A"));
     }
 
@@ -143,7 +161,7 @@ mod tests {
     async fn a_mismatch_with_expected_halts() {
         let stripe = FakeStripe::new(acct("acct_B"));
         let store = MemoryDatastore::new();
-        let err = resolve_platform_account(&stripe, &store, Some(&acct("acct_A")), TOKEN)
+        let err = resolve_platform_account(&stripe, &store, &clock(), Some(&acct("acct_A")), TOKEN)
             .await
             .unwrap_err();
         assert_eq!(
@@ -164,7 +182,7 @@ mod tests {
             .faults()
             .fail_next(1, PortError::new(PortErrorKind::NotPermitted, "no"));
         let store = MemoryDatastore::new();
-        let id = resolve_platform_account(&stripe, &store, Some(&acct("acct_A")), TOKEN)
+        let id = resolve_platform_account(&stripe, &store, &clock(), Some(&acct("acct_A")), TOKEN)
             .await
             .unwrap();
         assert_eq!(id, acct("acct_A"));
@@ -178,7 +196,7 @@ mod tests {
             .faults()
             .fail_next(1, PortError::new(PortErrorKind::NotPermitted, "no"));
         let store = MemoryDatastore::new();
-        let err = resolve_platform_account(&stripe, &store, None, TOKEN)
+        let err = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
             .await
             .unwrap_err();
         assert_eq!(err, AccountError::Unknown);
@@ -201,7 +219,7 @@ mod tests {
             .unwrap();
         let stripe = FakeStripe::new(acct("acct_B"));
         let writes_before = store.faults().calls();
-        let err = resolve_platform_account(&stripe, &store, None, TOKEN)
+        let err = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
             .await
             .unwrap_err();
         assert_eq!(
@@ -223,7 +241,7 @@ mod tests {
         let unavailable = PortError::new(PortErrorKind::Unavailable, "down");
         stripe.faults().fail_next(1, unavailable.clone());
         let store = MemoryDatastore::new();
-        let err = resolve_platform_account(&stripe, &store, None, TOKEN)
+        let err = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
             .await
             .unwrap_err();
         assert_eq!(err, AccountError::Stripe(unavailable));
@@ -246,10 +264,51 @@ mod tests {
         let stripe = FakeStripe::new(acct("acct_A"));
         let store = MemoryDatastore::new();
         store.write(FencingToken(9), &[]).await.unwrap();
-        let err = resolve_platform_account(&stripe, &store, None, TOKEN)
+        let err = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
             .await
             .unwrap_err();
         assert!(matches!(&err, AccountError::Store(e) if e.kind == PortErrorKind::Fenced));
         assert!(!err.halts());
+    }
+
+    /// Resolves in a task while the clock is driven; returns the result and the time
+    /// it took on the clock.
+    async fn resolve_driven(
+        stripe: &FakeStripe,
+        store: &MemoryDatastore,
+    ) -> (Result<AccountId, AccountError>, Duration) {
+        let clock = clock();
+        let (s, d, c) = (stripe.clone(), store.clone(), clock.clone());
+        let task =
+            tokio::spawn(async move { resolve_platform_account(&s, &d, &c, None, TOKEN).await });
+        let result = finish(&clock, task, Duration::from_secs(61)).await;
+        (result, (clock.now() - t(0)).to_std().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_hung_stripe_call_times_out_without_halting() {
+        let stripe = FakeStripe::new(acct("acct_A"));
+        stripe.faults().hold();
+        let store = MemoryDatastore::new();
+        let (result, took) = resolve_driven(&stripe, &store).await;
+        let err = result.unwrap_err();
+        assert!(matches!(&err, AccountError::Stripe(e) if e.kind == PortErrorKind::Timeout));
+        assert!(!err.halts());
+        assert_eq!(took, CALL_TIMEOUT);
+        assert_eq!(stored(&store).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_hung_store_call_times_out_without_halting() {
+        let stripe = FakeStripe::new(acct("acct_A"));
+        let store = MemoryDatastore::new();
+        store.faults().hold();
+        let (result, took) = resolve_driven(&stripe, &store).await;
+        let err = result.unwrap_err();
+        assert!(matches!(&err, AccountError::Store(e) if e.kind == PortErrorKind::Timeout));
+        assert!(!err.halts());
+        assert_eq!(took, CALL_TIMEOUT);
+        store.faults().release();
+        assert_eq!(stored(&store).await, None);
     }
 }

@@ -168,14 +168,7 @@ impl LeaseKeeper {
         bound: Duration,
         call: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, PortError> {
-        tokio::select! {
-            biased;
-            result = call => result,
-            _ = self.clock.sleep(bound) => Err(PortError::new(
-                PortErrorKind::Timeout,
-                format!("lock call took longer than {bound:?}"),
-            )),
-        }
+        crate::engine::bounded(&*self.clock, bound, "lock call", call).await
     }
 
     /// `sleep`, cut short so that a held lease gets a tick at its deadline.
@@ -262,6 +255,7 @@ fn held_status(held: &Held) -> LeaseStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::testutil::finish;
     use crate::error::{PortError, PortErrorKind};
     use crate::fakes::{FakeClock, MemoryLock, StaticConfig};
     use crate::rules::testutil::t;
@@ -542,23 +536,6 @@ mod tests {
             "a".into(),
         );
         (keeper, lock)
-    }
-
-    /// Advances the clock a second at a time until `task` finishes; panics if it takes
-    /// more than `within`.
-    async fn finish<T>(clock: &FakeClock, task: tokio::task::JoinHandle<T>, within: Duration) -> T {
-        let start = clock.now();
-        loop {
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
-            if task.is_finished() {
-                return task.await.unwrap();
-            }
-            let spent = (clock.now() - start).to_std().unwrap();
-            assert!(spent < within, "still running after {spent:?}");
-            clock.advance(S(1));
-        }
     }
 
     #[tokio::test]
