@@ -19,6 +19,7 @@ pub mod observers;
 pub mod poller;
 pub mod settings_gate;
 pub mod throttle;
+pub mod worker;
 
 pub use crate::state::pipeline::{
     ErrorRecord, ErrorScope, Paused, PipelineState, PipelineStore, RunState,
@@ -30,6 +31,7 @@ pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use settings_gate::{AppliedSettings, SettingsGate};
 pub use throttle::{Lane, Throttle};
+pub use worker::{FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan};
 
 /// The bound the engine puts on each Stripe, datastore and notification call (design 7).
 /// It is above the HTTP Stripe client's default request timeout (30 s), so the

@@ -1,0 +1,414 @@
+//! Fetching one entity, and the children listed under it, from Stripe.
+
+use serde_json::Value;
+
+use super::CHILD_PAGE_LIMIT;
+use crate::error::{PortError, PortErrorKind};
+use crate::ids::{AccountId, EntityKey, EntityType, Scope};
+use crate::ports::stripe::{ListRequest, RetrieveRequest, Retrieved, StripeApi};
+use crate::registry::{self, List, Retrieve};
+use crate::settings::Settings;
+use crate::time::{Clock, Timestamp};
+
+/// An object as fetched, with the time read just before its request was made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchedRow {
+    pub key: EntityKey,
+    pub object: Value,
+    pub fetched_at: Timestamp,
+}
+
+/// What fetching an entity found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fetch {
+    Live {
+        row: FetchedRow,
+        children: Vec<FetchedRow>,
+    },
+    DeletedStub {
+        fetched_at: Timestamp,
+    },
+    NotFound {
+        fetched_at: Timestamp,
+    },
+}
+
+/// Fetches the entity `key` and, when it is live, its children of every mapped type.
+/// The caller passes a `StripeApi` that is already throttled and bounded.
+pub async fn fetch_entity(
+    stripe: &dyn StripeApi,
+    clock: &dyn Clock,
+    platform: &AccountId,
+    key: &EntityKey,
+    settings: &Settings,
+) -> Result<Fetch, PortError> {
+    if matches!(registry::info(key.kind).retrieve, Retrieve::None) {
+        return Err(PortError::new(
+            PortErrorKind::Invalid,
+            format!("{} is fetched through its parent", key.kind.as_str()),
+        ));
+    }
+    let mapping = settings.mappings.get(&key.kind).ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Invalid,
+            format!("{} has no mapping", key.kind.as_str()),
+        )
+    })?;
+    let scope = if key.account == *platform {
+        Scope::Platform
+    } else {
+        Scope::Connected(key.account.clone())
+    };
+    let fetched_at = clock.now();
+    let retrieved = stripe
+        .retrieve(&RetrieveRequest {
+            scope: scope.clone(),
+            kind: key.kind,
+            id: key.id.clone(),
+            api_version: mapping.api_version.clone(),
+        })
+        .await?;
+    let object = match retrieved {
+        Retrieved::DeletedStub => return Ok(Fetch::DeletedStub { fetched_at }),
+        Retrieved::NotFound => return Ok(Fetch::NotFound { fetched_at }),
+        Retrieved::Live(object) => object,
+    };
+    let mut children = Vec::new();
+    for child in registry::children(key.kind) {
+        if settings.mappings.contains_key(&child) {
+            children.extend(
+                fetch_children(
+                    stripe, clock, &scope, key, &object, fetched_at, child, settings,
+                )
+                .await?,
+            );
+        }
+    }
+    Ok(Fetch::Live {
+        row: FetchedRow {
+            key: key.clone(),
+            object,
+            fetched_at,
+        },
+        children,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_children(
+    stripe: &dyn StripeApi,
+    clock: &dyn Clock,
+    scope: &Scope,
+    parent: &EntityKey,
+    parent_object: &Value,
+    parent_fetched_at: Timestamp,
+    child: EntityType,
+    settings: &Settings,
+) -> Result<Vec<FetchedRow>, PortError> {
+    let child_version = &settings.mappings[&child].api_version;
+    let same_version = *child_version == settings.mappings[&parent.kind].api_version;
+    let List::OfParent { embedded_field, .. } = registry::info(child).list else {
+        unreachable!("a child type is listed per parent");
+    };
+    let row = |object: Value, fetched_at: Timestamp| {
+        let id = object["id"].as_str().unwrap_or_default().to_string();
+        FetchedRow {
+            key: EntityKey {
+                account: parent.account.clone(),
+                kind: child,
+                id,
+            },
+            object,
+            fetched_at,
+        }
+    };
+
+    if same_version {
+        match &parent_object[embedded_field] {
+            Value::Null => return Ok(Vec::new()),
+            Value::Object(list) if list.get("has_more") != Some(&Value::Bool(true)) => {
+                let data = list.get("data").and_then(Value::as_array);
+                return Ok(data
+                    .into_iter()
+                    .flatten()
+                    .map(|o| row(o.clone(), parent_fetched_at))
+                    .collect());
+            }
+            _ => {}
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let fetched_at = clock.now();
+        let page = stripe
+            .list(&ListRequest {
+                scope: scope.clone(),
+                kind: child,
+                parent_id: Some(parent.id.clone()),
+                cursor: cursor.clone(),
+                limit: CHILD_PAGE_LIMIT,
+                api_version: child_version.clone(),
+            })
+            .await?;
+        rows.extend(page.items.into_iter().map(|o| row(o, fetched_at)));
+        match page.next_cursor {
+            None => return Ok(rows),
+            Some(next) if cursor.as_ref() == Some(&next) => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!(
+                        "the {} list of {} did not advance",
+                        child.as_str(),
+                        parent.id
+                    ),
+                ));
+            }
+            Some(next) => cursor = Some(next),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::fakes::settings::with_mappings;
+    use crate::fakes::{FakeClock, FakeStripe};
+    use crate::ids::ApiVersion;
+    use crate::rules::testutil::t;
+
+    fn acct() -> AccountId {
+        AccountId("acct_test".into())
+    }
+
+    fn key_of(kind: EntityType, id: &str) -> EntityKey {
+        EntityKey {
+            account: acct(),
+            kind,
+            id: id.into(),
+        }
+    }
+
+    fn setup() -> (FakeStripe, FakeClock) {
+        (FakeStripe::new(acct()), FakeClock::new(t(100)))
+    }
+
+    async fn fetch(
+        stripe: &FakeStripe,
+        clock: &FakeClock,
+        key: &EntityKey,
+        settings: &Settings,
+    ) -> Result<Fetch, PortError> {
+        fetch_entity(stripe, clock, &acct(), key, settings).await
+    }
+
+    fn sub_settings() -> Settings {
+        with_mappings(&[EntityType::Subscription, EntityType::SubscriptionItem])
+    }
+
+    #[tokio::test]
+    async fn a_live_entity_is_fetched_at_the_time_of_the_request() {
+        let (stripe, clock) = setup();
+        let obj = json!({"id": "cus_1"});
+        stripe.put(&Scope::Platform, EntityType::Customer, obj.clone());
+        let settings = with_mappings(&[EntityType::Customer]);
+        let k = key_of(EntityType::Customer, "cus_1");
+        let got = fetch(&stripe, &clock, &k, &settings).await.unwrap();
+        assert_eq!(
+            got,
+            Fetch::Live {
+                row: FetchedRow {
+                    key: k,
+                    object: obj,
+                    fetched_at: t(100)
+                },
+                children: vec![]
+            }
+        );
+        clock.advance(std::time::Duration::from_secs(5));
+        let k = key_of(EntityType::Customer, "cus_1");
+        let Fetch::Live { row, .. } = fetch(&stripe, &clock, &k, &settings).await.unwrap() else {
+            panic!("live")
+        };
+        assert_eq!(row.fetched_at, t(105));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_stub_and_a_missing_entity_are_told_apart() {
+        let (stripe, clock) = setup();
+        stripe.delete(&Scope::Platform, EntityType::Customer, "cus_stub", true);
+        stripe.delete(&Scope::Platform, EntityType::Customer, "cus_gone", false);
+        let settings = with_mappings(&[EntityType::Customer]);
+        let stub = key_of(EntityType::Customer, "cus_stub");
+        let gone = key_of(EntityType::Customer, "cus_gone");
+        assert_eq!(
+            fetch(&stripe, &clock, &stub, &settings).await.unwrap(),
+            Fetch::DeletedStub { fetched_at: t(100) }
+        );
+        assert_eq!(
+            fetch(&stripe, &clock, &gone, &settings).await.unwrap(),
+            Fetch::NotFound { fetched_at: t(100) }
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_children_come_with_the_parent() {
+        let (stripe, clock) = setup();
+        let items = json!([
+            {"id": "si_1", "subscription": "sub_1"},
+            {"id": "si_2", "subscription": "sub_1"},
+        ]);
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": items, "has_more": false}}),
+        );
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let Fetch::Live { children, .. } =
+            fetch(&stripe, &clock, &k, &sub_settings()).await.unwrap()
+        else {
+            panic!("live")
+        };
+        assert_eq!(children.len(), 2);
+        assert_eq!(
+            children[0].key,
+            key_of(EntityType::SubscriptionItem, "si_1")
+        );
+        assert_eq!(children[1].key.id, "si_2");
+        assert!(children.iter().all(|c| c.fetched_at == t(100)));
+        assert_eq!(stripe.requests(), ["retrieve subscription sub_1"]);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_list_is_paged() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [], "has_more": true}}),
+        );
+        for i in 0..150 {
+            stripe.put(
+                &Scope::Platform,
+                EntityType::SubscriptionItem,
+                json!({"id": format!("si_{i:03}"), "subscription": "sub_1"}),
+            );
+        }
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let Fetch::Live { row, children } =
+            fetch(&stripe, &clock, &k, &sub_settings()).await.unwrap()
+        else {
+            panic!("live")
+        };
+        assert_eq!(children.len(), 150);
+        assert!(children.iter().all(|c| c.fetched_at >= row.fetched_at));
+        let lists = stripe
+            .requests()
+            .iter()
+            .filter(|r| *r == "list subscription_item")
+            .count();
+        assert_eq!(lists, 2);
+    }
+
+    #[tokio::test]
+    async fn a_child_on_another_api_version_is_listed() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [], "has_more": false}}),
+        );
+        stripe.put(
+            &Scope::Platform,
+            EntityType::SubscriptionItem,
+            json!({"id": "si_1", "subscription": "sub_1"}),
+        );
+        let mut settings = sub_settings();
+        settings
+            .mappings
+            .get_mut(&EntityType::SubscriptionItem)
+            .unwrap()
+            .api_version = ApiVersion("2025-01-01".into());
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let Fetch::Live { children, .. } = fetch(&stripe, &clock, &k, &settings).await.unwrap()
+        else {
+            panic!("live")
+        };
+        assert_eq!(children.len(), 1);
+        assert!(
+            stripe
+                .requests()
+                .contains(&"list subscription_item".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_embedded_field_means_no_children() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1"}),
+        );
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let Fetch::Live { children, .. } =
+            fetch(&stripe, &clock, &k, &sub_settings()).await.unwrap()
+        else {
+            panic!("live")
+        };
+        assert!(children.is_empty());
+        assert_eq!(stripe.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unmapped_child_type_is_not_fetched() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [{"id": "si_1"}], "has_more": true}}),
+        );
+        let settings = with_mappings(&[EntityType::Subscription]);
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let Fetch::Live { children, .. } = fetch(&stripe, &clock, &k, &settings).await.unwrap()
+        else {
+            panic!("live")
+        };
+        assert!(children.is_empty());
+        assert_eq!(stripe.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_account_is_fetched_in_its_scope() {
+        let (stripe, clock) = setup();
+        let other = AccountId("acct_2".into());
+        stripe.put(
+            &Scope::Connected(other.clone()),
+            EntityType::Customer,
+            json!({"id": "cus_1"}),
+        );
+        let k = EntityKey {
+            account: other,
+            kind: EntityType::Customer,
+            id: "cus_1".into(),
+        };
+        let settings = with_mappings(&[EntityType::Customer]);
+        assert!(matches!(
+            fetch(&stripe, &clock, &k, &settings).await.unwrap(),
+            Fetch::Live { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_type_without_retrieve_is_invalid() {
+        let (stripe, clock) = setup();
+        let settings = with_mappings(&[EntityType::Invoice, EntityType::InvoiceLineItem]);
+        let k = key_of(EntityType::InvoiceLineItem, "il_1");
+        let err = fetch(&stripe, &clock, &k, &settings).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(stripe.requests().is_empty());
+    }
+}
