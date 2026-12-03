@@ -318,7 +318,8 @@ impl Throttle {
         }
     }
 
-    /// A 429 blocks every bucket until `now + retry_after`, at most `MAX_RETRY_AFTER`.
+    /// A 429 blocks every bucket until `now + retry_after`, at most `MAX_RETRY_AFTER`,
+    /// and empties them, so they refill from the block's end at their rates.
     fn observe<T>(&self, result: &Result<T, PortError>) {
         let Err(PortError {
             kind: PortErrorKind::RateLimited { retry_after },
@@ -336,7 +337,13 @@ impl Throttle {
             .and_then(|d| now.checked_add_signed(d))
             .unwrap_or(Timestamp::MAX_UTC);
         let mut s = self.shared.state.lock().unwrap();
-        s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
+        let until = s.blocked_until.map_or(until, |b| b.max(until));
+        s.blocked_until = Some(until);
+        // Every bucket ramps up from empty at the block's end: tokens earned during
+        // the block would all go at once there, and likely bring the next 429.
+        s.lanes.iter_mut().for_each(|b| b.tokens = 0.0);
+        s.events.tokens = 0.0;
+        s.refilled_at = s.refilled_at.max(until);
     }
 }
 
@@ -599,17 +606,64 @@ mod tests {
             !stripe.requests().is_empty()
         })
         .await;
+        // The buckets ramp from empty at the block's end: Live's first token comes
+        // 1/8 s later, the events bucket's 1/5 s later.
         assert!(
-            spent >= Duration::from_secs(3) && spent <= Duration::from_millis(3050),
+            spent >= Duration::from_millis(3125) && spent <= Duration::from_millis(3150),
             "the first call after the 429 reached Stripe after {spent:?}"
         );
         drive(&w.clock, Duration::from_secs(1), || {
             w.stripe.requests().len() == 2
         })
         .await;
-        assert!(w.since(start) <= Duration::from_millis(3050));
+        assert!(w.since(start) <= Duration::from_millis(3220));
         a.await.unwrap().unwrap();
         b.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_429_block_releases_no_burst() {
+        // api_rps 10: Live 8/s, and Background idle, so Live can borrow up to 10/s.
+        let w = World::new(&limits(10.0, 0.2));
+        w.stripe.faults().fail_next(
+            1,
+            PortError::new(
+                PortErrorKind::RateLimited {
+                    retry_after: Some(Duration::from_secs(3)),
+                },
+                "slow down",
+            ),
+        );
+        let live = w.lane(Lane::Live);
+        live.retrieve(&retrieve("cus_0")).await.unwrap_err();
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let tasks = load(&live, &w.clock, 10, &done);
+        drive(&w.clock, Duration::from_secs(6), || {
+            w.clock.now() >= t(4) + chrono::Duration::milliseconds(500)
+        })
+        .await;
+        assert!(
+            done.lock().unwrap().iter().all(|at| *at >= t(3)),
+            "blocked until t(3)"
+        );
+        // At up to 10/s from empty: about 2 in the first 200 ms, never the 10 that a
+        // full second of tokens would release at once.
+        let first = done
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|at| **at <= t(3) + chrono::Duration::milliseconds(200))
+            .count();
+        assert!(
+            first <= 3,
+            "{first} calls in the first 200 ms after the block"
+        );
+        let second = finished_between(&done, 3, 4);
+        assert!(
+            (9..=11).contains(&second),
+            "{second} calls in the first second after the block"
+        );
+        tasks.iter().for_each(|h| h.abort());
     }
 
     #[tokio::test]
@@ -685,6 +739,9 @@ mod tests {
             settle().await;
             assert!(w.stripe.requests().is_empty(), "still blocked before 1 h");
             w.clock.advance(Duration::from_secs(1));
+            settle().await;
+            // The block is over; Live ramps from empty, a token every 1/8 s.
+            w.clock.advance(Duration::from_millis(125));
             settle().await;
             assert_eq!(w.stripe.requests(), ["retrieve customer cus_1"]);
             call.await.unwrap().unwrap();
