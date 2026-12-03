@@ -3,7 +3,7 @@
 //! records. The order of effects per entity is fixed: target write, tombstone change,
 //! required observers, acknowledgement (rules 6 and 7, section 7.9).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -92,10 +92,14 @@ pub struct WorkReport {
 }
 
 /// Runs units of notification work. Holds no state between units except when the
-/// target's clock was last checked.
+/// target's clock was last checked and which entities have a confirming refetch
+/// outstanding.
 pub struct Worker {
     deps: WorkerDeps,
     last_skew_check: Option<Timestamp>,
+    /// Entities with a confirming refetch published and not yet picked up. Memory
+    /// only: after a restart an outstanding confirm costs one extra fetch.
+    marked: HashSet<EntityKey>,
 }
 
 /// What becomes of one record read.
@@ -130,6 +134,8 @@ enum Fate {
 
 struct Item {
     record: PendingRecord,
+    /// A confirming refetch was outstanding when this unit picked the record up.
+    marked: bool,
     /// When the entity was fetched, if it was.
     fetched_at: Option<Timestamp>,
     fate: Fate,
@@ -147,6 +153,7 @@ impl Worker {
         Self {
             deps,
             last_skew_check: None,
+            marked: HashSet::new(),
         }
     }
 
@@ -171,7 +178,15 @@ impl Worker {
             next_due_at: page.next_due_at,
             ..WorkReport::default()
         };
+        let marked: Vec<bool> = page
+            .records
+            .iter()
+            .map(|r| self.marked.remove(&r.key))
+            .collect();
         let mut items = self.triage(page.records, ctx.settings).await?;
+        for (item, marked) in items.iter_mut().zip(marked) {
+            item.marked = marked;
+        }
         self.fetch_and_plan(&mut items, now, ctx, &mut report)
             .await?;
         let has_ops = items.iter().any(|i| matches!(i.fate, Fate::Write { .. }));
@@ -236,6 +251,7 @@ impl Worker {
                 };
                 Item {
                     record,
+                    marked: false,
                     fetched_at: None,
                     fate,
                 }
@@ -508,13 +524,16 @@ impl Worker {
             .await
     }
 
-    /// Step 11 (rule 10): a complete entity whose own row changed is notified again,
-    /// observed so that it comes of age `confirm_refetch_after` from now. Published
-    /// after the observers accepted the unit's events (so a failed delivery is repeated
-    /// under the same sequence and event IDs) and before the acknowledgement, which
-    /// then leaves the record pending.
+    /// Step 11 (rule 10): after a complete live write the entity is notified again,
+    /// observed so that it comes of age `confirm_refetch_after` from now, unless the
+    /// write was itself a confirm that found nothing new (`Unchanged` while marked):
+    /// so a first fetch is always confirmed, and a confirm that finds a difference is
+    /// confirmed again. Deletes and skips are not confirmed. Published after the
+    /// observers accepted the unit's events (so a failed delivery is repeated under
+    /// the same sequence and event IDs) and before the acknowledgement, which then
+    /// leaves the record pending. A published entity is marked.
     async fn confirm(
-        &self,
+        &mut self,
         items: &[Item],
         now: Timestamp,
         settings: &Settings,
@@ -528,10 +547,15 @@ impl Worker {
             .iter()
             .filter(|item| item.complete())
             .filter(|item| match &item.fate {
-                Fate::Write { outcomes, .. } => matches!(
-                    outcomes.first(),
-                    Some(Some(RowOutcome::Inserted | RowOutcome::Updated))
-                ),
+                Fate::Write { ops, outcomes, .. } => {
+                    let live = matches!(ops.first(), Some((_, RowOp::Upsert { .. })));
+                    let changed = matches!(
+                        outcomes.first(),
+                        Some(Some(RowOutcome::Inserted | RowOutcome::Updated))
+                    );
+                    let unchanged = matches!(outcomes.first(), Some(Some(RowOutcome::Unchanged)));
+                    live && (changed || (unchanged && !item.marked))
+                }
                 _ => false,
             })
             .map(|item| Notification {
@@ -546,6 +570,7 @@ impl Worker {
         }
         self.bounded("confirm publish", self.deps.sink.publish(&notes))
             .await?;
+        self.marked.extend(notes.into_iter().map(|n| n.key));
         due_by(report, later(now, after));
         Ok(())
     }

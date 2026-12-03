@@ -132,6 +132,25 @@ impl NotificationSource for GatedAcks {
     }
 }
 
+/// A notification sink over a shared `MemoryNotifications` whose `publish` can be
+/// failed on its own.
+struct GatedSink {
+    inner: MemoryNotifications,
+    publish: Faults,
+}
+
+#[async_trait]
+impl NotificationSink for GatedSink {
+    async fn publish(&self, notes: &[Notification]) -> Result<(), PortError> {
+        self.publish.check().await?;
+        self.inner.publish(notes).await
+    }
+
+    async fn heartbeat(&self, receiver: &str, at: Timestamp) -> Result<(), PortError> {
+        self.inner.heartbeat(receiver, at).await
+    }
+}
+
 struct World {
     clock: FakeClock,
     stripe: FakeStripe,
@@ -225,6 +244,13 @@ impl World {
             token: FencingToken(1),
             deadline: t(1_000_000),
         }
+    }
+
+    /// A worker whose confirming refetches go to `sink`.
+    fn worker_with_sink(&self, sink: Arc<dyn NotificationSink>) -> Worker {
+        let mut worker = self.worker();
+        worker.deps.sink = sink;
+        worker
     }
 
     async fn run(&self, worker: &mut Worker) -> Result<WorkReport, PortError> {
@@ -1111,8 +1137,77 @@ async fn a_failing_required_observer_with_confirm_on_keeps_event_ids() {
         ]
     );
     // The repeat finds the row already written and gets `Unchanged` (design 7.9's
-    // known limit), so under the "Inserted or Updated" rule it schedules no confirm.
+    // known limit). The entity was not marked, so the confirm is still published.
     assert_eq!(w.written()[0].1, RowOutcome::Unchanged);
+    assert_eq!(report.next_due_at, Some(w.now() + S(10)));
+    let record = w.record(&cus("cus_1")).await;
+    assert_eq!(record.seq, Seq(2), "the confirm was published");
+}
+
+#[tokio::test]
+async fn a_stale_unchanged_write_is_still_confirmed() {
+    let w = World::with(&[EntityType::Customer], confirm_after(10));
+    let mut worker = w.worker();
+    w.put(EntityType::Customer, json!({"id": "cus_1", "version": 1}));
+    w.notify(&cus("cus_1")).await;
+    w.run(&mut worker).await.unwrap();
+    // The first fetch's confirm finds nothing new: the chain ends.
+    w.advance(S(10));
+    w.run(&mut worker).await.unwrap();
+    assert_eq!(w.stats().await.pending, 0);
+
+    // A change is announced, but the fetch reads version 1 again (stale).
+    w.advance(S(5));
+    w.notify(&cus("cus_1")).await;
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.acked, 1);
+    assert_eq!(w.written()[2].1, RowOutcome::Unchanged);
+    assert_eq!(report.next_due_at, Some(w.now() + S(10)));
+    assert_eq!(w.stats().await.pending, 1, "pending again after the delay");
+
+    w.advance(S(9));
+    assert_eq!(w.run(&mut worker).await.unwrap().read, 0);
+    w.advance(S(1));
+    w.put(EntityType::Customer, json!({"id": "cus_1", "version": 2}));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.read, 1);
+    assert_eq!(w.written()[3].1, RowOutcome::Updated);
+    assert_eq!(w.row(&cus("cus_1")).unwrap().snapshot["version"], 2);
+}
+
+#[tokio::test]
+async fn a_failed_confirm_publish_leaves_the_entity_unmarked() {
+    let w = World::with(&[EntityType::Customer], confirm_after(10));
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    // The confirm publish goes to a sink that fails once.
+    let sink = GatedSink {
+        inner: w.notes.clone(),
+        publish: Faults::default(),
+    };
+    sink.publish.fail_next(1, unavailable());
+    let mut worker = w.worker_with_sink(Arc::new(sink));
+    let err = w.run(&mut worker).await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    assert_eq!(w.record(&cus("cus_1")).await.seq, Seq(1));
+
+    // The repeat writes `Unchanged`; the entity is not marked, so it is confirmed.
+    w.advance(S(1));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.acked, 1);
+    assert_eq!(w.written().last().unwrap().1, RowOutcome::Unchanged);
+    assert_eq!(report.next_due_at, Some(w.now() + S(10)));
+    assert_eq!(w.record(&cus("cus_1")).await.seq, Seq(2));
+}
+
+#[tokio::test]
+async fn a_delete_is_not_confirmed() {
+    let w = World::with(&[EntityType::Customer], confirm_after(10));
+    w.stripe
+        .delete(&Scope::Platform, EntityType::Customer, "cus_1", true);
+    w.notify(&cus("cus_1")).await;
+    let report = w.run(&mut w.worker()).await.unwrap();
+    assert_eq!(report.acked, 1);
     assert_eq!(w.stats().await.pending, 0);
 }
 
