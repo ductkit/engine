@@ -41,6 +41,8 @@ pub struct CachingSecrets<S> {
     clock: Arc<dyn Clock>,
     ttl: Duration,
     cache: Mutex<SecretCache>,
+    /// One async lock per reference: provider `get`s of a reference never overlap.
+    fetching: Mutex<HashMap<SecretRef, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<S: Secrets> CachingSecrets<S> {
@@ -50,6 +52,20 @@ impl<S: Secrets> CachingSecrets<S> {
             clock,
             ttl,
             cache: Mutex::new(SecretCache::default()),
+            fetching: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached(&self, r: &SecretRef, now: Timestamp) -> Option<Secret> {
+        let cache = self.cache.lock().unwrap();
+        match cache.entries.get(r) {
+            Some((fetched_at, secret))
+                if is_fresh(*fetched_at, now, self.ttl)
+                    && !cache.is_rejected(r, &secret.version) =>
+            {
+                Some(secret.clone())
+            }
+            _ => None,
         }
     }
 }
@@ -57,15 +73,21 @@ impl<S: Secrets> CachingSecrets<S> {
 #[async_trait]
 impl<S: Secrets> Secrets for CachingSecrets<S> {
     async fn get(&self, r: &SecretRef) -> Result<Secret, PortError> {
+        if let Some(secret) = self.cached(r, self.clock.now()) {
+            return Ok(secret);
+        }
+        let lock = self
+            .fetching
+            .lock()
+            .unwrap()
+            .entry(r.clone())
+            .or_default()
+            .clone();
+        let _fetching = lock.lock().await;
+        // A caller that waited may find the value its predecessor fetched.
         let now = self.clock.now();
-        {
-            let cache = self.cache.lock().unwrap();
-            if let Some((fetched_at, secret)) = cache.entries.get(r)
-                && is_fresh(*fetched_at, now, self.ttl)
-                && !cache.is_rejected(r, &secret.version)
-            {
-                return Ok(secret.clone());
-            }
+        if let Some(secret) = self.cached(r, now) {
+            return Ok(secret);
         }
         let secret = self.inner.get(r).await?;
         let mut cache = self.cache.lock().unwrap();
@@ -246,6 +268,120 @@ mod tests {
         assert_eq!(c.get(&r).await.unwrap().values[0].expose(), "v2");
         assert_eq!(inner.gets(), 2);
         // v2 is cached normally.
+        c.get(&r).await.unwrap();
+        assert_eq!(inner.gets(), 2);
+    }
+
+    /// A provider that holds `get`s of one reference until released.
+    struct BlockOne {
+        inner: StaticSecrets,
+        blocked: SecretRef,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl Secrets for BlockOne {
+        async fn get(&self, r: &SecretRef) -> Result<Secret, PortError> {
+            if *r == self.blocked {
+                self.gate.acquire().await.unwrap().forget();
+            }
+            self.inner.get(r).await
+        }
+
+        async fn report_rejected(
+            &self,
+            r: &SecretRef,
+            version: &crate::ports::secrets::SecretVersion,
+        ) -> Result<(), PortError> {
+            self.inner.report_rejected(r, version).await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_gets_at_expiry_call_the_provider_once() {
+        let inner = StaticSecrets::new();
+        inner.set("k", &["v1"]);
+        let clock = FakeClock::new(t(0));
+        let c = Arc::new(CachingSecrets::new(
+            inner.clone(),
+            Arc::new(clock.clone()),
+            Duration::from_secs(60),
+        ));
+        let r = SecretRef("k".into());
+        c.get(&r).await.unwrap();
+        clock.advance(Duration::from_secs(61));
+        inner.faults().hold();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (c, r) = (c.clone(), r.clone());
+                tokio::spawn(async move { c.get(&r).await.unwrap() })
+            })
+            .collect();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        inner.faults().release();
+        for task in tasks {
+            assert_eq!(task.await.unwrap().values[0].expose(), "v1");
+        }
+        assert_eq!(inner.gets(), 2); // the first fill, then one refresh
+    }
+
+    #[tokio::test]
+    async fn gets_of_different_references_do_not_wait_for_each_other() {
+        let inner = StaticSecrets::new();
+        inner.set("a", &["va"]);
+        inner.set("b", &["vb"]);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let c = Arc::new(CachingSecrets::new(
+            BlockOne {
+                inner: inner.clone(),
+                blocked: SecretRef("a".into()),
+                gate: gate.clone(),
+            },
+            Arc::new(FakeClock::new(t(0))),
+            Duration::from_secs(60),
+        ));
+        let a = {
+            let c = c.clone();
+            tokio::spawn(async move { c.get(&SecretRef("a".into())).await.unwrap() })
+        };
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let b = c.get(&SecretRef("b".into())).await.unwrap();
+        assert_eq!(b.values[0].expose(), "vb");
+        assert!(!a.is_finished());
+        gate.add_permits(1);
+        assert_eq!(a.await.unwrap().values[0].expose(), "va");
+    }
+
+    #[tokio::test]
+    async fn a_rejection_reported_during_a_fetch_is_not_cached_by_it() {
+        let inner = StaticSecrets::new();
+        inner.set("k", &["v1"]);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let c = Arc::new(CachingSecrets::new(
+            Gated {
+                inner: inner.clone(),
+                gate: gate.clone(),
+            },
+            Arc::new(FakeClock::new(t(0))),
+            Duration::from_secs(60),
+        ));
+        let r = SecretRef("k".into());
+        let fetch = {
+            let (c, r) = (c.clone(), r.clone());
+            tokio::spawn(async move { c.get(&r).await.unwrap() })
+        };
+        while inner.gets() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let v1 = crate::ports::secrets::SecretVersion("1".into());
+        c.report_rejected(&r, &v1).await.unwrap();
+        gate.add_permits(1);
+        assert_eq!(fetch.await.unwrap().version, v1);
+        gate.add_permits(1);
         c.get(&r).await.unwrap();
         assert_eq!(inner.gets(), 2);
     }
