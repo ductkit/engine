@@ -48,6 +48,8 @@ pub struct TaskHealth {
     pub last_error: Option<String>,
     pub last_error_at: Option<Timestamp>,
     pub last_ok_at: Option<Timestamp>,
+    /// The first failure of the current streak of failures; `None` after a success.
+    pub failing_since: Option<Timestamp>,
 }
 
 /// What every task reports into. Clones share state.
@@ -66,27 +68,35 @@ impl Health {
         self.with(task, |h| h.running = running);
     }
 
-    /// Zeroes `consecutive_failures`.
+    /// Zeroes `consecutive_failures` and ends the failure streak.
     pub fn ok(&self, task: TaskName, at: Timestamp) {
         self.with(task, |h| {
             h.consecutive_failures = 0;
+            h.failing_since = None;
             h.last_ok_at = Some(at);
         });
     }
 
-    /// Adds one to `restarts` and `consecutive_failures`; returns the latter.
+    /// Adds one to `restarts` and `consecutive_failures`, and starts a failure streak at
+    /// `at` if none is running; returns the consecutive failures.
     pub fn failed(&self, task: TaskName, at: Timestamp, error: &PortError) -> u32 {
         self.with(task, |h| {
             h.restarts = h.restarts.saturating_add(1);
             h.consecutive_failures = h.consecutive_failures.saturating_add(1);
+            h.failing_since.get_or_insert(at);
             h.last_error = Some(error.to_string());
             h.last_error_at = Some(at);
             h.consecutive_failures
         })
     }
 
+    /// When the task's current failure streak began, if it is failing.
+    pub fn failing_since(&self, task: TaskName) -> Option<Timestamp> {
+        self.with(task, |h| h.failing_since)
+    }
+
     /// Records `error` as the last one without counting it as a failure (a rate limit,
-    /// which only slows the task down).
+    /// which only slows the task down); a failure streak neither starts nor ends.
     pub fn noted(&self, task: TaskName, at: Timestamp, error: &PortError) {
         self.with(task, |h| {
             h.last_error = Some(error.to_string());
@@ -119,6 +129,7 @@ fn fresh(task: TaskName) -> TaskHealth {
         last_error: None,
         last_error_at: None,
         last_ok_at: None,
+        failing_since: None,
     }
 }
 
@@ -134,7 +145,9 @@ mod tests {
         let e = PortError::new(PortErrorKind::Unavailable, "down");
         assert_eq!(h.failed(TaskName::Worker, t(1), &e), 1);
         assert_eq!(h.failed(TaskName::Worker, t(2), &e), 2);
+        assert_eq!(h.failing_since(TaskName::Worker), Some(t(1)));
         h.ok(TaskName::Worker, t(3));
+        assert_eq!(h.failing_since(TaskName::Worker), None);
         let s = h.snapshot();
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].consecutive_failures, 0);

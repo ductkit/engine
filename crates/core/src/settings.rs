@@ -161,7 +161,10 @@ pub struct Thresholds {
     #[serde(with = "duration")]
     pub receiver_silence_backfill_after: Duration,
     pub max_entity_attempts: u32,
-    pub max_task_restarts: u32,
+    /// A task whose step has failed continuously for this long halts (its type or the
+    /// pipeline) at its next failure. Zero halts on the first counted failure.
+    #[serde(with = "duration")]
+    pub halt_failing_task_after: Duration,
     pub halt_pipeline_on_type_error: bool,
 }
 
@@ -171,7 +174,7 @@ impl Default for Thresholds {
             offline_backfill_after: Duration::from_secs(7 * 24 * 3600),
             receiver_silence_backfill_after: Duration::from_secs(60 * 3600),
             max_entity_attempts: 10,
-            max_task_restarts: 5,
+            halt_failing_task_after: Duration::from_secs(600),
             halt_pipeline_on_type_error: false,
         }
     }

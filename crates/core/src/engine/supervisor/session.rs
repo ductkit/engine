@@ -544,20 +544,21 @@ impl Coordinator {
             return Some(End::Fenced);
         }
         let permanent = permanent.unwrap_or(error.class() == ErrorClass::Permanent);
-        let max = self.thresholds().max_task_restarts;
+        let halt_after = self.thresholds().halt_failing_task_after;
         let kind = kind_name(error.kind);
         let ctx = self.ctx.clone();
-        let wait = match step_failed(&ctx, TaskName::Session, &error, kind, permanent, max).await {
-            Failed::Retry(wait) => wait,
-            Failed::Halt(raise) => {
-                let records = &mut session.records;
-                if let Some(end) = self.apply_changes(records, vec![raise], Vec::new()).await {
-                    return Some(end);
+        let wait =
+            match step_failed(&ctx, TaskName::Session, &error, kind, permanent, halt_after).await {
+                Failed::Retry(wait) => wait,
+                Failed::Halt(raise) => {
+                    let records = &mut session.records;
+                    if let Some(end) = self.apply_changes(records, vec![raise], Vec::new()).await {
+                        return Some(end);
+                    }
+                    // Halted: what failed is tried again only rarely.
+                    TASK_BACKOFF_MAX
                 }
-                // Halted: what failed is tried again only rarely.
-                TASK_BACKOFF_MAX
-            }
-        };
+            };
         session.retry_at = Some(add(ctx.clock.now(), wait));
         None
     }
@@ -721,9 +722,9 @@ impl Coordinator {
             }
             Err(e) if e.is_panic() => {
                 let error = PortError::new(PortErrorKind::Other, "panicked");
-                let max = self.thresholds().max_task_restarts;
+                let halt_after = self.thresholds().halt_failing_task_after;
                 let ctx = self.ctx.clone();
-                match step_failed(&ctx, task, &error, "panicked", false, max).await {
+                match step_failed(&ctx, task, &error, "panicked", false, halt_after).await {
                     Failed::Retry(wait) => {
                         self.spawn_loop(session, task, wait);
                         None

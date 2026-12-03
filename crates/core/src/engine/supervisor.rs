@@ -368,16 +368,18 @@ enum Failed {
 }
 
 /// The policy for a failed step of `task` (never `Fenced`, which ends the session).
-/// A rate limit is recorded without counting and waited out (D8). Any other error is
-/// counted; it halts the pipeline with `{task}/{kind}` when `permanent` or past
-/// `max_task_restarts`, and is otherwise retried with backoff after a `TaskRestarted`.
+/// A rate limit is recorded without counting and waited out (D8): it neither starts
+/// nor ends a failure streak. Any other error is counted; it halts the pipeline with
+/// `{task}/{kind}` when `permanent`, or when the task has been failing for at least
+/// `halt_after` (since the first failure of its streak), and is otherwise retried with
+/// backoff after a `TaskRestarted`.
 async fn step_failed(
     ctx: &Context,
     task: TaskName,
     error: &PortError,
     kind: &str,
     permanent: bool,
-    max_task_restarts: u32,
+    halt_after: Duration,
 ) -> Failed {
     let now = ctx.clock.now();
     if let PortErrorKind::RateLimited { retry_after } = error.kind {
@@ -389,7 +391,9 @@ async fn step_failed(
         return Failed::Retry(retry_after.unwrap_or(RATE_LIMIT_WAIT));
     }
     let failures = ctx.health.failed(task, now, error);
-    if permanent || failures > max_task_restarts {
+    let since = ctx.health.failing_since(task).unwrap_or(now);
+    let failing_for = (now - since).to_std().unwrap_or_default();
+    if permanent || failing_for >= halt_after {
         return Failed::Halt(Raise {
             id: format!("{}/{kind}", task.as_str()),
             scope: ErrorScope::Pipeline,

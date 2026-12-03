@@ -105,9 +105,9 @@ impl Runner {
             return Err(LoopExit::Fenced);
         }
         let permanent = error.class() == ErrorClass::Permanent;
-        let max = settings.thresholds.max_task_restarts;
+        let halt_after = settings.thresholds.halt_failing_task_after;
         let kind = kind_name(error.kind);
-        match step_failed(&self.ctx, self.task, &error, kind, permanent, max).await {
+        match step_failed(&self.ctx, self.task, &error, kind, permanent, halt_after).await {
             Failed::Retry(wait) => Ok(wait),
             Failed::Halt(raise) => {
                 self.raise(raise).await;

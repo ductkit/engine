@@ -379,7 +379,12 @@ impl Rig {
 
     /// Advances the clock a second at a time, yielding in between so the engine's tasks
     /// run, until `cond` holds; panics after 10 simulated minutes.
-    async fn until(&self, what: &str, mut cond: impl FnMut() -> bool) {
+    async fn until(&self, what: &str, cond: impl FnMut() -> bool) {
+        self.until_within(what, S(600), cond).await;
+    }
+
+    /// As `until`, panicking after `limit` of simulated time.
+    async fn until_within(&self, what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
         let start = self.clock.now();
         loop {
             for _ in 0..100 {
@@ -389,7 +394,7 @@ impl Rig {
                 return;
             }
             let spent = (self.clock.now() - start).to_std().unwrap();
-            assert!(spent < S(600), "{what}: still not so after {spent:?}");
+            assert!(spent < limit, "{what}: still not so after {spent:?}");
             self.clock.advance(S(1));
         }
     }
@@ -572,18 +577,34 @@ async fn a_lost_lease_stops_work_and_a_new_one_resumes_it() {
     engine.shutdown(&rig).await;
 }
 
+/// When the observer saw the first event of `kind`.
+fn first_at(rig: &Rig, f: impl Fn(&EventKind) -> bool) -> Option<Timestamp> {
+    rig.observer
+        .events()
+        .into_iter()
+        .find(|e| f(&e.kind))
+        .map(|e| e.at)
+}
+
 #[tokio::test]
-async fn a_failing_poller_is_retried_then_halts_the_pipeline() {
-    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 3);
+async fn a_task_failing_for_the_threshold_halts() {
+    let rig = Rig::new(&[Customer]);
+    let threshold = rig.settings.thresholds.halt_failing_task_after;
+    assert_eq!(threshold, S(600), "the default");
     let stripe = rig.rigged(None);
     stripe
         .events
         .fail_next(10_000, PortError::new(PortErrorKind::Unavailable, "down"));
     let engine = rig.start_on(stripe.clone(), "a");
-    rig.until("halted", || rig.halted()).await;
+    rig.until_within("halted", S(900), || rig.halted()).await;
 
+    // The poller fails at 0, 1, 3, 7, 15, 31 and 63 s, then every 60 s (the backoff
+    // cap): the failure at 603 s is the first at or after the threshold.
+    let first = first_at(&rig, restarts_of("poller_v1")).unwrap();
+    let halted = first_at(&rig, |k| matches!(k, EventKind::Halted { .. })).unwrap();
+    assert_eq!((halted - first).to_std().unwrap(), S(603));
     let kinds = rig.kinds();
-    assert_eq!(rig.count(restarts_of("poller_v1")), 3, "{kinds:?}");
+    assert_eq!(rig.count(restarts_of("poller_v1")), 15, "{kinds:?}");
     let halted = kinds
         .iter()
         .position(|k| matches!(k, EventKind::Halted { .. }))
@@ -603,10 +624,29 @@ async fn a_failing_poller_is_retried_then_halts_the_pipeline() {
     assert_eq!(rig.state().run_state(false), RunState::Halted);
 
     let (calls, requests) = (stripe.events.calls(), rig.stripe.requests().len());
-    assert_eq!(calls, 4);
+    assert_eq!(calls, 16);
     rig.idle(S(120)).await;
     assert_eq!(stripe.events.calls(), calls, "no further events call");
     assert_eq!(rig.stripe.requests().len(), requests);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_short_outage_is_ridden_out() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    // Failures at 0, 1, 3, 7, 15, 31, 63 and 123 s: about two minutes of outage.
+    stripe
+        .events
+        .fail_next(8, PortError::new(PortErrorKind::Unavailable, "down"));
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(rig.count(restarts_of("poller_v1")), 8);
+    assert!(!rig.halted());
+    assert!(rig.state().errors.is_empty());
     engine.shutdown(&rig).await;
 }
 
@@ -862,7 +902,7 @@ async fn a_shutdown_while_a_halt_stops_the_loops_keeps_the_grace() {
 
 #[tokio::test]
 async fn a_required_observer_outage_stalls_and_then_recovers() {
-    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 20);
+    let rig = Rig::new(&[Customer]);
     let engine = rig.start();
     rig.polling().await;
     rig.observer_down.store(true, Ordering::SeqCst);
@@ -883,7 +923,8 @@ async fn a_required_observer_outage_stalls_and_then_recovers() {
 
 #[tokio::test]
 async fn a_session_step_that_keeps_failing_halts_and_stops_the_loops() {
-    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 2);
+    // The step fails at 0, 1, 3 and 7 s; the last is past the threshold.
+    let rig = Rig::with(&[Customer], |s| s.thresholds.halt_failing_task_after = S(5));
     let engine = rig.start();
     rig.polling().await;
     let unavailable = PortError::new(PortErrorKind::Unavailable, "target down");
@@ -892,7 +933,7 @@ async fn a_session_step_that_keeps_failing_halts_and_stops_the_loops() {
     rig.config.set(rig.settings.clone());
     rig.until("halted", || rig.halted()).await;
 
-    assert_eq!(rig.count(restarts_of("session")), 2);
+    assert_eq!(rig.count(restarts_of("session")), 3);
     assert_eq!(
         rig.kinds()
             .into_iter()
