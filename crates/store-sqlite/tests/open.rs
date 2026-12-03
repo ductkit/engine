@@ -18,8 +18,16 @@ fn pragma(path: &std::path::Path, name: &str) -> rusqlite::types::Value {
 fn open_creates_a_file_at_the_current_schema_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
-    let _store = SqliteStore::open(&path, clock(), StoreOptions::default()).unwrap();
+    let store = SqliteStore::open(&path, clock(), StoreOptions::default()).unwrap();
     assert!(path.exists());
+    assert_eq!(
+        pragma(&path, "synchronous"),
+        rusqlite::types::Value::Integer(2)
+    );
+    // `synchronous` is per connection: every connection of the store runs FULL.
+    let own = store.connection_pragma("synchronous").unwrap();
+    assert_eq!(own.len(), 2, "the main and the lock connection");
+    assert!(own.iter().all(|v| *v == 2), "{own:?}");
     assert_eq!(
         pragma(&path, "user_version"),
         rusqlite::types::Value::Integer(SCHEMA_VERSION)

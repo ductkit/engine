@@ -76,7 +76,7 @@ impl Lock for SqliteStore {
         let pipeline = pipeline.clone();
         let holder = holder.to_string();
         let clock = self.clock.clone();
-        self.with_conn(move |conn| {
+        self.with_lock_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(port_error)?;
@@ -115,7 +115,7 @@ impl Lock for SqliteStore {
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease, PortError> {
         let lease = lease.clone();
         let clock = self.clock.clone();
-        self.with_conn(move |conn| {
+        self.with_lock_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(port_error)?;
@@ -146,7 +146,7 @@ impl Lock for SqliteStore {
     async fn release(&self, lease: &Lease) -> Result<(), PortError> {
         let lease = lease.clone();
         let clock = self.clock.clone();
-        self.with_conn(move |conn| {
+        self.with_lock_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(port_error)?;

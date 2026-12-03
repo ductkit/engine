@@ -16,4 +16,4 @@ tokio.workspace = true
 ductkit-core = { workspace = true, features = ["test-util"] }
 chrono.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

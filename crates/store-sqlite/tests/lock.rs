@@ -116,3 +116,27 @@ async fn out_of_range_ttl_is_invalid_not_a_panic() {
         .unwrap_err();
     assert_eq!(e.kind, ductkit_core::error::PortErrorKind::Invalid);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renew_does_not_wait_behind_the_other_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(start());
+    let store = SqliteStore::open(
+        &dir.path().join("store.db"),
+        Arc::new(clock.clone()),
+        StoreOptions::default(),
+    )
+    .unwrap();
+    let lease = store.acquire(&pid("p"), "a", TTL).await.unwrap().unwrap();
+    let hold = Duration::from_secs(2);
+    let held = store.hold_connection(hold);
+    let started = std::time::Instant::now();
+    let renewed = store.renew(&lease, TTL).await.unwrap();
+    let took = started.elapsed();
+    held.join().unwrap();
+    assert_eq!(renewed.token, lease.token);
+    assert!(
+        took < hold / 4,
+        "renew waited {took:?} behind the main connection"
+    );
+}

@@ -7,7 +7,7 @@ use ductkit_core::error::PortErrorKind;
 use ductkit_core::fakes::FakeClock;
 use ductkit_core::ids::{AccountId, EntityKey, EntityType, FencingToken, Seq};
 use ductkit_core::ports::notify::{
-    Notification, NotificationSink, NotificationSource, PendingQuery, Source,
+    Notification, NotificationSink, NotificationSource, ParkItem, PendingQuery, Source,
 };
 use ductkit_core::time::Timestamp;
 use ductkit_store_sqlite::{SqliteStore, StoreOptions};
@@ -178,4 +178,62 @@ async fn a_heartbeat_from_another_connection_does_not_end_the_wait() {
         started.elapsed() >= Duration::from_millis(600),
         "only a publish ends the wait"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deadline_looks_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let a = open(&path, StoreOptions::default());
+    let b = open(&path, StoreOptions::default());
+    let k = key("cus_1");
+    a.publish(&[note(&k, t(1))]).await.unwrap();
+    a.park(
+        FencingToken(1),
+        &[ParkItem {
+            key: k.clone(),
+            seq: Seq(1),
+            error: "boom".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    // Unparking is not a publish: it does not end the wait, but the record it makes due
+    // must show in the look at the deadline.
+    let other = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(b.unpark(FencingToken(1), None).await.unwrap(), 1);
+    });
+    let started = Instant::now();
+    let page = a
+        .pending(&query(t(10), Duration::from_millis(600)))
+        .await
+        .unwrap();
+    other.await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].key, k);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_clock_ends_the_wait_without_spinning() {
+    let store = SqliteStore::open_in_memory(clock(), StoreOptions::default()).unwrap();
+    let started = Instant::now();
+    let page = store
+        .pending(&query(t(10), Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    assert!(page.records.is_empty());
+    assert!(took < Duration::from_secs(2), "took {took:?} in real time");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_inside_the_connection_does_not_poison_the_store() {
+    let store = SqliteStore::open_in_memory(clock(), StoreOptions::default()).unwrap();
+    let err = store.panic_in_transaction().await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Other);
+    // The panic dropped and rolled back its transaction, so the store is usable.
+    store.publish(&[note(&key("cus_1"), t(1))]).await.unwrap();
+    assert_eq!(store.stats().await.unwrap().pending, 1);
 }

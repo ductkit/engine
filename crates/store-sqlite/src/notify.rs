@@ -2,7 +2,7 @@
 //! and `meta` tables.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::TimeDelta;
@@ -391,16 +391,18 @@ impl NotificationSource for SqliteStore {
         if !page.records.is_empty() || query.wait.is_zero() {
             return Ok(page);
         }
-        // The wait only bounds a long-poll, so it uses real time. A publish through this
-        // store fires `wake`; one from another connection or process moves `last_seq`,
-        // checked every `POLL` once `data_version` shows another connection committed.
-        // Either ends the wait with one more look, as the port requires, due or not.
-        let deadline = Instant::now() + query.wait;
+        // The wait only bounds a long-poll, so it uses the runtime's clock, the one
+        // `timeout` sleeps on (a paused test clock then ends it without spinning). A
+        // publish through this store fires `wake`; one from another connection or process
+        // moves `last_seq`, checked every `POLL` once `data_version` shows another
+        // connection committed. Either ends the wait with one more look, as does the
+        // deadline: the port looks once more after the wait, and a change that is not a
+        // publish (another connection unparking a record) may have made one due meanwhile.
+        let deadline = tokio::time::Instant::now() + query.wait;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                // Every poll up to the deadline found no publish: `page` is current.
-                return Ok(page);
+                break;
             }
             if tokio::time::timeout(left.min(POLL), woken.as_mut())
                 .await
@@ -413,8 +415,9 @@ impl NotificationSource for SqliteStore {
                     continue;
                 }
             }
-            return Ok(self.look(&query).await?.0);
+            break;
         }
+        Ok(self.look(&query).await?.0)
     }
 
     async fn ack(&self, token: FencingToken, items: &[(EntityKey, Seq)]) -> Result<(), PortError> {
