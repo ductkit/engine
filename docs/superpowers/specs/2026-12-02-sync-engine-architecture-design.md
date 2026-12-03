@@ -87,7 +87,7 @@ These are the engine's contract. Each is a pure function or a trait contract, te
 9. **One entity at a time.** Within an instance, operations on one entity never overlap.
 10. **Convergence needs sweeps.** The guard does not catch a stale read (a later fetch returning older data), and silent changes produce no notification. Two settings narrow the stale-read window without closing it:
     - **Refetch wait** (on by default, small): a notification is processed only once it is this old, so most of Stripe's read lag has passed. It costs delay, not API calls.
-    - **Confirming refetch** (off by default): after a write, the entity is fetched again after a configurable delay and written if it differs. It doubles live API calls.
+    - **Confirming refetch** (off by default): after the first fetch of an entity that ends in an upsert, whether or not the row changed (a stale read can equal the row), the entity is fetched again after a configurable delay and written if it differs. A confirm that finds a difference is confirmed again; one that finds nothing new ends the chain. A notification that arrives while a confirm is outstanding gets its own confirm. Deletes and skips are not confirmed. It doubles live API calls.
     
     Only the periodic sweep repairs every case. Sweeps are configurable and may be turned off; status then says that convergence is not guaranteed.
 
@@ -454,17 +454,41 @@ These came out of code review after the design was approved. Each corrects or ex
 9. Settings reject a secret reference that looks like a secret value (`sk_`, `rk_`, `whsec_`).
 10. A MongoDB target would declare its fields in a collection schema validator, so the same validation contract applies to every driver. To revisit when MongoDB is designed.
 
+**Decided while building stage 3b (2026-12-03), awaiting confirmation**
+
+These answer the questions section 15.1 left to stage 3b (1 to 8), and record what changed while building (9 to 19). None is confirmed yet.
+
+1. *(awaiting confirmation)* Event identity for required observers is that of the work, not the fetch: `{account}/{type}/{id}#n{seq}#{tag}`, where `seq` is the sequence the record was read at. A crash repeat reads the same sequence, so a consumer can drop it. Stage 4 adds an identity for a list page.
+2. *(awaiting confirmation)* The fence bar is raised on acquire: a session's first act is an empty fenced write to the datastore and an empty fenced `ack` to the notification store, so the previous holder's token stops working at once.
+3. *(awaiting confirmation)* The lease keeper times the lease on the engine clock only: the deadline is the reading before the lock call plus the duration, less the margin, and `writable_from` comes from the reading after it. The store's own times are not used, which also removes the empty writable window when the store's clock is ahead.
+4. *(awaiting confirmation)* `CALL_TIMEOUT` stays a constant. The bound sits inside the throttle for Stripe calls, so time spent waiting for a token does not count against it. Account resolution's Stripe call is bounded the same way.
+5. *(awaiting confirmation)* A malformed 200 from `/v1/account` does not halt; it is retried like a transient error and counts against the restart threshold.
+6. *(awaiting confirmation)* The worker is one batch unit at a time: fetches run concurrently up to `worker_concurrency`, applies are sequential, so rule 9 holds by construction. A slow fetch delays its batch.
+7. *(awaiting confirmation)* An error raised by validating a settings version clears by itself when a later version validates clean for that type. Every other error is cleared through control, which also resets the consecutive-failure counts.
+8. *(awaiting confirmation)* A `RateLimited` step failure is reported and waited out, and does not count towards `max_task_restarts`.
+9. *(awaiting confirmation)* The worker's effects go in this order: target write, tombstone, required observers, the confirming-refetch publish, acknowledgement. Observers come before the confirm publish, so a repeat after an observer failure reads the same sequence and sends the same event IDs.
+10. *(awaiting confirmation)* The confirming refetch (rule 10) covers every first fetch of an entity that ends in a complete upsert, not only writes that changed the row, because a stale read can equal the row. A confirm that finds a difference is confirmed again; a confirm that finds nothing new ends the chain. A notification that arrives while a confirm is outstanding gets its own confirm. To tell these apart, `NotificationSink::publish` returns the sequences it assigned, and the worker keeps the sequence of each outstanding confirm in memory for one session. Deletes, skips and entities with a confirmed tombstone are not confirmed. A failed confirm publish fails the unit before the acknowledgement, so the repeat confirms.
+11. *(awaiting confirmation)* A session starts in this order: fence writes, notices, load pipeline state, type checks, then account resolution only when the run state is running, just before the loops start. A halted or paused pipeline makes no Stripe call (section 9.5).
+12. *(awaiting confirmation)* A session-start failure is a failed step of a task named `session` (error ID `session/{kind}`), counted, backed off and halted like a loop step. `TaskRestarted` is sent only when the step will be retried, not on the failure that halts.
+13. *(awaiting confirmation)* A halted pipeline stops its loops at the end of every coordinator pass, including while a session step is waiting to retry or a state save keeps failing.
+14. *(awaiting confirmation)* A settings read failure inside a loop that is not `Fenced` is reported by the settings gate only; the loop keeps its last settings.
+15. *(awaiting confirmation)* A deferral event carries the new attempt count in its tag (`deferred{n}`). A delete recheck is reported as an entity-deferred event tagged `recheck`.
+16. *(awaiting confirmation)* A child entity type that is halted is skipped like an unmapped child, so it does not block its parent.
+17. *(awaiting confirmation)* State-changing control commands go through the coordinator and are answered after the loops have stopped or started. A failed save changes nothing. Commands that need the lease are refused on standby and before the pipeline state is loaded.
+18. *(awaiting confirmation)* `NotificationSink::publish` returns the sequences it assigned, one per item in batch order, strictly increasing. This widens the port; the fake, the SQLite store and the contract suite follow it.
+19. *(awaiting confirmation)* The end-to-end comparison follows the reference consumer: a row may sit at any state from its last announced change onward, because Stripe makes silent changes that only sweeps repair (rule 10, section 15.2).
+
 **Open, not blocking**
 
 - Whether connected-account polling is ever turned on by default, and with what scheduling (rotation, weighted towards active accounts, or catch-up only after an outage). The setting and the scheduling policy seam exist so this can be decided later.
 
 ## 13. Build order
 
-Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, throttle, account resolution, HTTP Stripe client, event poller) and 3b (the rest). Stages 1, 2 and 3a are built. Section 15 lists what they left open and which stage picks it up.
+Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, throttle, account resolution, HTTP Stripe client, event poller) and 3b (the rest). Stages 1, 2, 3a and 3b are built. Section 15 lists what they left open and which stage picks it up.
 
 1. Core types, traits, rules, fakes, settings and mapping validation.
 2. SQLite store.
-3. Engine live path: polling, notifications, fetch, apply, supervisor, status, control. Verified against the mock with a fake target.
+3. Engine live path: polling, notifications, fetch, apply, supervisor, status, control. Verified against the mock with a fake target. Built in stages 3a and 3b.
 4. Backfill, generations, sweeps.
 5. Relay protocol, hub, in-memory link, agent, SQLite and Postgres drivers, local wiring in `sync`.
 6. Webhook ingest.
@@ -481,61 +505,19 @@ Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, thrott
 - Where the shared OpenAPI reading code lives.
 - How the engine clock is driven from the mock's virtual clock in tests.
 
-## 15. Deferred from stages 1, 2 and 3a
+## 15. Deferred from stages 1, 2, 3a and 3b
 
-These items were put off in the plans and reviews of stages 1, 2 and 3a, and were still open when checked against the code on 2026-12-03 (branch `feat/engine-live-3a`, commit `9163ecd`). Each is listed under the stage that should pick it up. The plan for that stage takes its items from here and deletes them when done. Items that were deferred and have since been fixed are not listed.
+These items were put off in the plans and reviews of stages 1, 2, 3a and 3b. The stage 1 to 3a items were checked against the code on 2026-12-03 (branch `feat/engine-live-3a`, commit `9163ecd`); stage 3b's were added when it was built (branch `feat/engine-live-3b`, commit `c003eb2`). Each is listed under the stage that should pick it up. The plan for that stage takes its items from here and deletes them when done. Items that were deferred and have since been fixed are not listed.
 
 An item marked **(overdue)** was assigned to a stage that is already built, or is required of code that is already built, and was missed there.
 
 ### 15.1 Stage 3b (notification workers, apply, supervisor, status, control)
 
-Scope that the earlier plans left to this stage:
+Built; nothing is left here. Every item the earlier stages assigned to 3b is done (the decisions are in section 12) or has moved to the stage named below:
 
-- Notification workers and the fetch, project and apply path (rules 3, 4, 8 and 9), verified end to end with core's fake target.
-- The supervisor, the status snapshot (section 7.11) and the control handler. `engine/` holds only `account`, `lease_keeper`, `poller` and `throttle` today.
-- Observer fan-out to required and best-effort observers (section 7.9). No engine code emits an observer event yet, not even lease acquired or lost, gap detected or rate limited.
-- A typed wrapper in `state/` for pipeline state. `keys::PIPELINE_STATE` is defined and nothing reads or writes it.
-- Validating settings when their version changes and carrying on with the last valid version (section 7.8). No engine code calls `Settings::validate` or compares versions.
-- Calling `Throttle::set_limits` when limits change. Only its own test calls it.
-
-Decisions this stage must make:
-
-- **Event identity for required observers.** `Event::entity_event_id` embeds `fetched_at`, so it differs after a crash repeat and a consumer cannot drop the repeat, which section 7.9 requires. Pick an identity of the work (notification sequence, or generation plus page).
-- **Raising the fence bar on acquire (overdue).** The stage 1 review assigned this to stage 3, and the 3a plan, which built the lease keeper, left it out. A new lease holder makes no fenced write until it has work, so the previous holder's token stays valid in the datastore and notification store until then. Decide whether the holder makes an empty fenced write to both as soon as it acquires.
-- **Local lease expiry (overdue).** Assigned and left out the same way. The keeper takes its work deadline from the `expires_at` the store returns. Decide whether to derive it from the engine clock's reading before the lock call, which is the conservative choice when the two clocks differ.
-
-Behaviour to fix or wire:
-
-- **Errors that are dropped silently.** The supervisor and status must surface them:
-  - `LeaseKeeper::run` keeps its last settings on any settings error, a permanent one included;
-  - the keeper retries permanent lock errors without reporting them;
-  - **(overdue)** `EventPoller::run` drops every error other than `Fenced`. The 3a plan said it logs them; core has no logging, so a failing poller is invisible.
-- **A `Fenced` error stops `EventPoller::run` for good.** The supervisor restarts it once the lease is held again.
-- **Shutdown order.** The supervisor stops pollers and workers before the lease keeper releases.
-- **A timed-out lock call may still have been granted.** The keeper treats the timeout as a transient failure and drops the future, while the SQLite store finishes the call regardless. Document it on the keeper, and check that the next tick recovers the lease in that case.
-- **The call timeout is a constant.** `engine::CALL_TIMEOUT` (60 s) bounds every Stripe, datastore and notification call in the poller and in account resolution. Time spent waiting in the throttle counts against it. Decide whether it becomes a setting, and bound the workers' calls the same way.
-- **Lease keeper edge cases:**
-  - a store clock ahead of the engine's can produce a `Held` status whose writable window is empty, so `token_at` is never `Some`;
-  - after its deadline passes, the keeper waits one extra `duration / 4` before it acquires again;
-  - before settings were ever read it retries at the default lease duration's cadence, which is undocumented;
-  - `tick`'s doc does not say that it must not be cancelled.
-- **A malformed 200 from `/v1/account` halts the pipeline.** It maps to `Other`, which is permanent. Decide whether it should be transient.
-- **A 429 for an object lock (`lock_timeout`) blocks every lane.** It is not a rate limit; the throttle should not treat it as one.
-- **Listing the children of a deleted parent returns `Invalid`,** not "not found". The apply path here and the backfill in stage 4 must expect that.
-- **`CachingSecrets` under concurrent workers:**
-  - no single-flight, so at expiry every worker calls the provider;
-  - a slow, older fetch can overwrite a newer cached value;
-  - a late, older version clears the rejected mark.
-- **The poller's paging loop has no bound** if Stripe keeps returning the same `next_cursor`.
-- **Cursors stored before commit `440b6de` keep sub-second precision** and republish same-second v1 events until a newer event settles. Truncating on read would close that.
-- **`SeenEvents::insert` overwrites the stored `created` on a duplicate.** It should keep the first.
-- **`becomes_due_at` adds chrono durations with `+`,** which panics on overflow. Use the checked form.
-- **`pending` in the SQLite store,** to revisit once this stage shows real backlog sizes:
-  - it sorts every not-due row on each look to find `next_due_at`;
-  - one look is several statements, not one read snapshot;
-  - the wait can run past `query.wait` behind another connection's write;
-  - one undecodable row fails every call.
-- **Throttle fairness.** Waiters within a lane are not served in order. The module doc does not say that the background share is guaranteed only while a background request is waiting.
+- the four `pending` items of the SQLite store, to 15.6 (the largest backlog the end-to-end runs reached was 9 pending records, so nothing showed a problem);
+- the call timeout staying a constant, to 15.6;
+- the listing of a deleted parent's children, to 15.2.
 
 ### 15.2 Stage 4 (backfill, generations, sweeps)
 
@@ -546,6 +528,15 @@ Behaviour to fix or wire:
 - **Gap detection measures from the last poll, not from the cursor.** A cursor that is old while polls were recent reports no gap. That was judged safe in 3a; confirm it when the backfill trigger is built.
 - **A typed wrapper for applied mappings** (`keys::applied_mapping`), which generations need.
 - **A heartbeat stamped in the far future prunes real heartbeats** in the SQLite store. Clamp the prune bound to the store's clock.
+- **Silent changes.** Stripe objects can change without an event (seen in the end-to-end runs: a customer's `next_invoice_sequence`, subscription items' periods); only sweeps repair them. The end-to-end comparison therefore accepts a row at any state from its last announced change onward, and counts such rows (56 in the two-hour faulty runs, 24 in the stale-writes run, 21 in the killed-holder run). Once sweeps exist the comparison should require the latest state.
+- **Child rows without a parent.** A child row whose child was removed from its parent, and the child rows of a deleted parent, stay until a sweep: the target has no query by parent, so the live path cannot find them (3 orphaned rows in the killed-holder run). Listing the children of a deleted parent returns `Invalid`, not "not found"; the live path treats that as an entity failure (deferred, then parked), and backfill must expect it.
+- **Children of a halted child type** are not written while it is halted (the type is skipped like an unmapped child, so it does not block its parent). A sweep or resync after the halt clears must bring them.
+- **Generations** are the constant `FIRST_GENERATION`; `WorkContext::generations` is the seam.
+- **A type halted for longer than the offline threshold** is only drained when its error is cleared; section 9.5 wants it backfilled.
+- **A pipeline paused or halted for longer than the offline threshold** relies on the poller's gap report when it resumes.
+- **`Backfill` and `SweepNow` commands are refused** until this stage.
+- **Status has no backfill or sweep progress** (`TypeStatus` fields, sweep times), and `convergence_guaranteed` is always false.
+- **`Work` needs a variant for a list page,** so backfill events have a stable identity (section 12, stage 3b decision 1).
 
 ### 15.3 Stage 5 (relay, agent, target drivers, local wiring)
 
@@ -556,21 +547,36 @@ Behaviour to fix or wire:
   - a batch naming a missing table applies its earlier ops before failing;
   - a leftover scan with limit 0 returns a `next` that never advances.
 - **The contract suite's `Validate` block sends one invalid mapping per call,** never several together.
+- **`TargetStatus::agents` is always empty.**
 
 ### 15.4 Stage 6 (webhook ingest)
 
 - **`SecretValue` compares with `==`, which is not constant-time.** It matters as soon as ingest compares signatures or secrets.
 - **Which value is used when a secret has several.** The Stripe client takes the first, and the secrets port defines no order. Ingest checks every value (section 9.6); state the rule on the port.
+- **`last_webhook_at` is always `None`** in status, and nothing emits `NotificationReceived`.
 
 ### 15.5 Stage 9 (Connect)
 
 - **Polling connected accounts.** The poller reads only the platform scope.
 - **What real Stripe returns for a revoked connected account.** The client maps the mock's 403 `account_invalid` to `AccountDisconnected`. This is unverified against Stripe; if it is wrong, a revoked account shows up as a rejected key or an invalid request.
+- **An `AccountDisconnected` answer** defers the entity and then parks it; the scope is not marked disconnected (decision 15). Records naming a connected account are fetched in that scope whether or not Connect is on.
 
 ### 15.6 Not tied to a stage
 
 Behaviour:
 
+- **The call timeout is a constant.** `engine::CALL_TIMEOUT` (60 s) bounds every Stripe, datastore, notification, target, observer and lock call. It stays a constant (stage 3b decision 4).
+- **One slow fetch delays its whole batch** (stage 3b decision 6). A worker pool with in-flight exclusions is the alternative.
+- **A confirming refetch delays a real notification** for the same entity by up to `confirm_refetch_after`.
+- **A rate-limit episode counts as attempts** against `max_entity_attempts`, so a long one can park entities. (A failed step of a loop does not count it; an entity's own deferrals do.)
+- **Outstanding-confirm marks live in memory for one session.** After a restart or takeover each outstanding confirm costs one extra fetch.
+- **The settings gate sends its notice while holding its internal lock,** so a required observer that is down can delay settings reads by up to the call timeout. A control reply likewise waits for its notices.
+- **After a lost lease, a unit under way gets the shutdown grace** past the permit deadline. Its writes are still deadline- and fence-guarded.
+- **While halted by a session error, the failing session step is retried every 60 s** (`TASK_BACKOFF_MAX`).
+- **A settings version that turns `halt_pipeline_on_type_error` on** while a type error already exists stops the loops without a `Halted` notice.
+- **`ErrorRaised` and `Halted` notices are sent even when saving the state failed.** A raise consumed while a loop was being cancelled is lost in memory, and one left queued by an aborted loop of an earlier session would be applied to the next.
+- **Status reports `Running`, not standby,** while a session's pipeline state is not loaded yet, and lease commands (and `Resync`, `RetryParked`, which need no state) are refused as "not ready" in that window.
+- **Throttle fairness.** Waiters within a lane are served in arrival order, but draws from the events bucket are not.
 - **Settings accept an infinite rate.** `api_rps` and `events_rps` reject NaN and non-positive values but not `+inf`. JSON cannot carry it, so only settings built in code are affected.
 - **SQLite store:**
   - `SQLITE_FULL`, `SQLITE_CANTOPEN` and `SQLITE_READONLY` are classed permanent;
@@ -579,6 +585,11 @@ Behaviour:
   - the lock validates the ttl before it reads the lease, so an invalid ttl returns `Invalid` where the answer would have been `None` or `Fenced`;
   - a returned `Lease` keeps nanoseconds while the stored times are microseconds;
   - NULL lease columns are not handled.
+- **`pending` in the SQLite store.** The end-to-end runs never held more than 9 pending records, so no backlog size has shown a problem; revisit with a large one:
+  - it sorts every not-due row on each look to find `next_due_at`;
+  - one look is several statements, not one read snapshot;
+  - the wait can run past `query.wait` behind another connection's write;
+  - one undecodable row fails every call.
 - **HTTP Stripe client:**
   - redirects are followed;
   - the response body has no size cap;
