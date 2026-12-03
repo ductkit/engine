@@ -290,6 +290,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "ductkit-core",
+ "ductkit-store-sqlite",
  "rusqlite",
  "tempfile",
  "tokio",

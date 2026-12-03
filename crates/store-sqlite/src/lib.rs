@@ -72,6 +72,7 @@ pub struct SqliteStore {
     /// Fired after every publish through this store, to wake its long-polls.
     wake: Arc<tokio::sync::Notify>,
     /// Test hook: fail `Datastore::write` after this many ops.
+    #[cfg(feature = "test-hooks")]
     fail_writes_after: Arc<Mutex<Option<usize>>>,
 }
 
@@ -153,12 +154,14 @@ impl SqliteStore {
             clock,
             options,
             wake: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(feature = "test-hooks")]
             fail_writes_after: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Fault hook for tests: once set, `Datastore::write` applies `n` ops inside its
     /// transaction, then rolls back and fails with `Other`.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn fail_writes_after(&self, n: Option<usize>) {
         *self.fail_writes_after.lock().unwrap() = n;
@@ -167,6 +170,7 @@ impl SqliteStore {
     /// Test hook: holds the main connection (the one every port but the Lock uses) for
     /// `d` from another thread, as a long `pending` look or a write waiting on another
     /// process would. Returns once the connection is held.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn hold_connection(&self, d: Duration) -> std::thread::JoinHandle<()> {
         let conn = Arc::clone(&self.conn);
@@ -181,6 +185,7 @@ impl SqliteStore {
     }
 
     /// Test hook: opens a write transaction on the main connection and panics inside it.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub async fn panic_in_transaction(&self) -> Result<(), PortError> {
         self.with_conn(|conn| {
@@ -192,12 +197,25 @@ impl SqliteStore {
         .await
     }
 
+    /// The `fail_writes_after` hook's setting; always `None` without the `test-hooks`
+    /// feature.
     pub(crate) fn fail_writes_after_value(&self) -> Option<usize> {
-        *self.fail_writes_after.lock().unwrap()
+        #[cfg(feature = "test-hooks")]
+        {
+            *self
+                .fail_writes_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            None
+        }
     }
 
     /// Test hook: `PRAGMA name` on each distinct connection of the store, the main one
     /// first.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn connection_pragma(&self, name: &str) -> Result<Vec<i64>, PortError> {
         let mut conns = vec![&self.conn];
