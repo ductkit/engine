@@ -94,9 +94,14 @@ impl Health {
         });
     }
 
+    /// Forgets the task's failures, errors and successes; keeps `running`.
     pub fn reset(&self, task: TaskName) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-        tasks.insert(task, fresh(task));
+        self.with(task, |h| {
+            *h = TaskHealth {
+                running: h.running,
+                ..fresh(task)
+            }
+        });
     }
 
     pub fn snapshot(&self) -> Vec<TaskHealth> {
@@ -137,6 +142,22 @@ mod tests {
         assert_eq!(s[0].last_ok_at, Some(t(3)));
         assert_eq!(s[0].last_error_at, Some(t(2)));
         assert_eq!(TaskName::Session.as_str(), "session");
+    }
+
+    #[test]
+    fn a_reset_forgets_failures_but_keeps_running() {
+        let h = Health::default();
+        let e = PortError::new(PortErrorKind::Unavailable, "down");
+        h.set_running(TaskName::Worker, true);
+        h.failed(TaskName::Worker, t(1), &e);
+        h.reset(TaskName::Worker);
+        assert_eq!(
+            h.snapshot(),
+            [TaskHealth {
+                running: true,
+                ..fresh(TaskName::Worker)
+            }]
+        );
     }
 
     #[test]

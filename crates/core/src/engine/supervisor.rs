@@ -7,10 +7,10 @@
 //! loops are spawned tasks. A loop asks the coordinator to raise an error by sending it
 //! a `Message` and waiting for the answer; it reports a `Fenced` step by ending, and a
 //! panic ends its task, which the coordinator sees when it joins it. Control commands
-//! (Task 10) are meant to reach the coordinator as further `Message`s, and `Live` holds
-//! what it and its loops know for the status snapshot.
+//! reach the coordinator as `Message`s too, from the control loop; on standby the
+//! coordinator refuses them. `Live` holds what it and its loops know for the status
+//! snapshot.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,26 +18,26 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::control::control_loop;
 use super::health::{Health, TaskName};
 use super::lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 use super::observers::Observers;
-use super::poller::PollReport;
 use super::settings_gate::SettingsGate;
+use super::status::{Live, StatusHandle, StatusParts, refresh_notifications};
 use super::throttle::{Lane, Throttle};
-use super::worker::WorkReport;
 use super::{CALL_TIMEOUT, bounded_stripe};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{FencingToken, PipelineId};
 use crate::ports::config::ConfigProvider;
-use crate::ports::control::ControlSource;
+use crate::ports::control::{Command, ControlRequest, ControlSource};
 use crate::ports::datastore::Datastore;
 use crate::ports::lock::Lock;
 use crate::ports::notify::{NotificationSink, NotificationSource};
 use crate::ports::observer::{Delivery, EventKind, Observer};
-use crate::ports::stripe::{EventStream, StripeApi};
+use crate::ports::stripe::StripeApi;
 use crate::ports::target::Target;
 use crate::settings::Limits;
-use crate::state::pipeline::{ErrorScope, PipelineState};
+use crate::state::pipeline::ErrorScope;
 use crate::time::{Clock, Timestamp};
 
 mod loops;
@@ -83,11 +83,9 @@ const RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 /// The sync engine for one pipeline.
 pub struct Engine {
     ctx: Arc<Context>,
-    lock: Arc<dyn Lock>,
-    #[allow(dead_code, reason = "the control loop (Task 10) reads it")]
+    keeper: LeaseKeeper,
     control: Option<Arc<dyn ControlSource>>,
-    pipeline: PipelineId,
-    holder: String,
+    status: StatusHandle,
     messages: mpsc::UnboundedReceiver<Message>,
 }
 
@@ -110,10 +108,29 @@ impl Engine {
         let gate = Arc::new(SettingsGate::new(
             deps.config,
             clock.clone(),
-            throttle,
+            throttle.clone(),
             observers.clone(),
             health.clone(),
         ));
+        let keeper = LeaseKeeper::new(
+            deps.lock,
+            clock.clone(),
+            options.pipeline.clone(),
+            options.holder.clone(),
+        )
+        .with_health(health.clone());
+        let live = Arc::new(Mutex::new(Live::default()));
+        let status = StatusHandle::new(StatusParts {
+            clock: clock.clone(),
+            pipeline: options.pipeline,
+            holder: options.holder,
+            health: health.clone(),
+            gate: gate.clone(),
+            throttle,
+            observers: observers.clone(),
+            lease: keeper.status(),
+            live: live.clone(),
+        });
         let (messages_tx, messages) = mpsc::unbounded_channel();
         Self {
             ctx: Arc::new(Context {
@@ -127,32 +144,32 @@ impl Engine {
                 store: deps.store,
                 target: deps.target,
                 long_poll: options.long_poll,
-                live: Arc::default(),
+                live,
                 messages: messages_tx,
             }),
-            lock: deps.lock,
+            keeper,
             control: deps.control,
-            pipeline: options.pipeline,
-            holder: options.holder,
+            status,
             messages,
         }
     }
 
-    /// Runs until `shutdown` resolves or a `Shutdown` command arrives (Task 10). On
-    /// shutdown the session's loops stop first, each letting a unit under way finish
-    /// for up to `SHUTDOWN_GRACE`; only then is the lease released. Returns after the
-    /// release.
+    /// The status snapshot's source. Works before `run`, on standby and after.
+    pub fn status(&self) -> StatusHandle {
+        self.status.clone()
+    }
+
+    /// Runs until `shutdown` resolves or a `Shutdown` command arrives. On shutdown the
+    /// session's loops stop first, each letting a unit under way finish for up to
+    /// `SHUTDOWN_GRACE`; only then is the lease released. Returns after the release.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send) {
         let Engine {
             ctx,
-            lock,
-            pipeline,
-            holder,
+            keeper,
+            control,
+            status,
             messages,
-            ..
         } = self;
-        let keeper = LeaseKeeper::new(lock, ctx.clock.clone(), pipeline, holder)
-            .with_health(ctx.health.clone());
         let mut lease = keeper.status();
         let (release, released) = oneshot::channel::<()>();
         let settings: Arc<dyn ConfigProvider> = ctx.gate.clone();
@@ -160,6 +177,38 @@ impl Engine {
         let keeper = tokio::spawn(keeper.run(settings, async move {
             let _ = released.await;
         }));
+
+        // The status task and the control loop run whether or not this instance holds
+        // the lease. A `Shutdown` command ends `run` like `shutdown` does.
+        ctx.health.set_running(TaskName::Status, true);
+        let status_task = tokio::spawn(refresh_notifications(
+            status,
+            ctx.source.clone(),
+            ctx.health.clone(),
+        ));
+        let (command_shutdown, shutdown_commanded) = oneshot::channel::<()>();
+        let control_task = control.map(|control| {
+            ctx.health.set_running(TaskName::Control, true);
+            let messages = ctx.messages.clone();
+            let forward = move |request: ControlRequest| {
+                // Dropped with its reply if the coordinator is gone: the sender is told.
+                let _ = messages.send(Message::Control(request));
+            };
+            tokio::spawn(control_loop(
+                control,
+                ctx.clock.clone(),
+                ctx.health.clone(),
+                forward,
+                command_shutdown,
+            ))
+        });
+        let shutdown = async move {
+            tokio::select! {
+                _ = shutdown => {}
+                // Not when the sender is dropped without a command (no control).
+                Ok(()) = shutdown_commanded => {}
+            }
+        };
 
         let mut coordinator = Coordinator::new(ctx.clone(), messages, lease.clone());
         tokio::pin!(shutdown);
@@ -170,6 +219,8 @@ impl Engine {
                 biased;
                 _ = &mut shutdown => break,
                 permit = next_permit(&mut lease, &*ctx.clock, fenced) => permit,
+                // Never resolves: answers commands while there is no session.
+                () = coordinator.standby() => continue,
             };
             match coordinator
                 .session(permit, &mut lease, shutdown.as_mut())
@@ -180,6 +231,15 @@ impl Engine {
                 End::Fenced => fenced = Some(permit.token),
             }
         }
+        // Commands that arrive from now on are dropped; their senders are told so.
+        if let Some(task) = control_task {
+            task.abort();
+            let _ = task.await;
+            ctx.health.set_running(TaskName::Control, false);
+        }
+        status_task.abort();
+        let _ = status_task.await;
+        ctx.health.set_running(TaskName::Status, false);
         // The session's loops have stopped: only now may the lease go.
         let _ = release.send(());
         let _ = keeper.await;
@@ -210,20 +270,6 @@ impl Context {
     }
 }
 
-/// What the coordinator and its loops know, kept for the status snapshot (Task 10).
-#[derive(Debug, Default)]
-#[allow(dead_code, reason = "the status snapshot (Task 10) reads it")]
-struct Live {
-    /// The session's token, while there is a session.
-    token: Option<FencingToken>,
-    /// The pipeline state as the session last knew it.
-    state: Option<PipelineState>,
-    /// Each poller's last report and when it was made.
-    polls: HashMap<EventStream, (Timestamp, PollReport)>,
-    /// The worker's last report and when it was made.
-    work: Option<(Timestamp, WorkReport)>,
-}
-
 /// What the coordinator is told.
 enum Message {
     /// Raise `raise`. `done` is answered once the change is applied and saved, or its
@@ -232,6 +278,32 @@ enum Message {
         raise: Raise,
         done: oneshot::Sender<()>,
     },
+    /// A control command other than `Shutdown`, `Backfill` and `SweepNow`, which the
+    /// control loop answers itself.
+    Control(ControlRequest),
+}
+
+impl Message {
+    /// A `Resume` or `ClearError`: an operator asks for work to go on.
+    fn wakes(&self) -> bool {
+        matches!(
+            self,
+            Message::Control(ControlRequest {
+                command: Command::Resume | Command::ClearError { .. },
+                ..
+            })
+        )
+    }
+}
+
+/// `min(TASK_BACKOFF_BASE × 2^(failures − 1), TASK_BACKOFF_MAX)`.
+pub(crate) fn backoff(failures: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    TASK_BACKOFF_BASE
+        .saturating_mul(factor)
+        .min(TASK_BACKOFF_MAX)
 }
 
 /// An error record to raise. The record's component is the ID's part before the first
@@ -264,16 +336,6 @@ fn kind_name(kind: PortErrorKind) -> &'static str {
         PortErrorKind::AccountDisconnected => "account_disconnected",
         PortErrorKind::Other => "other",
     }
-}
-
-/// `min(TASK_BACKOFF_BASE × 2^(failures − 1), TASK_BACKOFF_MAX)`.
-fn backoff(failures: u32) -> Duration {
-    let factor = 1u32
-        .checked_shl(failures.saturating_sub(1))
-        .unwrap_or(u32::MAX);
-    TASK_BACKOFF_BASE
-        .saturating_mul(factor)
-        .min(TASK_BACKOFF_MAX)
 }
 
 /// What a failed step leads to.

@@ -13,11 +13,13 @@ use crate::ports::stripe::{
 use crate::time::Clock;
 
 pub mod account;
+pub mod control;
 pub mod health;
 pub mod lease_keeper;
 pub mod observers;
 pub mod poller;
 pub mod settings_gate;
+pub mod status;
 pub mod supervisor;
 pub mod throttle;
 pub mod worker;
@@ -31,11 +33,15 @@ pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use settings_gate::{AppliedSettings, SettingsGate};
+pub use status::{
+    ConfigStatus, LeaseInfo, PollStatus, PollingStatus, STATUS_REFRESH, StatusHandle,
+    StatusSnapshot, TargetStatus, TypeStatus,
+};
 pub use supervisor::{
     Engine, EngineDeps, EngineOptions, SHUTDOWN_GRACE, TASK_BACKOFF_BASE, TASK_BACKOFF_MAX,
     WORKER_IDLE,
 };
-pub use throttle::{Lane, Throttle};
+pub use throttle::{Lane, Throttle, ThrottleStats};
 pub use worker::{FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan};
 
 /// The bound the engine puts on each Stripe, datastore and notification call (design 7).

@@ -267,7 +267,7 @@ pub(super) async fn work_loop(
                         (at - now).to_std().unwrap_or_default().min(WORKER_IDLE)
                     })
                 };
-                ctx.live(|live| live.work = Some((now, report)));
+                ctx.live(|live| live.worked(now, &report));
                 next
             }
             Ok(None) => WORKER_IDLE,

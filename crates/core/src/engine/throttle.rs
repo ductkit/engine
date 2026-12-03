@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use tokio::sync::Notify;
 
 use crate::error::{PortError, PortErrorKind};
@@ -21,6 +22,15 @@ use crate::ports::stripe::{
 };
 use crate::settings::Limits;
 use crate::time::{Clock, Timestamp};
+
+/// What the throttle has seen of Stripe's answers, for the status snapshot.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ThrottleStats {
+    pub last_ok_at: Option<Timestamp>,
+    pub last_rate_limited_at: Option<Timestamp>,
+    /// Set while a 429 blocks the buckets.
+    pub blocked_until: Option<Timestamp>,
+}
 
 /// Which share of the general limit a request draws from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +159,10 @@ struct State {
     refilled_at: Timestamp,
     /// Set by a 429: nothing is taken before then.
     blocked_until: Option<Timestamp>,
+    /// When a call through the throttle last returned `Ok`.
+    last_ok_at: Option<Timestamp>,
+    /// When a call through the throttle last returned a 429.
+    last_rate_limited_at: Option<Timestamp>,
 }
 
 impl State {
@@ -261,6 +275,8 @@ impl Throttle {
             next_waiter: 0,
             refilled_at: clock.now(),
             blocked_until: None,
+            last_ok_at: None,
+            last_rate_limited_at: None,
         };
         Self {
             shared: Arc::new(Shared {
@@ -280,6 +296,17 @@ impl Throttle {
             s.apply(limits);
         }
         self.shared.changed.notify_waiters();
+    }
+
+    /// What the throttle has seen of Stripe's answers so far.
+    pub fn stats(&self) -> ThrottleStats {
+        let now = self.shared.clock.now();
+        let s = self.shared.state.lock().unwrap();
+        ThrottleStats {
+            last_ok_at: s.last_ok_at,
+            last_rate_limited_at: s.last_rate_limited_at,
+            blocked_until: s.blocked_until.filter(|until| *until > now),
+        }
     }
 
     /// A `StripeApi` whose retrieve/list draw from `lane` and whose events/account draw
@@ -334,25 +361,31 @@ impl Throttle {
         }
     }
 
-    /// A 429 blocks every bucket until `now + retry_after`, at most `MAX_RETRY_AFTER`,
-    /// and empties them, so they refill from the block's end at their rates.
+    /// Notes the time of an `Ok` or a 429 for `stats`. A 429 blocks every bucket until
+    /// `now + retry_after`, at most `MAX_RETRY_AFTER`, and empties them, so they refill
+    /// from the block's end at their rates.
     fn observe<T>(&self, result: &Result<T, PortError>) {
-        let Err(PortError {
-            kind: PortErrorKind::RateLimited { retry_after },
-            ..
-        }) = result
-        else {
-            return;
+        let now = self.shared.clock.now();
+        let retry_after = match result {
+            Ok(_) => {
+                self.shared.state.lock().unwrap().last_ok_at = Some(now);
+                return;
+            }
+            Err(PortError {
+                kind: PortErrorKind::RateLimited { retry_after },
+                ..
+            }) => retry_after,
+            Err(_) => return,
         };
         let pause = retry_after
             .unwrap_or(DEFAULT_RETRY_AFTER)
             .min(MAX_RETRY_AFTER);
-        let now = self.shared.clock.now();
         let until = chrono::Duration::from_std(pause)
             .ok()
             .and_then(|d| now.checked_add_signed(d))
             .unwrap_or(Timestamp::MAX_UTC);
         let mut s = self.shared.state.lock().unwrap();
+        s.last_rate_limited_at = Some(now);
         let until = s.blocked_until.map_or(until, |b| b.max(until));
         s.blocked_until = Some(until);
         // Every bucket ramps up from empty at the block's end: tokens earned during
@@ -674,6 +707,49 @@ mod tests {
         assert!(w.since(start) <= Duration::from_millis(3220));
         a.await.unwrap().unwrap();
         b.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_show_the_last_ok_and_the_last_429() {
+        let w = World::new(&limits(10.0, 0.2));
+        assert_eq!(w.throttle.stats(), ThrottleStats::default());
+        let live = w.lane(Lane::Live);
+        live.retrieve(&retrieve("cus_0")).await.unwrap();
+        assert_eq!(w.throttle.stats().last_ok_at, Some(t(0)));
+
+        w.clock.advance(Duration::from_secs(1));
+        w.stripe.faults().fail_next(
+            1,
+            PortError::new(
+                PortErrorKind::RateLimited {
+                    retry_after: Some(Duration::from_secs(3)),
+                },
+                "slow down",
+            ),
+        );
+        live.retrieve(&retrieve("cus_1")).await.unwrap_err();
+        assert_eq!(
+            w.throttle.stats(),
+            ThrottleStats {
+                last_ok_at: Some(t(0)),
+                last_rate_limited_at: Some(t(1)),
+                blocked_until: Some(t(4)),
+            }
+        );
+        // After the block, another error is neither an ok nor a 429.
+        w.clock.advance(Duration::from_secs(4));
+        w.stripe
+            .faults()
+            .fail_next(1, PortError::new(PortErrorKind::Unavailable, "down"));
+        live.retrieve(&retrieve("cus_2")).await.unwrap_err();
+        assert_eq!(
+            w.throttle.stats(),
+            ThrottleStats {
+                last_ok_at: Some(t(0)),
+                last_rate_limited_at: Some(t(1)),
+                blocked_until: None,
+            }
+        );
     }
 
     #[tokio::test]

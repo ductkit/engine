@@ -9,12 +9,14 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
+use self::commands::Answer;
 use super::loops::{LoopExit, Runner, poll_loop, work_loop};
 use super::{
     Context, Failed, Message, Raise, SHUTDOWN_GRACE, TASK_BACKOFF_BASE, TASK_BACKOFF_MAX, add,
     kind_name, lease_gone, sleep_until, step_failed,
 };
 use crate::engine::account::{AccountError, resolve_platform_account};
+use crate::engine::control::STANDBY;
 use crate::engine::health::TaskName;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::settings_gate::AppliedSettings;
@@ -28,6 +30,8 @@ use crate::ports::stripe::EventStream;
 use crate::settings::{SettingsVersion, Thresholds};
 use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState};
 use crate::time::{Clock, Timestamp};
+
+mod commands;
 
 /// How a session ended.
 pub(super) enum End {
@@ -49,6 +53,8 @@ pub(super) struct Coordinator {
     halted: watch::Sender<BTreeSet<EntityType>>,
     /// `PipelineStarted` was sent.
     started: bool,
+    /// Command answers not yet sent, oldest first.
+    answers: Vec<Answer>,
 }
 
 /// One holding of the lease, from the fence to the end.
@@ -99,6 +105,7 @@ impl Coordinator {
             lease,
             halted: watch::channel(BTreeSet::new()).0,
             started: false,
+            answers: Vec::new(),
         }
     }
 
@@ -125,7 +132,10 @@ impl Coordinator {
             loops: None,
             retry_at: None,
         };
-        self.ctx.live(|live| live.token = Some(permit.token));
+        self.ctx.live(|live| {
+            live.token = Some(permit.token);
+            live.state = None;
+        });
         let clock = self.ctx.clock.clone();
         let end = tokio::select! {
             biased;
@@ -135,7 +145,11 @@ impl Coordinator {
         };
         // Whatever the end, the loops stop before the caller goes on.
         let _ = self.stop_loops(&mut session).await;
-        self.ctx.live(|live| live.token = None);
+        self.answer().await;
+        self.ctx.live(|live| {
+            live.token = None;
+            live.state = None;
+        });
         // `LeaseLost` answers the `LeaseAcquired` sent once the fence went through.
         if session.fenced && !matches!(end, End::Shutdown) {
             self.ctx.observers.notice(EventKind::LeaseLost).await;
@@ -150,10 +164,17 @@ impl Coordinator {
             if let Some(end) = self.advance(session).await {
                 return end;
             }
+            // After `advance`, so a pause has stopped the loops and a resume has
+            // started them before the reply.
+            self.answer().await;
             let clock = self.ctx.clock.clone();
             let retry_at = session.retry_at;
             tokio::select! {
                 Some(message) = self.messages.recv() => {
+                    // An operator's resume or clear tries a waiting start step now.
+                    if message.wakes() {
+                        session.retry_at = None;
+                    }
                     if let Some(end) = self.handle(&mut session.records, message).await {
                         return end;
                     }
@@ -610,7 +631,40 @@ impl Coordinator {
                 let _ = done.send(());
                 end
             }
+            Message::Control(request) => self.command(records, request).await,
         }
+    }
+
+    /// Sends the queued command answers: each one's notices, then its reply.
+    async fn answer(&mut self) {
+        while !self.answers.is_empty() {
+            let Answer {
+                reply,
+                result,
+                notices,
+            } = self.answers.remove(0);
+            for kind in notices {
+                self.ctx.observers.notice(kind).await;
+            }
+            let _ = reply.send(result);
+        }
+    }
+
+    /// Answers messages while there is no session; never returns. A command that
+    /// needs the lease is refused; a raise left over from an ended session is dropped.
+    pub(super) async fn standby(&mut self) {
+        while let Some(message) = self.messages.recv().await {
+            match message {
+                Message::Raise { done, .. } => {
+                    let _ = done.send(());
+                }
+                Message::Control(request) => {
+                    let _ = request.reply.send(Err(STANDBY.into()));
+                }
+            }
+        }
+        // The context holds a sender, so the channel never closes.
+        std::future::pending::<()>().await;
     }
 
     /// A loop's task ended by itself, or panicked: a panic is a failed step with the

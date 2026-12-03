@@ -1,6 +1,6 @@
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,16 +8,18 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::engine::status::StatusHandle;
 use crate::engine::testutil::finish;
 use crate::error::{PortError, PortErrorKind};
 use crate::fakes::settings::with_mappings;
 use crate::fakes::target::MemoryRow;
 use crate::fakes::{
-    FakeClock, FakeStripe, Faults, MemoryDatastore, MemoryLock, MemoryNotifications, MemoryTarget,
-    RecordingObserver, StaticConfig,
+    ControlHandle, FakeClock, FakeStripe, Faults, MemoryDatastore, MemoryLock, MemoryNotifications,
+    MemoryTarget, RecordingObserver, StaticConfig, control_channel,
 };
 use crate::ids::{AccountId, EntityType, FencingToken, PipelineId, Scope};
 use crate::mapping::Mapping;
+use crate::ports::control::Command;
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::lock::{Lease, Lock};
 use crate::ports::notify::NotificationSource;
@@ -37,6 +39,9 @@ use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState}
 use crate::time::{Clock, Timestamp};
 
 use EntityType::{Customer, Invoice};
+
+mod commands;
+mod snapshots;
 
 const S: fn(u64) -> Duration = Duration::from_secs;
 
@@ -117,7 +122,13 @@ struct Rigged {
     inner: FakeStripe,
     events: Faults,
     panics: AtomicU32,
-    deny: Option<EntityType>,
+    deny: Mutex<Option<EntityType>>,
+}
+
+impl Rigged {
+    fn deny(&self, kind: Option<EntityType>) {
+        *self.deny.lock().unwrap() = kind;
+    }
 }
 
 #[async_trait]
@@ -127,7 +138,8 @@ impl StripeApi for Rigged {
     }
 
     async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
-        if self.deny == Some(req.kind) {
+        let denied = *self.deny.lock().unwrap() == Some(req.kind);
+        if denied {
             return Err(PortError::new(
                 PortErrorKind::NotPermitted,
                 "the key may not read this type",
@@ -212,10 +224,12 @@ impl Datastore for GatedStore {
     }
 }
 
-/// A running `Engine::run` and the way to stop it.
+/// A running `Engine::run`, the way to stop it, its control channel and its status.
 struct Instance {
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    control: ControlHandle,
+    status: StatusHandle,
 }
 
 impl Instance {
@@ -292,7 +306,7 @@ impl Rig {
             inner: self.stripe.clone(),
             events: Faults::default(),
             panics: AtomicU32::new(0),
-            deny,
+            deny: Mutex::new(deny),
         })
     }
 
@@ -332,14 +346,18 @@ impl Rig {
     }
 
     fn start_on(&self, stripe: Arc<dyn StripeApi>, holder: &str) -> Instance {
+        let (control, source) = control_channel();
+        let mut deps = self.deps(stripe);
+        deps.control = Some(Arc::new(source));
         let engine = Engine::new(
-            self.deps(stripe),
+            deps,
             EngineOptions {
                 pipeline: pipeline(),
                 holder: holder.into(),
                 long_poll: Duration::ZERO,
             },
         );
+        let status = engine.status();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(engine.run(async move {
             let _ = stopped.await;
@@ -347,7 +365,16 @@ impl Rig {
         Instance {
             stop: Some(stop),
             task,
+            control,
+            status,
         }
+    }
+
+    /// Sends `command` to `engine` and waits for the reply, driving the clock.
+    async fn command(&self, engine: &Instance, command: Command) -> Result<(), String> {
+        let control = engine.control.clone();
+        let reply = tokio::spawn(async move { control.send(command).await });
+        finish(&self.clock, reply, S(600)).await
     }
 
     /// Advances the clock a second at a time, yielding in between so the engine's tasks
