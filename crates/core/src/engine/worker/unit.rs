@@ -180,8 +180,10 @@ impl Worker {
         }
         self.apply(&mut items, permit, &mut report).await?;
         self.write_tombstones(&items, permit.token).await?;
-        self.confirm(&items, now, ctx.settings, &mut report).await?;
+        // Observers before the confirm: a failed delivery then leaves the record's
+        // sequence as read, so the repeat sends the same event IDs.
         self.tell_observers(&items, ctx.generations).await?;
+        self.confirm(&items, now, ctx.settings, &mut report).await?;
         self.settle(&items, permit.token, &mut report).await?;
         Ok(Some(report))
     }
@@ -280,6 +282,9 @@ impl Worker {
             .filter(|&i| matches!(items[i].fate, Fate::Fetch(_)))
             .collect();
         let permits = Semaphore::new(settings.limits.worker_concurrency.max(1) as usize);
+        // A halted child type is left alone like an unmapped one, so it cannot keep
+        // its parent's record pending.
+        let halted = ctx.halted;
         let fetches = to_fetch
             .iter()
             .map(|&i| {
@@ -293,6 +298,7 @@ impl Worker {
                         &self.deps.platform,
                         key,
                         settings,
+                        halted,
                     )
                     .await
                 })
@@ -502,9 +508,11 @@ impl Worker {
             .await
     }
 
-    /// Step 10 (rule 10): a complete entity whose own row changed is notified again,
+    /// Step 11 (rule 10): a complete entity whose own row changed is notified again,
     /// observed so that it comes of age `confirm_refetch_after` from now. Published
-    /// before the acknowledgement, which then leaves the record pending.
+    /// after the observers accepted the unit's events (so a failed delivery is repeated
+    /// under the same sequence and event IDs) and before the acknowledgement, which
+    /// then leaves the record pending.
     async fn confirm(
         &self,
         items: &[Item],
@@ -542,7 +550,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Step 11: one delivery to the observers; required ones must accept it before
+    /// Step 10: one delivery to the observers; required ones must accept it before
     /// anything is acknowledged. Event IDs follow the record's sequence, so a repeat
     /// after a crash sends the same IDs.
     async fn tell_observers(

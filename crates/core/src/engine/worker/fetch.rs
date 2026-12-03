@@ -1,5 +1,7 @@
 //! Fetching one entity, and the children listed under it, from Stripe.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::CHILD_PAGE_LIMIT;
@@ -33,7 +35,8 @@ pub enum Fetch {
     },
 }
 
-/// Fetches the entity `key` and, when it is live, its children of every mapped type.
+/// Fetches the entity `key` and, when it is live, its children of every mapped type
+/// not in `skip_children` (halted child types are skipped like unmapped ones).
 /// The caller passes a `StripeApi` that is already throttled and bounded.
 pub async fn fetch_entity(
     stripe: &dyn StripeApi,
@@ -41,6 +44,7 @@ pub async fn fetch_entity(
     platform: &AccountId,
     key: &EntityKey,
     settings: &Settings,
+    skip_children: &BTreeSet<EntityType>,
 ) -> Result<Fetch, PortError> {
     if matches!(registry::info(key.kind).retrieve, Retrieve::None) {
         return Err(PortError::new(
@@ -75,7 +79,7 @@ pub async fn fetch_entity(
     };
     let mut children = Vec::new();
     for child in registry::children(key.kind) {
-        if settings.mappings.contains_key(&child) {
+        if settings.mappings.contains_key(&child) && !skip_children.contains(&child) {
             children.extend(
                 fetch_children(
                     stripe, clock, &scope, key, &object, fetched_at, child, settings,
@@ -202,7 +206,7 @@ mod tests {
         key: &EntityKey,
         settings: &Settings,
     ) -> Result<Fetch, PortError> {
-        fetch_entity(stripe, clock, &acct(), key, settings).await
+        fetch_entity(stripe, clock, &acct(), key, settings, &BTreeSet::new()).await
     }
 
     fn sub_settings() -> Settings {
@@ -379,6 +383,26 @@ mod tests {
         };
         assert!(children.is_empty());
         assert_eq!(stripe.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_child_type_is_not_fetched() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [{"id": "si_1"}], "has_more": true}}),
+        );
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let skip = BTreeSet::from([EntityType::SubscriptionItem]);
+        let got = fetch_entity(&stripe, &clock, &acct(), &k, &sub_settings(), &skip)
+            .await
+            .unwrap();
+        let Fetch::Live { children, .. } = got else {
+            panic!("live")
+        };
+        assert!(children.is_empty());
+        assert_eq!(stripe.requests(), ["retrieve subscription sub_1"]);
     }
 
     #[tokio::test]

@@ -466,6 +466,37 @@ async fn subscription_items_are_written_with_their_subscription() {
 }
 
 #[tokio::test]
+async fn a_halted_child_type_does_not_pin_its_parent() {
+    let mut w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
+    w.halted.insert(EntityType::SubscriptionItem);
+    // A truncated list would need a `list` call if the items were fetched.
+    w.put(
+        EntityType::Subscription,
+        json!({"id": "sub_1", "items": {"data": [
+            {"id": "si_1", "subscription": "sub_1"},
+        ], "has_more": true}}),
+    );
+    w.put(
+        EntityType::SubscriptionItem,
+        json!({"id": "si_1", "subscription": "sub_1"}),
+    );
+    let sub = key(EntityType::Subscription, "sub_1");
+    w.notify(&sub).await;
+
+    let report = w.run(&mut w.worker()).await.unwrap();
+    assert_eq!((report.rows_written, report.acked), (1, 1));
+    assert!(report.type_errors.is_empty());
+    assert!(w.row(&sub).is_some());
+    assert!(w.row(&key(EntityType::SubscriptionItem, "si_1")).is_none());
+    assert_eq!(w.stripe.requests(), ["retrieve subscription sub_1"]);
+    assert_eq!(
+        w.event_ids("written"),
+        ["acct_test/subscription/sub_1#n1#written"]
+    );
+    assert_eq!(w.stats().await.pending, 0);
+}
+
+#[tokio::test]
 async fn a_record_of_an_unmapped_type_is_acked_unfetched() {
     let w = World::customers();
     w.notify(&key(EntityType::Product, "prod_1")).await;
@@ -1052,6 +1083,37 @@ async fn a_changed_write_is_fetched_again_after_the_delay() {
             (cus("cus_1"), RowOutcome::Updated)
         ]
     );
+}
+
+#[tokio::test]
+async fn a_failing_required_observer_with_confirm_on_keeps_event_ids() {
+    let w = World::with(&[EntityType::Customer], confirm_after(10));
+    let mut worker = w.worker();
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    w.observer.faults().fail_next(1, unavailable());
+
+    let err = w.run(&mut worker).await.unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    let record = w.record(&cus("cus_1")).await;
+    assert_eq!(record.seq, Seq(1), "no confirm was published");
+    assert!(w.row(&cus("cus_1")).is_some());
+
+    w.advance(S(1));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.acked, 1);
+    let ids: Vec<String> = w.observer.events().into_iter().map(|e| e.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "acct_test/customer/cus_1#n1#fetched",
+            "acct_test/customer/cus_1#n1#written"
+        ]
+    );
+    // The repeat finds the row already written and gets `Unchanged` (design 7.9's
+    // known limit), so under the "Inserted or Updated" rule it schedules no confirm.
+    assert_eq!(w.written()[0].1, RowOutcome::Unchanged);
+    assert_eq!(w.stats().await.pending, 0);
 }
 
 #[tokio::test]
