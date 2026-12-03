@@ -294,6 +294,9 @@ impl Default for HistoryConfig {
 pub struct ApiConfig {
     /// Accepted secret keys; each must start with `sk_test_`.
     pub keys: Vec<String>,
+    /// The platform's own account ID, served by `GET /v1/account` (spec section 7.2).
+    /// `acct_` plus 16 alphanumerics; connected IDs have 14, so they cannot collide.
+    pub platform_account: String,
     /// Real (wall) delay before each response; never moves simulated time.
     pub latency: Distribution,
     /// Token bucket on wall time; `None` (the default) means no limit.
@@ -358,8 +361,21 @@ pub struct ApiErrors {
     pub reset: f64,
 }
 
+/// The default `api.platform_account`.
+pub const DEFAULT_PLATFORM_ACCOUNT: &str = "acct_1PlatformMock000";
+
 impl ApiConfig {
     pub(crate) fn validate(&self) -> Result<(), MockError> {
+        let well_formed = self
+            .platform_account
+            .strip_prefix("acct_")
+            .is_some_and(|r| r.len() == 16 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if !well_formed {
+            return config_err(format!(
+                "api.platform_account `{}` must be `acct_` plus 16 alphanumerics",
+                self.platform_account
+            ));
+        }
         if self.keys.is_empty() {
             return config_err("api.keys must contain at least one key");
         }
@@ -640,6 +656,7 @@ impl Default for ApiConfig {
     fn default() -> Self {
         ApiConfig {
             keys: vec!["sk_test_mock".to_string()],
+            platform_account: DEFAULT_PLATFORM_ACCOUNT.to_string(),
             latency: Distribution::default(),
             rate_limit: None,
             errors: ApiErrors::default(),

@@ -187,6 +187,7 @@ delete = 0.1         # a non-default external account is deleted
 
 [api]
 keys = ["sk_test_mock"]   # accepted API keys (section 7.1)
+platform_account = "acct_1PlatformMock000"   # the platform's own ID, served by GET /v1/account (section 7.2)
 latency = { distribution = "lognormal", median_ms = 40, p99_ms = 400 }   # real (wall) time in both clock modes
 rate_limit = { requests_per_second = 25, burst = 25 }   # wall-time token bucket; off when absent
 errors = { "500" = 0.001, "503" = 0.001, timeout = 0.0005, reset = 0.0005 }
@@ -577,6 +578,7 @@ History events are listed by the Events APIs while inside retention, but never d
 - Connect: `GET /v1/accounts`, `GET /v1/accounts/{id}`, `GET /v2/core/accounts`, `GET /v2/core/accounts/{id}`. Platform-only, and each API reads both kinds of account (section 5.4).
   - `/v1/accounts` lists connected accounts only; a disconnected account is absent and its retrieve is 404.
   - `/v2/core/accounts` lists open accounts by default; `closed=true` lists only closed (disconnected) accounts. Retrieve renders a closed account with `closed: true`.
+- `GET /v1/account`: the calling account. With no scope header it is the platform's `account` object: id `[api] platform_account` (default `acct_1PlatformMock000`; anything but `acct_` plus 16 alphanumerics is a config error naming `api.platform_account`), rendered Standard-like with fixed content and creation time, so it is deterministic. With `Stripe-Context` or `Stripe-Account` naming a connected account it is that account, rendered as `GET /v1/accounts/{id}` renders it (and read at its latest state, with no stale read). The section 7.1 header rules apply (a disconnected account is 403 `account_invalid`). Unlike `/v1/accounts` it is not platform-only. It draws no RNG and writes nothing.
 - Read-only views of configured delivery targets: `GET /v1/webhook_endpoints` (snapshot targets) and `GET /v2/core/event_destinations` (thin targets), so the sync engine can check its setup.
 - Phases 7–9 add retrieve and list for each of their types, plus their sub-lists (section 5.5). Some lists need a parent, the way `/v1/subscription_items` needs `subscription`: `/v1/payment_methods` needs `customer`, and is also served at `/v1/customers/{id}/payment_methods`.
 - Phase 7 endpoints, each with retrieve `/{id}`; filters beyond `limit`, the cursors, `created` and `expand[]`:
@@ -931,6 +933,7 @@ Calibration against real Stripe test mode (section 14) is deferred to a later, u
 | 42 | (Task 8) A scheduled subscription's phase is checked at each renewal before the renewal invoice, `past_due` ones included, at most one phase per period on catch-up; phase boundaries are the anchor plus the iterations so far (no month-end drift); later phases' item IDs are drawn when the action runs. An early end announces the subscription, then the schedule; `cancel_subscription_schedule` announces the schedule, then the subscription, and voids an incomplete subscription's open first invoice. Cost if wrong: event order differs from Stripe's for these races. | 5.5, 11 |
 | 43 | (Task 9) `subscription.discounts` and `invoiceitem.discounts` have no `deleted_discount` alternative, so a deleted discount there stays its ID when expanded, as a deleted coupon does. The coverage run uses 120 days of history at a quarter of the rates (about the volume of 30 days at full rate), so schedules reach `released` and `completed`. Cost if wrong: a consumer expanding an ended subscription's discounts gets an ID where it expected an object. | 7.3, 14 |
 | 44 | (Final review) Retrieving a deleted coupon is 404 `resource_missing`, because the pinned schema allows only `coupon` there (only a customer's retrieve allows its deleted stub). The tombstone stays in the store for discounts that name the coupon. Cost if wrong: a consumer retrieving a deleted coupon gets a 404 where it expected a `deleted: true` stub. | 5.5, 7.2 |
+| 45 | (Stage 3a) `GET /v1/account` serves the platform account from the config key `[api] platform_account`, and a connected account when a scope header names one (as real Stripe does); it is not platform-only. The platform ID cannot collide with a connected one because of its format: connected IDs are `acct_` plus 14 alphanumerics and the key requires 16, so no config-time collision check is needed. Cost if wrong: a connected-scope read of `/v1/account` bypasses stale reads, and the platform object's content is invented (fixed name, email and creation time). | 4, 7.1, 7.2 |
 
 ## 18. Open questions
 

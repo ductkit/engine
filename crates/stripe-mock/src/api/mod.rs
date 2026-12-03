@@ -268,6 +268,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         )
         .route("/v1/accounts/{id}/persons", get(resources::persons))
         .route("/v1/accounts/{id}/persons/{pid}", get(resources::person))
+        .route("/v1/account", get(accounts::retrieve_self))
         .route("/v2/core/accounts", get(accounts::list_v2))
         .route("/v2/core/accounts/{id}", get(accounts::retrieve_v2))
         .route("/v1/events", get(events_v1::list))

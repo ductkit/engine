@@ -256,3 +256,43 @@ pub(crate) async fn retrieve_v2(
         closed,
     )))
 }
+
+/// The platform account's creation time: a fixed instant, so the object is deterministic.
+const PLATFORM_CREATED: i64 = 1_767_225_600;
+
+/// `GET /v1/account`: the calling account. Without a scope header that is the platform,
+/// rendered as a Standard-like account with fixed content under the configured ID; with
+/// one it is that connected account, as `GET /v1/accounts/{id}` shows it. Draws no RNG and
+/// writes nothing, so a connected read is always current (no stale reads).
+pub(crate) async fn retrieve_self(
+    State(shared): State<Arc<Shared>>,
+    Extension(RequestScope(scope)): Extension<RequestScope>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sim = shared.lock();
+    let Some(id) = scope else {
+        let content = account::AccountContent {
+            name: "Platform Mock".to_string(),
+            email: "platform@example.com".to_string(),
+            metadata: Default::default(),
+        };
+        let platform = account::v1_account(
+            &sim.api.config().platform_account,
+            account::AccountKind::Standard,
+            PLATFORM_CREATED,
+            &content,
+        );
+        return Ok(Json(
+            serde_json::to_value(platform).expect("account renders"),
+        ));
+    };
+    crate::api::ensure_connected(&sim.engine, &Some(id.clone()))?;
+    let view = View {
+        engine: &sim.engine,
+        at: None,
+        scope: None,
+        page_size: sim.generators.nested_list_page_size(),
+    };
+    view.visible(ObjectType::Account, &id)
+        .map(Json)
+        .ok_or_else(|| crate::api::resources::no_such(ObjectType::Account, &id))
+}

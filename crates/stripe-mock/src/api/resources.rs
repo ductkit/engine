@@ -577,7 +577,7 @@ fn expand_paths(p: &ListParams) -> &[String] {
     p.extra_multi.get("expand").map_or(&[], Vec::as_slice)
 }
 
-fn no_such(t: ObjectType, id: &str) -> ApiError {
+pub(crate) fn no_such(t: ObjectType, id: &str) -> ApiError {
     ApiError {
         param: Some("id".to_string()),
         code: Some("resource_missing"),
