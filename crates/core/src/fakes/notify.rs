@@ -88,8 +88,9 @@ impl MemoryNotifications {
 
 #[async_trait]
 impl NotificationSink for MemoryNotifications {
-    async fn publish(&self, items: &[Notification]) -> Result<(), PortError> {
+    async fn publish(&self, items: &[Notification]) -> Result<Vec<Seq>, PortError> {
         self.faults.check().await?;
+        let mut seqs = Vec::with_capacity(items.len());
         {
             let mut state = self.state.lock().unwrap();
             for item in items {
@@ -106,10 +107,11 @@ impl NotificationSink for MemoryNotifications {
                     seq,
                 );
                 state.records.insert(item.key.clone(), record);
+                seqs.push(seq);
             }
         }
         self.published.notify_waiters();
-        Ok(())
+        Ok(seqs)
     }
 
     async fn heartbeat(&self, _receiver: &str, at: Timestamp) -> Result<(), PortError> {

@@ -893,9 +893,9 @@ mod tests {
         async fn publish(
             &self,
             items: &[crate::ports::notify::Notification],
-        ) -> Result<(), PortError> {
+        ) -> Result<Vec<crate::ids::Seq>, PortError> {
             self.0.lock().unwrap().push(items.to_vec());
-            Ok(())
+            Ok((1..=items.len() as u64).map(crate::ids::Seq).collect())
         }
 
         async fn heartbeat(&self, _receiver: &str, _at: Timestamp) -> Result<(), PortError> {

@@ -141,7 +141,7 @@ impl Coordinator {
         )
         .await
         {
-            Ok(()) => Outcome::of(Ok(())),
+            Ok(_) => Outcome::of(Ok(())),
             Err(e) => Outcome::failed(e),
         }
     }

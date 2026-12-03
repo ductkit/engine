@@ -241,8 +241,16 @@ impl<'a, N: NotificationSink + NotificationSource> Cx<'a, N> {
         }
     }
 
-    async fn publish(&self, items: &[Notification]) {
-        self.store.publish(items).await.unwrap();
+    /// Publishes `items` and checks the returned sequences: one per item, strictly
+    /// increasing in batch order.
+    async fn publish(&self, items: &[Notification]) -> Vec<Seq> {
+        let seqs = self.store.publish(items).await.unwrap();
+        assert_eq!(seqs.len(), items.len(), "one sequence per item: {seqs:?}");
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "returned sequences must grow in batch order: {seqs:?}"
+        );
+        seqs
     }
 
     /// Every record visible to a query with the given bounds, whoever owns it.
@@ -371,28 +379,41 @@ where
 {
     let tm = cx.times();
     let [a, b, c, d] = cx.keys();
-    cx.publish(&[note(&a, tm.at(1), false), note(&b, tm.at(1), false)])
+    let first = cx
+        .publish(&[note(&a, tm.at(1), false), note(&b, tm.at(1), false)])
         .await;
-    cx.publish(&[note(&c, tm.at(1), false)]).await;
+    let second = cx.publish(&[note(&c, tm.at(1), false)]).await;
     let (sa, sb, sc) = (cx.seq(&a).await, cx.seq(&b).await, cx.seq(&c).await);
     assert!(
         sa < sb && sb < sc,
         "sequences must grow in batch order and across calls: {sa:?} {sb:?} {sc:?}"
     );
+    assert_eq!(
+        (first, second),
+        (vec![sa, sb], vec![sc]),
+        "publish returns the sequences of the records it produced"
+    );
 
     // One entity twice in a batch: the record carries the later of its two sequences,
     // and the entity between them was numbered between them.
     let before = cx.seq(&c).await;
-    cx.publish(&[
-        note(&d, tm.at(2), false),
-        note(&a, tm.at(2), false),
-        note(&d, tm.at(3), false),
-    ])
-    .await;
+    let returned = cx
+        .publish(&[
+            note(&d, tm.at(2), false),
+            note(&a, tm.at(2), false),
+            note(&d, tm.at(3), false),
+        ])
+        .await;
     let (sa, sd) = (cx.seq(&a).await, cx.seq(&d).await);
     assert!(
         before < sa && sa < sd,
         "batch order decides the sequences: {before:?} {sa:?} {sd:?}"
+    );
+    assert!(before < returned[0], "{before:?} {returned:?}");
+    assert_eq!(
+        returned[1..],
+        [sa, sd],
+        "publish returns the sequences of the records it produced"
     );
 }
 

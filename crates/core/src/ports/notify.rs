@@ -39,7 +39,8 @@ pub struct Notification {
 pub trait NotificationSink: Send + Sync {
     /// Gives each item a sequence strictly greater than any assigned before, in batch
     /// order, and folds it into the one record of its entity with `rules::notify::merge`.
-    async fn publish(&self, items: &[Notification]) -> Result<(), PortError>;
+    /// Returns the sequences assigned, one per item in batch order.
+    async fn publish(&self, items: &[Notification]) -> Result<Vec<Seq>, PortError>;
     /// Records that `receiver` was alive at `at`.
     async fn heartbeat(&self, receiver: &str, at: Timestamp) -> Result<(), PortError>;
 }

@@ -327,32 +327,36 @@ impl SqliteStore {
 
 #[async_trait]
 impl NotificationSink for SqliteStore {
-    async fn publish(&self, items: &[Notification]) -> Result<(), PortError> {
+    async fn publish(&self, items: &[Notification]) -> Result<Vec<Seq>, PortError> {
         let items = items.to_vec();
-        self.with_conn(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(port_error)?;
-            let mut last = u64_from_db(meta(&tx, LAST_SEQ)?.unwrap_or(0), "last sequence")?;
-            for item in &items {
-                last += 1;
-                let record = merge(
-                    read(&tx, &item.key)?,
-                    &Incoming {
-                        key: &item.key,
-                        observed_at: item.observed_at,
-                        delete_seen: item.delete_seen,
-                    },
-                    Seq(last),
-                );
-                write(&tx, &record)?;
-            }
-            set_meta(&tx, LAST_SEQ, u64_to_db(last, "sequence")?)?;
-            tx.commit().map_err(port_error)
-        })
-        .await?;
+        let seqs = self
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(port_error)?;
+                let mut last = u64_from_db(meta(&tx, LAST_SEQ)?.unwrap_or(0), "last sequence")?;
+                let mut seqs = Vec::with_capacity(items.len());
+                for item in &items {
+                    last += 1;
+                    seqs.push(Seq(last));
+                    let record = merge(
+                        read(&tx, &item.key)?,
+                        &Incoming {
+                            key: &item.key,
+                            observed_at: item.observed_at,
+                            delete_seen: item.delete_seen,
+                        },
+                        Seq(last),
+                    );
+                    write(&tx, &record)?;
+                }
+                set_meta(&tx, LAST_SEQ, u64_to_db(last, "sequence")?)?;
+                tx.commit().map_err(port_error)?;
+                Ok(seqs)
+            })
+            .await?;
         self.wake.notify_waiters();
-        Ok(())
+        Ok(seqs)
     }
 
     async fn heartbeat(&self, receiver: &str, at: Timestamp) -> Result<(), PortError> {

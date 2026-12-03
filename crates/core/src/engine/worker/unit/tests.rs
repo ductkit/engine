@@ -141,7 +141,7 @@ struct GatedSink {
 
 #[async_trait]
 impl NotificationSink for GatedSink {
-    async fn publish(&self, notes: &[Notification]) -> Result<(), PortError> {
+    async fn publish(&self, notes: &[Notification]) -> Result<Vec<Seq>, PortError> {
         self.publish.check().await?;
         self.inner.publish(notes).await
     }
@@ -1172,6 +1172,39 @@ async fn a_stale_unchanged_write_is_still_confirmed() {
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!(report.read, 1);
     assert_eq!(w.written()[3].1, RowOutcome::Updated);
+    assert_eq!(w.row(&cus("cus_1")).unwrap().snapshot["version"], 2);
+}
+
+#[tokio::test]
+async fn a_notification_during_the_confirm_window_is_confirmed_itself() {
+    let w = World::with(&[EntityType::Customer], confirm_after(10));
+    let mut worker = w.worker();
+    w.put(EntityType::Customer, json!({"id": "cus_1", "version": 1}));
+    w.notify(&cus("cus_1")).await;
+    assert_eq!(w.run(&mut worker).await.unwrap().acked, 1);
+
+    // A change is announced inside the confirm window; it merges into the record.
+    w.advance(S(9));
+    w.notify(&cus("cus_1")).await;
+    assert_eq!(
+        w.run(&mut worker).await.unwrap().read,
+        0,
+        "not due before the confirm"
+    );
+
+    // At the due time the fetch reads version 1 again (stale).
+    w.advance(S(1));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!((report.read, report.acked), (1, 1));
+    assert_eq!(w.written()[1].1, RowOutcome::Unchanged);
+    assert_eq!(report.next_due_at, Some(w.now() + S(10)));
+    assert_eq!(w.stats().await.pending, 1, "pending again after the delay");
+
+    w.advance(S(10));
+    w.put(EntityType::Customer, json!({"id": "cus_1", "version": 2}));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.read, 1);
+    assert_eq!(w.written()[2].1, RowOutcome::Updated);
     assert_eq!(w.row(&cus("cus_1")).unwrap().snapshot["version"], 2);
 }
 

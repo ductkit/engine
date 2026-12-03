@@ -3,7 +3,7 @@
 //! records. The order of effects per entity is fixed: target write, tombstone change,
 //! required observers, acknowledgement (rules 6 and 7, section 7.9).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::engine::lease_keeper::Permit;
 use crate::engine::observers::Observers;
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
-use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation};
+use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Seq};
 use crate::ports::datastore::Datastore;
 use crate::ports::notify::{
     DeferItem, DeferReason, Notification, NotificationSink, NotificationSource, ParkItem,
@@ -97,9 +97,11 @@ pub struct WorkReport {
 pub struct Worker {
     deps: WorkerDeps,
     last_skew_check: Option<Timestamp>,
-    /// Entities with a confirming refetch published and not yet picked up. Memory
-    /// only: after a restart an outstanding confirm costs one extra fetch.
-    marked: HashSet<EntityKey>,
+    /// Entities with a confirming refetch published and not yet picked up, with the
+    /// sequence the confirm was given. Memory only: after a restart an outstanding
+    /// confirm costs one extra fetch. The map lives as long as the `Worker`, which is
+    /// one session.
+    marked: HashMap<EntityKey, Seq>,
 }
 
 /// What becomes of one record read.
@@ -134,7 +136,8 @@ enum Fate {
 
 struct Item {
     record: PendingRecord,
-    /// A confirming refetch was outstanding when this unit picked the record up.
+    /// The record is the engine's own confirm, with nothing merged into it since: its
+    /// sequence is the one the confirm was given.
     marked: bool,
     /// When the entity was fetched, if it was.
     fetched_at: Option<Timestamp>,
@@ -153,7 +156,7 @@ impl Worker {
         Self {
             deps,
             last_skew_check: None,
-            marked: HashSet::new(),
+            marked: HashMap::new(),
         }
     }
 
@@ -181,7 +184,7 @@ impl Worker {
         let marked: Vec<bool> = page
             .records
             .iter()
-            .map(|r| self.marked.remove(&r.key))
+            .map(|r| self.marked.remove(&r.key) == Some(r.seq))
             .collect();
         let mut items = self.triage(page.records, ctx.settings).await?;
         for (item, marked) in items.iter_mut().zip(marked) {
@@ -526,7 +529,8 @@ impl Worker {
 
     /// Step 11 (rule 10): after a complete live write the entity is notified again,
     /// observed so that it comes of age `confirm_refetch_after` from now, unless the
-    /// write was itself a confirm that found nothing new (`Unchanged` while marked):
+    /// write was itself a confirm that found nothing new (`Unchanged` while marked, and
+    /// no notification merged into the confirm since it was published):
     /// so a first fetch is always confirmed, and a confirm that finds a difference is
     /// confirmed again. Deletes and skips are not confirmed. Published after the
     /// observers accepted the unit's events (so a failed delivery is repeated under
@@ -568,9 +572,11 @@ impl Worker {
         if notes.is_empty() {
             return Ok(());
         }
-        self.bounded("confirm publish", self.deps.sink.publish(&notes))
+        let seqs = self
+            .bounded("confirm publish", self.deps.sink.publish(&notes))
             .await?;
-        self.marked.extend(notes.into_iter().map(|n| n.key));
+        self.marked
+            .extend(notes.into_iter().map(|n| n.key).zip(seqs));
         due_by(report, later(now, after));
         Ok(())
     }
