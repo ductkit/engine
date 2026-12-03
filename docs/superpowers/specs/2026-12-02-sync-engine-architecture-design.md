@@ -235,7 +235,7 @@ Settings contain at least:
 - schedules: polling interval, the settle age for event cursors (section 9.2), sweep schedule (may be off);
 - stale-read settings (rule 10): the refetch wait, and whether and when to do a confirming refetch;
 - lease duration and margin; the offline threshold that forces a backfill of a polled scope; the receiver-silence threshold that forces a backfill of every scope;
-- error thresholds for restart and halt;
+- error thresholds: how long a task may keep failing before it halts (`halt_failing_task_after`, a duration, 10 minutes by default), and how many attempts an entity gets before it is parked;
 - webhook signing secret references and timestamp tolerance;
 - one mapping per entity type to sync.
 
@@ -318,8 +318,8 @@ After either pass, **leftovers** are rows the pass did not touch: rows on an old
 
 ### 9.5 Errors, pausing and halting
 
-- A task that fails is restarted with backoff. Restarts and errors are counted against thresholds from settings.
-- Past the threshold, or on a permanent error, the affected entity type is halted if the problem is confined to one type (schema mismatch, missing key permission). Otherwise the pipeline is halted. A setting makes any type-level halt stop the whole pipeline instead, for users who need their tables to move together.
+- A task that fails is restarted with backoff (1 s, doubling to 60 s). Its failures are counted and timed: a streak of failures starts at the first and ends at the next success.
+- When a task fails again after failing continuously for the threshold (`halt_failing_task_after`, 10 minutes by default), or on a permanent error, the affected entity type is halted if the problem is confined to one type (schema mismatch, missing key permission). Otherwise the pipeline is halted. A setting makes any type-level halt stop the whole pipeline instead, for users who need their tables to move together.
 - A halted type's notifications keep collecting, merged per entity. When its error is cleared it drains them, or is backfilled if it was halted longer than the offline threshold.
 - A halted or paused pipeline keeps its lease keeper, control handler and status running and does no other work.
 - Each error is a record with an ID, kind, component, first and last time seen, count and message. Clearing it through control resumes the work.
@@ -456,19 +456,19 @@ These came out of code review after the design was approved. Each corrects or ex
 
 **Decided while building stage 3b (2026-12-03), awaiting confirmation**
 
-These answer the questions section 15.1 left to stage 3b (1 to 8), and record what changed while building (9 to 19). None is confirmed yet.
+These answer the questions section 15.1 left to stage 3b (1 to 8), and record what changed while building (9 to 19) and in the fixes after the final review (20 to 27). Only 27 is confirmed.
 
 1. *(awaiting confirmation)* Event identity for required observers is that of the work, not the fetch: `{account}/{type}/{id}#n{seq}#{tag}`, where `seq` is the sequence the record was read at. A crash repeat reads the same sequence, so a consumer can drop it. Stage 4 adds an identity for a list page.
-2. *(awaiting confirmation)* The fence bar is raised on acquire: a session's first act is an empty fenced write to the datastore and an empty fenced `ack` to the notification store, so the previous holder's token stops working at once.
+2. *(awaiting confirmation)* The fence bar is raised when a session starts, which is when the lease becomes writable: at once after a clean handover, one margin after acquire after an unclean one. The session's first act is an empty fenced write to the datastore and an empty fenced `ack` to the notification store, so the previous holder's token stops working from then on.
 3. *(awaiting confirmation)* The lease keeper times the lease on the engine clock only: the deadline is the reading before the lock call plus the duration, less the margin, and `writable_from` comes from the reading after it. The store's own times are not used, which also removes the empty writable window when the store's clock is ahead.
 4. *(awaiting confirmation)* `CALL_TIMEOUT` stays a constant. The bound sits inside the throttle for Stripe calls, so time spent waiting for a token does not count against it. Account resolution's Stripe call is bounded the same way.
-5. *(awaiting confirmation)* A malformed 200 from `/v1/account` does not halt; it is retried like a transient error and counts against the restart threshold.
+5. *(awaiting confirmation)* A malformed 200 from `/v1/account` does not halt; it is retried like a transient error and counts towards the halt threshold.
 6. *(awaiting confirmation)* The worker is one batch unit at a time: fetches run concurrently up to `worker_concurrency`, applies are sequential, so rule 9 holds by construction. A slow fetch delays its batch.
-7. *(awaiting confirmation)* An error raised by validating a settings version clears by itself when a later version validates clean for that type. Every other error is cleared through control, which also resets the consecutive-failure counts.
-8. *(awaiting confirmation)* A `RateLimited` step failure is reported and waited out, and does not count towards `max_task_restarts`.
+7. *(awaiting confirmation)* An error raised by validating a settings version clears by itself when a later version validates clean for that type. Every other error is cleared through control, which also resets the consecutive-failure counts and failure streaks.
+8. *(awaiting confirmation)* A `RateLimited` step failure is reported and waited out. It is neutral to the halt threshold: it neither starts a failure streak nor ends one.
 9. *(awaiting confirmation)* The worker's effects go in this order: target write, tombstone, required observers, the confirming-refetch publish, acknowledgement. Observers come before the confirm publish, so a repeat after an observer failure reads the same sequence and sends the same event IDs.
 10. *(awaiting confirmation)* The confirming refetch (rule 10) covers every first fetch of an entity that ends in a complete upsert, not only writes that changed the row, because a stale read can equal the row. A confirm that finds a difference is confirmed again; a confirm that finds nothing new ends the chain. A notification that arrives while a confirm is outstanding gets its own confirm. To tell these apart, `NotificationSink::publish` returns the sequences it assigned, and the worker keeps the sequence of each outstanding confirm in memory for one session. Deletes, skips and entities with a confirmed tombstone are not confirmed. A failed confirm publish fails the unit before the acknowledgement, so the repeat confirms.
-11. *(awaiting confirmation)* A session starts in this order: fence writes, notices, load pipeline state, type checks, then account resolution only when the run state is running, just before the loops start. A halted or paused pipeline makes no Stripe call (section 9.5).
+11. *(awaiting confirmation)* A session starts in this order: settings read through the gate, fence writes, notices, load pipeline state, save any state change still unsaved, type checks, then account resolution only when the run state is running, just before the loops start. A halted or paused pipeline makes no Stripe call (section 9.5).
 12. *(awaiting confirmation)* A session-start failure is a failed step of a task named `session` (error ID `session/{kind}`), counted, backed off and halted like a loop step. `TaskRestarted` is sent only when the step will be retried, not on the failure that halts.
 13. *(awaiting confirmation)* A halted pipeline stops its loops at the end of every coordinator pass, including while a session step is waiting to retry or a state save keeps failing.
 14. *(awaiting confirmation)* A settings read failure inside a loop that is not `Fenced` is reported by the settings gate only; the loop keeps its last settings.
@@ -477,6 +477,14 @@ These answer the questions section 15.1 left to stage 3b (1 to 8), and record wh
 17. *(awaiting confirmation)* State-changing control commands go through the coordinator and are answered after the loops have stopped or started. A failed save changes nothing. Commands that need the lease are refused on standby and before the pipeline state is loaded.
 18. *(awaiting confirmation)* `NotificationSink::publish` returns the sequences it assigned, one per item in batch order, strictly increasing. This widens the port; the fake, the SQLite store and the contract suite follow it.
 19. *(awaiting confirmation)* The end-to-end comparison follows the reference consumer: a row may sit at any state from its last announced change onward, because Stripe makes silent changes that only sweeps repair (rule 10, section 15.2).
+20. *(awaiting confirmation)* A unit keeps the token it started with, and takes a fresh permit for it from the lease keeper just before each target call (the skew check and every apply batch), so a unit may outlast the window it started with while the keeper renews. If the lease no longer gives that token a permit, the unit ends as fenced.
+21. *(awaiting confirmation)* A `PastDeadline` answer from the target is a transient failure of the unit, retried with a fresh permit, not a fence. Only a store's `Fenced`, or the lease showing the token gone, ends a session as fenced.
+22. *(awaiting confirmation)* A session that ends fenced makes the lease keeper give its token up: it stops renewing it without a release, since another holder may exist and the lock has no unclean release, and acquires again once the lease expires, for a higher token or not at all. The fenced token is not used for a new session, and the session's health shows the reason meanwhile.
+23. *(awaiting confirmation)* A type whose mapping has a problem in the settings in force is never worked, whatever the error records say: the worker skips it like a halted type. Clearing an error through control checks the types again, so a `settings/{type}` or `target/{type}` record whose problem remains comes back, and the `settings/{type}` records are raised even when the target's check fails.
+24. *(awaiting confirmation)* Children written through a parent are checked against their tombstones (rule 4), with one read per unit: a child with a confirmed tombstone, or a revocable one no older than its read, is not written; one with an older revocable tombstone is written as revived and its tombstone dropped.
+25. *(awaiting confirmation)* If a loop is aborted when its stop grace runs out, the lease is not released cleanly, because the aborted unit's write may still land before its deadline: it is left to expire and the next holder waits one margin. A stop cuts short only a long-poll that is still waiting; a unit that has read records runs to its end or to the grace.
+26. *(awaiting confirmation)* `ErrorScope` is stored in snake_case, externally tagged: `"pipeline"`, `"notice"`, `{"type": "customer"}`.
+27. *(confirmed by the user, 2026-12-03)* A task halts on time, not on a count: a failing step halts its type or the pipeline once the task has been failing continuously for `halt_failing_task_after` (default 10 minutes; zero halts on the first counted failure), measured on the engine clock from the first failure of the streak. Earlier failures are retried with backoff and a `TaskRestarted` notice. This replaces `max_task_restarts`, which halted after about half a minute of outage. Session start steps follow the same rule; permanent errors halt at once.
 
 **Open, not blocking**
 
@@ -529,7 +537,8 @@ Built; nothing is left here. Every item the earlier stages assigned to 3b is don
 - **A typed wrapper for applied mappings** (`keys::applied_mapping`), which generations need.
 - **A heartbeat stamped in the far future prunes real heartbeats** in the SQLite store. Clamp the prune bound to the store's clock.
 - **Silent changes.** Stripe objects can change without an event (seen in the end-to-end runs: a customer's `next_invoice_sequence`, subscription items' periods); only sweeps repair them. The end-to-end comparison therefore accepts a row at any state from its last announced change onward, and counts such rows (56 in the two-hour faulty runs, 24 in the stale-writes run, 21 in the killed-holder run). Once sweeps exist the comparison should require the latest state.
-- **Child rows without a parent.** A child row whose child was removed from its parent, and the child rows of a deleted parent, stay until a sweep: the target has no query by parent, so the live path cannot find them (3 orphaned rows in the killed-holder run). Listing the children of a deleted parent returns `Invalid`, not "not found"; the live path treats that as an entity failure (deferred, then parked), and backfill must expect it.
+- **Child rows without a parent.** A child row whose child was removed from its parent, and the child rows of a deleted parent, stay until a sweep: the target has no query by parent, so the live path cannot find them (3 orphaned rows in the killed-holder run). Listing the children of a deleted parent returns `Invalid`, not "not found"; on the live path that can only happen when the parent is deleted between its retrieve and its child list, and is then an entity failure (deferred, then parked). Backfill must expect it.
+- **`fetched_at` is read before the throttle wait** (`worker/fetch.rs`), not just before the request is sent as rule 3 requires. That is harmless while the worker is the only fetcher, but a background fetch racing a live one could write older data under a newer stamp. A precondition of backfill: the stamp moves to after the throttle grants the call.
 - **Children of a halted child type** are not written while it is halted (the type is skipped like an unmapped child, so it does not block its parent). A sweep or resync after the halt clears must bring them.
 - **Generations** are the constant `FIRST_GENERATION`; `WorkContext::generations` is the seam.
 - **A type halted for longer than the offline threshold** is only drained when its error is cleared; section 9.5 wants it backfilled.
@@ -569,9 +578,15 @@ Behaviour:
 - **One slow fetch delays its whole batch** (stage 3b decision 6). A worker pool with in-flight exclusions is the alternative.
 - **A confirming refetch delays a real notification** for the same entity by up to `confirm_refetch_after`.
 - **A rate-limit episode counts as attempts** against `max_entity_attempts`, so a long one can park entities. (A failed step of a loop does not count it; an entity's own deferrals do.)
-- **Outstanding-confirm marks live in memory for one session.** After a restart or takeover each outstanding confirm costs one extra fetch.
+- **Outstanding-confirm marks live in memory for one session,** and a mark is dropped when the unit that read its record fails. After a restart, a takeover or a failed unit each outstanding confirm costs one extra fetch.
+- **An event ID is reused by a delete recheck's second pass** at the same sequence (`…#n{seq}#fetched`), so a consumer that drops repeats drops the second fetch's events.
+- **If the acknowledgement fails after a confirm was published,** the repeat fetches without the confirm delay and ends the chain.
+- **Defer, recheck and confirm times are computed from the unit's start,** so they are early by up to the long-poll.
+- **`NotPermitted` on a child list halts the parent type,** not the child type.
+- **`Resume` when not paused still sends a `Resumed` notice.**
+- **Rule 10's "differs" looks at the entity's own row only,** so a change confined to a child row does not extend a confirm chain.
 - **The settings gate sends its notice while holding its internal lock,** so a required observer that is down can delay settings reads by up to the call timeout. A control reply likewise waits for its notices.
-- **After a lost lease, a unit under way gets the shutdown grace** past the permit deadline. Its writes are still deadline- and fence-guarded.
+- **After a lost lease, a unit under way gets the shutdown grace** to stop. It writes nothing more to the target, since it takes a fresh permit before each target call, and its store writes are still fence-guarded.
 - **While halted by a session error, the failing session step is retried every 60 s** (`TASK_BACKOFF_MAX`).
 - **A settings version that turns `halt_pipeline_on_type_error` on** while a type error already exists stops the loops without a `Halted` notice.
 - **`ErrorRaised` and `Halted` notices are sent even when saving the state failed.** A raise consumed while a loop was being cancelled is lost in memory, and one left queued by an aborted loop of an earlier session would be applied to the next.
