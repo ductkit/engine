@@ -4,6 +4,7 @@ mod codec;
 mod datastore;
 mod error;
 mod lock;
+mod notify;
 mod schema;
 
 use std::path::Path;
@@ -22,7 +23,14 @@ pub use crate::schema::SCHEMA_VERSION;
 pub struct StoreOptions {
     /// How long a statement waits on another connection's lock before failing as busy.
     pub busy_timeout: Duration,
-    /// How long receiver heartbeats are kept.
+    /// How long receiver heartbeats are kept; each heartbeat deletes those older than
+    /// this.
+    ///
+    /// `longest_silence` sees only the heartbeats still kept. Asked about a `since`
+    /// further back than the retention, it can report a longer silence than really
+    /// happened (a false silence over the pruned part of the window). That costs at most
+    /// an unneeded backfill, so keep the retention above the longest window the engine
+    /// asks about.
     pub heartbeat_retention: Duration,
 }
 
@@ -40,9 +48,8 @@ impl Default for StoreOptions {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     clock: Arc<dyn Clock>,
-    #[allow(dead_code)] // used by the notification store
     options: StoreOptions,
-    #[allow(dead_code)] // used by the notification store
+    /// Fired after every publish through this store, to wake its long-polls.
     wake: Arc<tokio::sync::Notify>,
     /// Test hook: fail `Datastore::write` after this many ops.
     fail_writes_after: Arc<Mutex<Option<usize>>>,
