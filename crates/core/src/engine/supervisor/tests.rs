@@ -346,6 +346,16 @@ impl Rig {
     }
 
     fn start_on(&self, stripe: Arc<dyn StripeApi>, holder: &str) -> Instance {
+        self.start_with(stripe, holder, Duration::ZERO)
+    }
+
+    /// As `start_on`, with the worker's long-poll wait set to `long_poll`.
+    fn start_with(
+        &self,
+        stripe: Arc<dyn StripeApi>,
+        holder: &str,
+        long_poll: Duration,
+    ) -> Instance {
         let (control, source) = control_channel();
         let mut deps = self.deps(stripe);
         deps.control = Some(Arc::new(source));
@@ -354,7 +364,7 @@ impl Rig {
             EngineOptions {
                 pipeline: pipeline(),
                 holder: holder.into(),
-                long_poll: Duration::ZERO,
+                long_poll,
             },
         );
         let status = engine.status();
@@ -1180,4 +1190,68 @@ async fn an_aborted_unit_keeps_the_lease_from_a_clean_release() {
         .expect("the lease expired");
     assert!(!next.previous_released_cleanly);
     rig.target.faults().release();
+}
+
+/// The fake clock's time since `at`.
+fn since(rig: &Rig, at: Timestamp) -> Duration {
+    (rig.clock.now() - at).to_std().unwrap()
+}
+
+// The fake notification store's long-poll waits on real time (5 s here), far longer
+// than the test takes, so it ends only when woken by a publish or cut short by the
+// engine; the fake clock moves meanwhile.
+#[tokio::test]
+async fn a_long_poll_is_woken_by_work_and_cut_short_by_pause_and_shutdown() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start_with(Arc::new(rig.stripe.clone()), "a", S(5));
+    rig.polling().await;
+
+    // A notification published while the worker waits is worked at once.
+    rig.stripe.put(
+        &Scope::Platform,
+        Customer,
+        json!({ "id": "cus_1", "object": "customer" }),
+    );
+    let at = rig.clock.now();
+    let note = Notification {
+        key: crate::ids::EntityKey {
+            account: platform(),
+            kind: Customer,
+            id: "cus_1".into(),
+        },
+        source: Source::Webhook,
+        observed_at: at - S(10),
+        delete_seen: false,
+    };
+    ready(rig.notes.publish(&[note])).unwrap();
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert!(since(&rig, at) <= S(1), "took {:?}", since(&rig, at));
+
+    // A pause and a shutdown do not wait out the long-poll under way.
+    let at = rig.clock.now();
+    let pause = Command::Pause {
+        reason: "maintenance".into(),
+    };
+    assert_eq!(rig.command(&engine, pause).await, Ok(()));
+    assert!(
+        since(&rig, at) <= S(1),
+        "the pause took {:?}",
+        since(&rig, at)
+    );
+    assert_eq!(rig.command(&engine, Command::Resume).await, Ok(()));
+    rig.idle(S(2)).await;
+
+    let at = rig.clock.now();
+    engine.shutdown(&rig).await;
+    assert!(
+        since(&rig, at) <= S(1),
+        "the shutdown took {:?}",
+        since(&rig, at)
+    );
+    let next = ready(rig.lock.acquire(&pipeline(), "next", S(30)))
+        .unwrap()
+        .expect("released");
+    assert!(next.previous_released_cleanly, "no unit was aborted");
+    assert!(!rig.halted());
 }

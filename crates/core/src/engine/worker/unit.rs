@@ -60,6 +60,10 @@ pub struct WorkerDeps {
     /// permit from it for the token it started with; `None` keeps the permit the
     /// unit was given (for tests that pass a fixed one).
     pub lease: Option<watch::Receiver<LeaseStatus>>,
+    /// Set to true when the worker's loop is to stop: a long-poll in `pending` that is
+    /// still waiting then ends at once, with nothing read. A unit that has read
+    /// records runs to its end.
+    pub stop: Option<watch::Receiver<bool>>,
 }
 
 /// What one unit works with; it never changes during the unit (design 7.8).
@@ -262,7 +266,19 @@ impl Worker {
         // The long-poll waits on its own; the bound covers the call on top of it.
         let bound = CALL_TIMEOUT.saturating_add(ctx.wait);
         let pending = self.deps.source.pending(&query);
-        bounded(&*self.deps.clock, bound, "pending read", pending).await
+        let read = bounded(&*self.deps.clock, bound, "pending read", pending);
+        let Some(mut stop) = self.deps.stop.clone() else {
+            return read.await;
+        };
+        tokio::select! {
+            biased;
+            page = read => page,
+            // Only waiting: a read cut short changes nothing in the store.
+            () = stopping(&mut stop) => Ok(PendingPage {
+                records: Vec::new(),
+                next_due_at: None,
+            }),
+        }
     }
 
     /// Steps 2 and 3: settles what needs no fetch, and reads the tombstones of the rest.
@@ -789,6 +805,13 @@ impl Worker {
             self.bounded("park", source.park(token, &parks)).await?;
         }
         Ok(())
+    }
+}
+
+/// Resolves once `stop` is true; never if its sender is gone.
+async fn stopping(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

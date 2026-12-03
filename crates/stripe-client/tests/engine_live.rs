@@ -431,6 +431,7 @@ impl Harness {
             clock,
             platform: platform(),
             lease: Some(status.clone()),
+            stop: None,
         });
         Node {
             keeper,

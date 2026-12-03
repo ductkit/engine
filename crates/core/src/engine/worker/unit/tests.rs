@@ -230,6 +230,7 @@ impl World {
             clock,
             platform: platform(),
             lease: None,
+            stop: None,
         })
     }
 
