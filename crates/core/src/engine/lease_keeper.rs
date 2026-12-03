@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::error::PortErrorKind;
+use crate::error::{PortError, PortErrorKind};
 use crate::ids::{FencingToken, PipelineId};
 use crate::ports::config::ConfigProvider;
 use crate::ports::lock::{Lease, Lock};
@@ -47,6 +47,8 @@ struct Held {
     lease: Lease,
     writable_from: Timestamp,
     deadline: Timestamp,
+    /// The lease duration last acquired or renewed with; bounds `release`.
+    duration: Duration,
 }
 
 /// Keeps the pipeline's lease and publishes a `LeaseStatus`.
@@ -91,8 +93,11 @@ impl LeaseKeeper {
 
     async fn acquire(&mut self, settings: &LeaseSettings) -> Duration {
         let acquired = self
-            .lock
-            .acquire(&self.pipeline, &self.holder, settings.duration)
+            .bounded(
+                settings.duration / 10,
+                self.lock
+                    .acquire(&self.pipeline, &self.holder, settings.duration),
+            )
             .await;
         match acquired {
             Ok(Some(lease)) => {
@@ -104,6 +109,7 @@ impl LeaseKeeper {
                     ),
                     deadline: write_deadline(lease.expires_at, settings.margin),
                     lease,
+                    duration: settings.duration,
                 };
                 self.hold(held);
                 self.until_deadline(settings.duration / 3)
@@ -126,10 +132,20 @@ impl LeaseKeeper {
         } else {
             self.publish(held_status(&held));
         }
-        match self.lock.renew(&held.lease, settings.duration).await {
+        // Past the deadline a renew can still win the lease back, so it gets the
+        // full bound there.
+        let bound = match (held.deadline - self.clock.now()).to_std() {
+            Ok(left) if !left.is_zero() => left.min(settings.duration / 10),
+            _ => settings.duration / 10,
+        };
+        let renewed = self
+            .bounded(bound, self.lock.renew(&held.lease, settings.duration))
+            .await;
+        match renewed {
             Ok(lease) => {
                 held.deadline = write_deadline(lease.expires_at, settings.margin);
                 held.lease = lease;
+                held.duration = settings.duration;
                 self.hold(held);
                 self.until_deadline(settings.duration / 3)
             }
@@ -142,6 +158,23 @@ impl LeaseKeeper {
                 self.held = Some(held);
                 self.until_deadline(settings.duration / 10)
             }
+        }
+    }
+
+    /// `call`, or a `Timeout` error once `bound` has passed (design 7: the engine puts
+    /// a timeout on every call). A timeout takes the same path as a transient error.
+    async fn bounded<T>(
+        &self,
+        bound: Duration,
+        call: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
+        tokio::select! {
+            biased;
+            result = call => result,
+            _ = self.clock.sleep(bound) => Err(PortError::new(
+                PortErrorKind::Timeout,
+                format!("lock call took longer than {bound:?}"),
+            )),
         }
     }
 
@@ -190,7 +223,8 @@ impl LeaseKeeper {
                 last = Some(current.settings.lease.clone());
             }
             // A tick is not cancelled by shutdown: a lease acquired mid-call would be
-            // lost to an unclean expiry instead of released.
+            // lost to an unclean expiry instead of released. Each lock call in it is
+            // bounded, so shutdown waits at most one bound here and one in `release`.
             let next = match &last {
                 Some(lease) => self.tick(lease).await,
                 None => LeaseSettings::default().duration / 4,
@@ -208,9 +242,11 @@ impl LeaseKeeper {
     pub async fn release(&mut self) {
         self.publish(LeaseStatus::Standby);
         if let Some(held) = self.held.take() {
-            // Ok even if the lease was lost; an error only costs the next holder a
-            // margin of waiting.
-            let _ = self.lock.release(&held.lease).await;
+            // Ok even if the lease was lost; an error or a timeout only costs the next
+            // holder a margin of waiting.
+            let _ = self
+                .bounded(held.duration / 10, self.lock.release(&held.lease))
+                .await;
         }
     }
 }
@@ -450,6 +486,162 @@ mod tests {
         assert!(lease.previous_released_cleanly);
         assert_eq!(lease.acquired_at, t(10));
         assert_eq!(writable_from, lease.acquired_at);
+    }
+
+    /// A `MemoryLock` whose calls never return while `hang` is set.
+    #[derive(Clone)]
+    struct HangingLock {
+        inner: MemoryLock,
+        hang: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HangingLock {
+        fn hang(&self) {
+            self.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn gate(&self) {
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Lock for HangingLock {
+        async fn acquire(
+            &self,
+            pipeline: &PipelineId,
+            holder: &str,
+            ttl: Duration,
+        ) -> Result<Option<Lease>, PortError> {
+            self.gate().await;
+            self.inner.acquire(pipeline, holder, ttl).await
+        }
+
+        async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease, PortError> {
+            self.gate().await;
+            self.inner.renew(lease, ttl).await
+        }
+
+        async fn release(&self, lease: &Lease) -> Result<(), PortError> {
+            self.gate().await;
+            self.inner.release(lease).await
+        }
+    }
+
+    fn hanging(w: &World) -> (LeaseKeeper, HangingLock) {
+        let lock = HangingLock {
+            inner: w.lock.clone(),
+            hang: Arc::default(),
+        };
+        let keeper = LeaseKeeper::new(
+            Arc::new(lock.clone()),
+            Arc::new(w.clock.clone()),
+            PipelineId("p".into()),
+            "a".into(),
+        );
+        (keeper, lock)
+    }
+
+    /// Advances the clock a second at a time until `task` finishes; panics if it takes
+    /// more than `within`.
+    async fn finish<T>(clock: &FakeClock, task: tokio::task::JoinHandle<T>, within: Duration) -> T {
+        let start = clock.now();
+        loop {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            if task.is_finished() {
+                return task.await.unwrap();
+            }
+            let spent = (clock.now() - start).to_std().unwrap();
+            assert!(spent < within, "still running after {spent:?}");
+            clock.advance(S(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_acquire_times_out_to_standby() {
+        let w = World::new();
+        let (mut k, lock) = hanging(&w);
+        lock.hang();
+        let task = tokio::spawn(async move {
+            let next = k.tick(&lease_settings()).await;
+            (k, next)
+        });
+        let (k, next) = finish(&w.clock, task, S(4)).await;
+        assert_eq!(w.now(), t(3), "bounded by duration / 10");
+        assert_eq!(
+            next,
+            Duration::from_millis(7500),
+            "the transient-failure sleep"
+        );
+        assert_eq!(*k.status().borrow(), LeaseStatus::Standby);
+    }
+
+    #[tokio::test]
+    async fn a_hung_renew_returns_by_the_deadline() {
+        let w = World::new();
+        let (mut k, lock) = hanging(&w);
+        k.tick(&lease_settings()).await;
+        let (lease, _, deadline) = held(&k.status().borrow());
+        assert_eq!(deadline, t(25));
+        lock.hang();
+        w.at(23);
+        let task = tokio::spawn(async move {
+            k.tick(&lease_settings()).await;
+            k
+        });
+        let mut k = finish(&w.clock, task, S(3)).await;
+        assert_eq!(w.now(), t(25), "bounded by the time left to the deadline");
+        let status = k.status().borrow().clone();
+        assert_eq!(held(&status).0, lease, "a timed-out renew changes nothing");
+        assert_eq!(status.token_at(w.now()), None, "past the deadline");
+
+        // The next tick, still hung, goes to standby and still returns.
+        let task = tokio::spawn(async move {
+            k.tick(&lease_settings()).await;
+            k
+        });
+        let k = finish(&w.clock, task, S(4)).await;
+        assert_eq!(*k.status().borrow(), LeaseStatus::Standby);
+    }
+
+    #[tokio::test]
+    async fn a_hung_release_returns() {
+        let w = World::new();
+        let (mut k, lock) = hanging(&w);
+        k.tick(&lease_settings()).await;
+        lock.hang();
+        let task = tokio::spawn(async move {
+            k.release().await;
+            k
+        });
+        let k = finish(&w.clock, task, S(4)).await;
+        assert_eq!(*k.status().borrow(), LeaseStatus::Standby);
+    }
+
+    #[tokio::test]
+    async fn run_exits_promptly_on_shutdown_with_a_hung_lock() {
+        let w = World::new();
+        let config = StaticConfig::new(settings());
+        let (keeper, lock) = hanging(&w);
+        let rx = keeper.status();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(keeper.run(Arc::new(config), async move {
+            let _ = stopped.await;
+        }));
+        advance_until(&w.clock, &rx, |s| matches!(s, LeaseStatus::Held { .. })).await;
+        lock.hang();
+        // Let a renew start and hang.
+        w.clock.advance(S(10));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        stop.send(()).unwrap();
+        finish(&w.clock, task, S(7)).await;
+        assert_eq!(*rx.borrow(), LeaseStatus::Standby);
     }
 
     fn settings() -> Settings {
