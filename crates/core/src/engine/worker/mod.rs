@@ -1,14 +1,16 @@
 //! The notification worker: turns a pending "entity X may have changed" record into
-//! target row operations. This module holds its two inner pieces, fetching an entity
-//! with its children and planning the row ops.
+//! target row operations. `fetch` fetches an entity with its children, `plan` decides
+//! the row ops, and `unit` runs one batch of records from read to acknowledgement.
 
 use crate::ids::Generation;
 
 pub mod fetch;
 pub mod plan;
+pub mod unit;
 
 pub use fetch::{Fetch, FetchedRow, fetch_entity};
 pub use plan::{Step, TombstoneChange, plan};
+pub use unit::{WorkContext, WorkReport, Worker, WorkerDeps};
 
 /// The generation every type is on until stage 4 builds generations.
 pub const FIRST_GENERATION: Generation = Generation(1);

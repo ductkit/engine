@@ -21,6 +21,8 @@ pub enum Source {
     PollV1,
     PollV2,
     Control,
+    /// The engine's own confirming refetch (rule 10).
+    Confirm,
 }
 
 /// A hint that one entity may have changed.

@@ -61,6 +61,28 @@ impl Tombstones<'_> {
             .collect();
         self.store.write(token, &ops).await
     }
+
+    /// Puts (`Some`) and deletes (`None`) in one fenced datastore write.
+    pub async fn set(
+        &self,
+        token: FencingToken,
+        changes: &[(EntityKey, Option<Tombstone>)],
+    ) -> Result<(), PortError> {
+        let ops = changes
+            .iter()
+            .map(|(entity, change)| {
+                let key = keys::tombstone(entity);
+                Ok(match change {
+                    Some(tomb) => StoreOp::Put {
+                        key,
+                        value: serde_json::to_vec(tomb).map_err(bad)?,
+                    },
+                    None => StoreOp::Delete { key },
+                })
+            })
+            .collect::<Result<Vec<_>, PortError>>()?;
+        self.store.write(token, &ops).await
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +122,44 @@ mod tests {
         assert_eq!(
             tombs
                 .put(FencingToken(0), &[(a, Tombstone::Confirmed { at: t(9) })])
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Fenced
+        );
+    }
+
+    #[tokio::test]
+    async fn set_puts_and_deletes_in_one_fenced_write() {
+        let s = MemoryDatastore::new();
+        let tombs = Tombstones { store: &s };
+        let (a, b) = (key("cus_a"), key("cus_b"));
+        tombs
+            .put(
+                FencingToken(1),
+                &[(a.clone(), Tombstone::Revocable { at: t(1) })],
+            )
+            .await
+            .unwrap();
+        let calls = s.faults().calls();
+        tombs
+            .set(
+                FencingToken(1),
+                &[
+                    (a.clone(), None),
+                    (b.clone(), Some(Tombstone::Confirmed { at: t(2) })),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.faults().calls(), calls + 1);
+        assert_eq!(
+            tombs.get(&[a.clone(), b]).await.unwrap(),
+            vec![None, Some(Tombstone::Confirmed { at: t(2) })]
+        );
+        assert_eq!(
+            tombs
+                .set(FencingToken(0), &[(a, None)])
                 .await
                 .unwrap_err()
                 .kind,
