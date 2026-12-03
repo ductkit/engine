@@ -17,6 +17,7 @@ pub mod health;
 pub mod lease_keeper;
 pub mod observers;
 pub mod poller;
+pub mod settings_gate;
 pub mod throttle;
 
 pub use crate::state::pipeline::{
@@ -27,6 +28,7 @@ pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
+pub use settings_gate::{AppliedSettings, SettingsGate};
 pub use throttle::{Lane, Throttle};
 
 /// The bound the engine puts on each Stripe, datastore and notification call (design 7).
