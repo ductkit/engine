@@ -19,6 +19,8 @@ pub fn from_response(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Po
             PortErrorKind::AccountDisconnected
         }
         403 => PortErrorKind::NotPermitted,
+        // Stripe's own lock contention, not a rate limit: retry, but do not block the lanes.
+        429 if detail.code.as_deref() == Some("lock_timeout") => PortErrorKind::Unavailable,
         429 => PortErrorKind::RateLimited {
             retry_after: retry_after(headers),
         },
@@ -228,6 +230,13 @@ mod tests {
             kind(429, &h, b""),
             PortErrorKind::RateLimited { retry_after: None }
         );
+    }
+
+    #[test]
+    fn a_429_lock_timeout_is_unavailable() {
+        let body = envelope("invalid_request_error", "lock_timeout");
+        let h = headers(&[("retry-after", "7"), ("stripe-should-retry", "true")]);
+        assert_eq!(kind(429, &h, &body), PortErrorKind::Unavailable);
     }
 
     #[test]

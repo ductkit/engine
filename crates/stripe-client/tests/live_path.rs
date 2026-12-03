@@ -11,7 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ductkit_core::engine::poller::CursorRecord;
 use ductkit_core::engine::{
-    EventPoller, Lane, LeaseKeeper, LeaseStatus, PollReport, Throttle, resolve_platform_account,
+    CALL_TIMEOUT, EventPoller, Lane, LeaseKeeper, LeaseStatus, PollReport, Throttle,
+    bounded_stripe, resolve_platform_account,
 };
 use ductkit_core::fakes::settings::with_mappings;
 use ductkit_core::fakes::{FakeClock, StaticSecrets};
@@ -36,7 +37,7 @@ const RUN: Duration = Duration::from_secs(2 * 3600);
 const SETTLE_AGE: Duration = Duration::from_secs(60);
 /// Real time a single engine call may take before the test fails instead of hanging
 /// (a call blocked on the throttle would wait for a clock nobody advances).
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const REAL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The five mapped types, as the mock and the engine name them.
 const MAPPED: [(ObjectType, EntityType); 5] = [
@@ -120,7 +121,7 @@ fn settings() -> Settings {
     s.lease.duration = Duration::from_secs(120);
     s.lease.margin = Duration::from_secs(5);
     // Room for every page of a poll: the test drives polls one at a time, so a poll
-    // waiting on the throttle would wait for ever (`CALL_TIMEOUT` catches it).
+    // waiting on the throttle would wait for ever (`REAL_CALL_TIMEOUT` catches it).
     s.limits.events_rps = 50.0;
     assert!(s.validate().is_empty(), "{:?}", s.validate());
     s
@@ -269,7 +270,7 @@ async fn poll(
     settings: &Settings,
 ) -> Option<PollReport> {
     let token = instance.token();
-    tokio::time::timeout(CALL_TIMEOUT, poller.poll_once(token, settings))
+    tokio::time::timeout(REAL_CALL_TIMEOUT, poller.poll_once(token, settings))
         .await
         .expect("a poll never waits on the throttle here")
         .expect("poll succeeds")
@@ -335,7 +336,10 @@ async fn polling_run(stream: EventStream) -> PollRun {
     engine.keeper.tick(&settings.lease).await;
 
     let throttle = Throttle::new(ls.clock(), &settings.limits);
-    let stripe = throttle.stripe(http(&ls.mock), Lane::Live);
+    let stripe = throttle.stripe(
+        bounded_stripe(http(&ls.mock), ls.clock(), CALL_TIMEOUT),
+        Lane::Live,
+    );
     let platform = resolve_platform_account(
         &*stripe,
         &*store,
@@ -507,7 +511,10 @@ async fn rate_limits_hold_under_polling() {
     });
     let counted = Counting::new(http(&ls.mock), ls.clock.clone());
     let throttle = Throttle::new(throttle_clock, &settings.limits);
-    let stripe = throttle.stripe(counted.clone(), Lane::Live);
+    let stripe = throttle.stripe(
+        bounded_stripe(counted.clone(), ls.clock(), CALL_TIMEOUT),
+        Lane::Live,
+    );
     resolve_platform_account(&*stripe, &*store, &ls.clock, None, first_token)
         .await
         .expect("account resolves");
@@ -553,7 +560,7 @@ async fn rate_limits_hold_under_polling() {
     let start = ls.now();
     let end = start + chrono::TimeDelta::from_std(WINDOW).unwrap();
     while ls.now() < end {
-        let deadline = tokio::time::timeout(CALL_TIMEOUT, sleeps.recv())
+        let deadline = tokio::time::timeout(REAL_CALL_TIMEOUT, sleeps.recv())
             .await
             .expect("the poller waits on the throttle")
             .expect("the throttle is alive");

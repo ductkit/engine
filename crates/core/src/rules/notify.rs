@@ -129,7 +129,10 @@ pub fn becomes_due_at(
     if record.parked.is_some() {
         return None;
     }
-    let of_age = record.first_pending_at + (now - first_pending_before);
+    let of_age = record
+        .first_pending_at
+        .checked_add_signed(now - first_pending_before)
+        .unwrap_or(Timestamp::MAX_UTC);
     Some(record.deferred_until.map_or(of_age, |d| d.max(of_age)))
 }
 
@@ -356,6 +359,15 @@ mod tests {
         assert_eq!(becomes_due_at(&r, t(70), t(100)), Some(t(150)));
         r.parked = Some("boom".into());
         assert_eq!(becomes_due_at(&r, t(70), t(100)), None);
+    }
+
+    #[test]
+    fn becomes_due_at_does_not_overflow() {
+        let k = key("cus_1");
+        let mut r = merge(None, &incoming(&k, 1), Seq(1));
+        r.first_pending_at = Timestamp::MAX_UTC - chrono::TimeDelta::seconds(1);
+        let day = t(86_400);
+        assert_eq!(becomes_due_at(&r, t(0), day), Some(Timestamp::MAX_UTC));
     }
 
     #[test]

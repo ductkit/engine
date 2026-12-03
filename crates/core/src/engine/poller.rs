@@ -30,6 +30,9 @@ use crate::time::{Clock, Timestamp};
 /// How long Stripe keeps events.
 pub const EVENT_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// Pages one poll may read before it gives up.
+pub const MAX_PAGES_PER_POLL: u32 = 1000;
+
 /// Events per page.
 const PAGE_LIMIT: u32 = 100;
 
@@ -99,7 +102,8 @@ impl EventPoller {
         }
     }
 
-    /// One Stripe, datastore or notification call, bounded by `CALL_TIMEOUT`.
+    /// One datastore or notification call, bounded by `CALL_TIMEOUT`. Stripe calls are
+    /// bounded by the caller's `StripeApi` (`bounded_stripe`, under the throttle).
     async fn bounded<T>(
         &self,
         what: &str,
@@ -109,8 +113,9 @@ impl EventPoller {
     }
 
     /// One poll of the platform scope. `None` token: does nothing and returns `Ok(None)`.
-    /// Each call it makes is bounded by `CALL_TIMEOUT`; a timeout ends the poll with a
-    /// transient `Timeout` error, before the cursor moves.
+    /// Each datastore and publish call it makes is bounded by `CALL_TIMEOUT`; a timeout
+    /// ends the poll with a transient `Timeout` error, before the cursor moves. The
+    /// Stripe calls are as bounded as the `StripeApi` it was given.
     pub async fn poll_once(
         &mut self,
         token: Option<FencingToken>,
@@ -168,20 +173,22 @@ impl EventPoller {
             }));
         }
 
+        // Whole seconds, as for a fresh cursor: a stored one may be finer.
+        let since = cursor.created.map(|c| c.trunc_subsecs(0));
         let mut created = Vec::new();
         let mut published = 0;
-        let mut page_cursor = None;
+        let mut page_cursor: Option<String> = None;
+        let mut pages = 0;
         loop {
             let request = EventsRequest {
                 scope: scope.clone(),
                 stream: self.stream,
-                created_gte: cursor.created,
-                cursor: page_cursor,
+                created_gte: since,
+                cursor: page_cursor.clone(),
                 limit: PAGE_LIMIT,
             };
-            let page = self
-                .bounded("events list", self.stripe.events(&request))
-                .await?;
+            let page = self.stripe.events(&request).await?;
+            pages += 1;
             created.extend(page.events.iter().map(|h| h.created));
 
             let mut batch: Vec<Notification> = Vec::new();
@@ -221,13 +228,21 @@ impl EventPoller {
             }
 
             match page.next_cursor {
+                Some(next)
+                    if page_cursor.as_ref() == Some(&next) || pages >= MAX_PAGES_PER_POLL =>
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "event list did not advance",
+                    ));
+                }
                 Some(next) => page_cursor = Some(next),
                 None => break,
             }
         }
 
         // Rule 6: the cursor moves only after every publish.
-        let new = advance_cursor(cursor.created, &created, now, settings.schedule.settle_age);
+        let new = advance_cursor(since, &created, now, settings.schedule.settle_age);
         let record = CursorRecord {
             created: new,
             polled_at: now,
@@ -327,8 +342,8 @@ fn put_json(key: StoreKey, value: &impl Serialize) -> StoreOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::CALL_TIMEOUT;
     use crate::engine::testutil::finish;
+    use crate::engine::{CALL_TIMEOUT, Lane, Throttle, bounded_stripe};
     use crate::error::PortErrorKind;
     use crate::fakes::settings::with_mappings;
     use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore, MemoryNotifications, StaticConfig};
@@ -336,10 +351,13 @@ mod tests {
     use crate::ports::datastore::StoreOp;
     use crate::ports::lock::Lease;
     use crate::ports::notify::{NotificationSource, PendingQuery, Source};
-    use crate::ports::stripe::EventHint;
+    use crate::ports::stripe::{
+        EventHint, EventPage, ListRequest, Page, RetrieveRequest, Retrieved,
+    };
     use crate::rules::notify::PendingRecord;
     use crate::rules::testutil::t;
     use crate::state::keys;
+    use std::sync::atomic::Ordering;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
     const TOKEN: FencingToken = FencingToken(1);
@@ -394,10 +412,15 @@ mod tests {
         }
 
         fn poller(&self, stream: EventStream) -> EventPoller {
+            self.poller_on(stream, Arc::new(self.stripe.clone()))
+        }
+
+        /// A poller on `stripe`, bounded by `CALL_TIMEOUT` as the engine wires it.
+        fn poller_on(&self, stream: EventStream, stripe: Arc<dyn StripeApi>) -> EventPoller {
             EventPoller::new(
                 stream,
                 platform(),
-                Arc::new(self.stripe.clone()),
+                bounded_stripe(stripe, Arc::new(self.clock.clone()), CALL_TIMEOUT),
                 Arc::new(self.notifications.clone()),
                 Arc::new(self.store.clone()),
                 Arc::new(self.clock.clone()),
@@ -1100,6 +1123,133 @@ mod tests {
         assert!(w.stripe.faults().calls() >= 4);
         stop.send(()).unwrap();
         assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    /// Records the events requests it is sent, and answers from `answer`.
+    struct Spy {
+        requests: std::sync::Mutex<Vec<EventsRequest>>,
+        answer: Box<dyn Fn() -> EventPage + Send + Sync>,
+    }
+
+    #[async_trait::async_trait]
+    impl StripeApi for Spy {
+        async fn account(&self) -> Result<AccountId, PortError> {
+            unimplemented!()
+        }
+        async fn retrieve(&self, _: &RetrieveRequest) -> Result<Retrieved, PortError> {
+            unimplemented!()
+        }
+        async fn list(&self, _: &ListRequest) -> Result<Page, PortError> {
+            unimplemented!()
+        }
+        async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+            self.requests.lock().unwrap().push(req.clone());
+            Ok((self.answer)())
+        }
+    }
+
+    fn spy(answer: impl Fn() -> EventPage + Send + Sync + 'static) -> Arc<Spy> {
+        Arc::new(Spy {
+            requests: Default::default(),
+            answer: Box::new(answer),
+        })
+    }
+
+    fn empty_page() -> EventPage {
+        EventPage {
+            events: vec![],
+            next_cursor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_sub_second_cursor_is_read_at_whole_seconds() {
+        let w = World::new(110);
+        w.put_cursor(&CursorRecord {
+            created: Some(t(100) + TimeDelta::milliseconds(400)),
+            polled_at: t(105),
+        })
+        .await;
+        let spy = spy(empty_page);
+        let mut p = w.poller_on(EventStream::V1, spy.clone());
+        poll(&mut p, &settings()).await;
+        let requests = spy.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].created_gte, Some(t(100)));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_does_not_advance_ends_the_poll() {
+        let w = World::new(110);
+        let before = CursorRecord {
+            created: Some(t(100)),
+            polled_at: t(105),
+        };
+        w.put_cursor(&before).await;
+        let spy = spy(|| EventPage {
+            events: vec![],
+            next_cursor: Some("evt_same".into()),
+        });
+        let mut p = w.poller_on(EventStream::V1, spy.clone());
+        let err = p.poll_once(Some(TOKEN), &settings()).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.message.contains("did not advance"), "{}", err.message);
+        assert_eq!(spy.requests.lock().unwrap().len(), 2);
+        assert_eq!(w.cursor(EventStream::V1).await, Some(before));
+    }
+
+    #[tokio::test]
+    async fn a_list_of_endless_pages_ends_the_poll() {
+        let w = World::new(110);
+        w.put_cursor(&CursorRecord {
+            created: Some(t(100)),
+            polled_at: t(105),
+        })
+        .await;
+        let n = std::sync::atomic::AtomicU64::new(0);
+        let spy = spy(move || EventPage {
+            events: vec![],
+            next_cursor: Some(format!("evt_{}", n.fetch_add(1, Ordering::SeqCst))),
+        });
+        let mut p = w.poller_on(EventStream::V1, spy.clone());
+        let err = p.poll_once(Some(TOKEN), &settings()).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert_eq!(
+            spy.requests.lock().unwrap().len(),
+            MAX_PAGES_PER_POLL as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn time_in_the_throttle_does_not_count_against_the_call_bound() {
+        let w = World::new(100);
+        let mut limits = settings().limits;
+        limits.events_rps = 0.01;
+        let throttle = Throttle::new(Arc::new(w.clock.clone()), &limits);
+        let stripe = throttle.stripe(
+            bounded_stripe(
+                Arc::new(w.stripe.clone()),
+                Arc::new(w.clock.clone()),
+                CALL_TIMEOUT,
+            ),
+            Lane::Live,
+        );
+        let mut p = EventPoller::new(
+            EventStream::V1,
+            platform(),
+            stripe,
+            Arc::new(w.notifications.clone()),
+            Arc::new(w.store.clone()),
+            Arc::new(w.clock.clone()),
+        );
+        poll(&mut p, &settings()).await; // starts the cursor
+        poll(&mut p, &settings()).await; // takes the bucket's one token
+        let start = w.clock.now();
+        let s = settings();
+        let task = tokio::spawn(async move { p.poll_once(Some(TOKEN), &s).await });
+        let report = finish(&w.clock, task, S(200)).await;
+        assert!(report.unwrap().is_some());
+        assert!((w.clock.now() - start).to_std().unwrap() >= S(100));
     }
 
     /// A datastore whose writes never return.

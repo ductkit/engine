@@ -1,6 +1,7 @@
 //! Event cursor advance and in-memory event dedupe.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use chrono::TimeDelta;
@@ -30,7 +31,13 @@ pub struct SeenEvents(HashMap<String, Timestamp>);
 impl SeenEvents {
     /// Returns true if the event is new.
     pub fn insert(&mut self, event_id: &str, created: Timestamp) -> bool {
-        self.0.insert(event_id.to_owned(), created).is_none()
+        match self.0.entry(event_id.to_owned()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(v) => {
+                v.insert(created);
+                true
+            }
+        }
     }
 
     /// Whether the event was inserted, without inserting it.
@@ -74,6 +81,15 @@ mod tests {
         ); // never backwards
         assert_eq!(advance_cursor(None, &[], t(100), age), None);
         assert_eq!(advance_cursor(None, &[t(90)], t(100), age), Some(t(90))); // exactly settle_age old counts
+    }
+
+    #[test]
+    fn a_duplicate_insert_keeps_the_first_created() {
+        let mut s = SeenEvents::default();
+        assert!(s.insert("e", t(5)));
+        assert!(!s.insert("e", t(9)));
+        s.prune(t(6));
+        assert!(s.is_empty());
     }
 
     #[test]

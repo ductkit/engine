@@ -37,6 +37,8 @@ impl AccountError {
             AccountError::Mismatch { .. }
             | AccountError::Unknown
             | AccountError::Changed { .. } => true,
+            // A body that is not an account: the next try may be better.
+            AccountError::Stripe(e) if e.kind == PortErrorKind::Other => false,
             AccountError::Stripe(e) | AccountError::Store(e) => {
                 e.class() == ErrorClass::Permanent && e.kind != PortErrorKind::Fenced
             }
@@ -173,6 +175,20 @@ mod tests {
         );
         assert!(err.halts());
         assert_eq!(stored(&store).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_account_body_does_not_halt() {
+        let stripe = FakeStripe::new(acct("acct_A"));
+        stripe
+            .faults()
+            .fail_next(1, PortError::new(PortErrorKind::Other, "not an account"));
+        let store = MemoryDatastore::new();
+        let err = resolve_platform_account(&stripe, &store, &clock(), None, TOKEN)
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, AccountError::Stripe(e) if e.kind == PortErrorKind::Other));
+        assert!(!err.halts());
     }
 
     #[tokio::test]

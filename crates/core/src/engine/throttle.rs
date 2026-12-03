@@ -3,8 +3,11 @@
 //! The general limit `api_rps` is split into a Live and a Background bucket; events
 //! and account reads draw from their own bucket at `events_rps`. A request takes from
 //! its own lane first, borrows from the other lane only while that lane has no waiter,
-//! and otherwise waits on the engine clock for the earliest refill.
+//! and otherwise waits on the engine clock for the earliest refill. Waiters within a
+//! lane are served in arrival order. The background share is guaranteed only while a
+//! background request is waiting: an idle lane's tokens may be borrowed.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -140,8 +143,9 @@ struct State {
     /// Indexed by `Lane::index`.
     lanes: [Bucket; 2],
     events: Bucket,
-    /// Requests of each lane waiting for a token.
-    waiters: [usize; 2],
+    /// Ids of the requests of each lane waiting for a token, in arrival order.
+    queues: [VecDeque<u64>; 2],
+    next_waiter: u64,
     refilled_at: Timestamp,
     /// Set by a 429: nothing is taken before then.
     blocked_until: Option<Timestamp>,
@@ -168,7 +172,12 @@ impl State {
     }
 
     /// Takes a token, or says how long to wait before trying again.
-    fn try_take(&mut self, draw: Draw, now: Timestamp) -> Result<(), Duration> {
+    fn try_take(
+        &mut self,
+        draw: Draw,
+        now: Timestamp,
+        waiter: Option<u64>,
+    ) -> Result<(), Duration> {
         if let Some(until) = self.blocked_until {
             if now < until {
                 return Err((until - now).to_std().unwrap_or(MIN_WAIT).max(MIN_WAIT));
@@ -185,12 +194,16 @@ impl State {
             }
             Draw::Lane(lane) => {
                 let (own, other) = (lane.index(), lane.other().index());
+                // Only the longest-waiting request of a lane may take.
+                if self.queues[own].front().is_some_and(|f| Some(*f) != waiter) {
+                    return Err(self.lanes[own].until_ready().max(MIN_WAIT));
+                }
                 if self.lanes[own].ready() {
                     self.lanes[own].take();
                     return Ok(());
                 }
                 // Borrow only while the other lane has nobody waiting for its tokens.
-                let may_borrow = self.waiters[other] == 0;
+                let may_borrow = self.queues[other].is_empty();
                 if may_borrow && self.lanes[other].ready() {
                     self.lanes[other].take();
                     return Ok(());
@@ -214,22 +227,21 @@ struct Shared {
     changed: Notify,
 }
 
-/// Counts one waiting request of a lane while alive, so a cancelled wait still
-/// lets the other lane borrow again.
+/// Holds a request's place in its lane's queue while alive, so a cancelled wait still
+/// frees the place and lets the other lane borrow again.
 struct Waiting {
     shared: Arc<Shared>,
     lane: Lane,
+    id: u64,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
         let mut s = self.shared.state.lock().unwrap();
-        let n = &mut s.waiters[self.lane.index()];
-        *n -= 1;
-        if *n == 0 {
-            drop(s);
-            self.shared.changed.notify_waiters();
-        }
+        s.queues[self.lane.index()].retain(|id| *id != self.id);
+        drop(s);
+        // The next in line may take now, and the other lane may borrow again.
+        self.shared.changed.notify_waiters();
     }
 }
 
@@ -245,7 +257,8 @@ impl Throttle {
         let state = State {
             lanes: [Bucket::new(live), Bucket::new(background)],
             events: Bucket::new(events),
-            waiters: [0, 0],
+            queues: [VecDeque::new(), VecDeque::new()],
+            next_waiter: 0,
             refilled_at: clock.now(),
             blocked_until: None,
         };
@@ -293,14 +306,17 @@ impl Throttle {
                 let mut s = shared.state.lock().unwrap();
                 let now = shared.clock.now();
                 s.refill(now);
-                match s.try_take(draw, now) {
+                match s.try_take(draw, now, waiting.as_ref().map(|w| w.id)) {
                     Ok(()) => None,
                     Err(wait) => {
                         if let (None, Draw::Lane(lane)) = (&waiting, draw) {
-                            s.waiters[lane.index()] += 1;
+                            let id = s.next_waiter;
+                            s.next_waiter += 1;
+                            s.queues[lane.index()].push_back(id);
                             waiting = Some(Waiting {
                                 shared: shared.clone(),
                                 lane,
+                                id,
                             });
                         }
                         Some(wait)
@@ -509,6 +525,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiters_in_a_lane_are_served_in_arrival_order() {
+        let w = World::new(&limits(1.0, 0.0));
+        let live = w.lane(Lane::Live);
+        // The burst token.
+        live.retrieve(&retrieve("cus_burst")).await.unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut calls = Vec::new();
+        for i in 0..5 {
+            let (live, order) = (live.clone(), order.clone());
+            calls.push(tokio::spawn(async move {
+                live.retrieve(&retrieve(&format!("cus_{i}"))).await.unwrap();
+                order.lock().unwrap().push(i);
+            }));
+            // Each is waiting before the next starts.
+            settle().await;
+        }
+        drive(&w.clock, Duration::from_secs(10), || {
+            order.lock().unwrap().len() == 5
+        })
+        .await;
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+        for c in calls {
+            c.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_longest_waiting_request_of_a_lane_may_take() {
+        let w = World::new(&limits(10.0, 0.0));
+        let mut s = w.throttle.shared.state.lock().unwrap();
+        s.queues[Lane::Live.index()].extend([1, 2]);
+        let draw = Draw::Lane(Lane::Live);
+        // The bucket is full, yet a newcomer and the second in line must wait.
+        assert!(s.try_take(draw, t(0), None).is_err());
+        assert!(s.try_take(draw, t(0), Some(2)).is_err());
+        assert!(s.try_take(draw, t(0), Some(1)).is_ok());
+    }
+
+    #[tokio::test]
     async fn live_calls_are_spaced_at_the_live_rate() {
         // api_rps 10, share 0.2: Live runs at 8/s. Background is kept busy so Live
         // cannot borrow its share, which would lift Live to 10/s.
@@ -675,10 +730,30 @@ mod tests {
         background.retrieve(&retrieve("cus_b")).await.unwrap();
         let waiter = tokio::spawn(async move { background.retrieve(&retrieve("cus_c")).await });
         settle().await;
-        assert_eq!(w.throttle.shared.state.lock().unwrap().waiters, [0, 1]);
+        assert_eq!(
+            w.throttle
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .queues
+                .each_ref()
+                .map(|q| q.len()),
+            [0, 1]
+        );
         waiter.abort();
         settle().await;
-        assert_eq!(w.throttle.shared.state.lock().unwrap().waiters, [0, 0]);
+        assert_eq!(
+            w.throttle
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .queues
+                .each_ref()
+                .map(|q| q.len()),
+            [0, 0]
+        );
     }
 
     #[tokio::test]

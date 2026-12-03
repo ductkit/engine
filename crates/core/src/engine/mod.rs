@@ -1,8 +1,15 @@
 //! The engine's long-running tasks (design section 9.1).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use crate::error::{PortError, PortErrorKind};
+use crate::ids::AccountId;
+use crate::ports::stripe::{
+    EventPage, EventsRequest, ListRequest, Page, RetrieveRequest, Retrieved, StripeApi,
+};
 use crate::time::Clock;
 
 pub mod account;
@@ -36,6 +43,64 @@ pub(crate) async fn bounded<T>(
             PortErrorKind::Timeout,
             format!("{what} took longer than {bound:?}"),
         )),
+    }
+}
+
+/// A `StripeApi` whose every call is bounded by `bound` on `clock`. Put it under the
+/// throttle (`throttle.stripe(bounded_stripe(..), lane)`), so time spent waiting for a
+/// token does not count against the bound.
+pub fn bounded_stripe(
+    inner: Arc<dyn StripeApi>,
+    clock: Arc<dyn Clock>,
+    bound: Duration,
+) -> Arc<dyn StripeApi> {
+    Arc::new(BoundedStripe {
+        inner,
+        clock,
+        bound,
+    })
+}
+
+struct BoundedStripe {
+    inner: Arc<dyn StripeApi>,
+    clock: Arc<dyn Clock>,
+    bound: Duration,
+}
+
+#[async_trait]
+impl StripeApi for BoundedStripe {
+    async fn account(&self) -> Result<AccountId, PortError> {
+        bounded(
+            &*self.clock,
+            self.bound,
+            "account read",
+            self.inner.account(),
+        )
+        .await
+    }
+
+    async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
+        bounded(
+            &*self.clock,
+            self.bound,
+            "retrieve",
+            self.inner.retrieve(req),
+        )
+        .await
+    }
+
+    async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        bounded(&*self.clock, self.bound, "list", self.inner.list(req)).await
+    }
+
+    async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+        bounded(
+            &*self.clock,
+            self.bound,
+            "events list",
+            self.inner.events(req),
+        )
+        .await
     }
 }
 
