@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PortError;
-use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId};
+use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Seq};
 use crate::ports::notify::Source;
 use crate::ports::target::RowOutcome;
 use crate::settings::{SecretRef, SettingsVersion};
@@ -26,17 +26,22 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+/// The unit of work an entity event belongs to. Stage 4 adds list pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Work {
+    Notification(Seq),
+}
+
 impl Event {
-    /// "{account}/{type}/{id}@{fetched_at as microseconds}#{tag}". NOT stable across a
-    /// crash repeat: the repeated work fetches again and so has a new `fetched_at`. A
-    /// work-based identity is decided in stage 3.
-    pub fn entity_event_id(key: &EntityKey, fetched_at: Timestamp, tag: &str) -> String {
+    /// "{account}/{type}/{id}#n{seq}#{tag}". The same after a crash repeat.
+    pub fn entity_event_id(key: &EntityKey, work: &Work, tag: &str) -> String {
+        let Work::Notification(seq) = work;
         format!(
-            "{}/{}/{}@{}#{}",
+            "{}/{}/{}#n{}#{}",
             key.account.0,
             key.kind.as_str(),
             key.id,
-            fetched_at.timestamp_micros(),
+            seq.0,
             tag
         )
     }
@@ -166,20 +171,14 @@ mod tests {
     use crate::rules::testutil::{key, t};
 
     #[test]
-    fn entity_event_ids_are_stable_and_distinct() {
+    fn entity_event_ids_follow_the_work() {
         let k = key("cus_1");
-        assert_eq!(
-            Event::entity_event_id(&k, t(5), "written"),
-            Event::entity_event_id(&k, t(5), "written")
-        );
-        assert_ne!(
-            Event::entity_event_id(&k, t(5), "written"),
-            Event::entity_event_id(&k, t(6), "written")
-        );
-        assert_ne!(
-            Event::entity_event_id(&k, t(5), "written"),
-            Event::entity_event_id(&k, t(5), "fetched")
-        );
+        let w = |n| Work::Notification(Seq(n));
+        let id = Event::entity_event_id(&k, &w(7), "written");
+        assert_eq!(id, "acct_test/customer/cus_1#n7#written");
+        assert_eq!(id, Event::entity_event_id(&k, &w(7), "written"));
+        assert_ne!(id, Event::entity_event_id(&k, &w(8), "written"));
+        assert_ne!(id, Event::entity_event_id(&k, &w(7), "fetched"));
     }
 
     #[test]

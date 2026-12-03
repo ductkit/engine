@@ -30,7 +30,7 @@ pub use ports::notify::{
     DeferItem, DeferReason, Notification, NotificationSink, NotificationSource, NotificationStats,
     ParkItem, PendingPage, PendingQuery, Source,
 };
-pub use ports::observer::{Delivery, Event, EventKind, Observer};
+pub use ports::observer::{Delivery, Event, EventKind, Observer, Work};
 pub use ports::secrets::{Secret, SecretValue, SecretVersion, Secrets};
 pub use ports::stripe::{
     EventHint, EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest,

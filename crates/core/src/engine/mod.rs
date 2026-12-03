@@ -15,6 +15,7 @@ use crate::time::Clock;
 pub mod account;
 pub mod health;
 pub mod lease_keeper;
+pub mod observers;
 pub mod poller;
 pub mod throttle;
 
@@ -24,6 +25,7 @@ pub use crate::state::pipeline::{
 pub use account::{AccountError, resolve_platform_account};
 pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus};
+pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use throttle::{Lane, Throttle};
 
