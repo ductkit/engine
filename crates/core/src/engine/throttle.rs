@@ -51,10 +51,16 @@ enum Draw {
 
 /// Wait used when Stripe says 429 without a `Retry-After`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// Longest block a 429 can impose. A larger `Retry-After` is more likely a bad header
+/// than a real instruction, and an unbounded one would overflow the timestamp.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// Floating-point slack when deciding a bucket holds a whole token.
 const EPSILON: f64 = 1e-6;
 /// Shortest sleep, so a rounding remainder never turns into a busy loop.
 const MIN_WAIT: Duration = Duration::from_millis(1);
+/// Longest sleep for a refill, so a bucket with no or a tiny rate is looked at again
+/// rather than slept on for ever (borrowing may have become possible).
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
 struct Bucket {
     rate: f64,
@@ -74,10 +80,11 @@ impl Bucket {
         b
     }
 
-    /// A burst of one second of the rate, at least one token.
+    /// A burst of one second of the rate, at least one token. A lane with a rate of 0
+    /// (a share of 0 or 1) holds nothing: it can only borrow.
     fn set_rate(&mut self, rate: f64) {
         self.rate = rate;
-        self.capacity = rate.max(1.0);
+        self.capacity = if rate > 0.0 { rate.max(1.0) } else { 0.0 };
         self.tokens = self.tokens.min(self.capacity);
     }
 
@@ -93,12 +100,18 @@ impl Bucket {
         self.tokens -= 1.0;
     }
 
+    /// At most `MAX_WAIT`; a bucket that never refills waits that long.
     fn until_ready(&self) -> Duration {
-        Duration::from_secs_f64(((1.0 - self.tokens) / self.rate).max(0.0))
+        if self.rate <= 0.0 {
+            return MAX_WAIT;
+        }
+        let secs = ((1.0 - self.tokens) / self.rate).max(0.0);
+        Duration::from_secs_f64(secs.min(MAX_WAIT.as_secs_f64()))
     }
 }
 
-/// A usable rate: settings validation forbids zero or less, but never panic on one.
+/// A usable `api_rps` or `events_rps`: settings validation forbids zero or less, but
+/// never panic on one.
 fn sane(rate: f64) -> f64 {
     if rate.is_finite() && rate > 0.0 {
         rate
@@ -107,7 +120,8 @@ fn sane(rate: f64) -> f64 {
     }
 }
 
-/// Live, Background and events rates.
+/// Live, Background and events rates. The lanes split the general rate exactly, so
+/// together they never exceed it; either may be 0.
 fn rates(limits: &Limits) -> (f64, f64, f64) {
     let general = sane(limits.api_rps);
     let share = if limits.backfill_reserved_share.is_finite() {
@@ -116,8 +130,8 @@ fn rates(limits: &Limits) -> (f64, f64, f64) {
         0.0
     };
     (
-        sane(general * (1.0 - share)),
-        sane(general * share),
+        general * (1.0 - share),
+        general * share,
         sane(limits.events_rps),
     )
 }
@@ -304,7 +318,7 @@ impl Throttle {
         }
     }
 
-    /// A 429 blocks every bucket until `now + retry_after`.
+    /// A 429 blocks every bucket until `now + retry_after`, at most `MAX_RETRY_AFTER`.
     fn observe<T>(&self, result: &Result<T, PortError>) {
         let Err(PortError {
             kind: PortErrorKind::RateLimited { retry_after },
@@ -313,9 +327,14 @@ impl Throttle {
         else {
             return;
         };
-        let pause = retry_after.unwrap_or(DEFAULT_RETRY_AFTER);
+        let pause = retry_after
+            .unwrap_or(DEFAULT_RETRY_AFTER)
+            .min(MAX_RETRY_AFTER);
         let now = self.shared.clock.now();
-        let until = now + chrono::Duration::from_std(pause).unwrap_or(chrono::Duration::MAX);
+        let until = chrono::Duration::from_std(pause)
+            .ok()
+            .and_then(|d| now.checked_add_signed(d))
+            .unwrap_or(Timestamp::MAX_UTC);
         let mut s = self.shared.state.lock().unwrap();
         s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
     }
@@ -606,6 +625,70 @@ mod tests {
         waiter.abort();
         settle().await;
         assert_eq!(w.throttle.shared.state.lock().unwrap().waiters, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_zero_share_never_exceeds_the_total_rate() {
+        // share 0: Background has no rate of its own; share 1: Live has none.
+        for (share, saturated, starved) in [
+            (0.0, Lane::Live, Lane::Background),
+            (1.0, Lane::Background, Lane::Live),
+        ] {
+            // Saturating demand on the lane that owns the whole rate, plus demand on
+            // the other: together they get at most api_rps.
+            let w = World::new(&limits(10.0, share));
+            let busy_done = Arc::new(Mutex::new(Vec::new()));
+            let other_done = Arc::new(Mutex::new(Vec::new()));
+            let mut tasks = load(&w.lane(saturated), &w.clock, 8, &busy_done);
+            tasks.extend(load(&w.lane(starved), &w.clock, 3, &other_done));
+            drive(&w.clock, Duration::from_secs(7), || w.clock.now() >= t(6)).await;
+            let total = finished_between(&busy_done, 1, 6) + finished_between(&other_done, 1, 6);
+            assert!(
+                (49..=51).contains(&total),
+                "share {share}: {total} calls in 5 s at api_rps 10"
+            );
+            tasks.iter().for_each(|h| h.abort());
+
+            // Alone, the lane without a rate still completes by borrowing.
+            let w = World::new(&limits(10.0, share));
+            let done = Arc::new(Mutex::new(Vec::new()));
+            let tasks = load(&w.lane(starved), &w.clock, 3, &done);
+            drive(&w.clock, Duration::from_secs(7), || w.clock.now() >= t(6)).await;
+            let alone = finished_between(&done, 1, 6);
+            assert!(
+                (49..=51).contains(&alone),
+                "share {share}: {starved:?} alone did {alone} in 5 s"
+            );
+            tasks.iter().for_each(|h| h.abort());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_absurd_retry_after_is_capped_not_a_panic() {
+        for retry_after in [Duration::from_secs(u64::MAX), Duration::MAX] {
+            let w = World::new(&limits(10.0, 0.2));
+            w.stripe.faults().fail_next(
+                1,
+                PortError::new(
+                    PortErrorKind::RateLimited {
+                        retry_after: Some(retry_after),
+                    },
+                    "slow down",
+                ),
+            );
+            let live = w.lane(Lane::Live);
+            let err = live.retrieve(&retrieve("cus_0")).await.unwrap_err();
+            assert!(matches!(err.kind, PortErrorKind::RateLimited { .. }));
+            let call = tokio::spawn(async move { live.retrieve(&retrieve("cus_1")).await });
+            settle().await;
+            w.clock.advance(Duration::from_secs(3599));
+            settle().await;
+            assert!(w.stripe.requests().is_empty(), "still blocked before 1 h");
+            w.clock.advance(Duration::from_secs(1));
+            settle().await;
+            assert_eq!(w.stripe.requests(), ["retrieve customer cus_1"]);
+            call.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
