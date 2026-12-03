@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use chrono::{SubsecRound, TimeDelta};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -110,8 +110,11 @@ impl EventPoller {
         let now = self.clock.now();
         let scope = self.scope();
         let cursor_key = keys::event_cursor(&scope, self.stream);
+        // Whole seconds, the coarsest stream precision: v1 reads `created[gte]` floored
+        // to the second, so a sub-second cursor would re-read events that `seen.prune`
+        // then drops as older than it, and republish them on every poll.
         let fresh = CursorRecord {
-            created: Some(now),
+            created: Some(now.trunc_subsecs(0)),
             polled_at: now,
         };
 
@@ -219,6 +222,10 @@ impl EventPoller {
             created: new,
             polled_at: now,
         };
+        // `token` was read at poll start, and the poll may outlast the lease deadline.
+        // That is safe: the datastore fences the write once another instance has
+        // acquired with a higher token, and a write that lands late never skips events,
+        // since (rule 6) it only moves the cursor to settled, already-published events.
         self.store
             .write(token, &[put_json(cursor_key, &record)])
             .await?;
@@ -832,6 +839,64 @@ mod tests {
             "no publish, no advance"
         );
         assert_eq!(poll(&mut p, &settings()).await.published, 1);
+    }
+
+    /// Reads v1 events as Stripe does: `created[gte]` is floored to whole seconds.
+    struct WholeSecondStripe(FakeStripe);
+
+    #[async_trait::async_trait]
+    impl StripeApi for WholeSecondStripe {
+        async fn account(&self) -> Result<AccountId, PortError> {
+            self.0.account().await
+        }
+        async fn retrieve(
+            &self,
+            req: &crate::ports::stripe::RetrieveRequest,
+        ) -> Result<crate::ports::stripe::Retrieved, PortError> {
+            self.0.retrieve(req).await
+        }
+        async fn list(
+            &self,
+            req: &crate::ports::stripe::ListRequest,
+        ) -> Result<crate::ports::stripe::Page, PortError> {
+            self.0.list(req).await
+        }
+        async fn events(
+            &self,
+            req: &EventsRequest,
+        ) -> Result<crate::ports::stripe::EventPage, PortError> {
+            let mut req = req.clone();
+            req.created_gte = req.created_gte.map(|c| c.trunc_subsecs(0));
+            self.0.events(&req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sub_second_first_poll_does_not_republish_its_seconds_events() {
+        let w = World::new(100);
+        w.clock.advance(Duration::from_millis(500));
+        let mut p = EventPoller::new(
+            EventStream::V1,
+            platform(),
+            Arc::new(WholeSecondStripe(w.stripe.clone())),
+            Arc::new(w.notifications.clone()),
+            Arc::new(w.store.clone()),
+            Arc::new(w.clock.clone()),
+        );
+        poll(&mut p, &settings()).await;
+        // Same second as the first poll, created before it: v1 re-reads it.
+        w.push(hint("evt_1", "customer.updated", "cus_1", t(100)));
+        w.at(101);
+        let published: Vec<usize> = [
+            poll(&mut p, &settings()).await.published,
+            poll(&mut p, &settings()).await.published,
+            poll(&mut p, &settings()).await.published,
+        ]
+        .into();
+        assert!(
+            published[1..].iter().all(|n| *n == 0),
+            "nothing is published twice: {published:?}"
+        );
     }
 
     /// A sink that keeps every batch as given.
