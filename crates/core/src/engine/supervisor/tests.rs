@@ -1114,3 +1114,29 @@ async fn a_type_with_a_problem_is_not_worked_before_its_error_is_raised() {
     assert!(!rig.halted());
     engine.shutdown(&rig).await;
 }
+
+#[tokio::test]
+async fn an_aborted_unit_keeps_the_lease_from_a_clean_release() {
+    let rig = Rig::new(&[Customer]);
+    let mut engine = rig.start();
+    rig.polling().await;
+    rig.target.faults().hold();
+    let calls = rig.target.faults().calls();
+    rig.notify(Customer, "cus_1");
+    rig.until("a unit reaches the target", || {
+        rig.target.faults().calls() > calls
+    })
+    .await;
+
+    // The unit never finishes: it is aborted when the grace runs out.
+    let _ = engine.stop.take().unwrap().send(());
+    finish(&rig.clock, engine.task, SHUTDOWN_GRACE + S(30)).await;
+    let now = ready(rig.lock.acquire(&pipeline(), "next", S(30))).unwrap();
+    assert!(now.is_none(), "not released: its write may be in flight");
+    rig.clock.advance(S(30));
+    let next = ready(rig.lock.acquire(&pipeline(), "next", S(30)))
+        .unwrap()
+        .expect("the lease expired");
+    assert!(!next.previous_released_cleanly);
+    rig.target.faults().release();
+}

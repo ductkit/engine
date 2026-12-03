@@ -59,6 +59,9 @@ pub(super) struct Coordinator {
     /// `settings/{type}` or `target/{type}` record whose problem is still there comes
     /// back.
     recheck_types: bool,
+    /// A loop of the current session was aborted when its stop's grace ran out, so a
+    /// target write of its unit may still be in flight.
+    aborted: bool,
 }
 
 /// One holding of the lease, from the fence to the end.
@@ -111,6 +114,7 @@ impl Coordinator {
             started: false,
             answers: Vec::new(),
             recheck_types: false,
+            aborted: false,
         }
     }
 
@@ -123,6 +127,7 @@ impl Coordinator {
         lease: &mut watch::Receiver<LeaseStatus>,
         mut shutdown: Pin<&mut F>,
     ) -> End {
+        self.aborted = false;
         let mut session = Session {
             token: permit.token,
             fenced: false,
@@ -670,6 +675,11 @@ impl Coordinator {
         }
     }
 
+    /// Whether a loop of the last session was aborted rather than let finish.
+    pub(super) fn aborted(&self) -> bool {
+        self.aborted
+    }
+
     /// Answers messages while there is no session; never returns. A command that
     /// needs the lease is refused; a raise left over from an ended session is dropped.
     pub(super) async fn standby(&mut self) {
@@ -808,6 +818,7 @@ impl Coordinator {
                     }
                 }
                 _ = sleep_until(&*clock, grace_ends) => {
+                    self.aborted = true;
                     loops.set.abort_all();
                     while loops.set.join_next().await.is_some() {}
                     break;

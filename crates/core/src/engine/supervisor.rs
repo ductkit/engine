@@ -161,7 +161,9 @@ impl Engine {
 
     /// Runs until `shutdown` resolves or a `Shutdown` command arrives. On shutdown the
     /// session's loops stop first, each letting a unit under way finish for up to
-    /// `SHUTDOWN_GRACE`; only then is the lease released. Returns after the release.
+    /// `SHUTDOWN_GRACE`; only then is the lease released. A unit aborted when the grace
+    /// ran out keeps the lease from a clean release: it is left to expire instead.
+    /// Returns after the release.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send) {
         let Engine {
             ctx,
@@ -225,10 +227,16 @@ impl Engine {
                 // Never resolves: answers commands while there is no session.
                 () = coordinator.standby() => continue,
             };
-            match coordinator
+            let end = coordinator
                 .session(permit, &mut lease, shutdown.as_mut())
-                .await
-            {
+                .await;
+            if coordinator.aborted() {
+                // A unit was cut off and its target write may still land before its
+                // deadline: the lease must not be released cleanly (rule 8), so the
+                // next holder waits one margin. The keeper lets it expire.
+                give_up.token(permit.token);
+            }
+            match end {
                 End::Shutdown => break,
                 End::Lost => fenced = None,
                 End::Fenced => {
