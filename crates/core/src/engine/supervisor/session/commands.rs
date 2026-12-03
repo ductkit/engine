@@ -101,6 +101,9 @@ impl Coordinator {
         records.state = Some(next);
         records.unsaved = false;
         self.publish(records);
+        if matches!(command, Command::ClearError { .. }) {
+            self.recheck_types = true;
+        }
         if changed.reset_health {
             // The cleared tasks start counting failures from zero (ruling 6).
             for task in self.ctx.health.snapshot() {

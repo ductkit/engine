@@ -13,10 +13,11 @@ use super::{
 use crate::engine::health::TaskName;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::poller::EventPoller;
+use crate::engine::settings_gate::AppliedSettings;
 use crate::engine::worker::{WorkContext, Worker, WorkerDeps};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityType, FencingToken};
-use crate::ports::config::{ConfigProvider, VersionedSettings};
+use crate::ports::config::ConfigProvider;
 use crate::ports::observer::EventKind;
 use crate::ports::stripe::EventStream;
 use crate::settings::Settings;
@@ -37,8 +38,8 @@ pub(super) struct Runner {
     lease: watch::Receiver<LeaseStatus>,
     stop: watch::Receiver<bool>,
     halted: watch::Receiver<BTreeSet<EntityType>>,
-    /// The settings last read.
-    last: Option<Arc<VersionedSettings>>,
+    /// The settings last read, with the types they cannot serve.
+    last: Option<Arc<AppliedSettings>>,
 }
 
 impl Runner {
@@ -76,12 +77,16 @@ impl Runner {
         }
     }
 
-    /// The settings for one step, read through the gate. A failed read was reported
-    /// by the gate under `Settings`; the loop keeps the settings it last read. `None`
-    /// before any were read.
-    async fn settings(&mut self) -> Option<Arc<VersionedSettings>> {
-        if let Ok(current) = self.ctx.gate.current().await {
-            self.last = Some(current);
+    /// The settings for one step, read through the gate, as the gate applied them:
+    /// with the types they cannot serve. A failed read was reported by the gate under
+    /// `Settings`; the loop keeps the settings it last read. `None` before any were
+    /// read.
+    async fn settings(&mut self) -> Option<Arc<AppliedSettings>> {
+        if self.ctx.gate.current().await.is_ok() {
+            // The version in force, which the read just returned or a newer one.
+            if let Some(applied) = self.ctx.gate.applied().borrow().clone() {
+                self.last = Some(applied);
+            }
         }
         self.last.clone()
     }
@@ -159,7 +164,7 @@ pub(super) async fn poll_loop(
             wait = TASK_BACKOFF_BASE;
             continue;
         };
-        let settings = &current.settings;
+        let settings = &current.settings.settings;
         wait = settings.schedule.poll_interval;
         let sources = &settings.stripe.sources;
         let on = match stream {
@@ -239,9 +244,14 @@ pub(super) async fn work_loop(
             wait = WORKER_IDLE;
             continue;
         };
-        let halted = runner.halted.borrow().clone();
+        // A type whose mapping has a problem in these settings is never worked,
+        // whatever the error records say (its `settings/{type}` record may not be
+        // raised yet, or may have been cleared).
+        let mut halted = runner.halted.borrow().clone();
+        halted.extend(current.type_problems.keys().copied());
+        let settings = &current.settings.settings;
         let unit = WorkContext {
-            settings: &current.settings,
+            settings,
             halted: &halted,
             generations: &generations,
             wait: ctx.long_poll,
@@ -272,7 +282,7 @@ pub(super) async fn work_loop(
                 next
             }
             Ok(None) => WORKER_IDLE,
-            Err(e) => match runner.failed(e, &current.settings).await {
+            Err(e) => match runner.failed(e, settings).await {
                 Ok(retry) => retry,
                 Err(exit) => return exit,
             },

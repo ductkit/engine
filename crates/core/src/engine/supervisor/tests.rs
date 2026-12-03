@@ -1059,3 +1059,58 @@ async fn a_fenced_session_makes_the_keeper_take_a_new_token() {
     );
     engine.shutdown(&rig).await;
 }
+
+/// Gives the customer mapping an API version the engine does not vendor.
+fn unvendored(s: &mut Settings) {
+    s.mappings.get_mut(&Customer).unwrap().api_version =
+        crate::ids::ApiVersion("2020-01-01".into());
+}
+
+#[tokio::test]
+async fn clearing_all_errors_does_not_sync_a_type_with_a_bad_mapping() {
+    let rig = Rig::with(&[Customer, Invoice], unvendored);
+    let engine = rig.start();
+    rig.until("the error", || rig.has_error("settings/customer"))
+        .await;
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.notify(Invoice, "in_1");
+    rig.until("the invoice", || rig.row(Invoice, "in_1").is_some())
+        .await;
+
+    let all = Command::ClearError { error_id: None };
+    assert_eq!(rig.command(&engine, all).await, Ok(()));
+    rig.idle(S(30)).await;
+    assert!(
+        rig.row(Customer, "cus_1").is_none(),
+        "the bad mapping was used"
+    );
+    assert!(rig.has_error("settings/customer"), "the error is back");
+    assert_eq!(rig.pending(), 1, "the customer waits");
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_type_with_a_problem_is_not_worked_before_its_error_is_raised() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start();
+    rig.polling().await;
+    // A new version breaks the customer mapping, and the target's check of it fails
+    // for a while, so the session cannot finish checking the types.
+    rig.validate
+        .fail_next(4, PortError::new(PortErrorKind::Unavailable, "target down"));
+    let mut bad = rig.settings.clone();
+    unvendored(&mut bad);
+    rig.config.set(bad);
+    rig.notify(Customer, "cus_1");
+    rig.idle(S(10)).await;
+    assert!(rig.row(Customer, "cus_1").is_none(), "worked meanwhile");
+    assert!(
+        rig.has_error("settings/customer"),
+        "raised though the validate failed"
+    );
+    rig.idle(S(30)).await;
+    assert!(rig.row(Customer, "cus_1").is_none());
+    assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}

@@ -55,6 +55,10 @@ pub(super) struct Coordinator {
     started: bool,
     /// Command answers not yet sent, oldest first.
     answers: Vec<Answer>,
+    /// An error was cleared through control: the types are checked again, so a
+    /// `settings/{type}` or `target/{type}` record whose problem is still there comes
+    /// back.
+    recheck_types: bool,
 }
 
 /// One holding of the lease, from the fence to the end.
@@ -106,6 +110,7 @@ impl Coordinator {
             halted: watch::channel(BTreeSet::new()).0,
             started: false,
             answers: Vec::new(),
+            recheck_types: false,
         }
     }
 
@@ -240,6 +245,9 @@ impl Coordinator {
         }
         if let Err(end) = self.save_unsaved(session).await {
             return end;
+        }
+        if std::mem::take(&mut self.recheck_types) {
+            session.types_checked = None;
         }
         if session.types_checked.as_ref() != Some(&applied.settings.version)
             && let Err(end) = self.check_types(session, &applied).await
@@ -399,7 +407,19 @@ impl Coordinator {
         });
         let reports = match validated {
             Ok(reports) => reports,
-            Err(e) => return Err(self.start_failed(session, e, None).await),
+            Err(e) => {
+                // The settings' own findings do not wait for the target: raised now,
+                // those not raised yet.
+                let errors = session.records.state.as_ref().map(|s| &s.errors);
+                raises.retain(|r| errors.is_none_or(|errors| !errors.contains_key(&r.id)));
+                if let Some(end) = self
+                    .apply_changes(&mut session.records, raises, Vec::new())
+                    .await
+                {
+                    return Err(Some(end));
+                }
+                return Err(self.start_failed(session, e, None).await);
+            }
         };
         ctx.health.ok(TaskName::Session, ctx.clock.now());
 
