@@ -1,7 +1,7 @@
 //! SQLite implementations of the engine's datastore, lock and notification-store ports.
 
-#[allow(dead_code)] // consumed by the port implementations
 mod codec;
+mod datastore;
 mod error;
 mod schema;
 
@@ -38,12 +38,14 @@ impl Default for StoreOptions {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
-    #[allow(dead_code)] // used by the port implementations
+    #[allow(dead_code)] // used by the lock and notification stores
     clock: Arc<dyn Clock>,
-    #[allow(dead_code)] // used by the port implementations
+    #[allow(dead_code)] // used by the notification store
     options: StoreOptions,
     #[allow(dead_code)] // used by the notification store
     wake: Arc<tokio::sync::Notify>,
+    /// Test hook: fail `Datastore::write` after this many ops.
+    fail_writes_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl SqliteStore {
@@ -78,11 +80,22 @@ impl SqliteStore {
             clock,
             options,
             wake: Arc::new(tokio::sync::Notify::new()),
+            fail_writes_after: Arc::new(Mutex::new(None)),
         }
     }
 
+    /// Fault hook for tests: once set, `Datastore::write` applies `n` ops inside its
+    /// transaction, then rolls back and fails with `Other`.
+    #[doc(hidden)]
+    pub fn fail_writes_after(&self, n: Option<usize>) {
+        *self.fail_writes_after.lock().unwrap() = n;
+    }
+
+    pub(crate) fn fail_writes_after_value(&self) -> Option<usize> {
+        *self.fail_writes_after.lock().unwrap()
+    }
+
     /// Runs `f` on the connection in a blocking task. Every port method goes through this.
-    #[allow(dead_code)] // used by the port implementations
     pub(crate) async fn with_conn<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, PortError> + Send + 'static,

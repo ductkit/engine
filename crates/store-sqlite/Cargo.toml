@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 ductkit-core.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
