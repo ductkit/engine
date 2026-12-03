@@ -374,10 +374,12 @@ dependencies = [
  "async-trait",
  "chrono",
  "ductkit-core",
+ "ductkit-store-sqlite",
  "ductkit-stripe-mock",
  "form_urlencoded",
  "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

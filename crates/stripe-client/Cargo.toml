@@ -16,4 +16,6 @@ serde_json.workspace = true
 [dev-dependencies]
 ductkit-core = { workspace = true, features = ["test-util"] }
 ductkit-stripe-mock.workspace = true
+ductkit-store-sqlite.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
