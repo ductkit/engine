@@ -14,30 +14,28 @@ use ductkit_core::engine::{
     CALL_TIMEOUT, EventPoller, Lane, LeaseKeeper, LeaseStatus, PollReport, Throttle,
     bounded_stripe, resolve_platform_account,
 };
-use ductkit_core::fakes::settings::with_mappings;
-use ductkit_core::fakes::{FakeClock, StaticSecrets};
+use ductkit_core::fakes::FakeClock;
 use ductkit_core::state::keys;
 use ductkit_core::{
     AccountId, Clock, Datastore, EntityKey, EntityType, EventPage, EventStream, EventsRequest,
     FencingToken, ListRequest, NotificationSource, Page, PendingQuery, PipelineId, PortError,
-    RetrieveRequest, Retrieved, Scope, SecretRef, Settings, StripeApi, Timestamp,
+    RetrieveRequest, Retrieved, Scope, Settings, StripeApi, Timestamp,
 };
 use ductkit_store_sqlite::{SqliteStore, StoreOptions};
-use ductkit_stripe_client::{HttpStripe, HttpStripeConfig};
-use ductkit_stripe_mock::{Config, EventFormat, MockStripe, ObjectType};
+use ductkit_stripe_mock::{EventFormat, MockStripe, ObjectType};
 use tokio::sync::{mpsc, watch};
 
-const KEY_REF: &str = "stripe_key";
-const PLATFORM: &str = "acct_1PlatformMock000";
-const PIPELINE: &str = "live";
+mod common;
+
+use common::{
+    Lockstep, PIPELINE, PLATFORM, REAL_CALL_TIMEOUT, Signalling, assert_lag_within_settle_age, http,
+};
+
 /// Simulated time between polls.
 const STEP: Duration = Duration::from_secs(30);
 /// Simulated time with generation on.
 const RUN: Duration = Duration::from_secs(2 * 3600);
 const SETTLE_AGE: Duration = Duration::from_secs(60);
-/// Real time a single engine call may take before the test fails instead of hanging
-/// (a call blocked on the throttle would wait for a clock nobody advances).
-const REAL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The five mapped types, as the mock and the engine name them.
 const MAPPED: [(ObjectType, EntityType); 5] = [
@@ -80,67 +78,8 @@ visibility_lag = { distribution = "lognormal", median_ms = 2000, p99_ms = 10000 
 same_second_shuffle = true
 "#;
 
-/// Drives the mock's clock and the engine's together, so they always agree.
-struct Lockstep {
-    mock: MockStripe,
-    clock: FakeClock,
-}
-
-impl Lockstep {
-    async fn start(toml: &str) -> Self {
-        let mock = MockStripe::start(Config::from_toml_str(toml).expect("valid config"))
-            .await
-            .expect("mock starts");
-        let clock = FakeClock::new(mock.now().to_datetime());
-        Self { mock, clock }
-    }
-
-    /// `d`, rounded up to whole milliseconds (the mock's resolution).
-    async fn advance(&self, d: Duration) {
-        let ms = d.as_nanos().div_ceil(1_000_000);
-        let ms = u64::try_from(ms).expect("advance in range");
-        let target = self.mock.now().plus_ms(ms as i64);
-        self.mock.advance_to(target).await.expect("mock advances");
-        self.clock.advance(Duration::from_millis(ms));
-        assert_eq!(self.mock.now().to_datetime(), self.clock.now());
-    }
-
-    fn now(&self) -> Timestamp {
-        self.clock.now()
-    }
-
-    fn clock(&self) -> Arc<dyn Clock> {
-        Arc::new(self.clock.clone())
-    }
-}
-
 fn settings() -> Settings {
-    let mut s = with_mappings(&MAPPED.map(|(_, kind)| kind));
-    s.schedule.settle_age = SETTLE_AGE;
-    // Renewed every `STEP`, well inside the lease.
-    s.lease.duration = Duration::from_secs(120);
-    s.lease.margin = Duration::from_secs(5);
-    // Room for every page of a poll: the test drives polls one at a time, so a poll
-    // waiting on the throttle would wait for ever (`REAL_CALL_TIMEOUT` catches it).
-    s.limits.events_rps = 50.0;
-    assert!(s.validate().is_empty(), "{:?}", s.validate());
-    s
-}
-
-fn http(m: &MockStripe) -> Arc<dyn StripeApi> {
-    let secrets = StaticSecrets::new();
-    secrets.set(KEY_REF, &["sk_test_mock"]);
-    Arc::new(
-        HttpStripe::new(
-            HttpStripeConfig {
-                base_url: m.api_url(),
-                key: SecretRef(KEY_REF.into()),
-                request_timeout: Duration::from_secs(30),
-            },
-            Arc::new(secrets),
-        )
-        .expect("client builds"),
-    )
+    common::settings(&MAPPED.map(|(_, kind)| kind), SETTLE_AGE)
 }
 
 /// Records the engine-clock time of every events request it passes on.
@@ -299,23 +238,6 @@ fn truth_keys(m: &MockStripe, format: EventFormat, since: Timestamp) -> BTreeSet
         .collect()
 }
 
-/// The fixture's lag must settle within `SETTLE_AGE` (less the one second `created`
-/// loses to rounding): otherwise a miss is the config's, not the engine's.
-fn assert_lag_within_settle_age(m: &MockStripe) -> Duration {
-    let max = m
-        .event_timeline()
-        .iter()
-        .map(|e| e.visible_at.0 - e.created.0)
-        .max()
-        .unwrap_or(0);
-    let max = Duration::from_millis(u64::try_from(max).expect("lag is not negative"));
-    assert!(
-        max + Duration::from_secs(1) < SETTLE_AGE,
-        "the seed draws a lag of {max:?}, too close to the settle age"
-    );
-    max
-}
-
 struct PollRun {
     collected: BTreeSet<EntityKey>,
     since: Timestamp,
@@ -365,7 +287,7 @@ async fn polling_run(stream: EventStream) -> PollRun {
     loop {
         if i == steps {
             ls.mock.quiesce().await.expect("quiesce");
-            lag = Some(assert_lag_within_settle_age(&ls.mock));
+            lag = Some(assert_lag_within_settle_age(&ls.mock, SETTLE_AGE));
         }
         if let Some(lag) = lag
             && i >= steps + (SETTLE_AGE + lag + STEP).as_secs().div_ceil(STEP.as_secs())
@@ -466,25 +388,6 @@ async fn a_second_instance_stays_on_standby() {
     let mut active = first.poller(EventStream::V1, http(&ls.mock));
     assert!(poll(&first, &mut active, &settings).await.is_some());
     assert!(second.cursor(EventStream::V1).await.is_some());
-}
-
-/// A clock that reports each sleep's deadline before sleeping on the fake clock.
-struct Signalling {
-    inner: FakeClock,
-    sleeps: mpsc::UnboundedSender<Timestamp>,
-}
-
-#[async_trait]
-impl Clock for Signalling {
-    fn now(&self) -> Timestamp {
-        self.inner.now()
-    }
-
-    async fn sleep(&self, d: Duration) {
-        let deadline = self.inner.now() + chrono::TimeDelta::from_std(d).unwrap();
-        let _ = self.sleeps.send(deadline);
-        self.inner.sleep(d).await;
-    }
 }
 
 #[tokio::test]
