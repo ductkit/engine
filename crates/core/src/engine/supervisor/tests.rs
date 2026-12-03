@@ -17,20 +17,24 @@ use crate::fakes::{
     RecordingObserver, StaticConfig,
 };
 use crate::ids::{AccountId, EntityType, FencingToken, PipelineId, Scope};
+use crate::mapping::Mapping;
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::lock::{Lease, Lock};
 use crate::ports::notify::NotificationSource;
+use crate::ports::notify::{Notification, NotificationSink, Source};
 use crate::ports::observer::{Delivery, Event, EventKind, Observer};
 use crate::ports::stripe::{
     EventHint, EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest,
     Retrieved, StripeApi,
 };
-use crate::ports::target::RowKey;
+use crate::ports::target::{
+    ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOutcome, TableReport, Target,
+};
 use crate::rules::testutil::t;
 use crate::settings::Settings;
 use crate::state::keys;
 use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState};
-use crate::time::Clock;
+use crate::time::{Clock, Timestamp};
 
 use EntityType::{Customer, Invoice};
 
@@ -149,6 +153,65 @@ impl StripeApi for Rigged {
     }
 }
 
+/// The rig's target: a `MemoryTarget` whose `validate` has faults of its own.
+struct GatedTarget {
+    inner: MemoryTarget,
+    validate: Faults,
+}
+
+#[async_trait]
+impl Target for GatedTarget {
+    async fn validate(&self, mappings: &[Mapping]) -> Result<Vec<TableReport>, PortError> {
+        self.validate.check().await?;
+        self.inner.validate(mappings).await
+    }
+
+    async fn apply(&self, batch: &ApplyBatch) -> Result<Vec<RowOutcome>, PortError> {
+        self.inner.apply(batch).await
+    }
+
+    async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
+        self.inner.scan_leftovers(scan).await
+    }
+
+    async fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now().await
+    }
+}
+
+/// The rig's datastore: a `MemoryDatastore` whose writes of the pipeline state have
+/// faults of their own.
+struct GatedStore {
+    inner: MemoryDatastore,
+    state_writes: Faults,
+}
+
+#[async_trait]
+impl Datastore for GatedStore {
+    async fn get(&self, keys: &[StoreKey]) -> Result<Vec<Option<Vec<u8>>>, PortError> {
+        self.inner.get(keys).await
+    }
+
+    async fn scan(
+        &self,
+        prefix: &StoreKey,
+        after: Option<&StoreKey>,
+        limit: u32,
+    ) -> Result<Vec<(StoreKey, Vec<u8>)>, PortError> {
+        self.inner.scan(prefix, after, limit).await
+    }
+
+    async fn write(&self, token: FencingToken, ops: &[StoreOp]) -> Result<(), PortError> {
+        let state = |op: &StoreOp| match op {
+            StoreOp::Put { key, .. } | StoreOp::Delete { key } => key.0 == keys::PIPELINE_STATE,
+        };
+        if ops.iter().any(state) {
+            self.state_writes.check().await?;
+        }
+        self.inner.write(token, ops).await
+    }
+}
+
 /// A running `Engine::run` and the way to stop it.
 struct Instance {
     stop: Option<oneshot::Sender<()>>,
@@ -176,6 +239,10 @@ struct Rig {
     observer: RecordingObserver,
     observer_down: Arc<AtomicBool>,
     event_ids: AtomicU64,
+    /// Checked before each `target.validate`.
+    validate: Faults,
+    /// Checked before each datastore write of the pipeline state.
+    state_writes: Faults,
 }
 
 impl Rig {
@@ -209,6 +276,8 @@ impl Rig {
             observer: RecordingObserver::new(),
             observer_down: Arc::default(),
             event_ids: AtomicU64::new(0),
+            validate: Faults::default(),
+            state_writes: Faults::default(),
             clock,
         }
     }
@@ -237,8 +306,14 @@ impl Rig {
             stripe,
             sink: Arc::new(self.notes.clone()),
             source: Arc::new(self.notes.clone()),
-            store: Arc::new(self.store.clone()),
-            target: Arc::new(self.target.clone()),
+            store: Arc::new(GatedStore {
+                inner: self.store.clone(),
+                state_writes: self.state_writes.clone(),
+            }),
+            target: Arc::new(GatedTarget {
+                inner: self.target.clone(),
+                validate: self.validate.clone(),
+            }),
             config: Arc::new(self.config.clone()),
             control: None,
             observers: vec![(
@@ -776,5 +851,76 @@ async fn a_required_observer_outage_stalls_and_then_recovers() {
     rig.observer_down.store(false, Ordering::SeqCst);
     rig.until("the backlog drains", || rig.pending() == 0).await;
     assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_session_step_that_keeps_failing_halts_and_stops_the_loops() {
+    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 2);
+    let engine = rig.start();
+    rig.polling().await;
+    let unavailable = PortError::new(PortErrorKind::Unavailable, "target down");
+    rig.validate.fail_next(10_000, unavailable);
+    // A new version: the types are checked again, with the loops running.
+    rig.config.set(rig.settings.clone());
+    rig.until("halted", || rig.halted()).await;
+
+    assert_eq!(rig.count(restarts_of("session")), 2);
+    assert_eq!(
+        rig.kinds()
+            .into_iter()
+            .find(|k| matches!(k, EventKind::Halted { .. })),
+        Some(EventKind::Halted {
+            error_id: "session/unavailable".into()
+        })
+    );
+    assert!(rig.has_error("session/unavailable"));
+    rig.idle(S(5)).await;
+    let requests = rig.stripe.requests().len();
+    rig.idle(S(120)).await;
+    assert_eq!(
+        rig.stripe.requests().len(),
+        requests,
+        "no Stripe call: {:?} {:?}",
+        rig.stripe.requests(),
+        rig.kinds()
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_halt_whose_save_keeps_failing_still_stops_the_loops() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    let unavailable = PortError::new(PortErrorKind::Unavailable, "store down");
+    rig.state_writes.fail_next(10_000, unavailable);
+    stripe
+        .events
+        .fail_next(1, PortError::new(PortErrorKind::Unauthorized, "bad key"));
+    rig.until("halted", || rig.halted()).await;
+    assert!(rig.state().errors.is_empty(), "the halt was never saved");
+
+    // The worker must be stopped too: a notification is not synced.
+    rig.stripe.put(
+        &Scope::Platform,
+        Customer,
+        json!({ "id": "cus_1", "object": "customer" }),
+    );
+    let note = Notification {
+        key: crate::ids::EntityKey {
+            account: platform(),
+            kind: Customer,
+            id: "cus_1".into(),
+        },
+        source: Source::Webhook,
+        observed_at: rig.clock.now(),
+        delete_seen: false,
+    };
+    ready(rig.notes.publish(&[note])).unwrap();
+    rig.idle(S(120)).await;
+    assert!(rig.row(Customer, "cus_1").is_none());
+    assert!(rig.stripe.requests().is_empty(), "no retrieve");
     engine.shutdown(&rig).await;
 }

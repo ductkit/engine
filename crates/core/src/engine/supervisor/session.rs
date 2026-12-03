@@ -187,10 +187,23 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
-    /// Runs the start steps not yet done (fence, state, types, and the account before
-    /// the loops first start), then starts or stops the loops to match the run state.
-    /// Stops at the first failed step, which is retried at `retry_at`.
+    /// Runs the start steps (`start`), then stops the loops if the pipeline no longer
+    /// runs, whatever the steps did: a halt takes effect even while a start step waits
+    /// to be retried or keeps failing.
     async fn advance(&mut self, session: &mut Session) -> Option<End> {
+        if let Some(end) = self.start(session).await {
+            return Some(end);
+        }
+        if session.loops.is_some() && !self.running(session) {
+            return self.stop_loops(session).await;
+        }
+        None
+    }
+
+    /// Runs the start steps not yet done (fence, state, types, and the account before
+    /// the loops first start), then starts the loops if the pipeline runs. Stops at
+    /// the first failed step, which is retried at `retry_at`.
+    async fn start(&mut self, session: &mut Session) -> Option<End> {
         if session.retry_at.is_some() {
             return None;
         }
@@ -212,27 +225,24 @@ impl Coordinator {
         {
             return end;
         }
-        let halt_on_type = applied
-            .settings
-            .settings
-            .thresholds
-            .halt_pipeline_on_type_error;
-        let running = session
+        if self.running(session) && session.loops.is_none() {
+            if let Err(end) = self.resolve_account(session, &applied).await {
+                return end;
+            }
+            self.start_loops(session);
+        }
+        None
+    }
+
+    /// Whether the pipeline runs under the session's state (saved or not) and the
+    /// settings in force.
+    fn running(&self, session: &Session) -> bool {
+        let halt_on_type = self.thresholds().halt_pipeline_on_type_error;
+        session
             .records
             .state
             .as_ref()
-            .is_some_and(|s| s.run_state(halt_on_type) == RunState::Running);
-        match (running, session.loops.is_some()) {
-            (true, false) => {
-                if let Err(end) = self.resolve_account(session, &applied).await {
-                    return end;
-                }
-                self.start_loops(session);
-                None
-            }
-            (false, true) => self.stop_loops(session).await,
-            _ => None,
-        }
+            .is_some_and(|s| s.run_state(halt_on_type) == RunState::Running)
     }
 
     /// Step 1 (D2): an empty fenced write to the datastore and the notification store,
