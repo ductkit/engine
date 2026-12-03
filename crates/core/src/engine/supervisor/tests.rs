@@ -121,6 +121,7 @@ impl Observer for SwitchObserver {
 struct Rigged {
     inner: FakeStripe,
     events: Faults,
+    retrieves: Faults,
     panics: AtomicU32,
     deny: Mutex<Option<EntityType>>,
 }
@@ -145,6 +146,7 @@ impl StripeApi for Rigged {
                 "the key may not read this type",
             ));
         }
+        self.retrieves.check().await?;
         self.inner.retrieve(req).await
     }
 
@@ -310,6 +312,7 @@ impl Rig {
         Arc::new(Rigged {
             inner: self.stripe.clone(),
             events: Faults::default(),
+            retrieves: Faults::default(),
             panics: AtomicU32::new(0),
             deny: Mutex::new(deny),
         })
@@ -1366,12 +1369,12 @@ async fn a_streak_does_not_span_a_pause() {
 #[tokio::test]
 async fn a_lapsed_lease_ends_the_session_as_lost_and_keeps_the_token() {
     let rig = Rig::new(&[Customer]);
-    let engine = rig.start();
+    let stripe = rig.rigged(None);
+    let engine = rig.start_on(stripe.clone(), "a");
     rig.polling().await;
-    rig.stripe.faults().hold();
-    let calls = rig.stripe.faults().calls();
+    stripe.retrieves.hold();
     rig.notify(Customer, "cus_1");
-    rig.until("a unit is fetching", || rig.stripe.faults().calls() > calls)
+    rig.until("a unit is fetching", || stripe.retrieves.calls() > 0)
         .await;
 
     // The renewals fail until the deadline passes; then the unit goes on and finds no
@@ -1381,7 +1384,7 @@ async fn a_lapsed_lease_ends_the_session_as_lost_and_keeps_the_token() {
         engine.status.snapshot().lease.is_none()
     })
     .await;
-    rig.stripe.faults().release();
+    stripe.retrieves.release();
     rig.lock_down.store(false, Ordering::SeqCst);
 
     // A late renew wins the same lease back: the token was not given up.
@@ -1404,5 +1407,51 @@ async fn a_lapsed_lease_ends_the_session_as_lost_and_keeps_the_token() {
             .is_none_or(|e| !e.contains("fenced")),
         "{session:?}"
     );
+    // The lapsed unit ended its loop as lost; it was not a failed step.
+    assert_eq!(rig.count(restarts_of("worker")), 0, "{:?}", rig.kinds());
+    let worker = health_of(&engine, TaskName::Worker).unwrap();
+    assert_eq!(worker.restarts, 0, "{worker:?}");
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_session_streak_does_not_span_a_pause() {
+    let rig = Rig::new(&[Customer]);
+    // The account read, the session's last start step, fails once.
+    rig.stripe.faults().fail_next(1, unavailable("stripe down"));
+    let engine = rig.start();
+    rig.until("the account read fails", || {
+        rig.count(restarts_of("session")) == 1
+    })
+    .await;
+    // Paused before the retry, for longer than the threshold.
+    let pause = Command::Pause {
+        reason: "maintenance".into(),
+    };
+    assert_eq!(engine.control.send(pause).await, Ok(()));
+    outlast_the_threshold(&rig).await;
+
+    // On resume the account read fails once more: retried, no halt.
+    rig.stripe.faults().fail_next(1, unavailable("stripe down"));
+    assert_eq!(engine.control.send(Command::Resume).await, Ok(()));
+    rig.polling().await;
+    assert_eq!(rig.count(restarts_of("session")), 2, "{:?}", rig.kinds());
+    assert!(!rig.halted(), "{:?}", rig.kinds());
+    assert!(rig.state().errors.is_empty());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn an_account_step_failing_continuously_still_halts() {
+    let rig = Rig::new(&[Customer]);
+    rig.stripe
+        .faults()
+        .fail_next(10_000, unavailable("stripe down"));
+    let engine = rig.start();
+    rig.until_within("halted", S(900), || rig.halted()).await;
+    let first = first_at(&rig, restarts_of("session")).unwrap();
+    let halted = first_at(&rig, |k| matches!(k, EventKind::Halted { .. })).unwrap();
+    assert_eq!((halted - first).to_std().unwrap(), S(603));
+    assert!(rig.has_error("session/unavailable"));
     engine.shutdown(&rig).await;
 }

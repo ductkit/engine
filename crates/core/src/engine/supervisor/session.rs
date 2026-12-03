@@ -76,6 +76,8 @@ struct Session {
     loops: Option<Loops>,
     /// A failed start step is retried at this time.
     retry_at: Option<Timestamp>,
+    /// Whether the pipeline ran at the last pass, for the session streak.
+    was_running: Option<bool>,
 }
 
 /// The pipeline state as one session knows it.
@@ -143,6 +145,7 @@ impl Coordinator {
             platform: None,
             loops: None,
             retry_at: None,
+            was_running: None,
         };
         self.ctx.live(|live| {
             live.token = Some(permit.token);
@@ -224,6 +227,19 @@ impl Coordinator {
     /// runs, whatever the steps did: a halt takes effect even while a start step waits
     /// to be retried or keeps failing.
     async fn advance(&mut self, session: &mut Session) -> Option<End> {
+        // When the pipeline stops or starts running (a pause or halt taking effect, a
+        // resume or a cleared halt), the session streak ends: steps that run only while
+        // running, such as the account read, must not carry a streak across the time
+        // they did not run. A step failing all the while the pipeline runs still
+        // reaches the threshold.
+        let running = self.running(session);
+        if session
+            .was_running
+            .replace(running)
+            .is_some_and(|was| was != running)
+        {
+            self.ctx.health.end_streak(TaskName::Session);
+        }
         if let Some(end) = self.start(session).await {
             return Some(end);
         }
