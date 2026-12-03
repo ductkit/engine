@@ -915,3 +915,144 @@ visibility_lag = { distribution = "lognormal", median_ms = 500, p99_ms = 3000 }
         max_pending.load(Ordering::SeqCst)
     );
 }
+
+/// `Engine::run` against the mock with faults on (5xx, resets and 429 storms, the
+/// faulty runs' config): half an hour of simulated generation, quiesce, then on until
+/// nothing is pending. The engine never halts, and the target matches the truth. The
+/// restart threshold is the default.
+#[tokio::test]
+async fn the_engine_rides_out_faults_end_to_end() {
+    let scenario = Scenario {
+        run: Duration::from_secs(1800),
+        ..Scenario::faulty("engine run with faults")
+    };
+    let ls = Lockstep::start(&scenario.toml()).await;
+    let mut settings = scenario.settings();
+    // The engine waits on the throttle itself here, on the clock the test advances.
+    settings.limits = Default::default();
+    settings.limits.events_rps = 50.0;
+    let store = Arc::new(
+        SqliteStore::open_in_memory(ls.clock(), StoreOptions::default()).expect("store opens"),
+    );
+    let target = MemoryTarget::new(ls.clock.clone());
+    for mapping in settings.mappings.values() {
+        target.create_table(mapping);
+    }
+    let answers = Arc::new(Answers::default());
+    let stripe = Arc::new(Counted {
+        inner: http(&ls.mock),
+        answers: answers.clone(),
+    });
+    let (control, source) = control_channel();
+    let engine = Engine::new(
+        EngineDeps {
+            lock: store.clone(),
+            clock: ls.clock(),
+            stripe,
+            sink: store.clone(),
+            source: store.clone(),
+            store: store.clone(),
+            target: Arc::new(target.clone()),
+            config: Arc::new(StaticConfig::new(settings.clone())),
+            control: Some(Arc::new(source)),
+            observers: vec![],
+        },
+        EngineOptions {
+            pipeline: PipelineId(PIPELINE.into()),
+            holder: "a".into(),
+            long_poll: Duration::ZERO,
+        },
+    );
+    let status = engine.status();
+    let run = tokio::spawn(engine.run(std::future::pending()));
+    let real = Instant::now() + Duration::from_secs(120);
+
+    // The first poll sets the cursor the expected set starts at.
+    let cursor = || status.snapshot().polling.v1.and_then(|p| p.cursor);
+    until("the first poll", real, || cursor().is_some()).await;
+    let since = cursor().expect("polled");
+
+    let tick = Duration::from_millis(250);
+    let mut ticks = 0u64;
+    let end = ls.now() + chrono::TimeDelta::from_std(scenario.run).unwrap();
+    while ls.now() < end {
+        ls.advance(tick).await;
+        ticks += 1;
+        if ticks.is_multiple_of(STORM_EVERY * 4) {
+            ls.mock.force_rate_limit(STORM);
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            Instant::now() < real,
+            "generation: not within the real-time bound"
+        );
+    }
+
+    ls.mock.quiesce().await.expect("quiesce");
+    let lag = assert_lag_within_settle_age(&ls.mock, SETTLE_AGE);
+    let s = &settings.schedule;
+    let least = SETTLE_AGE + lag + s.delete_recheck_after + s.refetch_wait + STEP;
+    let quiet = ls.now();
+    let mut max_pending = 0;
+    loop {
+        ls.advance(tick).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let pending = store.stats().await.expect("stats").pending;
+        max_pending = max_pending.max(pending);
+        let elapsed = (ls.now() - quiet).to_std().unwrap();
+        if elapsed >= least && pending == 0 {
+            break;
+        }
+        assert!(elapsed < MAX_TAIL, "still {pending} pending after quiesce");
+        assert!(
+            Instant::now() < real,
+            "tail: not within the real-time bound"
+        );
+    }
+
+    let snapshot = status.snapshot();
+    assert_eq!(snapshot.state, RunState::Running);
+    assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
+    assert!(
+        answers.unavailable.load(Ordering::SeqCst) > 0,
+        "no 5xx or reset"
+    );
+    assert!(answers.rate_limited.load(Ordering::SeqCst) > 0, "no 429");
+    let comparison = Truth::new(&ls.mock).compare(&target, since);
+    println!(
+        "engine run with faults: {} requests, {} rate limited, {} unavailable; {} \
+         expected live ({} equal, {} silently behind), {} expected deleted; largest \
+         pending after quiesce {max_pending}; {:?} real",
+        answers.requests.load(Ordering::SeqCst),
+        answers.rate_limited.load(Ordering::SeqCst),
+        answers.unavailable.load(Ordering::SeqCst),
+        comparison.expected_live,
+        comparison.equal,
+        comparison.silently_behind,
+        comparison.expected_deleted,
+        Instant::now() + Duration::from_secs(120) - real,
+    );
+    comparison.assert_holds();
+    assert!(comparison.expected_live > 0);
+
+    tokio::time::timeout(Duration::from_secs(30), control.send(Command::Shutdown))
+        .await
+        .expect("the shutdown is answered in time")
+        .expect("the shutdown is accepted");
+    // The loops stop within the grace, which only moves with the clock.
+    let shutdown = async {
+        while !run.is_finished() {
+            ls.advance(tick).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), shutdown)
+        .await
+        .expect("run ends in time");
+}
