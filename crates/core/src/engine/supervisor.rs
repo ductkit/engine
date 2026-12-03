@@ -245,12 +245,15 @@ impl Engine {
                     let reason = PortError::new(
                         PortErrorKind::Fenced,
                         format!(
-                            "token {} was fenced; the lease is given up and taken again                              once it expires",
+                            "token {} was fenced; the lease is given up and taken again \
+                             once it expires",
                             permit.token.0
                         ),
                     );
+                    // Shown in status; not a failure streak, which would span the
+                    // standby that follows.
                     ctx.health
-                        .failed(TaskName::Session, ctx.clock.now(), &reason);
+                        .noted(TaskName::Session, ctx.clock.now(), &reason);
                 }
             }
         }

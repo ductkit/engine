@@ -128,6 +128,8 @@ impl Coordinator {
         mut shutdown: Pin<&mut F>,
     ) -> End {
         self.aborted = false;
+        // A streak never spans the time without a session.
+        self.ctx.health.end_streak(TaskName::Session);
         let mut session = Session {
             token: permit.token,
             fenced: false,
@@ -319,7 +321,10 @@ impl Coordinator {
             return Ok(());
         }
         match self.save(&mut session.records).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.ctx.health.ok(TaskName::Session, self.ctx.clock.now());
+                Ok(())
+            }
             Err(e) => Err(self.start_failed(session, e, None).await),
         }
     }
@@ -716,6 +721,10 @@ impl Coordinator {
                 self.ctx.health.set_running(task, false);
                 Some(End::Fenced)
             }
+            Ok(LoopExit::Lost) => {
+                self.ctx.health.set_running(task, false);
+                Some(End::Lost)
+            }
             Ok(LoopExit::Stopped) => {
                 self.ctx.health.set_running(task, false);
                 None
@@ -751,6 +760,8 @@ impl Coordinator {
             grace_ends: None,
         });
         for task in [TaskName::PollerV1, TaskName::PollerV2, TaskName::Worker] {
+            // A streak never spans the time the loops did not run.
+            self.ctx.health.end_streak(task);
             self.spawn_loop(session, task, Duration::ZERO);
         }
     }
@@ -809,6 +820,9 @@ impl Coordinator {
                     None => break,
                     Some(Ok(LoopExit::Fenced)) => {
                         end.get_or_insert(End::Fenced);
+                    }
+                    Some(Ok(LoopExit::Lost)) => {
+                        end.get_or_insert(End::Lost);
                     }
                     // A loop that panics while stopping is not started again.
                     Some(_) => {}

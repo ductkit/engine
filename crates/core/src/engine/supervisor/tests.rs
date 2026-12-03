@@ -196,6 +196,7 @@ impl Target for GatedTarget {
 struct GatedStore {
     inner: MemoryDatastore,
     state_writes: Faults,
+    writes: Faults,
 }
 
 #[async_trait]
@@ -220,6 +221,7 @@ impl Datastore for GatedStore {
         if ops.iter().any(state) {
             self.state_writes.check().await?;
         }
+        self.writes.check().await?;
         self.inner.write(token, ops).await
     }
 }
@@ -257,6 +259,8 @@ struct Rig {
     validate: Faults,
     /// Checked before each datastore write of the pipeline state.
     state_writes: Faults,
+    /// Checked before every datastore write, the fence's included.
+    writes: Faults,
 }
 
 impl Rig {
@@ -292,6 +296,7 @@ impl Rig {
             event_ids: AtomicU64::new(0),
             validate: Faults::default(),
             state_writes: Faults::default(),
+            writes: Faults::default(),
             clock,
         }
     }
@@ -323,6 +328,7 @@ impl Rig {
             store: Arc::new(GatedStore {
                 inner: self.store.clone(),
                 state_writes: self.state_writes.clone(),
+                writes: self.writes.clone(),
             }),
             target: Arc::new(GatedTarget {
                 inner: self.target.clone(),
@@ -1254,4 +1260,149 @@ async fn a_long_poll_is_woken_by_work_and_cut_short_by_pause_and_shutdown() {
         .expect("released");
     assert!(next.previous_released_cleanly, "no unit was aborted");
     assert!(!rig.halted());
+}
+
+fn unavailable(what: &str) -> PortError {
+    PortError::new(PortErrorKind::Unavailable, what.to_owned())
+}
+
+/// Lets more than the default halt threshold pass, a second at a time.
+async fn outlast_the_threshold(rig: &Rig) {
+    assert_eq!(rig.settings.thresholds.halt_failing_task_after, S(600));
+    rig.idle(S(350)).await;
+    rig.idle(S(350)).await;
+}
+
+#[tokio::test]
+async fn a_streak_ends_when_a_failed_state_save_succeeds() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start_on(rig.rigged(Some(Customer)), "a");
+    rig.polling().await;
+    // A raise while the loops run: its save fails, and so does the session's first
+    // try to save it again; the next try succeeds.
+    rig.state_writes.fail_next(2, unavailable("store down"));
+    rig.notify(Customer, "cus_1");
+    rig.until("the error is saved", || {
+        rig.has_error("worker/customer/not_permitted")
+    })
+    .await;
+    let session = health_of(&engine, TaskName::Session).unwrap();
+    assert!(session.restarts >= 1, "a session step failed: {session:?}");
+
+    // Long after, one transient failure of a session step is retried.
+    outlast_the_threshold(&rig).await;
+    rig.validate.fail_next(1, unavailable("target down"));
+    rig.config.set(rig.settings.clone());
+    rig.idle(S(10)).await;
+    assert!(!rig.halted(), "{:?}", rig.kinds());
+    assert!(!rig.has_error("session/unavailable"));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_fenced_session_does_not_start_a_streak() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.state_writes.fail_next(
+        1,
+        PortError::new(PortErrorKind::Fenced, "a newer token wrote"),
+    );
+    // The lock goes away with it, so this instance stays on standby a long while.
+    rig.lock_down.store(true, Ordering::SeqCst);
+    assert!(
+        rig.command(&engine, Command::Pause { reason: "x".into() })
+            .await
+            .is_err()
+    );
+    outlast_the_threshold(&rig).await;
+
+    // Back: the first fence write fails once, and is retried.
+    rig.writes.fail_next(1, unavailable("store down"));
+    rig.lock_down.store(false, Ordering::SeqCst);
+    rig.until("a new token", || {
+        rig.kinds().contains(&EventKind::LeaseAcquired {
+            token: FencingToken(2),
+        })
+    })
+    .await;
+    rig.idle(S(5)).await;
+    assert!(!rig.halted(), "{:?}", rig.kinds());
+    assert!(!rig.has_error("session/unavailable"));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_streak_does_not_span_a_pause() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    stripe.events.fail_next(1, unavailable("down"));
+    rig.until("the poll fails", || {
+        rig.count(restarts_of("poller_v1")) == 1
+    })
+    .await;
+    // Paused before the retry, for longer than the threshold.
+    let pause = Command::Pause {
+        reason: "maintenance".into(),
+    };
+    assert_eq!(engine.control.send(pause).await, Ok(()));
+    outlast_the_threshold(&rig).await;
+
+    // The first poll after the resume fails once more: retried, no halt.
+    stripe.events.fail_next(1, unavailable("down"));
+    assert_eq!(engine.control.send(Command::Resume).await, Ok(()));
+    rig.until("the poll fails again", || {
+        rig.count(restarts_of("poller_v1")) == 2
+    })
+    .await;
+    rig.idle(S(5)).await;
+    assert!(!rig.halted(), "{:?}", rig.kinds());
+    assert!(rig.state().errors.is_empty());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_ends_the_session_as_lost_and_keeps_the_token() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.stripe.faults().hold();
+    let calls = rig.stripe.faults().calls();
+    rig.notify(Customer, "cus_1");
+    rig.until("a unit is fetching", || rig.stripe.faults().calls() > calls)
+        .await;
+
+    // The renewals fail until the deadline passes; then the unit goes on and finds no
+    // permit for its token.
+    rig.lock_down.store(true, Ordering::SeqCst);
+    rig.until("past the deadline", || {
+        engine.status.snapshot().lease.is_none()
+    })
+    .await;
+    rig.stripe.faults().release();
+    rig.lock_down.store(false, Ordering::SeqCst);
+
+    // A late renew wins the same lease back: the token was not given up.
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    let acquired: Vec<EventKind> = rig
+        .kinds()
+        .into_iter()
+        .filter(|k| matches!(k, EventKind::LeaseAcquired { .. }))
+        .collect();
+    let one = EventKind::LeaseAcquired {
+        token: FencingToken(1),
+    };
+    assert_eq!(acquired, [one.clone(), one]);
+    let session = health_of(&engine, TaskName::Session).unwrap();
+    assert!(
+        session
+            .last_error
+            .as_ref()
+            .is_none_or(|e| !e.contains("fenced")),
+        "{session:?}"
+    );
+    engine.shutdown(&rig).await;
 }

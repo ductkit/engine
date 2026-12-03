@@ -967,6 +967,7 @@ async fn a_past_deadline_write_is_retried_not_fenced() {
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!(report.acked, 1);
     assert!(w.row(&cus("cus_1")).is_some());
+    assert!(!worker.take_lease_lapsed(), "late, not lapsed");
 }
 
 /// A lease held under `token` with `deadline`, as the keeper publishes it.
@@ -1007,21 +1008,35 @@ async fn a_unit_that_outlasts_its_first_permit_writes_under_the_renewed_lease() 
 }
 
 #[tokio::test]
-async fn a_unit_whose_token_is_gone_is_fenced() {
+async fn a_unit_whose_token_is_gone_ends_as_lapsed_not_fenced() {
     for later in [LeaseStatus::Standby, held(2, t(1000), t(2000))] {
         let w = World::customers();
         w.put(EntityType::Customer, json!({"id": "cus_1"}));
         w.notify(&cus("cus_1")).await;
         let (lease, rx) = watch::channel(held(1, w.now(), w.now() + S(25)));
         let permit = rx.borrow().permit_at(w.now()).unwrap();
-        let worker = w.worker_with_lease(rx);
+        let mut worker = w.worker_with_lease(rx);
         w.stripe.faults().hold();
-        let task = w.spawn_unit(worker, permit);
+        let settings = w.settings.clone();
+        let task = tokio::spawn(async move {
+            let (halted, generations) = (BTreeSet::new(), BTreeMap::new());
+            let ctx = WorkContext {
+                settings: &settings,
+                halted: &halted,
+                generations: &generations,
+                wait: Duration::ZERO,
+            };
+            let result = worker.work_once(Some(permit), &ctx).await;
+            (result, worker.take_lease_lapsed())
+        });
         until(|| w.stripe.faults().calls() == 1).await;
         lease.send_replace(later.clone());
         w.stripe.faults().release();
-        let err = task.await.unwrap().unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::Fenced, "{later:?}");
+        let (result, lapsed) = task.await.unwrap();
+        let err = result.unwrap_err();
+        // The lease is gone; no store refused the token.
+        assert_eq!(err.kind, PortErrorKind::Unavailable, "{later:?}");
+        assert!(lapsed, "{later:?}");
         assert!(w.row(&cus("cus_1")).is_none());
         assert_eq!(w.apply.calls(), 0, "no write was tried");
         assert_eq!(w.stats().await.pending, 1);

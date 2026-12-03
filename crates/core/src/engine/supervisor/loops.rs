@@ -27,7 +27,10 @@ use crate::state::pipeline::ErrorScope;
 pub(super) enum LoopExit {
     /// Stopped, or ended after asking for a halt.
     Stopped,
+    /// A store refused the session's token.
     Fenced,
+    /// The lease no longer gives the session's token a permit.
+    Lost,
 }
 
 /// What a loop needs between its steps.
@@ -283,6 +286,9 @@ pub(super) async fn work_loop(
                 next
             }
             Ok(None) => WORKER_IDLE,
+            // The lease lapsed or moved on: the session ends as lost, and the keeper
+            // keeps the token (it may still win the lease back).
+            Err(_) if worker.take_lease_lapsed() => return LoopExit::Lost,
             Err(e) => match runner.failed(e, settings).await {
                 Ok(retry) => retry,
                 Err(exit) => return exit,

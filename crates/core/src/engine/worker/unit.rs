@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ pub struct Worker {
     /// confirm costs one extra fetch. The map lives as long as the `Worker`, which is
     /// one session.
     marked: HashMap<EntityKey, Seq>,
+    /// The last unit ended because the lease no longer gave its token a permit.
+    lease_lapsed: AtomicBool,
 }
 
 /// What becomes of one record read.
@@ -165,7 +168,15 @@ impl Worker {
             deps,
             last_skew_check: None,
             marked: HashMap::new(),
+            lease_lapsed: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the last unit's error was a lapsed lease: no permit for its token any
+    /// more (lost, past its deadline, or held under another token). Clears the flag.
+    /// The error itself is `Unavailable`; a store's refusal is `Fenced`.
+    pub fn take_lease_lapsed(&mut self) -> bool {
+        std::mem::take(self.lease_lapsed.get_mut())
     }
 
     /// One batch. `None` permit: does nothing and returns `Ok(None)`.
@@ -177,9 +188,10 @@ impl Worker {
     /// Returns an error, and acknowledges nothing, when Stripe rejects the key, the
     /// target's clock is off (`Unavailable`), a target call fails transiently, a write
     /// reaches the lease deadline (`Unavailable`: retried with a fresh permit), the
-    /// lease no longer gives the token a permit or a store refuses it (`Fenced`), or a
-    /// datastore, notification or required observer call fails. Everything done before
-    /// is safe to repeat.
+    /// lease no longer gives the token a permit (`Unavailable`, with
+    /// `take_lease_lapsed` true), a store refuses the token (`Fenced`), or a datastore,
+    /// notification or required observer call fails. Everything done before is safe to
+    /// repeat.
     pub async fn work_once(
         &mut self,
         permit: Option<Permit>,
@@ -188,6 +200,7 @@ impl Worker {
         let Some(permit) = permit else {
             return Ok(None);
         };
+        *self.lease_lapsed.get_mut() = false;
         let now = self.deps.clock.now();
         let page = self.read(now, ctx).await?;
         let mut report = WorkReport {
@@ -222,25 +235,27 @@ impl Worker {
     }
 
     /// The permit for the unit's token now: `started` itself without a lease to read,
-    /// else the lease's current one. `Fenced` if the lease no longer gives the token a
-    /// permit (lost, past its deadline, or held under another token).
+    /// else the lease's current one. If the lease no longer gives the token a permit
+    /// (lost, past its deadline, or held under another token), an `Unavailable` error
+    /// and the lapsed flag: the lease is gone, which is not a store's fence.
     fn permit(&self, started: Permit) -> Result<Permit, PortError> {
         let Some(lease) = &self.deps.lease else {
             return Ok(started);
         };
-        lease
+        let current = lease
             .borrow()
             .permit_at(self.deps.clock.now())
-            .filter(|permit| permit.token == started.token)
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Fenced,
-                    format!(
-                        "the lease no longer gives token {} a permit",
-                        started.token.0
-                    ),
-                )
-            })
+            .filter(|permit| permit.token == started.token);
+        current.ok_or_else(|| {
+            self.lease_lapsed.store(true, Ordering::SeqCst);
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!(
+                    "the lease no longer gives token {} a permit",
+                    started.token.0
+                ),
+            )
+        })
     }
 
     /// A datastore, notification or target call, bounded by `CALL_TIMEOUT`.

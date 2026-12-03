@@ -90,6 +90,13 @@ impl Health {
         })
     }
 
+    /// Ends the task's failure streak without recording a success: the task starts a
+    /// new run (a session, or a session's loops), and a streak never spans a time in
+    /// which the task did not run. Counters and the last error stay for status.
+    pub fn end_streak(&self, task: TaskName) {
+        self.with(task, |h| h.failing_since = None);
+    }
+
     /// When the task's current failure streak began, if it is failing.
     pub fn failing_since(&self, task: TaskName) -> Option<Timestamp> {
         self.with(task, |h| h.failing_since)
@@ -155,6 +162,20 @@ mod tests {
         assert_eq!(s[0].last_ok_at, Some(t(3)));
         assert_eq!(s[0].last_error_at, Some(t(2)));
         assert_eq!(TaskName::Session.as_str(), "session");
+    }
+
+    #[test]
+    fn ending_a_streak_keeps_the_counts() {
+        let h = Health::default();
+        let e = PortError::new(PortErrorKind::Unavailable, "down");
+        h.failed(TaskName::Worker, t(1), &e);
+        h.end_streak(TaskName::Worker);
+        assert_eq!(h.failing_since(TaskName::Worker), None);
+        let s = h.snapshot();
+        assert_eq!((s[0].restarts, s[0].consecutive_failures), (1, 1));
+        assert!(s[0].last_error.is_some());
+        h.failed(TaskName::Worker, t(5), &e);
+        assert_eq!(h.failing_since(TaskName::Worker), Some(t(5)));
     }
 
     #[test]
