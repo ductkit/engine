@@ -3,6 +3,7 @@
 mod codec;
 mod datastore;
 mod error;
+mod lock;
 mod schema;
 
 use std::path::Path;
@@ -38,7 +39,6 @@ impl Default for StoreOptions {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
-    #[allow(dead_code)] // used by the lock and notification stores
     clock: Arc<dyn Clock>,
     #[allow(dead_code)] // used by the notification store
     options: StoreOptions,

@@ -288,6 +288,7 @@ name = "ductkit-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "ductkit-core",
  "rusqlite",
  "tempfile",

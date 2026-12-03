@@ -7,11 +7,13 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 ductkit-core.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 ductkit-core = { workspace = true, features = ["test-util"] }
+chrono.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

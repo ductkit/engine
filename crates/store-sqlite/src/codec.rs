@@ -4,12 +4,10 @@ use ductkit_core::error::{PortError, PortErrorKind};
 use ductkit_core::time::Timestamp;
 
 /// Microseconds since the Unix epoch.
-#[allow(dead_code)] // used by the notification store
 pub(crate) fn ts_to_db(t: Timestamp) -> i64 {
     t.timestamp_micros()
 }
 
-#[allow(dead_code)] // used by the notification store
 pub(crate) fn ts_from_db(micros: i64) -> Result<Timestamp, PortError> {
     Timestamp::from_timestamp_micros(micros).ok_or_else(|| {
         PortError::new(
