@@ -18,6 +18,7 @@ pub mod lease_keeper;
 pub mod observers;
 pub mod poller;
 pub mod settings_gate;
+pub mod supervisor;
 pub mod throttle;
 pub mod worker;
 
@@ -30,6 +31,10 @@ pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use settings_gate::{AppliedSettings, SettingsGate};
+pub use supervisor::{
+    Engine, EngineDeps, EngineOptions, SHUTDOWN_GRACE, TASK_BACKOFF_BASE, TASK_BACKOFF_MAX,
+    WORKER_IDLE,
+};
 pub use throttle::{Lane, Throttle};
 pub use worker::{FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan};
 

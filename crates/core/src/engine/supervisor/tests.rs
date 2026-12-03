@@ -1,0 +1,780 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::engine::testutil::finish;
+use crate::error::{PortError, PortErrorKind};
+use crate::fakes::settings::with_mappings;
+use crate::fakes::target::MemoryRow;
+use crate::fakes::{
+    FakeClock, FakeStripe, Faults, MemoryDatastore, MemoryLock, MemoryNotifications, MemoryTarget,
+    RecordingObserver, StaticConfig,
+};
+use crate::ids::{AccountId, EntityType, FencingToken, PipelineId, Scope};
+use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
+use crate::ports::lock::{Lease, Lock};
+use crate::ports::notify::NotificationSource;
+use crate::ports::observer::{Delivery, Event, EventKind, Observer};
+use crate::ports::stripe::{
+    EventHint, EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest,
+    Retrieved, StripeApi,
+};
+use crate::ports::target::RowKey;
+use crate::rules::testutil::t;
+use crate::settings::Settings;
+use crate::state::keys;
+use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState};
+use crate::time::Clock;
+
+use EntityType::{Customer, Invoice};
+
+const S: fn(u64) -> Duration = Duration::from_secs;
+
+fn platform() -> AccountId {
+    AccountId("acct_test".into())
+}
+
+fn pipeline() -> PipelineId {
+    PipelineId("p".into())
+}
+
+/// Runs a future that never waits (the in-memory fakes do not, unless held).
+fn ready<T>(f: impl Future<Output = T>) -> T {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(f).as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => panic!("the fake waited"),
+    }
+}
+
+/// The rig's lock: a `MemoryLock` that fails every call while `down`.
+struct FlakyLock {
+    inner: MemoryLock,
+    down: Arc<AtomicBool>,
+}
+
+impl FlakyLock {
+    fn check(&self) -> Result<(), PortError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "lock down"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Lock for FlakyLock {
+    async fn acquire(
+        &self,
+        pipeline: &PipelineId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Option<Lease>, PortError> {
+        self.check()?;
+        self.inner.acquire(pipeline, holder, ttl).await
+    }
+
+    async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<Lease, PortError> {
+        self.check()?;
+        self.inner.renew(lease, ttl).await
+    }
+
+    async fn release(&self, lease: &Lease) -> Result<(), PortError> {
+        self.check()?;
+        self.inner.release(lease).await
+    }
+}
+
+/// The rig's required observer: records what it accepts, refuses everything while `down`.
+struct SwitchObserver {
+    inner: RecordingObserver,
+    down: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Observer for SwitchObserver {
+    async fn emit(&self, events: &[Event]) -> Result<(), PortError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "observer down"));
+        }
+        self.inner.emit(events).await
+    }
+}
+
+/// A `FakeStripe` with faults of its own on `events`, a number of `events` calls that
+/// panic, and a type whose retrieves are not permitted.
+struct Rigged {
+    inner: FakeStripe,
+    events: Faults,
+    panics: AtomicU32,
+    deny: Option<EntityType>,
+}
+
+#[async_trait]
+impl StripeApi for Rigged {
+    async fn account(&self) -> Result<AccountId, PortError> {
+        self.inner.account().await
+    }
+
+    async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
+        if self.deny == Some(req.kind) {
+            return Err(PortError::new(
+                PortErrorKind::NotPermitted,
+                "the key may not read this type",
+            ));
+        }
+        self.inner.retrieve(req).await
+    }
+
+    async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        self.inner.list(req).await
+    }
+
+    async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+        if self
+            .panics
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            panic!("an events call panicked");
+        }
+        self.events.check().await?;
+        self.inner.events(req).await
+    }
+}
+
+/// A running `Engine::run` and the way to stop it.
+struct Instance {
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Instance {
+    /// Signals shutdown and waits for `run` to return, driving the clock.
+    async fn shutdown(mut self, rig: &Rig) {
+        let _ = self.stop.take().expect("not yet stopped").send(());
+        finish(&rig.clock, self.task, S(600)).await;
+    }
+}
+
+struct Rig {
+    clock: FakeClock,
+    lock: MemoryLock,
+    lock_down: Arc<AtomicBool>,
+    stripe: FakeStripe,
+    notes: MemoryNotifications,
+    store: MemoryDatastore,
+    target: MemoryTarget,
+    config: StaticConfig,
+    settings: Settings,
+    observer: RecordingObserver,
+    observer_down: Arc<AtomicBool>,
+    event_ids: AtomicU64,
+}
+
+impl Rig {
+    fn new(kinds: &[EntityType]) -> Self {
+        Self::with(kinds, |_| {})
+    }
+
+    /// Settings from `with_mappings(kinds)` changed by `edit`, and a table per mapping.
+    fn with(kinds: &[EntityType], edit: impl FnOnce(&mut Settings)) -> Self {
+        let rig = Self::bare(kinds, edit);
+        for kind in kinds {
+            rig.create_table(*kind);
+        }
+        rig
+    }
+
+    /// As `with`, without tables.
+    fn bare(kinds: &[EntityType], edit: impl FnOnce(&mut Settings)) -> Self {
+        let clock = FakeClock::new(t(1000));
+        let mut settings = with_mappings(kinds);
+        edit(&mut settings);
+        Self {
+            lock: MemoryLock::new(clock.clone()),
+            lock_down: Arc::default(),
+            stripe: FakeStripe::new(platform()),
+            notes: MemoryNotifications::new(),
+            store: MemoryDatastore::new(),
+            target: MemoryTarget::new(clock.clone()),
+            config: StaticConfig::new(settings.clone()),
+            settings,
+            observer: RecordingObserver::new(),
+            observer_down: Arc::default(),
+            event_ids: AtomicU64::new(0),
+            clock,
+        }
+    }
+
+    fn create_table(&self, kind: EntityType) {
+        self.target.create_table(&self.settings.mappings[&kind]);
+    }
+
+    /// A `Rigged` over the rig's `FakeStripe`.
+    fn rigged(&self, deny: Option<EntityType>) -> Arc<Rigged> {
+        Arc::new(Rigged {
+            inner: self.stripe.clone(),
+            events: Faults::default(),
+            panics: AtomicU32::new(0),
+            deny,
+        })
+    }
+
+    fn deps(&self, stripe: Arc<dyn StripeApi>) -> EngineDeps {
+        EngineDeps {
+            lock: Arc::new(FlakyLock {
+                inner: self.lock.clone(),
+                down: self.lock_down.clone(),
+            }),
+            clock: Arc::new(self.clock.clone()),
+            stripe,
+            sink: Arc::new(self.notes.clone()),
+            source: Arc::new(self.notes.clone()),
+            store: Arc::new(self.store.clone()),
+            target: Arc::new(self.target.clone()),
+            config: Arc::new(self.config.clone()),
+            control: None,
+            observers: vec![(
+                Delivery::Required,
+                Arc::new(SwitchObserver {
+                    inner: self.observer.clone(),
+                    down: self.observer_down.clone(),
+                }),
+            )],
+        }
+    }
+
+    /// Spawns `Engine::run` over the rig's `FakeStripe`, as holder "a".
+    fn start(&self) -> Instance {
+        self.start_on(Arc::new(self.stripe.clone()), "a")
+    }
+
+    fn start_on(&self, stripe: Arc<dyn StripeApi>, holder: &str) -> Instance {
+        let engine = Engine::new(
+            self.deps(stripe),
+            EngineOptions {
+                pipeline: pipeline(),
+                holder: holder.into(),
+                long_poll: Duration::ZERO,
+            },
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(engine.run(async move {
+            let _ = stopped.await;
+        }));
+        Instance {
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    /// Advances the clock a second at a time, yielding in between so the engine's tasks
+    /// run, until `cond` holds; panics after 10 simulated minutes.
+    async fn until(&self, what: &str, mut cond: impl FnMut() -> bool) {
+        let start = self.clock.now();
+        loop {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            if cond() {
+                return;
+            }
+            let spent = (self.clock.now() - start).to_std().unwrap();
+            assert!(spent < S(600), "{what}: still not so after {spent:?}");
+            self.clock.advance(S(1));
+        }
+    }
+
+    /// Lets `d` pass on the clock, a second at a time.
+    async fn idle(&self, d: Duration) {
+        let end = self.clock.now() + d;
+        self.until("idle", || self.clock.now() >= end).await;
+    }
+
+    /// The v1 poller has polled once, so later events are read.
+    async fn polling(&self) {
+        self.until("the first poll", || {
+            ready(
+                self.store
+                    .get(&[keys::event_cursor(&Scope::Platform, EventStream::V1)]),
+            )
+            .unwrap()[0]
+                .is_some()
+        })
+        .await;
+    }
+
+    /// Stores an object of `kind` and pushes a v1 `{kind}.updated` event for it.
+    fn notify(&self, kind: EntityType, id: &str) {
+        self.stripe.put(
+            &Scope::Platform,
+            kind,
+            json!({ "id": id, "object": kind.as_str(), "email": "jo@example.com" }),
+        );
+        let n = self.event_ids.fetch_add(1, Ordering::SeqCst);
+        self.stripe.push_event(
+            &Scope::Platform,
+            EventStream::V1,
+            EventHint {
+                event_id: format!("evt_{n}"),
+                created: self.clock.now(),
+                event_type: format!("{}.updated", kind.as_str()),
+                object: kind.as_str().into(),
+                object_id: id.into(),
+                account: None,
+            },
+        );
+    }
+
+    fn row(&self, kind: EntityType, id: &str) -> Option<MemoryRow> {
+        self.target.row(
+            kind.as_str(),
+            &RowKey {
+                account: platform(),
+                id: id.into(),
+            },
+        )
+    }
+
+    fn kinds(&self) -> Vec<EventKind> {
+        self.observer.events().into_iter().map(|e| e.kind).collect()
+    }
+
+    fn count(&self, f: impl Fn(&EventKind) -> bool) -> usize {
+        self.kinds().iter().filter(|k| f(k)).count()
+    }
+
+    fn halted(&self) -> bool {
+        self.count(|k| matches!(k, EventKind::Halted { .. })) > 0
+    }
+
+    fn state(&self) -> PipelineState {
+        ready(PipelineStore { store: &self.store }.load()).unwrap()
+    }
+
+    fn has_error(&self, id: &str) -> bool {
+        self.state().errors.contains_key(id)
+    }
+
+    fn pending(&self) -> u64 {
+        ready(self.notes.stats()).unwrap().pending
+    }
+}
+
+fn restarts_of(task: &str) -> impl Fn(&EventKind) -> bool + '_ {
+    move |k| matches!(k, EventKind::TaskRestarted { task: t, .. } if t == task)
+}
+
+#[tokio::test]
+async fn a_started_engine_syncs_a_notified_entity() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(rig.pending(), 0);
+    let kinds = rig.kinds();
+    assert!(kinds.contains(&EventKind::PipelineStarted));
+    assert!(kinds.contains(&EventKind::LeaseAcquired {
+        token: FencingToken(1)
+    }));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_second_instance_stays_on_standby() {
+    let rig = Rig::new(&[Customer]);
+    let a = rig.start();
+    rig.polling().await;
+    let b_stripe = FakeStripe::new(platform());
+    let b = rig.start_on(Arc::new(b_stripe.clone()), "b");
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    rig.idle(S(60)).await;
+    assert!(b_stripe.requests().is_empty());
+    assert_eq!(b_stripe.faults().calls(), 0, "not even an account read");
+    assert_eq!(
+        rig.count(|k| matches!(k, EventKind::LeaseAcquired { .. })),
+        1
+    );
+    b.shutdown(&rig).await;
+    a.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn the_new_holder_fences_the_old_token_before_any_work() {
+    let rig = Rig::new(&[Customer]);
+    let a = rig.start();
+    rig.polling().await;
+    a.shutdown(&rig).await;
+    assert_eq!(rig.pending(), 0, "nothing pending");
+
+    let b = rig.start_on(Arc::new(rig.stripe.clone()), "b");
+    rig.until("b holds the lease", || {
+        rig.kinds().contains(&EventKind::LeaseAcquired {
+            token: FencingToken(2),
+        })
+    })
+    .await;
+    let write = ready(rig.store.write(FencingToken(1), &[]));
+    assert_eq!(write.unwrap_err().kind, PortErrorKind::Fenced);
+    let ack = ready(rig.notes.ack(FencingToken(1), &[]));
+    assert_eq!(ack.unwrap_err().kind, PortErrorKind::Fenced);
+    b.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_lost_lease_stops_work_and_a_new_one_resumes_it() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.lock_down.store(true, Ordering::SeqCst);
+    rig.until("the lease is lost", || {
+        rig.kinds().contains(&EventKind::LeaseLost)
+    })
+    .await;
+    rig.notify(Customer, "cus_1");
+    rig.idle(S(60)).await;
+    assert!(rig.row(Customer, "cus_1").is_none(), "no work on standby");
+
+    rig.lock_down.store(false, Ordering::SeqCst);
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    let kinds = rig.kinds();
+    let lost = kinds
+        .iter()
+        .position(|k| *k == EventKind::LeaseLost)
+        .unwrap();
+    let acquired: Vec<usize> = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| matches!(k, EventKind::LeaseAcquired { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(acquired.len(), 2, "{kinds:?}");
+    assert!(acquired[0] < lost && lost < acquired[1], "{kinds:?}");
+    assert_eq!(
+        rig.count(|k| *k == EventKind::PipelineStarted),
+        1,
+        "started once per process"
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_failing_poller_is_retried_then_halts_the_pipeline() {
+    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 3);
+    let stripe = rig.rigged(None);
+    stripe
+        .events
+        .fail_next(10_000, PortError::new(PortErrorKind::Unavailable, "down"));
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.until("halted", || rig.halted()).await;
+
+    let kinds = rig.kinds();
+    assert_eq!(rig.count(restarts_of("poller_v1")), 3, "{kinds:?}");
+    let halted = kinds
+        .iter()
+        .position(|k| matches!(k, EventKind::Halted { .. }))
+        .unwrap();
+    assert_eq!(
+        kinds[halted],
+        EventKind::Halted {
+            error_id: "poller_v1/unavailable".into()
+        }
+    );
+    let last_restart = kinds.iter().rposition(restarts_of("poller_v1")).unwrap();
+    assert!(last_restart < halted);
+    let record = rig.state().errors["poller_v1/unavailable"].clone();
+    assert_eq!(record.scope, ErrorScope::Pipeline);
+    assert_eq!(record.component, "poller_v1");
+    assert_eq!(record.kind, "unavailable");
+    assert_eq!(rig.state().run_state(false), RunState::Halted);
+
+    let (calls, requests) = (stripe.events.calls(), rig.stripe.requests().len());
+    assert_eq!(calls, 4);
+    rig.idle(S(120)).await;
+    assert_eq!(stripe.events.calls(), calls, "no further events call");
+    assert_eq!(rig.stripe.requests().len(), requests);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_permanent_error_halts_at_once() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    stripe.events.fail_next(
+        10_000,
+        PortError::new(PortErrorKind::Unauthorized, "bad key"),
+    );
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.until("halted", || rig.halted()).await;
+    assert_eq!(rig.count(restarts_of("poller_v1")), 0);
+    assert!(rig.has_error("poller_v1/unauthorized"));
+    assert_eq!(stripe.events.calls(), 1);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn rate_limits_do_not_halt() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    stripe.events.fail_next(
+        10,
+        PortError::new(
+            PortErrorKind::RateLimited { retry_after: None },
+            "slow down",
+        ),
+    );
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert!(stripe.events.calls() > 10);
+    assert_eq!(
+        rig.count(|k| matches!(k, EventKind::RateLimited { .. })),
+        10
+    );
+    assert_eq!(rig.count(restarts_of("poller_v1")), 0);
+    assert!(!rig.halted());
+    assert!(rig.state().errors.is_empty());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_type_error_halts_only_that_type() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start_on(rig.rigged(Some(Customer)), "a");
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.notify(Invoice, "in_1");
+    rig.until("the error", || {
+        rig.has_error("worker/customer/not_permitted")
+    })
+    .await;
+    rig.until("the invoice", || rig.row(Invoice, "in_1").is_some())
+        .await;
+    rig.idle(S(30)).await;
+    assert!(rig.row(Customer, "cus_1").is_none());
+    assert_eq!(rig.pending(), 1, "the customer's record stays pending");
+    let record = rig.state().errors["worker/customer/not_permitted"].clone();
+    assert_eq!(record.scope, ErrorScope::Type(Customer));
+    assert_eq!(record.component, "worker");
+    assert_eq!(rig.state().run_state(false), RunState::Running);
+    assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+
+    let rig = Rig::with(&[Customer, Invoice], |s| {
+        s.thresholds.halt_pipeline_on_type_error = true
+    });
+    let engine = rig.start_on(rig.rigged(Some(Customer)), "a");
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("halted", || rig.halted()).await;
+    assert!(rig.has_error("worker/customer/not_permitted"));
+    assert_eq!(rig.state().run_state(true), RunState::Halted);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_missing_table_halts_its_type_at_start() {
+    let rig = Rig::bare(&[Customer, Invoice], |_| {});
+    rig.create_table(Invoice);
+    let engine = rig.start();
+    rig.until("the error", || rig.has_error("target/customer"))
+        .await;
+    assert_eq!(
+        rig.state().errors["target/customer"].scope,
+        ErrorScope::Type(Customer)
+    );
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.notify(Invoice, "in_1");
+    rig.until("the invoice", || rig.row(Invoice, "in_1").is_some())
+        .await;
+    assert_eq!(rig.pending(), 1, "the customer waits");
+    assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_fixed_mapping_clears_its_own_error() {
+    let rig = Rig::bare(&[Customer, Invoice], |_| {});
+    rig.create_table(Invoice);
+    let engine = rig.start();
+    rig.until("the error", || rig.has_error("target/customer"))
+        .await;
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.idle(S(30)).await;
+    assert!(rig.row(Customer, "cus_1").is_none());
+
+    rig.create_table(Customer);
+    rig.config.set(rig.settings.clone());
+    rig.until("the customer", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert!(rig.state().errors.is_empty());
+    assert!(rig.kinds().contains(&EventKind::ErrorCleared {
+        error_id: "target/customer".into()
+    }));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_changed_account_halts_and_writes_nothing() {
+    let rig = Rig::new(&[Customer]);
+    let op = StoreOp::Put {
+        key: StoreKey(keys::PIPELINE_ACCOUNT.into()),
+        value: serde_json::to_vec("acct_other").unwrap(),
+    };
+    ready(rig.store.write(FencingToken(0), &[op])).unwrap();
+    rig.notify(Customer, "cus_1");
+    let engine = rig.start();
+    rig.until("halted", || rig.halted()).await;
+    rig.idle(S(60)).await;
+    assert_eq!(
+        rig.state().errors["account/changed"].scope,
+        ErrorScope::Pipeline
+    );
+    assert!(rig.row(Customer, "cus_1").is_none());
+    assert!(rig.stripe.requests().is_empty(), "no events read");
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_halted_pipeline_stays_halted_after_a_restart() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    stripe
+        .events
+        .fail_next(1, PortError::new(PortErrorKind::Unauthorized, "bad key"));
+    let first = rig.start_on(stripe, "a");
+    rig.until("halted", || rig.halted()).await;
+    first.shutdown(&rig).await;
+
+    let fresh = FakeStripe::new(platform());
+    let second = rig.start_on(Arc::new(fresh.clone()), "a");
+    rig.until("the second session", || {
+        rig.count(|k| matches!(k, EventKind::LeaseAcquired { .. })) == 2
+    })
+    .await;
+    rig.idle(S(120)).await;
+    assert_eq!(fresh.faults().calls(), 0, "no Stripe request at all");
+    assert!(rig.has_error("poller_v1/unauthorized"));
+    second.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_panicking_step_is_restarted() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    stripe.panics.store(1, Ordering::SeqCst);
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(stripe.panics.load(Ordering::SeqCst), 0, "it did panic");
+    assert!(rig.kinds().contains(&EventKind::TaskRestarted {
+        task: "poller_v1".into(),
+        restarts: 1
+    }));
+    assert!(rig.state().errors.is_empty());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_work_before_the_release() {
+    let rig = Rig::new(&[Customer]);
+    let mut engine = rig.start();
+    rig.polling().await;
+    rig.target.faults().hold();
+    let calls = rig.target.faults().calls();
+    rig.notify(Customer, "cus_1");
+    rig.until("a unit reaches the target", || {
+        rig.target.faults().calls() > calls
+    })
+    .await;
+
+    let _ = engine.stop.take().unwrap().send(());
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !engine.task.is_finished(),
+        "the unit under way finishes first"
+    );
+    let meanwhile = ready(rig.lock.acquire(&pipeline(), "next", S(30))).unwrap();
+    assert!(meanwhile.is_none(), "the lease is kept until the unit ends");
+    rig.target.faults().release();
+    finish(&rig.clock, engine.task, S(60)).await;
+    assert!(rig.row(Customer, "cus_1").is_some());
+
+    let next = ready(rig.lock.acquire(&pipeline(), "next", S(30)))
+        .unwrap()
+        .expect("the lease was released");
+    assert!(next.previous_released_cleanly);
+}
+
+#[tokio::test]
+async fn a_shutdown_while_a_halt_stops_the_loops_keeps_the_grace() {
+    let rig = Rig::new(&[Customer]);
+    let stripe = rig.rigged(None);
+    let mut engine = rig.start_on(stripe.clone(), "a");
+    rig.polling().await;
+    rig.target.faults().hold();
+    let calls = rig.target.faults().calls();
+    rig.notify(Customer, "cus_1");
+    rig.until("a unit reaches the target", || {
+        rig.target.faults().calls() > calls
+    })
+    .await;
+    stripe
+        .events
+        .fail_next(1, PortError::new(PortErrorKind::Unauthorized, "bad key"));
+    rig.until("halted", || rig.halted()).await;
+
+    // The halt is waiting for the held unit; a shutdown now must wait for it too.
+    let _ = engine.stop.take().unwrap().send(());
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!engine.task.is_finished());
+    rig.target.faults().release();
+    finish(&rig.clock, engine.task, S(60)).await;
+    assert!(
+        rig.row(Customer, "cus_1").is_some(),
+        "the unit was not aborted"
+    );
+}
+
+#[tokio::test]
+async fn a_required_observer_outage_stalls_and_then_recovers() {
+    let rig = Rig::with(&[Customer], |s| s.thresholds.max_task_restarts = 20);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.observer_down.store(true, Ordering::SeqCst);
+    rig.notify(Customer, "cus_1");
+    rig.notify(Customer, "cus_2");
+    rig.until("the rows", || {
+        rig.row(Customer, "cus_1").is_some() && rig.row(Customer, "cus_2").is_some()
+    })
+    .await;
+    rig.idle(S(20)).await;
+    assert_eq!(rig.pending(), 2, "nothing acked while the observer is down");
+
+    rig.observer_down.store(false, Ordering::SeqCst);
+    rig.until("the backlog drains", || rig.pending() == 0).await;
+    assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}

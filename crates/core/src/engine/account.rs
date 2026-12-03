@@ -47,8 +47,10 @@ impl AccountError {
 }
 
 /// Design rule 2. Needs a writable lease: stores the ID on first run with `token`.
-/// Each Stripe and store call is bounded by `CALL_TIMEOUT` on `clock`; a timeout is a
-/// transient error and does not halt.
+/// Each store call is bounded by `CALL_TIMEOUT` on `clock`. The Stripe call is as
+/// bounded as `stripe` is: the engine passes its throttled stack, bounded under the
+/// throttle (`bounded_stripe`), so time spent waiting for a token does not count. A
+/// timeout is a transient error and does not halt.
 pub async fn resolve_platform_account(
     stripe: &dyn StripeApi,
     store: &dyn Datastore,
@@ -56,7 +58,7 @@ pub async fn resolve_platform_account(
     expected: Option<&AccountId>,
     token: FencingToken,
 ) -> Result<AccountId, AccountError> {
-    let resolved = match bounded(clock, CALL_TIMEOUT, "account read", stripe.account()).await {
+    let resolved = match stripe.account().await {
         Ok(fetched) => match expected {
             Some(expected) if *expected != fetched => {
                 return Err(AccountError::Mismatch {
@@ -114,12 +116,13 @@ pub async fn resolve_platform_account(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{CALL_TIMEOUT, testutil::finish};
+    use crate::engine::{CALL_TIMEOUT, bounded_stripe, testutil::finish};
     use crate::error::PortErrorKind;
     use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore};
     use crate::ports::datastore::{StoreKey, StoreOp};
     use crate::rules::testutil::t;
     use crate::state::keys;
+    use std::sync::Arc;
     use std::time::Duration;
 
     const TOKEN: FencingToken = FencingToken(7);
@@ -289,14 +292,20 @@ mod tests {
 
     /// Resolves in a task while the clock is driven; returns the result and the time
     /// it took on the clock.
+    /// The Stripe call goes through `bounded_stripe`, as the engine wires it.
     async fn resolve_driven(
         stripe: &FakeStripe,
         store: &MemoryDatastore,
     ) -> (Result<AccountId, AccountError>, Duration) {
         let clock = clock();
-        let (s, d, c) = (stripe.clone(), store.clone(), clock.clone());
+        let s = bounded_stripe(
+            Arc::new(stripe.clone()),
+            Arc::new(clock.clone()),
+            CALL_TIMEOUT,
+        );
+        let (d, c) = (store.clone(), clock.clone());
         let task =
-            tokio::spawn(async move { resolve_platform_account(&s, &d, &c, None, TOKEN).await });
+            tokio::spawn(async move { resolve_platform_account(&*s, &d, &c, None, TOKEN).await });
         let result = finish(&clock, task, Duration::from_secs(61)).await;
         (result, (clock.now() - t(0)).to_std().unwrap())
     }

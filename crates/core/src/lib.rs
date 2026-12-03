@@ -17,6 +17,7 @@ pub mod state;
 pub mod time;
 
 pub use caching::{CachingConfig, CachingSecrets};
+pub use engine::{Engine, EngineDeps, EngineOptions};
 pub use error::{ErrorClass, PortError, PortErrorKind};
 pub use ids::{
     AccountId, ApiVersion, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,

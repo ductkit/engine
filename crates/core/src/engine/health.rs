@@ -85,6 +85,15 @@ impl Health {
         })
     }
 
+    /// Records `error` as the last one without counting it as a failure (a rate limit,
+    /// which only slows the task down).
+    pub fn noted(&self, task: TaskName, at: Timestamp, error: &PortError) {
+        self.with(task, |h| {
+            h.last_error = Some(error.to_string());
+            h.last_error_at = Some(at);
+        });
+    }
+
     pub fn reset(&self, task: TaskName) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         tasks.insert(task, fresh(task));
@@ -128,5 +137,16 @@ mod tests {
         assert_eq!(s[0].last_ok_at, Some(t(3)));
         assert_eq!(s[0].last_error_at, Some(t(2)));
         assert_eq!(TaskName::Session.as_str(), "session");
+    }
+
+    #[test]
+    fn a_noted_error_is_not_counted() {
+        let h = Health::default();
+        let e = PortError::new(PortErrorKind::Unavailable, "down");
+        h.failed(TaskName::PollerV1, t(1), &e);
+        h.noted(TaskName::PollerV1, t(2), &e);
+        let s = h.snapshot();
+        assert_eq!((s[0].restarts, s[0].consecutive_failures), (1, 1));
+        assert_eq!(s[0].last_error_at, Some(t(2)));
     }
 }

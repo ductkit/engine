@@ -1,0 +1,280 @@
+//! The session's loops: each repeats one step (a poll or a unit of work) under the
+//! session's permit until it is stopped.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{oneshot, watch};
+
+use super::{
+    Context, Failed, Message, Raise, TASK_BACKOFF_BASE, WORKER_IDLE, kind_name, step_failed,
+};
+use crate::engine::health::TaskName;
+use crate::engine::lease_keeper::{LeaseStatus, Permit};
+use crate::engine::poller::EventPoller;
+use crate::engine::worker::{WorkContext, Worker, WorkerDeps};
+use crate::error::{ErrorClass, PortError, PortErrorKind};
+use crate::ids::{AccountId, EntityType, FencingToken};
+use crate::ports::config::{ConfigProvider, VersionedSettings};
+use crate::ports::observer::EventKind;
+use crate::ports::stripe::EventStream;
+use crate::settings::Settings;
+use crate::state::pipeline::ErrorScope;
+
+/// How a loop ended by itself.
+pub(super) enum LoopExit {
+    /// Stopped, or ended after asking for a halt.
+    Stopped,
+    Fenced,
+}
+
+/// What a loop needs between its steps.
+pub(super) struct Runner {
+    ctx: Arc<Context>,
+    task: TaskName,
+    token: FencingToken,
+    lease: watch::Receiver<LeaseStatus>,
+    stop: watch::Receiver<bool>,
+    halted: watch::Receiver<BTreeSet<EntityType>>,
+    /// The settings last read.
+    last: Option<Arc<VersionedSettings>>,
+}
+
+impl Runner {
+    pub(super) fn new(
+        ctx: Arc<Context>,
+        task: TaskName,
+        token: FencingToken,
+        lease: watch::Receiver<LeaseStatus>,
+        stop: watch::Receiver<bool>,
+        halted: watch::Receiver<BTreeSet<EntityType>>,
+    ) -> Self {
+        Self {
+            ctx,
+            task,
+            token,
+            lease,
+            stop,
+            halted,
+            last: None,
+        }
+    }
+
+    /// Sleeps `d` on the clock (yields when it is zero). False once the loop is to stop.
+    async fn pause(&mut self, d: Duration) -> bool {
+        if d.is_zero() {
+            tokio::task::yield_now().await;
+            return !*self.stop.borrow();
+        }
+        let clock = self.ctx.clock.clone();
+        let stop = &mut self.stop;
+        tokio::select! {
+            biased;
+            _ = stopping(stop) => false,
+            _ = clock.sleep(d) => !*self.stop.borrow(),
+        }
+    }
+
+    /// The settings for one step, read through the gate. A failed read was reported
+    /// by the gate under `Settings`; the loop keeps the settings it last read. `None`
+    /// before any were read.
+    async fn settings(&mut self) -> Option<Arc<VersionedSettings>> {
+        if let Ok(current) = self.ctx.gate.current().await {
+            self.last = Some(current);
+        }
+        self.last.clone()
+    }
+
+    /// The session's permit, if the lease still gives it now.
+    fn permit(&self) -> Option<Permit> {
+        self.lease
+            .borrow()
+            .permit_at(self.ctx.clock.now())
+            .filter(|permit| permit.token == self.token)
+    }
+
+    /// After a failed step: how long to wait before the next one, or how the loop ends.
+    async fn failed(&self, error: PortError, settings: &Settings) -> Result<Duration, LoopExit> {
+        if error.kind == PortErrorKind::Fenced {
+            return Err(LoopExit::Fenced);
+        }
+        let permanent = error.class() == ErrorClass::Permanent;
+        let max = settings.thresholds.max_task_restarts;
+        let kind = kind_name(error.kind);
+        match step_failed(&self.ctx, self.task, &error, kind, permanent, max).await {
+            Failed::Retry(wait) => Ok(wait),
+            Failed::Halt(raise) => {
+                self.raise(raise).await;
+                Err(LoopExit::Stopped)
+            }
+        }
+    }
+
+    /// Asks the coordinator to raise `raise`, and waits until it has.
+    async fn raise(&self, raise: Raise) {
+        let (done, raised) = oneshot::channel();
+        if self
+            .ctx
+            .messages
+            .send(Message::Raise { raise, done })
+            .is_ok()
+        {
+            let _ = raised.await;
+        }
+    }
+}
+
+/// Resolves once `stop` is true (or its sender is gone).
+async fn stopping(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// An event poller's loop. A poller whose source is off idles for `poll_interval`.
+pub(super) async fn poll_loop(
+    mut runner: Runner,
+    stream: EventStream,
+    platform: AccountId,
+    delay: Duration,
+) -> LoopExit {
+    let ctx = runner.ctx.clone();
+    let mut poller = EventPoller::new(
+        stream,
+        platform.clone(),
+        ctx.stripe.clone(),
+        ctx.sink.clone(),
+        ctx.store.clone(),
+        ctx.clock.clone(),
+    );
+    let mut wait = delay;
+    loop {
+        if !runner.pause(wait).await {
+            return LoopExit::Stopped;
+        }
+        let Some(current) = runner.settings().await else {
+            wait = TASK_BACKOFF_BASE;
+            continue;
+        };
+        let settings = &current.settings;
+        wait = settings.schedule.poll_interval;
+        let sources = &settings.stripe.sources;
+        let on = match stream {
+            EventStream::V1 => sources.poll_v1,
+            EventStream::V2 => sources.poll_v2,
+        };
+        if !on {
+            continue;
+        }
+        let Some(permit) = runner.permit() else {
+            wait = WORKER_IDLE;
+            continue;
+        };
+        match poller.poll_once(Some(permit.token), settings).await {
+            Ok(report) => {
+                let now = ctx.clock.now();
+                ctx.health.ok(runner.task, now);
+                let Some(report) = report else { continue };
+                if report.gap {
+                    ctx.observers
+                        .notice(EventKind::EventGapDetected {
+                            account: platform.clone(),
+                            stream: stream_name(stream).into(),
+                        })
+                        .await;
+                }
+                ctx.live(|live| {
+                    live.polls.insert(stream, (now, report));
+                });
+            }
+            Err(e) => match runner.failed(e, settings).await {
+                Ok(retry) => wait = retry,
+                Err(exit) => return exit,
+            },
+        }
+    }
+}
+
+fn stream_name(stream: EventStream) -> &'static str {
+    match stream {
+        EventStream::V1 => "v1",
+        EventStream::V2 => "v2",
+    }
+}
+
+/// The notification worker's loop. It goes on at once after a unit that read records,
+/// else sleeps until the earlier of the next due time and `WORKER_IDLE`.
+pub(super) async fn work_loop(
+    mut runner: Runner,
+    platform: AccountId,
+    delay: Duration,
+) -> LoopExit {
+    let ctx = runner.ctx.clone();
+    let mut worker = Worker::new(WorkerDeps {
+        stripe: ctx.stripe.clone(),
+        source: ctx.source.clone(),
+        sink: ctx.sink.clone(),
+        store: ctx.store.clone(),
+        target: ctx.target.clone(),
+        observers: ctx.observers.clone(),
+        clock: ctx.clock.clone(),
+        platform,
+    });
+    // Every type is on `FIRST_GENERATION` until stage 4.
+    let generations = BTreeMap::new();
+    let mut wait = delay;
+    loop {
+        if !runner.pause(wait).await {
+            return LoopExit::Stopped;
+        }
+        let Some(current) = runner.settings().await else {
+            wait = TASK_BACKOFF_BASE;
+            continue;
+        };
+        let Some(permit) = runner.permit() else {
+            wait = WORKER_IDLE;
+            continue;
+        };
+        let halted = runner.halted.borrow().clone();
+        let unit = WorkContext {
+            settings: &current.settings,
+            halted: &halted,
+            generations: &generations,
+            wait: ctx.long_poll,
+        };
+        wait = match worker.work_once(Some(permit), &unit).await {
+            Ok(Some(report)) => {
+                let now = ctx.clock.now();
+                ctx.health.ok(runner.task, now);
+                for (kind, error) in &report.type_errors {
+                    let error_kind = kind_name(error.kind);
+                    runner
+                        .raise(Raise {
+                            id: format!("worker/{}/{error_kind}", kind.as_str()),
+                            scope: ErrorScope::Type(*kind),
+                            kind: error_kind.into(),
+                            message: error.to_string(),
+                        })
+                        .await;
+                }
+                let next = if report.read > 0 {
+                    Duration::ZERO
+                } else {
+                    report.next_due_at.map_or(WORKER_IDLE, |at| {
+                        (at - now).to_std().unwrap_or_default().min(WORKER_IDLE)
+                    })
+                };
+                ctx.live(|live| live.work = Some((now, report)));
+                next
+            }
+            Ok(None) => WORKER_IDLE,
+            Err(e) => match runner.failed(e, &current.settings).await {
+                Ok(retry) => retry,
+                Err(exit) => return exit,
+            },
+        };
+    }
+}

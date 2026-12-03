@@ -11,19 +11,16 @@ use std::time::Duration;
 use chrono::{SubsecRound, TimeDelta};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 
-use crate::engine::lease_keeper::LeaseStatus;
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, FencingToken, Scope};
-use crate::ports::config::{ConfigProvider, VersionedSettings};
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::notify::{Notification, NotificationSink, Source};
 use crate::ports::stripe::{EventStream, EventsRequest, StripeApi};
 use crate::registry;
 use crate::rules::cursor::{SeenEvents, advance_cursor};
-use crate::settings::{Schedule, Settings};
+use crate::settings::Settings;
 use crate::state::keys;
 use crate::time::{Clock, Timestamp};
 
@@ -263,58 +260,6 @@ impl EventPoller {
             gap: false,
         }))
     }
-
-    /// Sleeps `settings.schedule.poll_interval` between polls; takes the token from the
-    /// lease status at each poll; stops on shutdown or a `Fenced` error.
-    ///
-    /// Any other error ends only that poll: the next one comes after the interval. A
-    /// poll is cancelled by shutdown; that is safe, since the cursor moves in one write
-    /// after the publishes and a repeated publish is harmless.
-    pub async fn run(
-        mut self,
-        lease: watch::Receiver<LeaseStatus>,
-        settings: Arc<dyn ConfigProvider>,
-        shutdown: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError> {
-        tokio::pin!(shutdown);
-        let mut last: Option<Arc<VersionedSettings>> = None;
-        loop {
-            let read = tokio::select! {
-                biased;
-                _ = &mut shutdown => return Ok(()),
-                read = settings.current() => read,
-            };
-            // Unreadable settings: keep polling under the last ones read.
-            if let Ok(current) = read {
-                last = Some(current);
-            }
-            let interval = match &last {
-                Some(current) => {
-                    // Read the token right before the work, never cached across polls.
-                    let token = lease.borrow().token_at(self.clock.now());
-                    let polled = tokio::select! {
-                        biased;
-                        _ = &mut shutdown => return Ok(()),
-                        polled = self.poll_once(token, &current.settings) => polled,
-                    };
-                    // Other errors are retried after the interval; reporting them
-                    // comes with the observer wiring.
-                    if let Err(e) = polled
-                        && e.kind == PortErrorKind::Fenced
-                    {
-                        return Err(e);
-                    }
-                    current.settings.schedule.poll_interval
-                }
-                None => Schedule::default().poll_interval,
-            };
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => return Ok(()),
-                _ = self.clock.sleep(interval) => {}
-            }
-        }
-    }
 }
 
 async fn read_json<T: DeserializeOwned>(
@@ -346,10 +291,9 @@ mod tests {
     use crate::engine::{CALL_TIMEOUT, Lane, Throttle, bounded_stripe};
     use crate::error::PortErrorKind;
     use crate::fakes::settings::with_mappings;
-    use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore, MemoryNotifications, StaticConfig};
-    use crate::ids::{EntityKey, EntityType, PipelineId, Scope};
+    use crate::fakes::{FakeClock, FakeStripe, MemoryDatastore, MemoryNotifications};
+    use crate::ids::{EntityKey, EntityType, Scope};
     use crate::ports::datastore::StoreOp;
-    use crate::ports::lock::Lease;
     use crate::ports::notify::{NotificationSource, PendingQuery, Source};
     use crate::ports::stripe::{
         EventHint, EventPage, ListRequest, Page, RetrieveRequest, Retrieved,
@@ -957,172 +901,6 @@ mod tests {
         async fn heartbeat(&self, _receiver: &str, _at: Timestamp) -> Result<(), PortError> {
             Ok(())
         }
-    }
-
-    // ---- run ----
-
-    fn held(token: FencingToken) -> LeaseStatus {
-        LeaseStatus::Held {
-            lease: Lease {
-                pipeline: PipelineId("p".into()),
-                holder: "a".into(),
-                token,
-                acquired_at: t(0),
-                expires_at: t(1_000_000),
-                previous_released_cleanly: true,
-            },
-            writable_from: t(0),
-            deadline: t(1_000_000),
-        }
-    }
-
-    /// Advance the clock a second at a time, letting the poller task run, until `done`.
-    async fn advance_until(clock: &FakeClock, done: impl Fn() -> bool) {
-        for _ in 0..1000 {
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
-            if done() {
-                return;
-            }
-            clock.advance(S(1));
-        }
-        panic!("condition never held");
-    }
-
-    fn cursor_written(store: &MemoryDatastore) -> bool {
-        let store = store.clone();
-        futures_now(async move {
-            store
-                .get(&[keys::event_cursor(&Scope::Platform, EventStream::V1)])
-                .await
-                .unwrap()[0]
-                .is_some()
-        })
-    }
-
-    /// Runs a future that never waits (the in-memory fakes do not).
-    fn futures_now<T>(f: impl Future<Output = T>) -> T {
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut f = std::pin::pin!(f);
-        match f.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(v) => v,
-            std::task::Poll::Pending => panic!("the fake waited"),
-        }
-    }
-
-    #[tokio::test]
-    async fn run_polls_each_interval_and_stops_on_shutdown() {
-        let w = World::new(0);
-        let config = StaticConfig::new(settings());
-        let (_lease_tx, lease_rx) = watch::channel(held(TOKEN));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(w.poller(EventStream::V1).run(
-            lease_rx,
-            Arc::new(config.clone()),
-            async move {
-                let _ = stopped.await;
-            },
-        ));
-        advance_until(&w.clock, || cursor_written(&w.store)).await;
-        w.push(hint("evt_1", "customer.updated", "cus_1", w.clock.now()));
-        let n = w.notifications.clone();
-        advance_until(&w.clock, || futures_now(n.stats()).unwrap().pending == 1).await;
-        assert!(config.fetches() >= 2, "settings are read on every poll");
-        stop.send(()).unwrap();
-        assert_eq!(task.await.unwrap(), Ok(()));
-    }
-
-    #[tokio::test]
-    async fn run_on_standby_does_nothing_until_the_lease_is_writable() {
-        let w = World::new(0);
-        let config = StaticConfig::new(settings());
-        let (lease_tx, lease_rx) = watch::channel(LeaseStatus::Standby);
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(w.poller(EventStream::V1).run(
-            lease_rx,
-            Arc::new(config.clone()),
-            async move {
-                let _ = stopped.await;
-            },
-        ));
-        advance_until(&w.clock, || config.fetches() >= 3).await;
-        assert_eq!(w.store.faults().calls(), 0);
-        assert!(w.stripe.requests().is_empty());
-
-        // Held, but not writable until t(1000): still nothing.
-        let mut not_yet = held(TOKEN);
-        if let LeaseStatus::Held { writable_from, .. } = &mut not_yet {
-            *writable_from = t(1000);
-        }
-        lease_tx.send(not_yet).unwrap();
-        let fetches = config.fetches();
-        advance_until(&w.clock, || config.fetches() >= fetches + 3).await;
-        assert_eq!(w.store.faults().calls(), 0);
-
-        lease_tx.send(held(TOKEN)).unwrap();
-        advance_until(&w.clock, || cursor_written(&w.store)).await;
-        stop.send(()).unwrap();
-        assert_eq!(task.await.unwrap(), Ok(()));
-    }
-
-    #[tokio::test]
-    async fn run_stops_on_fenced() {
-        let w = World::new(0);
-        w.put_cursor(&CursorRecord {
-            created: Some(t(0)),
-            polled_at: t(0),
-        })
-        .await;
-        w.store.write(FencingToken(2), &[]).await.unwrap();
-        let config = StaticConfig::new(settings());
-        let (_lease_tx, lease_rx) = watch::channel(held(TOKEN));
-        let task = tokio::spawn(w.poller(EventStream::V1).run(
-            lease_rx,
-            Arc::new(config),
-            std::future::pending(),
-        ));
-        let clock = w.clock.clone();
-        let result = loop {
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
-            if task.is_finished() {
-                break task.await.unwrap();
-            }
-            clock.advance(S(1));
-        };
-        assert_eq!(result.unwrap_err().kind, PortErrorKind::Fenced);
-    }
-
-    #[tokio::test]
-    async fn run_keeps_going_after_an_error() {
-        let w = World::new(0);
-        w.put_cursor(&CursorRecord {
-            created: Some(t(0)),
-            polled_at: t(0),
-        })
-        .await;
-        w.stripe
-            .faults()
-            .fail_next(3, PortError::new(PortErrorKind::Unavailable, "down"));
-        w.push(hint("evt_1", "customer.updated", "cus_1", t(0)));
-        let config = StaticConfig::new(settings());
-        let (_lease_tx, lease_rx) = watch::channel(held(TOKEN));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(w.poller(EventStream::V1).run(
-            lease_rx,
-            Arc::new(config.clone()),
-            async move {
-                let _ = stopped.await;
-            },
-        ));
-        let n = w.notifications.clone();
-        advance_until(&w.clock, || futures_now(n.stats()).unwrap().pending == 1).await;
-        assert!(w.stripe.faults().calls() >= 4);
-        stop.send(()).unwrap();
-        assert_eq!(task.await.unwrap(), Ok(()));
     }
 
     /// Records the events requests it is sent, and answers from `answer`.
