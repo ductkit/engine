@@ -13,11 +13,16 @@ use crate::ports::stripe::{
 use crate::time::Clock;
 
 pub mod account;
+pub mod health;
 pub mod lease_keeper;
 pub mod poller;
 pub mod throttle;
 
+pub use crate::state::pipeline::{
+    ErrorRecord, ErrorScope, Paused, PipelineState, PipelineStore, RunState,
+};
 pub use account::{AccountError, resolve_platform_account};
+pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus};
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use throttle::{Lane, Throttle};
