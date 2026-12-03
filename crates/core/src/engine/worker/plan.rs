@@ -1,6 +1,6 @@
 //! Planning the row operations for one fetched entity (pure).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{FIRST_GENERATION, Fetch, FetchedRow};
 use crate::ids::{EntityKey, EntityType, Generation};
@@ -34,12 +34,19 @@ pub enum Step {
 
 /// Decides what to write for `record` given what was fetched. The entity's type, and
 /// each child's, must have a mapping: the caller filters unmapped types first.
+///
+/// `child_tombstones` holds the tombstones of the fetched children. A child is a live
+/// sighting under rule 4 like its parent: one with a confirmed tombstone, or a
+/// revocable one no older than its read, is left out; one whose revocable tombstone
+/// is older is written with `revive` set, and the caller drops that tombstone once
+/// the write is done.
 pub fn plan(
     record: &PendingRecord,
     tombstone: Option<Tombstone>,
     fetch: &Fetch,
     settings: &Settings,
     generations: &BTreeMap<EntityType, Generation>,
+    child_tombstones: &HashMap<EntityKey, Tombstone>,
 ) -> Result<Step, ProjectError> {
     let (outcome, fetched_at) = match fetch {
         Fetch::Live { row, .. } => (FetchOutcome::Live, row.fetched_at),
@@ -61,9 +68,19 @@ pub fn plan(
             };
             let mut ops = vec![upsert(row, revive, settings, generation_of(row.key.kind))?];
             for child in children {
+                let seen = decide_delete(&DeleteInput {
+                    fetch: FetchOutcome::Live,
+                    fetched_at: child.fetched_at,
+                    delete_seen: false,
+                    is_recheck: false,
+                    tombstone: child_tombstones.get(&child.key).copied(),
+                });
+                let DeleteDecision::WriteLive { revive } = seen else {
+                    continue;
+                };
                 ops.push(upsert(
                     child,
-                    false,
+                    revive,
                     settings,
                     generation_of(child.key.kind),
                 )?);
@@ -200,7 +217,14 @@ mod tests {
         fetch: &Fetch,
         soft: bool,
     ) -> Result<Step, ProjectError> {
-        plan(rec, tomb, fetch, &settings(soft), &BTreeMap::new())
+        plan(
+            rec,
+            tomb,
+            fetch,
+            &settings(soft),
+            &BTreeMap::new(),
+            &HashMap::new(),
+        )
     }
 
     fn delete_step(soft: bool, tombstone: Tombstone) -> Step {
@@ -382,7 +406,8 @@ mod tests {
             ..record(false, false)
         };
         let generations = BTreeMap::from([(EntityType::SubscriptionItem, Generation(3))]);
-        let Step::Write { ops, tombstone } = plan(&rec, None, &fetch, &s, &generations).unwrap()
+        let Step::Write { ops, tombstone } =
+            plan(&rec, None, &fetch, &s, &generations, &HashMap::new()).unwrap()
         else {
             panic!("write")
         };

@@ -1340,3 +1340,67 @@ async fn no_confirm_when_the_setting_is_off() {
     w.run(&mut w.worker()).await.unwrap();
     assert_eq!(w.stats().await.pending, 0);
 }
+
+// Children and tombstones (rule 4).
+
+/// A subscription with items `si_1` and `si_2`, notified.
+async fn subscription_with_items(w: &World) -> EntityKey {
+    w.put(
+        EntityType::Subscription,
+        json!({"id": "sub_1", "items": {"data": [
+            {"id": "si_1", "subscription": "sub_1"},
+            {"id": "si_2", "subscription": "sub_1"},
+        ], "has_more": false}}),
+    );
+    let sub = key(EntityType::Subscription, "sub_1");
+    w.notify(&sub).await;
+    sub
+}
+
+async fn put_tombstone(w: &World, key: &EntityKey, tombstone: Tombstone) {
+    Tombstones { store: &w.store }
+        .put(FencingToken(1), &[(key.clone(), tombstone)])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_child_with_a_confirmed_tombstone_is_not_written_through_its_parent() {
+    let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
+    let gone = key(EntityType::SubscriptionItem, "si_1");
+    put_tombstone(&w, &gone, Tombstone::Confirmed { at: t(1) }).await;
+    // A stale read of the subscription still lists the deleted item.
+    let sub = subscription_with_items(&w).await;
+
+    let report = w.run(&mut w.worker()).await.unwrap();
+    assert_eq!((report.rows_written, report.acked), (2, 1));
+    assert!(w.row(&sub).is_some());
+    assert!(w.row(&gone).is_none(), "a confirmed delete is final");
+    assert!(w.row(&key(EntityType::SubscriptionItem, "si_2")).is_some());
+    assert_eq!(
+        w.tombstone(&gone).await,
+        Some(Tombstone::Confirmed { at: t(1) })
+    );
+}
+
+#[tokio::test]
+async fn a_child_with_a_revocable_tombstone_follows_rule_4() {
+    // Older than the read: the child is live again, and its tombstone goes.
+    let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
+    let item = key(EntityType::SubscriptionItem, "si_1");
+    put_tombstone(&w, &item, Tombstone::Revocable { at: t(1) }).await;
+    subscription_with_items(&w).await;
+    w.run(&mut w.worker()).await.unwrap();
+    assert!(w.row(&item).is_some());
+    assert_eq!(w.tombstone(&item).await, None);
+
+    // Newer than the read: the child is not written and the tombstone stays.
+    let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
+    let later = Tombstone::Revocable { at: t(5000) };
+    put_tombstone(&w, &item, later).await;
+    subscription_with_items(&w).await;
+    let report = w.run(&mut w.worker()).await.unwrap();
+    assert_eq!((report.rows_written, report.acked), (2, 1));
+    assert!(w.row(&item).is_none());
+    assert_eq!(w.tombstone(&item).await, Some(later));
+}

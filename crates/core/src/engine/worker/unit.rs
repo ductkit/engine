@@ -358,6 +358,7 @@ impl Worker {
             })
             .collect();
         let results = join_all(fetches).await;
+        let child_tombstones = self.child_tombstones(&results).await?;
 
         for (i, result) in to_fetch.into_iter().zip(results) {
             let item = &mut items[i];
@@ -382,7 +383,15 @@ impl Worker {
                 Fetch::Live { row, .. } => row.fetched_at,
                 Fetch::DeletedStub { fetched_at } | Fetch::NotFound { fetched_at } => *fetched_at,
             });
-            item.fate = match plan(&item.record, tombstone, &fetch, settings, ctx.generations) {
+            let planned = plan(
+                &item.record,
+                tombstone,
+                &fetch,
+                settings,
+                ctx.generations,
+                &child_tombstones,
+            );
+            item.fate = match planned {
                 Err(e) => Fate::Park {
                     error: format!(
                         "column {}: {} is {}, expected {:?}",
@@ -402,6 +411,37 @@ impl Worker {
             };
         }
         Ok(())
+    }
+
+    /// The tombstones of every child fetched with a live parent, in one read (rule 4:
+    /// a child written through its parent is checked like the parent).
+    async fn child_tombstones(
+        &self,
+        results: &[Result<Fetch, PortError>],
+    ) -> Result<HashMap<EntityKey, Tombstone>, PortError> {
+        let keys: Vec<EntityKey> = results
+            .iter()
+            .filter_map(|result| match result {
+                Ok(Fetch::Live { children, .. }) => Some(children),
+                _ => None,
+            })
+            .flatten()
+            .map(|child| child.key.clone())
+            .collect();
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let tombstones = Tombstones {
+            store: &*self.deps.store,
+        };
+        let found = self
+            .bounded("child tombstone read", tombstones.get(&keys))
+            .await?;
+        Ok(keys
+            .into_iter()
+            .zip(found)
+            .filter_map(|(key, tombstone)| Some((key, tombstone?)))
+            .collect())
     }
 
     /// Step 7 (rule 8): refuses to write while the target's clock is more than half the
@@ -534,23 +574,26 @@ impl Worker {
         Ok(())
     }
 
-    /// Step 9: the tombstone changes of the complete entities, in one fenced write.
+    /// Step 9: the tombstone changes of the complete entities, and the revocable
+    /// tombstones of the children they revived, in one fenced write.
     async fn write_tombstones(&self, items: &[Item], token: FencingToken) -> Result<(), PortError> {
-        let changes: Vec<(EntityKey, Option<Tombstone>)> = items
-            .iter()
-            .filter(|item| item.complete())
-            .filter_map(|item| match &item.fate {
-                Fate::Write {
-                    tombstone: TombstoneChange::Put(t),
-                    ..
-                } => Some((item.record.key.clone(), Some(*t))),
-                Fate::Write {
-                    tombstone: TombstoneChange::Revoke,
-                    ..
-                } => Some((item.record.key.clone(), None)),
-                _ => None,
-            })
-            .collect();
+        let mut changes: Vec<(EntityKey, Option<Tombstone>)> = Vec::new();
+        for item in items.iter().filter(|item| item.complete()) {
+            let Fate::Write { ops, tombstone, .. } = &item.fate else {
+                continue;
+            };
+            match tombstone {
+                TombstoneChange::Put(t) => changes.push((item.record.key.clone(), Some(*t))),
+                TombstoneChange::Revoke => changes.push((item.record.key.clone(), None)),
+                TombstoneChange::Keep => {}
+            }
+            let revived_children = ops
+                .iter()
+                .skip(1)
+                .filter(|(_, op)| matches!(op, RowOp::Upsert { revive: true, .. }))
+                .map(|(key, _)| (key.clone(), None));
+            changes.extend(revived_children);
+        }
         if changes.is_empty() {
             return Ok(());
         }
