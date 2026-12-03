@@ -1,0 +1,655 @@
+//! Rate limits on Stripe calls (design 7.1, decision 7).
+//!
+//! The general limit `api_rps` is split into a Live and a Background bucket; events
+//! and account reads draw from their own bucket at `events_rps`. A request takes from
+//! its own lane first, borrows from the other lane only while that lane has no waiter,
+//! and otherwise waits on the engine clock for the earliest refill.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::Notify;
+
+use crate::error::{PortError, PortErrorKind};
+use crate::ids::AccountId;
+use crate::ports::stripe::{
+    EventPage, EventsRequest, ListRequest, Page, RetrieveRequest, Retrieved, StripeApi,
+};
+use crate::settings::Limits;
+use crate::time::{Clock, Timestamp};
+
+/// Which share of the general limit a request draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Live,
+    Background,
+}
+
+impl Lane {
+    fn index(self) -> usize {
+        match self {
+            Lane::Live => 0,
+            Lane::Background => 1,
+        }
+    }
+
+    fn other(self) -> Lane {
+        match self {
+            Lane::Live => Lane::Background,
+            Lane::Background => Lane::Live,
+        }
+    }
+}
+
+/// What a request draws from.
+#[derive(Debug, Clone, Copy)]
+enum Draw {
+    Lane(Lane),
+    Events,
+}
+
+/// Wait used when Stripe says 429 without a `Retry-After`.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// Floating-point slack when deciding a bucket holds a whole token.
+const EPSILON: f64 = 1e-6;
+/// Shortest sleep, so a rounding remainder never turns into a busy loop.
+const MIN_WAIT: Duration = Duration::from_millis(1);
+
+struct Bucket {
+    rate: f64,
+    capacity: f64,
+    tokens: f64,
+}
+
+impl Bucket {
+    /// Starts full.
+    fn new(rate: f64) -> Self {
+        let mut b = Self {
+            rate: 0.0,
+            capacity: 0.0,
+            tokens: f64::MAX,
+        };
+        b.set_rate(rate);
+        b
+    }
+
+    /// A burst of one second of the rate, at least one token.
+    fn set_rate(&mut self, rate: f64) {
+        self.rate = rate;
+        self.capacity = rate.max(1.0);
+        self.tokens = self.tokens.min(self.capacity);
+    }
+
+    fn refill(&mut self, secs: f64) {
+        self.tokens = (self.tokens + self.rate * secs).min(self.capacity);
+    }
+
+    fn ready(&self) -> bool {
+        self.tokens >= 1.0 - EPSILON
+    }
+
+    fn take(&mut self) {
+        self.tokens -= 1.0;
+    }
+
+    fn until_ready(&self) -> Duration {
+        Duration::from_secs_f64(((1.0 - self.tokens) / self.rate).max(0.0))
+    }
+}
+
+/// A usable rate: settings validation forbids zero or less, but never panic on one.
+fn sane(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        1.0
+    }
+}
+
+/// Live, Background and events rates.
+fn rates(limits: &Limits) -> (f64, f64, f64) {
+    let general = sane(limits.api_rps);
+    let share = if limits.backfill_reserved_share.is_finite() {
+        limits.backfill_reserved_share.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (
+        sane(general * (1.0 - share)),
+        sane(general * share),
+        sane(limits.events_rps),
+    )
+}
+
+struct State {
+    /// Indexed by `Lane::index`.
+    lanes: [Bucket; 2],
+    events: Bucket,
+    /// Requests of each lane waiting for a token.
+    waiters: [usize; 2],
+    refilled_at: Timestamp,
+    /// Set by a 429: nothing is taken before then.
+    blocked_until: Option<Timestamp>,
+}
+
+impl State {
+    fn refill(&mut self, now: Timestamp) {
+        if now <= self.refilled_at {
+            return;
+        }
+        let secs = (now - self.refilled_at)
+            .to_std()
+            .map_or(0.0, |d| d.as_secs_f64());
+        self.lanes.iter_mut().for_each(|b| b.refill(secs));
+        self.events.refill(secs);
+        self.refilled_at = now;
+    }
+
+    fn apply(&mut self, limits: &Limits) {
+        let (live, background, events) = rates(limits);
+        self.lanes[Lane::Live.index()].set_rate(live);
+        self.lanes[Lane::Background.index()].set_rate(background);
+        self.events.set_rate(events);
+    }
+
+    /// Takes a token, or says how long to wait before trying again.
+    fn try_take(&mut self, draw: Draw, now: Timestamp) -> Result<(), Duration> {
+        if let Some(until) = self.blocked_until {
+            if now < until {
+                return Err((until - now).to_std().unwrap_or(MIN_WAIT).max(MIN_WAIT));
+            }
+            self.blocked_until = None;
+        }
+        let wait = match draw {
+            Draw::Events => {
+                if self.events.ready() {
+                    self.events.take();
+                    return Ok(());
+                }
+                self.events.until_ready()
+            }
+            Draw::Lane(lane) => {
+                let (own, other) = (lane.index(), lane.other().index());
+                if self.lanes[own].ready() {
+                    self.lanes[own].take();
+                    return Ok(());
+                }
+                // Borrow only while the other lane has nobody waiting for its tokens.
+                let may_borrow = self.waiters[other] == 0;
+                if may_borrow && self.lanes[other].ready() {
+                    self.lanes[other].take();
+                    return Ok(());
+                }
+                let own_wait = self.lanes[own].until_ready();
+                if may_borrow {
+                    own_wait.min(self.lanes[other].until_ready())
+                } else {
+                    own_wait
+                }
+            }
+        };
+        Err(wait.max(MIN_WAIT))
+    }
+}
+
+struct Shared {
+    clock: Arc<dyn Clock>,
+    state: Mutex<State>,
+    /// Wakes waiters to look again: new limits, or a lane stopped waiting.
+    changed: Notify,
+}
+
+/// Counts one waiting request of a lane while alive, so a cancelled wait still
+/// lets the other lane borrow again.
+struct Waiting {
+    shared: Arc<Shared>,
+    lane: Lane,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut s = self.shared.state.lock().unwrap();
+        let n = &mut s.waiters[self.lane.index()];
+        *n -= 1;
+        if *n == 0 {
+            drop(s);
+            self.shared.changed.notify_waiters();
+        }
+    }
+}
+
+/// Rate limits from `Limits`, enforced on the engine clock. Clones share state.
+#[derive(Clone)]
+pub struct Throttle {
+    shared: Arc<Shared>,
+}
+
+impl Throttle {
+    pub fn new(clock: Arc<dyn Clock>, limits: &Limits) -> Self {
+        let (live, background, events) = rates(limits);
+        let state = State {
+            lanes: [Bucket::new(live), Bucket::new(background)],
+            events: Bucket::new(events),
+            waiters: [0, 0],
+            refilled_at: clock.now(),
+            blocked_until: None,
+        };
+        Self {
+            shared: Arc::new(Shared {
+                clock,
+                state: Mutex::new(state),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    /// Takes effect at once (design 8).
+    pub fn set_limits(&self, limits: &Limits) {
+        {
+            let mut s = self.shared.state.lock().unwrap();
+            // Tokens earned so far were earned at the old rates.
+            s.refill(self.shared.clock.now());
+            s.apply(limits);
+        }
+        self.shared.changed.notify_waiters();
+    }
+
+    /// A `StripeApi` whose retrieve/list draw from `lane` and whose events/account draw
+    /// from the events bucket.
+    pub fn stripe(&self, inner: Arc<dyn StripeApi>, lane: Lane) -> Arc<dyn StripeApi> {
+        Arc::new(Throttled {
+            throttle: self.clone(),
+            inner,
+            lane,
+        })
+    }
+
+    /// Waits on the clock until `draw` yields a token.
+    async fn acquire(&self, draw: Draw) {
+        let shared = &self.shared;
+        let mut waiting: Option<Waiting> = None;
+        loop {
+            // Registered before looking, so a change between the look and the sleep
+            // is not missed.
+            let changed = shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let wait = {
+                let mut s = shared.state.lock().unwrap();
+                let now = shared.clock.now();
+                s.refill(now);
+                match s.try_take(draw, now) {
+                    Ok(()) => None,
+                    Err(wait) => {
+                        if let (None, Draw::Lane(lane)) = (&waiting, draw) {
+                            s.waiters[lane.index()] += 1;
+                            waiting = Some(Waiting {
+                                shared: shared.clone(),
+                                lane,
+                            });
+                        }
+                        Some(wait)
+                    }
+                }
+            };
+            // The state lock is released here, before `waiting` can drop.
+            let Some(wait) = wait else {
+                return;
+            };
+            tokio::select! {
+                () = shared.clock.sleep(wait) => {}
+                () = &mut changed => {}
+            }
+        }
+    }
+
+    /// A 429 blocks every bucket until `now + retry_after`.
+    fn observe<T>(&self, result: &Result<T, PortError>) {
+        let Err(PortError {
+            kind: PortErrorKind::RateLimited { retry_after },
+            ..
+        }) = result
+        else {
+            return;
+        };
+        let pause = retry_after.unwrap_or(DEFAULT_RETRY_AFTER);
+        let now = self.shared.clock.now();
+        let until = now + chrono::Duration::from_std(pause).unwrap_or(chrono::Duration::MAX);
+        let mut s = self.shared.state.lock().unwrap();
+        s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
+    }
+}
+
+struct Throttled {
+    throttle: Throttle,
+    inner: Arc<dyn StripeApi>,
+    lane: Lane,
+}
+
+impl Throttled {
+    async fn call<T>(
+        &self,
+        draw: Draw,
+        f: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
+        self.throttle.acquire(draw).await;
+        let result = f.await;
+        self.throttle.observe(&result);
+        result
+    }
+}
+
+#[async_trait]
+impl StripeApi for Throttled {
+    async fn account(&self) -> Result<AccountId, PortError> {
+        self.call(Draw::Events, self.inner.account()).await
+    }
+
+    async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
+        self.call(Draw::Lane(self.lane), self.inner.retrieve(req))
+            .await
+    }
+
+    async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        self.call(Draw::Lane(self.lane), self.inner.list(req)).await
+    }
+
+    async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+        self.call(Draw::Events, self.inner.events(req)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::error::PortErrorKind;
+    use crate::fakes::{FakeClock, FakeStripe};
+    use crate::ids::{ApiVersion, EntityType, Scope};
+    use crate::ports::stripe::EventStream;
+    use crate::rules::testutil::t;
+    use crate::time::Timestamp;
+
+    const STEP: Duration = Duration::from_millis(10);
+
+    fn limits(api_rps: f64, share: f64) -> Limits {
+        Limits {
+            api_rps,
+            events_rps: 5.0,
+            backfill_reserved_share: share,
+            worker_concurrency: 8,
+        }
+    }
+
+    struct World {
+        clock: FakeClock,
+        stripe: FakeStripe,
+        throttle: Throttle,
+    }
+
+    impl World {
+        fn new(limits: &Limits) -> Self {
+            let clock = FakeClock::new(t(0));
+            let throttle = Throttle::new(Arc::new(clock.clone()), limits);
+            Self {
+                clock,
+                stripe: FakeStripe::new(AccountId("acct_p".into())),
+                throttle,
+            }
+        }
+
+        fn lane(&self, lane: Lane) -> Arc<dyn StripeApi> {
+            self.throttle.stripe(Arc::new(self.stripe.clone()), lane)
+        }
+
+        fn since(&self, start: Timestamp) -> Duration {
+            (self.clock.now() - start).to_std().unwrap()
+        }
+    }
+
+    fn retrieve(id: &str) -> RetrieveRequest {
+        RetrieveRequest {
+            scope: Scope::Platform,
+            kind: EntityType::Customer,
+            id: id.into(),
+            api_version: ApiVersion("2025-01-01".into()),
+        }
+    }
+
+    fn events() -> EventsRequest {
+        EventsRequest {
+            scope: Scope::Platform,
+            stream: EventStream::V1,
+            created_gte: None,
+            cursor: None,
+            limit: 10,
+        }
+    }
+
+    /// Let every ready task run.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The driver: advance the clock `STEP` at a time, letting the tasks run, until
+    /// `done` holds. Returns the fake time spent; panics after `max`.
+    async fn drive(clock: &FakeClock, max: Duration, done: impl Fn() -> bool) -> Duration {
+        let start = clock.now();
+        let steps = max.as_millis() / STEP.as_millis();
+        for _ in 0..=steps {
+            settle().await;
+            if done() {
+                return (clock.now() - start).to_std().unwrap();
+            }
+            clock.advance(STEP);
+        }
+        panic!("not done within {max:?}");
+    }
+
+    /// `workers` tasks that each retrieve in a loop (bounded), recording when each
+    /// call finished.
+    fn load(
+        api: &Arc<dyn StripeApi>,
+        clock: &FakeClock,
+        workers: usize,
+        done: &Arc<Mutex<Vec<Timestamp>>>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        (0..workers)
+            .map(|w| {
+                let (api, clock, done) = (api.clone(), clock.clone(), done.clone());
+                tokio::spawn(async move {
+                    for i in 0..10_000 {
+                        api.retrieve(&retrieve(&format!("cus_{w}_{i}")))
+                            .await
+                            .unwrap();
+                        done.lock().unwrap().push(clock.now());
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// How many of `done` finished in `(from, to]` seconds after t(0).
+    fn finished_between(done: &Arc<Mutex<Vec<Timestamp>>>, from: i64, to: i64) -> usize {
+        done.lock()
+            .unwrap()
+            .iter()
+            .filter(|at| **at > t(from) && **at <= t(to))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn live_calls_are_spaced_at_the_live_rate() {
+        // api_rps 10, share 0.2: Live runs at 8/s. Background is kept busy so Live
+        // cannot borrow its share, which would lift Live to 10/s.
+        let w = World::new(&limits(10.0, 0.2));
+        let live = w.lane(Lane::Live);
+        // The burst: one second of the Live rate goes at once, on a frozen clock.
+        // It goes first: idle Live tokens would otherwise flow to Background.
+        for i in 0..8 {
+            live.retrieve(&retrieve(&format!("cus_burst_{i}")))
+                .await
+                .unwrap();
+        }
+        let background = Arc::new(Mutex::new(Vec::new()));
+        let bg = load(&w.lane(Lane::Background), &w.clock, 3, &background);
+        settle().await;
+        let finished = Arc::new(AtomicUsize::new(0));
+        let calls: Vec<_> = (0..16)
+            .map(|i| {
+                let (live, finished) = (live.clone(), finished.clone());
+                tokio::spawn(async move {
+                    live.retrieve(&retrieve(&format!("cus_{i}"))).await.unwrap();
+                    finished.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        let start = w.clock.now();
+        let spent = drive(&w.clock, Duration::from_secs(5), || {
+            finished.load(Ordering::SeqCst) == 16
+        })
+        .await;
+        assert!(
+            spent >= Duration::from_millis(1950) && spent <= Duration::from_millis(2050),
+            "16 Live calls at 8/s took {spent:?}"
+        );
+        assert_eq!(w.since(start), spent);
+        for c in calls {
+            c.await.unwrap();
+        }
+        bg.iter().for_each(|h| h.abort());
+    }
+
+    #[tokio::test]
+    async fn background_keeps_its_share_under_live_load() {
+        let w = World::new(&limits(10.0, 0.2));
+        let live_done = Arc::new(Mutex::new(Vec::new()));
+        let bg_done = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = load(&w.lane(Lane::Live), &w.clock, 8, &live_done);
+        tasks.extend(load(&w.lane(Lane::Background), &w.clock, 3, &bg_done));
+        drive(&w.clock, Duration::from_secs(7), || w.clock.now() >= t(6)).await;
+        let bg = finished_between(&bg_done, 1, 6);
+        assert!((9..=11).contains(&bg), "Background did {bg} in 5 s");
+        let live = finished_between(&live_done, 1, 6);
+        assert!((39..=41).contains(&live), "Live did {live} in 5 s");
+        tasks.iter().for_each(|h| h.abort());
+    }
+
+    #[tokio::test]
+    async fn idle_capacity_flows_to_the_other_lane() {
+        let w = World::new(&limits(10.0, 0.2));
+        let bg_done = Arc::new(Mutex::new(Vec::new()));
+        let tasks = load(&w.lane(Lane::Background), &w.clock, 3, &bg_done);
+        drive(&w.clock, Duration::from_secs(7), || w.clock.now() >= t(6)).await;
+        let bg = finished_between(&bg_done, 1, 6);
+        assert!((48..=52).contains(&bg), "Background did {bg} in 5 s");
+        tasks.iter().for_each(|h| h.abort());
+    }
+
+    #[tokio::test]
+    async fn a_429_pauses_every_bucket() {
+        let w = World::new(&limits(10.0, 0.2));
+        w.stripe.faults().fail_next(
+            1,
+            PortError::new(
+                PortErrorKind::RateLimited {
+                    retry_after: Some(Duration::from_secs(3)),
+                },
+                "slow down",
+            ),
+        );
+        let err = w
+            .lane(Lane::Background)
+            .retrieve(&retrieve("cus_0"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err.kind, PortErrorKind::RateLimited { .. }));
+        assert!(w.stripe.requests().is_empty());
+
+        let start = w.clock.now();
+        let live = w.lane(Lane::Live);
+        let a = tokio::spawn(async move { live.retrieve(&retrieve("cus_1")).await });
+        let ev = w.lane(Lane::Live);
+        let b = tokio::spawn(async move { ev.events(&events()).await });
+        let stripe = w.stripe.clone();
+        let spent = drive(&w.clock, Duration::from_secs(5), || {
+            !stripe.requests().is_empty()
+        })
+        .await;
+        assert!(
+            spent >= Duration::from_secs(3) && spent <= Duration::from_millis(3050),
+            "the first call after the 429 reached Stripe after {spent:?}"
+        );
+        drive(&w.clock, Duration::from_secs(1), || {
+            w.stripe.requests().len() == 2
+        })
+        .await;
+        assert!(w.since(start) <= Duration::from_millis(3050));
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_stops_counting() {
+        let w = World::new(&limits(1.0, 0.5));
+        let background = w.lane(Lane::Background);
+        // Drains both buckets: its own token, then the idle Live token.
+        background.retrieve(&retrieve("cus_a")).await.unwrap();
+        background.retrieve(&retrieve("cus_b")).await.unwrap();
+        let waiter = tokio::spawn(async move { background.retrieve(&retrieve("cus_c")).await });
+        settle().await;
+        assert_eq!(w.throttle.shared.state.lock().unwrap().waiters, [0, 1]);
+        waiter.abort();
+        settle().await;
+        assert_eq!(w.throttle.shared.state.lock().unwrap().waiters, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn new_limits_apply_at_once() {
+        let slow = Limits {
+            events_rps: 1.0,
+            ..limits(1.0, 0.2)
+        };
+        let w = World::new(&slow);
+        let live = w.lane(Lane::Live);
+        // The Live burst, then the idle Background token.
+        live.retrieve(&retrieve("cus_a")).await.unwrap();
+        live.retrieve(&retrieve("cus_b")).await.unwrap();
+        let l = live.clone();
+        let waiting = tokio::spawn(async move { l.retrieve(&retrieve("cus_c")).await });
+        drive(&w.clock, Duration::from_secs(1), || {
+            w.clock.now() >= t(0) + chrono::Duration::milliseconds(100)
+        })
+        .await;
+        assert!(!waiting.is_finished(), "at 1/s the third call waits");
+
+        w.throttle.set_limits(&limits(100.0, 0.2));
+        let spent = drive(&w.clock, Duration::from_secs(2), || waiting.is_finished()).await;
+        assert!(
+            spent <= Duration::from_millis(50),
+            "the waiting call took {spent:?} more"
+        );
+        waiting.await.unwrap().unwrap();
+
+        let finished = Arc::new(AtomicUsize::new(0));
+        for i in 0..20 {
+            let (live, finished) = (live.clone(), finished.clone());
+            tokio::spawn(async move {
+                live.retrieve(&retrieve(&format!("cus_{i}"))).await.unwrap();
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let spent = drive(&w.clock, Duration::from_secs(30), || {
+            finished.load(Ordering::SeqCst) == 20
+        })
+        .await;
+        assert!(
+            spent <= Duration::from_millis(500),
+            "20 calls at 100/s took {spent:?}"
+        );
+    }
+}
