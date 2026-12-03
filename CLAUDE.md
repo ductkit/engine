@@ -9,6 +9,7 @@ Guidance for Claude Code when working in this repository.
 - `crates/core` (package `ductkit-core`, imported as `ductkit_core`) — library with the core logic. Other crates depend on it.
 - `crates/sync` (package `ductkit-sync`) — the `sync` CLI binary, built on `ductkit-core`.
 - `crates/stripe-mock` (package `ductkit-stripe-mock`) — the Stripe mock test fixture; see `docs/stripe-mock-spec.md`.
+- `crates/stripe-client` (package `ductkit-stripe-client`) — the HTTP implementation of core's `StripeApi` port (reqwest, rustls); tested against the Stripe mock.
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — committed field index of the pinned Stripe spec (`lookup` checks that a field path exists and what type it has); generated from the vendored OpenAPI spec, no dependency on the mock crate.
 - `crates/store-sqlite` (package `ductkit-store-sqlite`) — SQLite implementations of the engine's datastore, lock and notification-store ports.
 

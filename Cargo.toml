@@ -12,6 +12,8 @@ repository = "https://github.com/ductkit/engine"
 ductkit-core = { path = "crates/core" }
 ductkit-stripe-schema = { path = "crates/stripe-schema" }
 ductkit-store-sqlite = { path = "crates/store-sqlite" }
+ductkit-stripe-client = { path = "crates/stripe-client" }
+ductkit-stripe-mock = { path = "crates/stripe-mock" }
 axum = { version = "0.8.9", features = ["ws"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 form_urlencoded = "1.2.3"
