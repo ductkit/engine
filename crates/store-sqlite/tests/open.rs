@@ -63,6 +63,34 @@ fn a_newer_schema_is_refused() {
         pragma(&path, "user_version"),
         rusqlite::types::Value::Integer(newer)
     );
+    assert_ne!(
+        pragma(&path, "journal_mode"),
+        rusqlite::types::Value::Text("wal".into())
+    );
+}
+
+#[test]
+fn concurrent_first_opens_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                SqliteStore::open(&path, clock(), StoreOptions::default()).map(|_| ())
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(
+        pragma(&path, "user_version"),
+        rusqlite::types::Value::Integer(SCHEMA_VERSION)
+    );
 }
 
 #[test]

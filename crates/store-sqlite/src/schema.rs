@@ -1,7 +1,7 @@
 //! Schema versioning and the v1 migration.
 
-use ductkit_core::error::PortError;
-use rusqlite::Connection;
+use ductkit_core::error::{PortError, PortErrorKind};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::port_error;
 
@@ -52,15 +52,26 @@ pub(crate) fn user_version(conn: &Connection) -> Result<i64, PortError> {
         .map_err(port_error)
 }
 
-/// Brings the database to `SCHEMA_VERSION`. The caller has already refused newer files.
+/// Brings the database to `SCHEMA_VERSION`. The version check and the migration run in one
+/// write transaction, so concurrent opens serialise and a newer file is refused untouched.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), PortError> {
-    if user_version(conn)? >= SCHEMA_VERSION {
-        return Ok(());
-    }
-    let tx = conn.transaction().map_err(port_error)?;
-    tx.execute_batch(V1).map_err(port_error)?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(port_error)?;
+    let found = user_version(&tx)?;
+    if found > SCHEMA_VERSION {
+        return Err(PortError::new(
+            PortErrorKind::Other,
+            format!(
+                "database schema version {found} is newer than this build supports ({SCHEMA_VERSION})"
+            ),
+        ));
+    }
+    if found < SCHEMA_VERSION {
+        tx.execute_batch(V1).map_err(port_error)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(port_error)?;
+    }
     tx.commit().map_err(port_error)
 }
 

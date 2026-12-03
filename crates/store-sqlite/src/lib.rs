@@ -56,14 +56,10 @@ impl SqliteStore {
         let mut conn = Connection::open(path).map_err(port_error)?;
         conn.busy_timeout(options.busy_timeout)
             .map_err(port_error)?;
-        // Refuse a newer file before changing anything in it.
-        let found = schema::user_version(&conn)?;
-        if found > SCHEMA_VERSION {
-            return Err(newer_schema(found));
-        }
+        // Check and migrate atomically first; WAL only for a file we accept.
+        schema::migrate(&mut conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(port_error)?;
-        schema::migrate(&mut conn)?;
         Ok(Self::new(conn, clock, options))
     }
 
@@ -101,13 +97,4 @@ impl SqliteStore {
         .await
         .map_err(|e| PortError::new(PortErrorKind::Other, format!("store task failed: {e}")))?
     }
-}
-
-fn newer_schema(found: i64) -> PortError {
-    PortError::new(
-        PortErrorKind::Other,
-        format!(
-            "database schema version {found} is newer than this build supports ({SCHEMA_VERSION})"
-        ),
-    )
 }
