@@ -189,6 +189,8 @@ struct State {
     version: u64,
     seq: u64,
     value: Value,
+    /// When the state was written.
+    at: Timestamp,
 }
 
 /// The mock's truth log for the synced types, as a test judges a target by it.
@@ -264,6 +266,7 @@ impl Truth {
                     version: u.version,
                     seq: u.seq,
                     value: u.state.clone(),
+                    at: u.at.to_datetime(),
                 });
                 o.latest = (u.version, Some(u.state));
             }
@@ -280,6 +283,23 @@ impl Truth {
             .rev()
             .find(|s| s.value == *snapshot)
             .map(|s| s.version)
+    }
+
+    /// How many of `reads` (a live object as retrieved, with the time of the request)
+    /// were stale: they returned a state older than the one the truth held for the
+    /// object when the request was made.
+    pub fn stale_reads(&self, reads: &[(EntityKey, Value, Timestamp)]) -> usize {
+        reads
+            .iter()
+            .filter(|(key, value, at)| {
+                let Some(o) = self.objects.get(key) else {
+                    return false;
+                };
+                let current = o.states.iter().rev().find(|s| s.at <= *at);
+                let read = self.version_of(key, value);
+                matches!((current, read), (Some(c), Some(r)) if r < c.version)
+            })
+            .count()
     }
 
     /// The version of the entry that deleted `key`, if its latest entry is a delete.

@@ -1,5 +1,7 @@
-//! Observer port: the engine's account of what it is doing. Fan-out to several
-//! observers comes later.
+//! Observer port: the engine's account of what it is doing. The engine fans each
+//! event out to every configured observer (`engine::Observers`): a required one must
+//! accept it before the work it reports is acknowledged, a best-effort one is fed
+//! through a buffer that drops and counts what it cannot keep.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

@@ -114,9 +114,15 @@ async fn fetch_children(
     let List::OfParent { embedded_field, .. } = registry::info(child).list else {
         unreachable!("a child type is listed per parent");
     };
+    // A child without a string ID cannot be keyed: the parent's fetch fails.
     let row = |object: Value, fetched_at: Timestamp| {
-        let id = object["id"].as_str().unwrap_or_default().to_string();
-        FetchedRow {
+        let Some(id) = object["id"].as_str().map(str::to_string) else {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("a {} of {} has no string id", child.as_str(), parent.id),
+            ));
+        };
+        Ok(FetchedRow {
             key: EntityKey {
                 account: parent.account.clone(),
                 kind: child,
@@ -124,7 +130,7 @@ async fn fetch_children(
             },
             object,
             fetched_at,
-        }
+        })
     };
 
     if same_version {
@@ -132,11 +138,11 @@ async fn fetch_children(
             Value::Null => return Ok(Vec::new()),
             Value::Object(list) if list.get("has_more") != Some(&Value::Bool(true)) => {
                 let data = list.get("data").and_then(Value::as_array);
-                return Ok(data
+                return data
                     .into_iter()
                     .flatten()
                     .map(|o| row(o.clone(), parent_fetched_at))
-                    .collect());
+                    .collect();
             }
             _ => {}
         }
@@ -156,7 +162,9 @@ async fn fetch_children(
                 api_version: child_version.clone(),
             })
             .await?;
-        rows.extend(page.items.into_iter().map(|o| row(o, fetched_at)));
+        for object in page.items {
+            rows.push(row(object, fetched_at)?);
+        }
         match page.next_cursor {
             None => return Ok(rows),
             Some(next) if cursor.as_ref() == Some(&next) => {
@@ -284,6 +292,25 @@ mod tests {
         assert_eq!(children[1].key.id, "si_2");
         assert!(children.iter().all(|c| c.fetched_at == t(100)));
         assert_eq!(stripe.requests(), ["retrieve subscription sub_1"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_without_an_id_is_invalid() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [
+                {"id": "si_1"},
+                {"subscription": "sub_1"},
+            ], "has_more": false}}),
+        );
+        let k = key_of(EntityType::Subscription, "sub_1");
+        let err = fetch(&stripe, &clock, &k, &sub_settings())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert_eq!(err.message, "a subscription_item of sub_1 has no string id");
     }
 
     #[tokio::test]

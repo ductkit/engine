@@ -17,10 +17,10 @@ use ductkit_core::engine::{
 };
 use ductkit_core::fakes::{MemoryTarget, RecordingObserver, StaticConfig, control_channel};
 use ductkit_core::{
-    AccountId, Command, DeferItem, Delivery, EntityKey, EntityType, ErrorClass, EventKind,
+    AccountId, Clock, Command, DeferItem, Delivery, EntityKey, EntityType, ErrorClass, EventKind,
     EventPage, EventStream, EventsRequest, FencingToken, ListRequest, NotificationSource,
     NotificationStats, Observer, Page, ParkItem, PendingPage, PendingQuery, PipelineId, PortError,
-    PortErrorKind, RetrieveRequest, Retrieved, Seq, Settings, StripeApi, Timestamp,
+    PortErrorKind, RetrieveRequest, Retrieved, Scope, Seq, Settings, StripeApi, Timestamp,
 };
 use ductkit_store_sqlite::{SqliteStore, StoreOptions};
 use ductkit_stripe_mock::{Action, CustomerUpdate, NewCustomer};
@@ -161,11 +161,14 @@ struct Answers {
     requests: AtomicU64,
     rate_limited: AtomicU64,
     unavailable: AtomicU64,
+    /// Every live platform object retrieved, with the time of its request.
+    retrieved: Mutex<Vec<(EntityKey, serde_json::Value, Timestamp)>>,
 }
 
 struct Counted {
     inner: Arc<dyn StripeApi>,
     answers: Arc<Answers>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Counted {
@@ -189,7 +192,18 @@ impl StripeApi for Counted {
         self.count(self.inner.account().await)
     }
     async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
-        self.count(self.inner.retrieve(req).await)
+        let at = self.clock.now();
+        let retrieved = self.count(self.inner.retrieve(req).await);
+        if let (Ok(Retrieved::Live(object)), Scope::Platform) = (&retrieved, &req.scope) {
+            let key = EntityKey {
+                account: platform(),
+                kind: req.kind,
+                id: req.id.clone(),
+            };
+            let mut seen = self.answers.retrieved.lock().unwrap();
+            seen.push((key, object.clone(), at));
+        }
+        retrieved
     }
     async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
         self.count(self.inner.list(req).await)
@@ -361,6 +375,7 @@ impl Harness {
         let counted = Arc::new(Counted {
             inner: http(&ls.mock),
             answers: answers.clone(),
+            clock: ls.clock(),
         });
         let stripe = throttle.stripe(
             bounded_stripe(counted, ls.clock(), CALL_TIMEOUT),
@@ -666,9 +681,28 @@ async fn the_refetch_wait_covers_stale_reads() {
         refetch_wait: Duration::from_secs(5),
         ..Scenario::faulty("refetch wait")
     };
-    let (_, outcome) = single(scenario).await;
+    let (h, outcome) = single(scenario.clone()).await;
     assert_no_regression(&outcome);
     outcome.comparison.assert_holds();
+    println!("refetch wait: {} stale reads", stale_reads(&h));
+
+    // The same faults without the wait: retrieves do come back stale, so the run above
+    // was exposed to them.
+    let unwaited = Scenario {
+        refetch_wait: Duration::ZERO,
+        run: Duration::from_secs(3600),
+        ..scenario
+    };
+    let (h, _) = single(unwaited).await;
+    let stale = stale_reads(&h);
+    println!("no refetch wait: {stale} stale reads");
+    assert!(stale > 0, "no retrieve was stale; the fault is off");
+}
+
+/// How many of the run's retrieves returned a state older than the truth's at the time.
+fn stale_reads(h: &Harness) -> usize {
+    let truth = Truth::new(&h.ls.mock);
+    truth.stale_reads(&h.answers.retrieved.lock().unwrap())
 }
 
 /// Stale reads up to 5 s with no refetch wait, compared 30 s after quiesce.
@@ -942,6 +976,7 @@ async fn the_engine_rides_out_faults_end_to_end() {
     let stripe = Arc::new(Counted {
         inner: http(&ls.mock),
         answers: answers.clone(),
+        clock: ls.clock(),
     });
     let (control, source) = control_channel();
     let engine = Engine::new(

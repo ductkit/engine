@@ -24,7 +24,10 @@ pub struct Paused {
     pub at: Timestamp,
 }
 
+/// Stored externally tagged in snake_case: `"pipeline"`, `"notice"`,
+/// `{"type": "customer"}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorScope {
     Pipeline,
     Type(EntityType),
@@ -160,6 +163,22 @@ mod tests {
 
     fn raise(s: &mut PipelineState, id: &str, scope: ErrorScope, at: i64) -> bool {
         s.raise(id, scope, "worker", "bad_thing", "it broke", t(at))
+    }
+
+    #[test]
+    fn the_error_scope_is_stored_in_snake_case() {
+        let stored = [
+            (ErrorScope::Pipeline, serde_json::json!("pipeline")),
+            (ErrorScope::Notice, serde_json::json!("notice")),
+            (
+                ErrorScope::Type(EntityType::Customer),
+                serde_json::json!({ "type": "customer" }),
+            ),
+        ];
+        for (scope, json) in stored {
+            assert_eq!(serde_json::to_value(scope).unwrap(), json);
+            assert_eq!(serde_json::from_value::<ErrorScope>(json).unwrap(), scope);
+        }
     }
 
     #[test]
