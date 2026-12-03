@@ -407,6 +407,77 @@ async fn faults_map_to_transient_errors() {
     assert!(matches!(e.kind, PortErrorKind::RateLimited { .. }), "{e}");
 }
 
+/// `StaticSecrets` that, on a rejection, serves `refresh_to` as a new version.
+struct RefreshingSecrets {
+    inner: StaticSecrets,
+    refresh_to: &'static str,
+}
+
+#[async_trait::async_trait]
+impl ductkit_core::Secrets for RefreshingSecrets {
+    async fn get(&self, r: &SecretRef) -> Result<ductkit_core::Secret, ductkit_core::PortError> {
+        self.inner.get(r).await
+    }
+
+    async fn report_rejected(
+        &self,
+        r: &SecretRef,
+        version: &SecretVersion,
+    ) -> Result<(), ductkit_core::PortError> {
+        self.inner.report_rejected(r, version).await?;
+        self.inner.set(&r.0, &[self.refresh_to]);
+        Ok(())
+    }
+}
+
+fn refreshing_client(m: &MockStripe, refresh_to: &'static str) -> (HttpStripe, StaticSecrets) {
+    let inner = StaticSecrets::new();
+    inner.set(KEY_REF, &["sk_test_unknown"]);
+    let stripe = HttpStripe::new(
+        HttpStripeConfig {
+            base_url: m.api_url(),
+            key: SecretRef(KEY_REF.into()),
+            request_timeout: Duration::from_secs(30),
+        },
+        Arc::new(RefreshingSecrets {
+            inner: inner.clone(),
+            refresh_to,
+        }),
+    )
+    .expect("client builds");
+    (stripe, inner)
+}
+
+#[tokio::test]
+async fn a_rotated_key_is_retried_once_after_the_rejection() {
+    let m = mock("").await;
+    let (s, secrets) = refreshing_client(&m, "sk_test_mock");
+    assert_eq!(
+        s.account().await.unwrap(),
+        AccountId("acct_1PlatformMock000".into())
+    );
+    assert_eq!(
+        secrets.rejected(),
+        vec![(SecretRef(KEY_REF.into()), SecretVersion("1".into()))]
+    );
+}
+
+#[tokio::test]
+async fn a_refreshed_key_still_rejected_is_unauthorized() {
+    let m = mock("").await;
+    let (s, secrets) = refreshing_client(&m, "sk_test_also_unknown");
+    let e = s.account().await.unwrap_err();
+    assert_eq!(e.kind, PortErrorKind::Unauthorized, "{e}");
+    assert_eq!(
+        secrets.rejected(),
+        vec![
+            (SecretRef(KEY_REF.into()), SecretVersion("1".into())),
+            (SecretRef(KEY_REF.into()), SecretVersion("2".into())),
+        ],
+        "both versions are reported, and there is no third try"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_key_reports_the_rejection() {
     let m = mock("").await;

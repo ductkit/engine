@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use ductkit_core::registry::{self, List, Retrieve};
 use ductkit_core::{
     AccountId, ApiVersion, EventPage, EventsRequest, ListRequest, Page, PortError, PortErrorKind,
-    RetrieveRequest, Retrieved, Scope, SecretRef, Secrets, StripeApi,
+    RetrieveRequest, Retrieved, Scope, Secret, SecretRef, Secrets, StripeApi,
 };
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
@@ -99,7 +99,11 @@ impl HttpStripe {
         })
     }
 
-    /// `GET path?query` in `scope`. Reports a 401 to `Secrets` before returning it.
+    /// `GET path?query` in `scope`.
+    ///
+    /// A 401 is reported to `Secrets` so it can refresh (design 7.7); if the secret
+    /// then has a new version, the request is sent once more with it. A 401 on that
+    /// try is reported too and returned, as is a 401 with no new version.
     async fn get(
         &self,
         scope: &Scope,
@@ -107,7 +111,45 @@ impl HttpStripe {
         query: &[(String, String)],
         version: Option<&ApiVersion>,
     ) -> Result<Response, PortError> {
-        let secret = self.secrets.get(&self.config.key).await?;
+        let mut secret = self.secrets.get(&self.config.key).await?;
+        let mut retried = false;
+        loop {
+            let resp = self.send(&secret, scope, path, query, version).await?;
+            if resp.status != StatusCode::UNAUTHORIZED {
+                return Ok(resp);
+            }
+            let err = errors::from_response(resp.status, &resp.headers, &resp.body);
+            if let Err(report) = self
+                .secrets
+                .report_rejected(&self.config.key, &secret.version)
+                .await
+            {
+                return Err(PortError::new(
+                    err.kind,
+                    format!("{} (reporting the rejection failed: {report})", err.message),
+                ));
+            }
+            if retried {
+                return Err(err);
+            }
+            let refreshed = self.secrets.get(&self.config.key).await?;
+            if refreshed.version == secret.version {
+                return Err(err);
+            }
+            secret = refreshed;
+            retried = true;
+        }
+    }
+
+    /// One `GET` with the first value of `secret`.
+    async fn send(
+        &self,
+        secret: &Secret,
+        scope: &Scope,
+        path: &str,
+        query: &[(String, String)],
+        version: Option<&ApiVersion>,
+    ) -> Result<Response, PortError> {
         let key = secret.values.first().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Invalid,
@@ -138,22 +180,6 @@ impl HttpStripe {
             .await
             .map_err(|e| errors::from_transport(&e))?
             .to_vec();
-        if status == StatusCode::UNAUTHORIZED {
-            let err = errors::from_response(status, &headers, &body);
-            return Err(
-                match self
-                    .secrets
-                    .report_rejected(&self.config.key, &secret.version)
-                    .await
-                {
-                    Ok(()) => err,
-                    Err(report) => PortError::new(
-                        err.kind,
-                        format!("{} (reporting the rejection failed: {report})", err.message),
-                    ),
-                },
-            );
-        }
         Ok(Response {
             status,
             headers,
