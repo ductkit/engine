@@ -134,6 +134,8 @@ The engine's view of the user's database. Operations are logical, not SQL, so do
   
   Each reports its outcome: inserted, updated, confirmed unchanged, skipped as older, or rejected past deadline. An upsert compares the new snapshot with the stored one inside the same write. If they are equal it still rewrites the mapped columns, `fetched_at` and the generation, and leaves the snapshot and the changed-at column alone. The columns must be rewritten because after a mapping change the snapshot of an unchanged entity is equal while its mapped columns are not.
 - The changed-at column is stamped with the database's own clock at the time of the write, not with the engine's fetch time. A row written late (a slow backfill page, a retry) would otherwise carry an old value and be missed by a reader picking up rows newer than its last run.
+  - The stamp is taken when the write starts, not when it commits (Postgres's `now()` is the transaction's start time), so a reader can still pass a row's stamp before that row becomes visible. Readers should re-read a small overlap behind their last value, or stop a few seconds short of now. Write batches are kept short so that window stays small.
+  - The column means "this copy changed", not "Stripe changed it". Stripe's own times are in the snapshot.
 - Timestamps cross this trait at microsecond precision. A driver for a coarser database truncates further.
 - **Scan leftovers.** Page through the keys of rows in a table whose generation is below a given one, or whose `fetched_at` is before a given time. Returns keys only.
 - **Now.** The database's clock, for the skew check.
@@ -437,9 +439,9 @@ Several engine instances may attach for the same route; the lease decides which 
 18. *(confirmed)* With it off, every scope is backfilled when the platform's cursor falls out of retention or the webhook receiver's heartbeat shows a silence past a threshold.
 19. *(confirmed)* The event poller's set of already-seen event IDs is held in memory only.
 
-**Changed while building stage 1 (2026-12-02), to confirm**
+**Changed while building stage 1 (2026-12-02), confirmed 2026-12-03**
 
-These came out of code review after the design was approved. Each corrects or extends the text above.
+These came out of code review after the design was approved. Each corrects or extends the text above, and all were confirmed on 2026-12-03. Confirming item 2 also added reader guidance to section 7.3: the stamp is taken when the write starts, so readers re-read a small overlap.
 
 1. An upsert with an unchanged snapshot still rewrites the mapped columns (section 7.3). The approved wording would have left new columns empty after a mapping change.
 2. The changed-at column uses the database's clock at write time (section 7.3).
