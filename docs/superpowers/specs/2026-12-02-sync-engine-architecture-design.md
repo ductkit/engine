@@ -204,6 +204,8 @@ Events about the engine itself rather than about an entity (task restarted, leas
 
 A limit that no design removes: the target write and the event are separate steps. If the process dies between them, the repeat finds the row already current and reports "confirmed unchanged", not the original "inserted" or "updated". A durable outbox in the datastore would not change that, and is out of scope; it could be added later as an observer implementation to keep syncing through an observer outage.
 
+A further limit, for a pass's page of leftovers (section 9.4): its rows are found by a scan that its own target write changes, so if the unit fails after that write, the repeat does not find the rows it wrote, restamped or removed, and their `EntityWritten` events are not sent at all. "No processed entity goes unreported" does not hold for that case.
+
 ### 7.10 Control input
 
 A stream of commands, each answered with a result: pause (with a reason), resume, clear an error or all errors, resync one entity, backfill a type or everything, sweep now, retry parked entities, shut down.
@@ -303,7 +305,7 @@ The first build covers seven types. Five are the ones the reference consumer com
 
 ### 9.4 Backfill, generations and sweeps
 
-A backfill and a sweep are one kind of **pass**; only the reason differs, and with it the observer events. A pass covers one listed type in one scope and the mapped child types under it, which have no pass of their own. It pages the listed type's list and writes rows straight from the pages, each parent with its whole child list. Then it settles the leftovers (below) and completes. Progress is saved per unit (a list page, a page of leftovers, the completion), in the same order of effects as the worker's (rule 6, section 7.9), so a pass resumes after a restart and a repeated unit sends the same event IDs. The backfiller runs one pass at a time, listed types in a fixed order.
+A backfill and a sweep are one kind of **pass**; only the reason differs, and with it the observer events. A pass covers one listed type in one scope and the mapped child types under it, which have no pass of their own. It pages the listed type's list and writes rows straight from the pages, each parent with its whole child list. Only an embedded list object counts as the whole child list: a parent whose embedded list field is absent or `null` has its children listed from their own endpoint, never taken as having none. Then it settles the leftovers (below) and completes. Progress is saved per unit (a list page, a page of leftovers, the completion), in the same order of effects as the worker's (rule 6, section 7.9), so a pass resumes after a restart and a repeated unit sends the same event IDs. A page of a child type's leftovers departs from that order, and a repeated page of leftovers may send fewer events (below, and section 7.9). The backfiller runs one pass at a time. It resumes a stored pass first; otherwise it starts a pass for a type never done or on a new generation, listed types in a fixed order; otherwise, of the types with another reason, the one whose group's last pass started longest ago, so a type whose pass outlasts the sweep interval does not starve the others.
 
 Event polling is running before a pass starts, so changes made during it arrive as notifications: no pass starts in a scope before every poller that is on has its event cursor there.
 
@@ -318,15 +320,16 @@ A type needs a pass when:
 
 The triggers are times, not flags: a gap report, a silence detection or a command stores when it happened, and a type needs a pass when the earliest start among its group's last completed passes is before it. Gap reports and demands are never deleted.
 
-A list cursor that Stripe refuses (its object was deleted) restarts the listing once, in the same pass. A second refusal is an error of the type. A row that cannot be written from a page (a value that does not fit its column, or a child list that fails because the parent was deleted meanwhile) is handed to the notification worker, which defers and parks it like any other; the page goes on.
+A list cursor that Stripe refuses (its object was deleted) restarts the listing once, in the same pass. A second refusal is an error of the type, and the pass is dropped, so that once the error is cleared a new pass starts from the first page. A row that cannot be written from a page (a value that does not fit its column, or a child list that fails because the parent was deleted meanwhile) is handed to the notification worker, which defers and parks it like any other; the page goes on.
 
 When a connected account disconnects (its requests return `account_invalid`), the engine marks that scope disconnected, stops all work for it, leaves its rows untouched and emits an observer event. This is not an error and halts nothing. Sweeps skip the scope, so its rows are never leftovers. Status lists disconnected scopes. A scope that reconnects is backfilled like a new one. This is stage 9's and not built yet (section 15.5).
 
 After the listing, **leftovers** are the rows of a covered table that the pass did not touch: rows with a generation below the type's current one, or with `fetched_at` before the pass started. They are settled table by table, the listed type first.
 
 - **Leftovers of the listed type** are retrieved from Stripe before anything is removed, because a list can omit an entity that still exists. A live one is written like a page row, with its children. One that is not live (a deleted stub or "not found") is handed to the notification worker as a notification with source `Leftover`, and the worker applies rule 4 with its recheck; if its row is soft-deleted, the row is also restamped with the pass's start and generation, so it stops being a leftover of this pass. One whose retrieve fails with a permanent error is handed over the same way but not restamped, so a repeat of the unit retrieves it again.
-- **Leftovers of a child type** are removed without a retrieve, per the table's delete mode, with a revocable tombstone dated at the pass's start (rule 4). The pass wrote each parent's whole child list, so absence from it is the evidence. For subscription items, which do have a retrieve endpoint, this departs from "each leftover is retrieved".
-- That evidence is missing when a parent was handed to the worker for a reason other than being gone: a value that does not fit its column, a child list that failed, or a retrieve that failed with a permanent error. The pass then removes and restamps no child row. The child types still get their completion record, so their stale rows wait for a later pass.
+- **Leftovers of a child type** are removed without a retrieve, per the table's delete mode, with a revocable tombstone dated at the pass's start, or at an existing revocable tombstone's time if that is later (rule 4). The tombstones are written before the removal, against the usual order of effects: a removed row is no longer a leftover, so a repeat after a failure past the removal would not find it to write its tombstone, while a tombstone beside a row not yet removed is harmless and the repeat removes the row again. The listed type's page keeps the usual order (write, then revoke), because revoking first would leave a soft-deleted row without the tombstone that lets a later sighting revive it, should the write fail. The pass wrote each parent's whole child list, so absence from it is the evidence. For subscription items, which do have a retrieve endpoint, this departs from "each leftover is retrieved".
+- That evidence is missing when a parent was handed to the worker for a reason other than being gone: a value that does not fit its column, a child list that failed, or a retrieve that failed with a permanent error. The pass then removes and restamps no child row. The child types still get their completion record, so their stale rows wait for a later pass; the record of every covered type says so (`children_unseen`), and status shows it with the type's last pass.
+- When the target refuses some ops of a unit, the unit is not saved and is repeated; before it returns, it drops the tombstones of rows the applied ops revived and sends the events of the applied ops.
 - A leftover the engine already holds a confirmed tombstone for is not retrieved: its row, which can only be a soft-deleted one, is restamped with the pass's start and generation and kept.
 
 ### 9.5 Errors, pausing and halting
@@ -489,7 +492,7 @@ These answer the questions section 15.1 left to stage 3b (1 to 8), and record wh
 16. *(confirmed)* A child entity type that is halted is skipped like an unmapped child, so it does not block its parent.
 17. *(confirmed)* State-changing control commands go through the coordinator and are answered after the loops have stopped or started. A failed save changes nothing. Commands that need the lease are refused on standby and before the pipeline state is loaded.
 18. *(confirmed)* `NotificationSink::publish` returns the sequences it assigned, one per item in batch order, strictly increasing. This widens the port; the fake, the SQLite store and the contract suite follow it.
-19. *(confirmed)* The end-to-end comparison follows the reference consumer: a row may sit at any state from its last announced change onward, because Stripe makes silent changes that only sweeps repair (rule 10, section 15.2).
+19. *(confirmed)* The end-to-end comparison follows the reference consumer: a row may sit at any state from its last announced change onward, because Stripe makes silent changes that only sweeps repair (rule 10, section 9.4).
 20. *(confirmed)* A unit keeps the token it started with, and takes a fresh permit for it from the lease keeper just before each target call (the skew check and every apply batch), so a unit may outlast the window it started with while the keeper renews. If the lease no longer gives that token a permit, the unit ends and the session ends as lost, not fenced: the keeper keeps the token and may still win the lease back.
 21. *(confirmed)* A `PastDeadline` answer from the target is a transient failure of the unit, retried with a fresh permit, not a fence. Only a store's `Fenced` ends a session as fenced.
 22. *(confirmed)* A session that ends fenced makes the lease keeper give its token up: it stops renewing it without a release, since another holder may exist and the lock has no unclean release, and acquires again once the lease expires, for a higher token or not at all. The fenced token is not used for a new session, and the session's health shows the reason meanwhile.
@@ -501,10 +504,10 @@ These answer the questions section 15.1 left to stage 3b (1 to 8), and record wh
 
 **Decided while building stage 4 (2026-12-04), awaiting confirmation**
 
-Items 1 to 16 are the stage 4 plan's decisions D1 to D16, each recorded with any change made while building. Items 17 to 22 were decided while building. None has been confirmed yet.
+Items 1 to 16 are the stage 4 plan's decisions D1 to D16, each recorded with any change made while building. Items 17 to 22 were decided while building, and items 23 to 28 in the fixes after the whole-branch review. None has been confirmed yet.
 
 1. *(awaiting confirmation)* A backfill and a sweep are one pass. Its leftovers are the rows of a covered table with a generation below the current one, or with `fetched_at` before the pass started (section 9.4).
-2. *(awaiting confirmation)* One task, the backfiller, runs every pass, one at a time, listed types in `EntityType` order. Section 9.1 listed a backfiller and a sweeper; they would only take turns.
+2. *(awaiting confirmation)* One task, the backfiller, runs every pass, one at a time, listed types in `EntityType` order. Section 9.1 listed a backfiller and a sweeper; they would only take turns. Amended by item 25: `EntityType` order holds only among stored passes and among generation passes.
 3. *(awaiting confirmation)* A pass over a listed type covers the mapped child types under it. A child type has no pass of its own.
 4. *(awaiting confirmation)* Each leftover of a listed type is retrieved, on the background lane of the rate limiter. A live one is written like a page row, with its children. One that is not live is handed to the notification worker as a notification with source `Leftover`, which applies rule 4 with its recheck. A row with a confirmed tombstone is restamped without a retrieve. Changed while building: a soft-deleted leftover is restamped only when its retrieve was not live, not when the retrieve failed. A restamp after a failed retrieve hid the row from a repeat of the unit, so a failed save lost item 5's flag and the repeat removed the children of a parent it had not seen. A leftover whose retrieve fails with a permanent error is handed over and stays a leftover.
 5. *(awaiting confirmation)* The leftovers of a child type are removed without a retrieve, with a revocable tombstone dated at the pass's start, because their parent was listed or retrieved in the pass with its whole child list. This departs from "each leftover is retrieved" for subscription items, which do have a retrieve endpoint. Changed while building, narrowed: a pass removes child leftovers only when it saw every parent's child list. The pass record's `children_unseen` is set when a parent is handed to the worker for a reason other than being gone (a projection error, a failed child list, a permanent retrieve error). With it set the pass removes and restamps no child row, and the child types still get their completion record, so their stale rows wait for a later pass. The plan's version removed live child rows on weak evidence, against rule 4. The cost: child rows of children really deleted stay until the first pass in which every parent could be written.
@@ -514,7 +517,7 @@ Items 1 to 16 are the stage 4 plan's decisions D1 to D16, each recorded with any
 9. *(awaiting confirmation)* Passes are triggered by times, not flags: a type needs a pass when its group's last completed pass started before the newest demand (gap, silence, command) or is older than the sweep interval. Gap reports and demands are never deleted.
 10. *(awaiting confirmation)* Receiver silence backfills a scope only when no event poller is on for it, and at most once per threshold. With a poller on, the cursor already detects gaps. As built, silence counts only when webhooks are on and both pollers are off.
 11. *(awaiting confirmation)* No pass starts before the scope has an event cursor for every poller that is on (section 9.4).
-12. *(awaiting confirmation)* A list page request that carries a cursor and fails as invalid (the cursor's object was deleted) restarts the listing once, keeping the pass's start time. A second refusal is a type error.
+12. *(awaiting confirmation)* A list page request that carries a cursor and fails as invalid (the cursor's object was deleted) restarts the listing once, keeping the pass's start time. A second refusal is a type error. Amended by item 24: it also drops the pass.
 13. *(awaiting confirmation)* Event identity for a page: `{account}/{type}/{id}#p{pass start in µs}.{unit}#{tag}`, so a repeated unit sends the same IDs. A pass's own events (started, completed) are `{account}/{type}#p{pass start in µs}#{tag}`.
 14. *(awaiting confirmation)* Clearing a type error asks for a backfill of the type's listed type when the type is a child type (the live path skipped it while halted), or when the error is older than `offline_backfill_after` (section 9.5).
 15. *(awaiting confirmation)* `convergence_guaranteed` in status is true exactly when `schedule.sweep_interval` is set.
@@ -525,6 +528,12 @@ Items 1 to 16 are the stage 4 plan's decisions D1 to D16, each recorded with any
 20. *(awaiting confirmation)* A pass over a listed type that is halted keeps its record and resumes when the type does; one over a type no longer mapped is deleted.
 21. *(awaiting confirmation)* `Backfill` and `SweepNow` are accepted while the pipeline is paused or halted. The pass runs once it runs again.
 22. *(awaiting confirmation)* Item 14 applies to every type error, whatever component raised it. It asks for no pass when the listed type is no longer mapped.
+23. *(awaiting confirmation)* A page of a child type's leftovers writes the revocable tombstones of the rows it removes before it removes them, an exception to the order of effects (rule 6) for that unit only, because its own removal takes the rows out of the scan a repeat would use. The listed type's page of leftovers keeps the usual order: revoking a tombstone before the write that revives its soft-deleted row would, if the write failed, leave that row deleted with nothing to revive it, since a sighting without a tombstone is not written over a deleted row. When the target refuses some ops of any unit, the unit drops the tombstones of the rows the applied ops revived and sends their events before returning without a save. The events of a leftovers unit that fails after its target write are not sent on the repeat (section 7.9).
+24. *(awaiting confirmation)* A second refused list cursor in one pass drops the pass record (fenced) before the type error is reported, so that once the error is cleared a new pass starts from the first page. Keeping the record resumed the same refused cursor every time.
+25. *(awaiting confirmation)* The backfiller chooses, in this order: a stored pass (in `EntityType` order); a type never done or on a new generation (in `EntityType` order); then, of the types with another reason (gap, silence, command, sweep), the one whose group's earliest last start is oldest. A type whose pass outlasts the sweep interval no longer starves the types after it.
+26. *(awaiting confirmation)* An embedded child list that is absent or `null`, or an object without a `data` array, is not "no children": the children are listed from their own endpoint. Since item 5 a pass takes a child's absence as evidence for removing its row.
+27. *(awaiting confirmation)* `children_unseen` is carried into the completion record of every covered type (`PassDone`), and status shows it with the type's last pass. There is no observer event for it.
+28. *(awaiting confirmation)* A demand stamped at the same instant as a pass's start asks for no pass: the comparison stays strictly later. A pass that started at T makes every fetch at or after T, so it satisfies a demand stamped at T; a child type cleared from a halt at T and not yet in that pass's coverage is still picked up, because its own done record is older.
 
 **Open, not blocking**
 
@@ -612,7 +621,6 @@ Behaviour:
 - **If the acknowledgement fails after a confirm was published,** the repeat fetches without the confirm delay and ends the chain.
 - **A lease lost and regained more often than the halt threshold keeps a failing task from halting,** because failure streaks start clean with each session.
 - **Defer, recheck and confirm times are computed from the unit's start,** so they are early by up to the long-poll.
-- **`NotPermitted` on a child list halts the parent type,** not the child type.
 - **`Resume` when not paused still sends a `Resumed` notice.**
 - **Rule 10's "differs" looks at the entity's own row only,** so a change confined to a child row does not extend a confirm chain.
 - **The settings gate sends its notice while holding its internal lock,** so a required observer that is down can delay settings reads by up to the call timeout. A control reply likewise waits for its notices.
@@ -624,18 +632,21 @@ Behaviour:
 - **Throttle fairness.** Waiters within a lane are served in arrival order, but draws from the events bucket are not.
 - **Settings accept an infinite rate.** `api_rps` and `events_rps` reject NaN and non-positive values but not `+inf`. JSON cannot carry it, so only settings built in code are affected.
 - **Passes (stage 4), cost:**
-  - a soft-deleted row with a revocable tombstone is a leftover of every pass, not only the first: each pass retrieves it, hands it to the worker (which fetches it once more) and restamps it. One with a confirmed tombstone costs a restamp per pass;
+  - a soft-deleted row with a revocable tombstone is a leftover of every pass, not only the first: each pass retrieves it, hands it to the worker (which fetches it once more) and restamps it. One with a confirmed tombstone costs a restamp per pass. Each also costs an `EntityWritten` (unchanged) event per pass, and a soft-deleted child row is re-marked and its tombstone's date moves forward each sweep, so a sweep's cost grows with the number of deleted rows;
   - a soft-deleted row with no tombstone that Stripe reports live is answered "skipped as deleted" by the target, so it stays a leftover and every pass retrieves it again;
   - child leftovers of a child type that has a retrieve endpoint (subscription items) are removed without a retrieve (stage 4 decision 5);
   - the status snapshot clones the whole pass state after every backfill step.
 - **Passes (stage 4), behaviour:**
-  - a listed type halted mid-pass keeps its pass record. Its saved list cursor may be refused when it resumes; that is handled once (decision 12), and a second refusal in the same pass is a type error;
-  - when the target refuses an op in a page, the unit returns before its tombstone changes, observer events and handover, though the target applied the other ops. A revived row can then sit beside its revocable tombstone if the type is halted next, and in a page of child leftovers an applied removal can be left without its tombstone. To decide in the final review of stage 4;
+  - a listed type halted mid-pass keeps its pass record. Its saved list cursor may be refused when it resumes; that is handled once (decision 12), and a second refusal in the same pass is a type error and drops the pass (decision 24), so the pass's work so far is redone;
+  - the events of a page of leftovers that fails after its target write are not sent on the repeat (decision 23, section 7.9);
+  - in a page of the listed type's leftovers, a revive whose tombstone revoke fails after the write leaves a live row beside a stale revocable tombstone. The next live sighting drops it; but if the entity is deleted without a delete event first, rule 4 answers a "not found" with that tombstone by ignoring it, and the row is never removed. Moving the revoke before the write is unsafe (decision 23); a fix needs another design, such as a revoke the repeat can find;
+  - a child row whose removal finds no row (something outside the engine removed it between scan and write) still gets its revocable tombstone, since the tombstones are written first;
+  - a parent the list omits, written by the worker during the pass while its child type was halted, with the halt cleared before the backfiller's next step, leaves the child type covered: the parent row is fresh but its child rows are stale, and they are removed (revocable, restored at the next sighting). A guard: on entering a child phase, reload the demand and treat a demand for the listed type newer than the pass start as `children_unseen`;
+  - a worker unit that began before a generation bump keeps its context through the long-poll, so it can write a row with the old generation and projection after the new pass has passed that key; the row stays until its next event or sweep. Re-checking the published generations under the gate before applying would close this;
   - a pass in hand that restarts for a generation change does not check that every poller has its cursor (decision 11);
-  - a failed start is repeated with a new start time, so the "started" event IDs differ between attempts;
+  - a failed start is repeated with a new start time, so the "started" event IDs differ between attempts: the observers are told before the save, so a failed save sends a second "started" with another ID, and the first never completes;
   - a pass's `rows` counts every op applied, children and unchanged rows included, and every covered type's completion record gets the pass's totals (decision 19);
   - a pass in hand does not reload the pass state, so a demand or gap report that arrives meanwhile is seen only once it completes;
-  - a demand stamped in the same clock tick as a pass's start is absorbed by that pass, because a demand must be strictly later than the start. Compare with `>=`, or stamp the demand after the latest start;
   - a command does not wake the backfill loop: the pass it asks for starts up to `PASS_IDLE` (10 s) later, or after the pass in hand;
   - while receiver silence counts, a failing heartbeat read or silence-record write fails the whole choosing step, so no pass starts meanwhile. Decide whether to fail or skip the check;
   - silence is checked only while no pass is in hand, so a silence that begins and ends within one pass longer than twice the threshold can be missed;
@@ -689,8 +700,6 @@ Documentation:
 - `fail_writes_after` in the SQLite store does not say that clones share it.
 - Building the Stripe client's rustls backend (`aws-lc-sys`) may need extra tooling on other Windows machines. Unchecked.
 - Stage 4:
-  - the module docs of `engine/backfill/mod.rs` and `engine/backfill/silence.rs` cite design section 9.5 where 9.4 (passes) and 9.2 (receiver silence) are meant, and the first is not re-wrapped;
-  - a child leftover's tombstone is dated at the later of the pass's start and an existing revocable tombstone's time, which no doc states;
   - `shut_down` in the end-to-end harness (`stripe-client/tests/common/mod.rs`) names the wrong parameter in its doc.
 
 Test gaps:
@@ -738,8 +747,8 @@ Test gaps:
   - `/v1/account` is untested without a header when Connect is on;
   - `an_unknown_key_is_401` ends with an unrelated assertion.
 - **Generations, passes and the unit gate (stage 4):**
-  - no test for a refused op in a page, a list that does not advance, a child list failing with an error other than invalid, or the lease lapsing during a page;
-  - no test for a failed child list setting `children_unseen` (it shares the projection error's path), or for a child row with a confirmed tombstone being restamped in the child phase;
+  - no test for a list that does not advance, or the lease lapsing during a page; refused ops are tested in a list page only, not in a page of leftovers;
+  - no test for a child row with a confirmed tombstone being restamped in the child phase;
   - the `Writer` test does not show that the permit is fresh for each batch;
   - a `fetch.rs` test orders two spawned calls with one `yield_now`;
   - one `reconcile` test covers two cases;
@@ -751,5 +760,5 @@ Test gaps:
   - the first test's `live_keys` equality is close to circular, a property of the mock;
   - the mapping-change test does not call `assert_converged` after its generation pass;
   - in the interrupted-pass test, node B reuses node A's generations instead of applying mappings itself, and the mock is quiesced before A starts, so an interrupted pass never meets concurrent changes;
-  - only seed 11 was run; try the sweep test on other seeds once;
+  - the sweep test runs on seed 11; seeds 3, 7 and 23 were run once by hand after the whole-branch review and converged, but are not part of the suite;
   - `stripe-client/tests/common/mod.rs` is about 1,500 lines; split the harness into `common/harness.rs`.
