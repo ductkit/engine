@@ -117,6 +117,11 @@ async fn a_mapping_change_rewrites_every_row() {
         "{:?}",
         h.settings.validate()
     );
+    // The schema step: the table gets the column (the in-memory target re-creates it,
+    // empty), as the core's own mapping-change test does.
+    h.target
+        .inner
+        .create_table(&h.settings.mappings[&EntityType::Customer]);
     h.apply_mappings(&node).await;
     assert_eq!(h.generations[&EntityType::Customer], Generation(2));
     let state = h.run_passes(&mut node).await;

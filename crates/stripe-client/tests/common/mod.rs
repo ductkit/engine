@@ -1088,13 +1088,28 @@ impl Harness {
 
     /// What the coordinator's `apply_mappings` does: reconciles every type's applied
     /// mapping with `settings`, saves the changes under the node's token and takes the
-    /// generations of the types still mapped.
+    /// generations of the types still mapped. Like the coordinator, only once the
+    /// target fits every mapping: a type whose table lacks a column would keep its
+    /// stored mapping with a target error, so a test that skips the schema step fails
+    /// here.
     pub async fn apply_mappings(&mut self, node: &Node) {
         let token = node
             .status
             .borrow()
             .token_at(self.ls.now())
             .expect("the node holds the lease");
+        let mappings: Vec<Mapping> = self.settings.mappings.values().cloned().collect();
+        let reports = self
+            .target
+            .validate(&mappings)
+            .await
+            .expect("target validate");
+        let problems: Vec<&TableReport> =
+            reports.iter().filter(|r| !r.problems.is_empty()).collect();
+        assert!(
+            problems.is_empty(),
+            "the target does not fit the mappings: {problems:?}"
+        );
         let store = GenerationStore {
             store: &*self.store,
         };
