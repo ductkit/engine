@@ -447,6 +447,7 @@ impl Harness {
             platform: platform(),
             lease: Some(status.clone()),
             stop: None,
+            units: None,
         });
         Node {
             keeper,

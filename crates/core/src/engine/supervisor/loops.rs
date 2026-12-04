@@ -246,6 +246,7 @@ pub(super) async fn work_loop(
         platform,
         lease: Some(runner.lease.clone()),
         stop: Some(runner.stop.clone()),
+        units: Some(ctx.units.clone()),
     });
     let mut wait = delay;
     loop {

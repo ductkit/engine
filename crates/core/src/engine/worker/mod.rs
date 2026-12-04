@@ -9,7 +9,7 @@ pub mod plan;
 pub mod unit;
 
 pub use fetch::{Fetch, FetchedRow, fetch_entity};
-pub use plan::{Step, TombstoneChange, plan};
+pub use plan::{Step, TombstoneChange, plan, plan_sighting};
 pub use unit::{WorkContext, WorkReport, Worker, WorkerDeps};
 
 /// The generation every type is on until stage 4 builds generations.

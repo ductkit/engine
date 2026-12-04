@@ -205,15 +205,24 @@ impl World {
     }
 
     fn worker(&self) -> Worker {
-        self.worker_on(Arc::new(GatedTarget {
+        Worker::new(self.deps())
+    }
+
+    /// The deps of a worker made by `worker`.
+    fn deps(&self) -> WorkerDeps {
+        self.deps_on(Arc::new(GatedTarget {
             inner: self.target.clone(),
             apply: self.apply.clone(),
         }))
     }
 
     fn worker_on(&self, target: Arc<dyn Target>) -> Worker {
+        Worker::new(self.deps_on(target))
+    }
+
+    fn deps_on(&self, target: Arc<dyn Target>) -> WorkerDeps {
         let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
-        Worker::new(WorkerDeps {
+        WorkerDeps {
             stripe: Arc::new(self.stripe.clone()),
             source: Arc::new(GatedAcks {
                 inner: self.notes.clone(),
@@ -231,7 +240,8 @@ impl World {
             platform: platform(),
             lease: None,
             stop: None,
-        })
+            units: None,
+        }
     }
 
     fn ctx(&self) -> WorkContext<'_> {
@@ -252,9 +262,11 @@ impl World {
 
     /// A worker that reads its permit from `lease` before each target call.
     fn worker_with_lease(&self, lease: watch::Receiver<LeaseStatus>) -> Worker {
-        let mut worker = self.worker();
-        worker.deps.lease = Some(lease);
-        worker
+        // The lease is given at construction: the worker's `Writer` takes it then.
+        Worker::new(WorkerDeps {
+            lease: Some(lease),
+            ..self.deps()
+        })
     }
 
     /// A worker whose confirming refetches go to `sink`.
@@ -968,6 +980,31 @@ async fn a_past_deadline_write_is_retried_not_fenced() {
     assert_eq!(report.acked, 1);
     assert!(w.row(&cus("cus_1")).is_some());
     assert!(!worker.take_lease_lapsed(), "late, not lapsed");
+}
+
+#[tokio::test]
+async fn a_unit_waits_for_the_gate() {
+    let w = World::customers();
+    let units = Arc::new(tokio::sync::Mutex::new(()));
+    let gate = units.clone().lock_owned().await;
+    let mut worker = w.worker();
+    worker.deps.units = Some(units);
+
+    // A read that finds nothing does not wait for the gate.
+    assert_eq!(w.run(&mut worker).await.unwrap().read, 0);
+
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    let task = w.spawn_unit(worker, w.permit());
+    settle().await;
+    assert!(!task.is_finished());
+    assert!(w.stripe.requests().is_empty(), "nothing fetched");
+    assert!(w.row(&cus("cus_1")).is_none());
+
+    drop(gate);
+    let report = task.await.unwrap().unwrap().unwrap();
+    assert_eq!((report.read, report.acked), (1, 1));
+    assert!(w.row(&cus("cus_1")).is_some());
 }
 
 /// A lease held under `token` with `deadline`, as the keeper publishes it.

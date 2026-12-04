@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -15,10 +14,11 @@ use chrono::TimeDelta;
 use tokio::sync::{Semaphore, watch};
 
 use super::{FIRST_GENERATION, Fetch, Step, TombstoneChange, fetch_entity, plan};
+use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
 use crate::engine::{CALL_TIMEOUT, bounded};
-use crate::error::{ErrorClass, PortError, PortErrorKind};
+use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Seq};
 use crate::ports::datastore::Datastore;
 use crate::ports::notify::{
@@ -27,10 +27,9 @@ use crate::ports::notify::{
 };
 use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::StripeApi;
-use crate::ports::target::{ApplyBatch, RowOp, RowOutcome, Target};
+use crate::ports::target::{RowOp, RowOutcome, Target};
 use crate::registry::{self, Retrieve};
 use crate::rules::delete::Tombstone;
-use crate::rules::lease::skew_ok;
 use crate::rules::notify::PendingRecord;
 use crate::settings::Settings;
 use crate::state::tombstones::Tombstones;
@@ -38,13 +37,9 @@ use crate::time::{Clock, Timestamp};
 
 /// Records read per unit.
 pub const WORK_BATCH: u32 = 64;
-/// Row ops per target call.
-pub const APPLY_BATCH: usize = 100;
 /// The first error deferral; each further attempt doubles it, up to the max.
 pub const ENTITY_BACKOFF_BASE: Duration = Duration::from_secs(5);
 pub const ENTITY_BACKOFF_MAX: Duration = Duration::from_secs(900);
-/// How often the target's clock is compared with the engine's (rule 8).
-pub const SKEW_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 pub struct WorkerDeps {
     /// Already throttled on the Live lane and bounded.
@@ -59,12 +54,16 @@ pub struct WorkerDeps {
     pub platform: AccountId,
     /// The lease keeper's status. Before each target call the unit takes a fresh
     /// permit from it for the token it started with; `None` keeps the permit the
-    /// unit was given (for tests that pass a fixed one).
+    /// unit was given (for tests that pass a fixed one). Read once, by `Worker::new`.
     pub lease: Option<watch::Receiver<LeaseStatus>>,
     /// Set to true when the worker's loop is to stop: a long-poll in `pending` that is
     /// still waiting then ends at once, with nothing read. A unit that has read
     /// records runs to its end.
     pub stop: Option<watch::Receiver<bool>>,
+    /// The unit gate (rule 9, plan decision D6): a unit that has read records holds it
+    /// until it returns, so it never writes while a backfill unit does. The long-poll
+    /// in `pending` runs without it. `None`: no gate.
+    pub units: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// What one unit works with; it never changes during the unit (design 7.8).
@@ -100,19 +99,19 @@ pub struct WorkReport {
     pub skew: Option<TimeDelta>,
 }
 
-/// Runs units of notification work. Holds no state between units except when the
-/// target's clock was last checked and which entities have a confirming refetch
-/// outstanding.
+/// Runs units of notification work. Holds no state between units except its writer's
+/// (when the target's clock was last checked) and which entities have a confirming
+/// refetch outstanding.
 pub struct Worker {
     deps: WorkerDeps,
-    last_skew_check: Option<Timestamp>,
+    /// Writes the rows; its lapsed flag tells whether the last unit ended because the
+    /// lease no longer gave its token a permit.
+    writer: Writer,
     /// Entities with a confirming refetch published and not yet picked up, with the
     /// sequence the confirm was given. Memory only: after a restart an outstanding
     /// confirm costs one extra fetch. The map lives as long as the `Worker`, which is
     /// one session.
     marked: HashMap<EntityKey, Seq>,
-    /// The last unit ended because the lease no longer gave its token a permit.
-    lease_lapsed: AtomicBool,
 }
 
 /// What becomes of one record read.
@@ -164,11 +163,11 @@ impl Item {
 
 impl Worker {
     pub fn new(deps: WorkerDeps) -> Self {
+        let writer = Writer::new(deps.target.clone(), deps.clock.clone(), deps.lease.clone());
         Self {
             deps,
-            last_skew_check: None,
+            writer,
             marked: HashMap::new(),
-            lease_lapsed: AtomicBool::new(false),
         }
     }
 
@@ -176,7 +175,7 @@ impl Worker {
     /// more (lost, past its deadline, or held under another token). Clears the flag.
     /// The error itself is `Unavailable`; a store's refusal is `Fenced`.
     pub fn take_lease_lapsed(&mut self) -> bool {
-        std::mem::take(self.lease_lapsed.get_mut())
+        self.writer.take_lease_lapsed()
     }
 
     /// One batch. `None` permit: does nothing and returns `Ok(None)`.
@@ -192,6 +191,9 @@ impl Worker {
     /// `take_lease_lapsed` true), a store refuses the token (`Fenced`), or a datastore,
     /// notification or required observer call fails. Everything done before is safe to
     /// repeat.
+    ///
+    /// With a unit gate, a unit that read records waits for it before anything else
+    /// and holds it until it returns.
     pub async fn work_once(
         &mut self,
         permit: Option<Permit>,
@@ -200,9 +202,14 @@ impl Worker {
         let Some(permit) = permit else {
             return Ok(None);
         };
-        *self.lease_lapsed.get_mut() = false;
+        self.writer.take_lease_lapsed();
         let now = self.deps.clock.now();
         let page = self.read(now, ctx).await?;
+        // Taken only after the read, so the long-poll never holds it (decision D6).
+        let _gate = match &self.deps.units {
+            Some(units) if !page.records.is_empty() => Some(units.clone().lock_owned().await),
+            _ => None,
+        };
         let mut report = WorkReport {
             read: page.records.len(),
             next_due_at: page.next_due_at,
@@ -221,8 +228,9 @@ impl Worker {
             .await?;
         let has_ops = items.iter().any(|i| matches!(i.fate, Fate::Write { .. }));
         if has_ops {
-            self.permit(permit)?;
-            self.check_skew(now, ctx.settings, &mut report).await?;
+            // Step 7 (rule 8): no write while the target's clock is off.
+            self.writer.permit(permit)?;
+            report.skew = self.writer.check_skew(now, ctx.settings).await?;
         }
         self.apply(&mut items, permit, &mut report).await?;
         self.write_tombstones(&items, permit.token).await?;
@@ -232,30 +240,6 @@ impl Worker {
         self.confirm(&items, now, ctx.settings, &mut report).await?;
         self.settle(&items, permit.token, &mut report).await?;
         Ok(Some(report))
-    }
-
-    /// The permit for the unit's token now: `started` itself without a lease to read,
-    /// else the lease's current one. If the lease no longer gives the token a permit
-    /// (lost, past its deadline, or held under another token), an `Unavailable` error
-    /// and the lapsed flag: the lease is gone, which is not a store's fence.
-    fn permit(&self, started: Permit) -> Result<Permit, PortError> {
-        let Some(lease) = &self.deps.lease else {
-            return Ok(started);
-        };
-        let current = lease
-            .borrow()
-            .permit_at(self.deps.clock.now())
-            .filter(|permit| permit.token == started.token);
-        current.ok_or_else(|| {
-            self.lease_lapsed.store(true, Ordering::SeqCst);
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!(
-                    "the lease no longer gives token {} a permit",
-                    started.token.0
-                ),
-            )
-        })
     }
 
     /// A datastore, notification or target call, bounded by `CALL_TIMEOUT`.
@@ -475,131 +459,42 @@ impl Worker {
             .collect())
     }
 
-    /// Step 7 (rule 8): refuses to write while the target's clock is more than half the
-    /// lease margin away from the engine's. Checked at most every `SKEW_CHECK_EVERY`.
-    async fn check_skew(
-        &mut self,
-        now: Timestamp,
-        settings: &Settings,
-        report: &mut WorkReport,
-    ) -> Result<(), PortError> {
-        let every = TimeDelta::from_std(SKEW_CHECK_EVERY).unwrap_or(TimeDelta::MAX);
-        if self
-            .last_skew_check
-            .is_some_and(|at| now.signed_duration_since(at) < every)
-        {
-            return Ok(());
-        }
-        let before = self.deps.clock.now();
-        let target_now = self
-            .bounded("target clock read", self.deps.target.now())
-            .await?;
-        let after = self.deps.clock.now();
-        let midpoint = before + (after - before) / 2;
-        let skew = target_now - midpoint;
-        report.skew = Some(skew);
-        if !skew_ok(midpoint, target_now, settings.lease.margin) {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!(
-                    "target clock differs from the engine's by {} ms, more than half the \
-                     lease margin of {:?}",
-                    skew.num_milliseconds(),
-                    settings.lease.margin
-                ),
-            ));
-        }
-        self.last_skew_check = Some(after);
-        Ok(())
-    }
-
-    /// Step 8: applies the ops grouped by table, in order, in batches of at most
-    /// `APPLY_BATCH`, each with the lease deadline.
+    /// Step 8: applies the ops of every item to write through the writer, which batches
+    /// them by table under a fresh permit each. An op whose batch the target refused is
+    /// a problem of its type, and its item is not complete.
     async fn apply(
         &self,
         items: &mut [Item],
         permit: Permit,
         report: &mut WorkReport,
     ) -> Result<(), PortError> {
-        // (item, op) slots per table, tables in order of first appearance.
-        let mut tables: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
-        for (i, item) in items.iter().enumerate() {
-            let Fate::Write { ops, .. } = &item.fate else {
-                continue;
-            };
-            for (j, (_, op)) in ops.iter().enumerate() {
-                let table = op_table(op);
-                match tables.iter_mut().find(|(name, _)| *name == table) {
-                    Some((_, slots)) => slots.push((i, j)),
-                    None => tables.push((table, vec![(i, j)])),
-                }
-            }
-        }
-        let batches: Vec<Vec<(usize, usize)>> = tables
-            .into_iter()
-            .flat_map(|(_, slots)| {
-                slots
-                    .chunks(APPLY_BATCH)
-                    .map(<[_]>::to_vec)
-                    .collect::<Vec<_>>()
+        // (item, op) per op, in order.
+        let slots: Vec<(usize, usize)> = items
+            .iter()
+            .enumerate()
+            .flat_map(|(i, item)| match &item.fate {
+                Fate::Write { ops, .. } => (0..ops.len()).map(|j| (i, j)).collect(),
+                _ => Vec::new(),
             })
             .collect();
-
-        for slots in batches {
-            let batch = ApplyBatch {
-                deadline: self.permit(permit)?.deadline,
-                ops: slots
-                    .iter()
-                    .map(|&(i, j)| op_at(items, i, j).1.clone())
-                    .collect(),
-            };
-            let started = self.deps.clock.now();
-            let applied = self
-                .bounded("target apply", self.deps.target.apply(&batch))
-                .await;
-            report.last_apply = Some(
-                (self.deps.clock.now() - started)
-                    .to_std()
-                    .unwrap_or_default(),
-            );
-            match applied {
-                Ok(outcomes) if outcomes.len() == slots.len() => {
-                    if outcomes.contains(&RowOutcome::PastDeadline) {
-                        // Late, not fenced: the step is retried with a fresh permit.
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            "a target write reached the lease deadline",
-                        ));
-                    }
-                    report.rows_written += outcomes.len();
-                    for (&(i, j), outcome) in slots.iter().zip(outcomes) {
-                        if let Fate::Write { outcomes, .. } = &mut items[i].fate {
-                            outcomes[j] = Some(outcome);
-                        }
-                    }
-                }
-                Ok(outcomes) => {
-                    return Err(PortError::new(
-                        PortErrorKind::Other,
-                        format!(
-                            "the target gave {} outcomes for {} ops",
-                            outcomes.len(),
-                            slots.len()
-                        ),
-                    ));
-                }
-                Err(e) if e.class() == ErrorClass::Transient || e.kind == PortErrorKind::Fenced => {
-                    return Err(e);
-                }
-                Err(e) => {
-                    for &(i, j) in &slots {
-                        let kind = op_at(items, i, j).0.kind;
-                        type_error(report, kind, e.clone());
-                        if let Fate::Write { failed, .. } = &mut items[i].fate {
-                            *failed = true;
-                        }
-                    }
-                }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<&RowOp> = slots.iter().map(|&(i, j)| &op_at(items, i, j).1).collect();
+        let applied = self.writer.apply(&ops, permit).await?;
+        report.last_apply = applied.last_apply;
+        for (&(i, j), outcome) in slots.iter().zip(applied.outcomes) {
+            if let (Some(outcome), Fate::Write { outcomes, .. }) = (outcome, &mut items[i].fate) {
+                report.rows_written += 1;
+                outcomes[j] = Some(outcome);
+            }
+        }
+        for (index, error) in applied.refused {
+            let (i, j) = slots[index];
+            let kind = op_at(items, i, j).0.kind;
+            type_error(report, kind, error);
+            if let Fate::Write { failed, .. } = &mut items[i].fate {
+                *failed = true;
             }
         }
         Ok(())
@@ -865,15 +760,6 @@ fn op_at(items: &[Item], i: usize, j: usize) -> &(EntityKey, RowOp) {
     match &items[i].fate {
         Fate::Write { ops, .. } => &ops[j],
         _ => unreachable!("slots point at ops to write"),
-    }
-}
-
-fn op_table(op: &RowOp) -> &str {
-    match op {
-        RowOp::Upsert { table, .. }
-        | RowOp::MarkDeleted { table, .. }
-        | RowOp::HardDelete { table, .. }
-        | RowOp::Restamp { table, .. } => &table.table,
     }
 }
 

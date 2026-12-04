@@ -13,6 +13,7 @@ use crate::ports::stripe::{
 use crate::time::Clock;
 
 pub mod account;
+pub mod apply;
 pub mod control;
 pub mod health;
 pub mod lease_keeper;
@@ -28,6 +29,7 @@ pub use crate::state::pipeline::{
     ErrorRecord, ErrorScope, Paused, PipelineState, PipelineStore, RunState,
 };
 pub use account::{AccountError, resolve_platform_account};
+pub use apply::{APPLY_BATCH, Applied, SKEW_CHECK_EVERY, Writer};
 pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
@@ -42,7 +44,9 @@ pub use supervisor::{
     WORKER_IDLE,
 };
 pub use throttle::{Lane, Throttle, ThrottleStats};
-pub use worker::{FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan};
+pub use worker::{
+    FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan, plan_sighting,
+};
 
 /// The bound the engine puts on each Stripe, datastore and notification call (design 7).
 /// It is above the HTTP Stripe client's default request timeout (30 s), so the

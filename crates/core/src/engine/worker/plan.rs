@@ -60,41 +60,30 @@ pub fn plan(
         is_recheck: record.recheck,
         tombstone,
     });
-    let generation_of = |kind| generations.get(&kind).copied().unwrap_or(FIRST_GENERATION);
     match decision {
-        DeleteDecision::WriteLive { revive } => {
+        // A live answer with nothing that holds it back is written as a sighting: with
+        // no delete event and no recheck, rule 4 decides the same for it.
+        DeleteDecision::WriteLive { .. } => {
             let Fetch::Live { row, children } = fetch else {
                 unreachable!("only a live fetch is written live");
             };
-            let mut ops = vec![upsert(row, revive, settings, generation_of(row.key.kind))?];
-            for child in children {
-                let seen = decide_delete(&DeleteInput {
-                    fetch: FetchOutcome::Live,
-                    fetched_at: child.fetched_at,
-                    delete_seen: false,
-                    is_recheck: false,
-                    tombstone: child_tombstones.get(&child.key).copied(),
-                });
-                let DeleteDecision::WriteLive { revive } = seen else {
-                    continue;
-                };
-                ops.push(upsert(
-                    child,
-                    revive,
-                    settings,
-                    generation_of(child.key.kind),
-                )?);
-            }
-            let tombstone = if revive {
-                TombstoneChange::Revoke
-            } else {
-                TombstoneChange::Keep
-            };
-            Ok(Step::Write { ops, tombstone })
+            plan_sighting(
+                row,
+                children,
+                tombstone,
+                child_tombstones,
+                settings,
+                generations,
+            )
         }
         DeleteDecision::ConfirmDelete | DeleteDecision::ProvisionalDelete => {
             let key = &record.key;
-            let op = delete_op(key, fetched_at, settings, generation_of(key.kind));
+            let op = delete_op(
+                key,
+                fetched_at,
+                settings,
+                generation_of(generations, key.kind),
+            );
             let tombstone = if decision == DeleteDecision::ConfirmDelete {
                 Tombstone::Confirmed { at: fetched_at }
             } else {
@@ -108,6 +97,71 @@ pub fn plan(
         DeleteDecision::RecheckLater => Ok(Step::Recheck),
         DeleteDecision::Ignore => Ok(Step::Skip),
     }
+}
+
+/// The row ops for a live sighting no notification asked for (a list page row, or a
+/// leftover retrieved live): rule 4 with no delete event and no recheck. `Write` with
+/// `TombstoneChange::Keep` or `Revoke`, or `Skip`.
+///
+/// `tombstone` is `row`'s; `child_tombstones` holds those of `children`, each of which
+/// is a sighting too: one with a confirmed tombstone, or a revocable one no older than
+/// its read, is left out; one whose revocable tombstone is older is written with
+/// `revive` set, and the caller drops that tombstone once the write is done. The
+/// entity's type, and each child's, must have a mapping.
+pub fn plan_sighting(
+    row: &FetchedRow,
+    children: &[FetchedRow],
+    tombstone: Option<Tombstone>,
+    child_tombstones: &HashMap<EntityKey, Tombstone>,
+    settings: &Settings,
+    generations: &BTreeMap<EntityType, Generation>,
+) -> Result<Step, ProjectError> {
+    let Some(revive) = sighted(row, tombstone) else {
+        return Ok(Step::Skip);
+    };
+    let mut ops = vec![upsert(
+        row,
+        revive,
+        settings,
+        generation_of(generations, row.key.kind),
+    )?];
+    for child in children {
+        let Some(revive) = sighted(child, child_tombstones.get(&child.key).copied()) else {
+            continue;
+        };
+        ops.push(upsert(
+            child,
+            revive,
+            settings,
+            generation_of(generations, child.key.kind),
+        )?);
+    }
+    let tombstone = if revive {
+        TombstoneChange::Revoke
+    } else {
+        TombstoneChange::Keep
+    };
+    Ok(Step::Write { ops, tombstone })
+}
+
+/// Rule 4 for a live read of `row` with no delete event: `Some(revive)` to write it,
+/// `None` to leave it out.
+fn sighted(row: &FetchedRow, tombstone: Option<Tombstone>) -> Option<bool> {
+    let decision = decide_delete(&DeleteInput {
+        fetch: FetchOutcome::Live,
+        fetched_at: row.fetched_at,
+        delete_seen: false,
+        is_recheck: false,
+        tombstone,
+    });
+    match decision {
+        DeleteDecision::WriteLive { revive } => Some(revive),
+        _ => None,
+    }
+}
+
+fn generation_of(generations: &BTreeMap<EntityType, Generation>, kind: EntityType) -> Generation {
+    generations.get(&kind).copied().unwrap_or(FIRST_GENERATION)
 }
 
 fn mapping_of(settings: &Settings, kind: EntityType) -> &Mapping {
@@ -143,7 +197,8 @@ fn upsert(
     Ok((row.key.clone(), op))
 }
 
-fn delete_op(
+/// The op that removes `key`'s row under its table's delete mode.
+pub(crate) fn delete_op(
     key: &EntityKey,
     fetched_at: Timestamp,
     settings: &Settings,
@@ -432,6 +487,57 @@ mod tests {
             panic!("upsert")
         };
         assert_eq!(*generation, FIRST_GENERATION);
+    }
+
+    fn sighting(tombstone: Option<Tombstone>) -> Step {
+        let Fetch::Live { row, children } = live("cus_1") else {
+            unreachable!()
+        };
+        plan_sighting(
+            &row,
+            &children,
+            tombstone,
+            &HashMap::new(),
+            &settings(false),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_sighting_with_a_confirmed_tombstone_is_skipped() {
+        assert_eq!(
+            sighting(Some(Tombstone::Confirmed { at: t(1) })),
+            Step::Skip
+        );
+    }
+
+    #[test]
+    fn a_sighting_newer_than_a_revocable_tombstone_revives() {
+        let Step::Write { ops, tombstone } = sighting(Some(Tombstone::Revocable { at: t(5) }))
+        else {
+            panic!("write")
+        };
+        assert_eq!(tombstone, TombstoneChange::Revoke);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].1, RowOp::Upsert { revive: true, .. }));
+
+        let Step::Write { ops, tombstone } = sighting(None) else {
+            panic!("write")
+        };
+        assert_eq!(tombstone, TombstoneChange::Keep);
+        assert!(matches!(ops[0].1, RowOp::Upsert { revive: false, .. }));
+    }
+
+    #[test]
+    fn a_sighting_no_newer_than_a_revocable_tombstone_is_skipped() {
+        // The row was read at t(10).
+        for at in [10, 20] {
+            assert_eq!(
+                sighting(Some(Tombstone::Revocable { at: t(at) })),
+                Step::Skip
+            );
+        }
     }
 
     #[test]

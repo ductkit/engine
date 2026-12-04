@@ -147,6 +147,7 @@ impl Engine {
                 long_poll: options.long_poll,
                 live,
                 messages: messages_tx,
+                units: Arc::new(tokio::sync::Mutex::new(())),
             }),
             keeper,
             control: deps.control,
@@ -289,6 +290,9 @@ struct Context {
     long_poll: Duration,
     live: Arc<Mutex<Live>>,
     messages: mpsc::UnboundedSender<Message>,
+    /// The unit gate (rule 9): held by a worker or backfill unit while it runs, so the
+    /// two never write at the same time.
+    units: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Context {
