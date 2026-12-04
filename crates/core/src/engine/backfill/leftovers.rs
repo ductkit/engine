@@ -172,15 +172,21 @@ impl Backfiller {
                         Ok(_) => {}
                     }
                 }
-                // Not live, or a permanent error: the worker applies rule 4 with its
-                // recheck. A soft-deleted row is restamped so it stops being a leftover.
-                // Not live is D5's evidence about the children; an error is none.
-                Ok(Fetch::DeletedStub { .. } | Fetch::NotFound { .. }) | Err(_) => {
-                    unseen |= fetch.is_err();
+                // Not live: the worker applies rule 4 with its recheck, and it is D5's
+                // evidence about the children. A soft-deleted row is restamped so it
+                // stops being a leftover.
+                Ok(Fetch::DeletedStub { .. } | Fetch::NotFound { .. }) => {
                     handed.push(key.clone());
                     if row.deleted {
                         ops.push(restamp);
                     }
+                }
+                // A permanent error says nothing about the children. The row is not
+                // restamped: it stays a leftover, so a repeat of this unit after a
+                // failed save retrieves it again and sets the flag again.
+                Err(_) => {
+                    unseen = true;
+                    handed.push(key.clone());
                 }
             }
         }

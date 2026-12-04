@@ -674,3 +674,42 @@ async fn children_of_a_parent_that_could_not_be_retrieved_are_not_removed() {
     assert_eq!(records[0].key, key(Invoice, "in_1"));
     completed_both(&w, t(SWEEP)).await;
 }
+
+#[tokio::test]
+async fn a_repeated_unit_keeps_the_children_of_a_parent_that_could_not_be_retrieved() {
+    let w = World::build(&[Invoice, InvoiceLineItem], true, |s| {
+        s.mappings.get_mut(&Invoice).unwrap().delete = DeleteMode::Soft {
+            deleted_at_column: "deleted_at".into(),
+        };
+    })
+    .await;
+    invoice(&w, "in_1", &["il_1a", "il_1b"]);
+    let stripe = Arc::new(RefusesOne {
+        inner: w.stripe.clone(),
+        id: "in_1".into(),
+    });
+    let mut bf = w.backfiller_on(stripe);
+    first_pass(&w, &mut bf).await;
+
+    soft_delete(&w, &key(Invoice, "in_1"), t(1500)).await;
+    w.stripe.hide_from_lists("in_1");
+    for did in [Did::Started, Did::Listed] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    // The invoice table's unit hands `in_1` over, then its save fails.
+    w.writes.fail_next(1, unavailable());
+    assert_eq!(
+        w.step(&mut bf).await.unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    w.clock.advance(S(1));
+    w.run(&mut bf, 20).await;
+
+    for kept in ["il_1a", "il_1b"] {
+        assert!(w.row(&line(kept)).is_some(), "{kept}");
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    assert!(!deleted_any(&w));
+    completed_both(&w, t(SWEEP)).await;
+}
