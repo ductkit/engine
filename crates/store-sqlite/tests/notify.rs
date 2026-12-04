@@ -110,20 +110,40 @@ async fn pending_returns_after_wait_when_nothing_is_published() {
 async fn old_heartbeats_are_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
-    let store = open(
+    let clock = clock();
+    let store = SqliteStore::open(
         &path,
+        clock.clone(),
         StoreOptions {
             heartbeat_retention: Duration::from_secs(60),
             ..StoreOptions::default()
         },
-    );
+    )
+    .unwrap();
     store.heartbeat("r", t(0)).await.unwrap();
+    clock.advance(Duration::from_secs(1000));
     store.heartbeat("r", t(1000)).await.unwrap();
     let raw = rusqlite::Connection::open(&path).unwrap();
     let n: i64 = raw
         .query_row("SELECT count(*) FROM heartbeats", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_far_future_heartbeat_does_not_prune_real_ones() {
+    let now = t(100_000);
+    let store = SqliteStore::open_in_memory(Arc::new(FakeClock::new(now)), StoreOptions::default())
+        .unwrap();
+    let hour = chrono::Duration::hours(1);
+    store.heartbeat("r", now - hour).await.unwrap();
+    store.heartbeat("r", now).await.unwrap();
+    store
+        .heartbeat("r", now + chrono::Duration::days(3650))
+        .await
+        .unwrap();
+    let silence = store.longest_silence(now - hour * 2, now).await.unwrap();
+    assert_eq!(silence, Duration::from_secs(3600));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

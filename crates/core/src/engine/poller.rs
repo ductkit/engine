@@ -40,12 +40,15 @@ pub struct CursorRecord {
     pub polled_at: Timestamp,
 }
 
-/// Stored at `keys::gap_report(scope)` as JSON.
+/// Stored at `keys::gap_report(scope)` as JSON. Never deleted; later reports merge into it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GapReport {
+    /// The latest detection.
     pub detected_at: Timestamp,
+    /// The earliest last poll among the reports merged into this one.
     pub last_polled_at: Timestamp,
-    pub stream: EventStream,
+    /// Every stream that reported, each once, in report order.
+    pub streams: Vec<EventStream>,
 }
 
 /// What one poll did.
@@ -150,16 +153,25 @@ impl EventPoller {
             .offline_backfill_after
             .min(EVENT_RETENTION);
         let gap_after = TimeDelta::from_std(gap_after).unwrap_or(TimeDelta::MAX);
+        // The gap is measured from the last poll, not from the cursor's `created`: a cursor
+        // whose `created` is old while polls were recent loses nothing, because every poll
+        // since asked from that `created` and Stripe still held those events.
         if now.signed_duration_since(cursor.polled_at) > gap_after {
-            let report = GapReport {
+            let gap_key = keys::gap_report(&scope);
+            let stored = read_json::<GapReport>(&*self.store, &gap_key);
+            let mut report = GapReport {
                 detected_at: now,
                 last_polled_at: cursor.polled_at,
-                stream: self.stream,
+                streams: vec![self.stream],
             };
-            let ops = [
-                put_json(keys::gap_report(&scope), &report),
-                put_json(cursor_key, &fresh),
-            ];
+            if let Some(earlier) = self.bounded("gap report read", stored).await? {
+                report.last_polled_at = report.last_polled_at.min(earlier.last_polled_at);
+                report.streams = earlier.streams;
+                if !report.streams.contains(&self.stream) {
+                    report.streams.push(self.stream);
+                }
+            }
+            let ops = [put_json(gap_key, &report), put_json(cursor_key, &fresh)];
             self.bounded("gap report write", self.store.write(token, &ops))
                 .await?;
             self.seen = SeenEvents::default();
@@ -726,7 +738,7 @@ mod tests {
             Some(GapReport {
                 detected_at: t(start),
                 last_polled_at: polled_at,
-                stream: EventStream::V1
+                streams: vec![EventStream::V1]
             })
         );
         assert_eq!(
@@ -738,6 +750,64 @@ mod tests {
         );
         assert!(w.pending().await.is_empty());
         assert!(w.stripe.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_gap_keeps_the_earlier_last_poll() {
+        let s = settings();
+        let w = World::new(1_000_000);
+        w.put_cursor(&CursorRecord {
+            created: Some(t(0)),
+            polled_at: t(0),
+        })
+        .await;
+        let mut v1 = w.poller(EventStream::V1);
+        assert!(poll(&mut v1, &s).await.gap);
+        w.store
+            .write(
+                TOKEN,
+                &[StoreOp::Put {
+                    key: keys::event_cursor(&Scope::Platform, EventStream::V2),
+                    value: serde_json::to_vec(&CursorRecord {
+                        created: Some(t(500)),
+                        polled_at: t(500),
+                    })
+                    .unwrap(),
+                }],
+            )
+            .await
+            .unwrap();
+        w.at(9_000_000);
+        let mut v2 = w.poller(EventStream::V2);
+        assert!(poll(&mut v2, &s).await.gap);
+        assert_eq!(
+            w.gap().await,
+            Some(GapReport {
+                detected_at: t(9_000_000),
+                last_polled_at: t(0),
+                streams: vec![EventStream::V1, EventStream::V2]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_cursor_with_recent_polls_reports_no_gap() {
+        let s = settings();
+        let start = 100 * 24 * 3600;
+        let w = World::new(start);
+        let created = t(start) - chrono::Duration::days(40);
+        w.put_cursor(&CursorRecord {
+            created: Some(created),
+            polled_at: t(start) - chrono::Duration::seconds(5),
+        })
+        .await;
+        let spy = spy(empty_page);
+        let mut p = w.poller_on(EventStream::V1, spy.clone());
+        assert!(!poll(&mut p, &s).await.gap);
+        assert_eq!(w.gap().await, None);
+        let requests = spy.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].created_gte, Some(created));
     }
 
     #[tokio::test]

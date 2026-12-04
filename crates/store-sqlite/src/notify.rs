@@ -361,6 +361,9 @@ impl NotificationSink for SqliteStore {
 
     async fn heartbeat(&self, receiver: &str, at: Timestamp) -> Result<(), PortError> {
         let receiver = receiver.to_owned();
+        // Pruned against the earlier of the beat and the store's clock, so a beat stamped
+        // far in the future cannot delete the real ones.
+        let prune_from = ts_to_db(at.min(self.clock.now()));
         let at = ts_to_db(at);
         let retention =
             i64::try_from(self.options.heartbeat_retention.as_micros()).unwrap_or(i64::MAX);
@@ -375,7 +378,7 @@ impl NotificationSink for SqliteStore {
             .map_err(port_error)?;
             tx.execute(
                 "DELETE FROM heartbeats WHERE at < ?1",
-                [at.saturating_sub(retention)],
+                [prune_from.saturating_sub(retention)],
             )
             .map_err(port_error)?;
             tx.commit().map_err(port_error)
