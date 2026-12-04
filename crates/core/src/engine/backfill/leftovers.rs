@@ -50,13 +50,14 @@ impl Backfiller {
         let Phase::Leftovers { kind: at, after } = record.phase.clone() else {
             unreachable!("a page of leftovers is taken in the leftovers phase");
         };
-        let (table, after) = if at == kind || record.covers.contains_key(&at) {
-            (at, after)
+        let table = if at == kind || record.covers.contains_key(&at) {
+            Some(at)
         } else {
-            match next_table(kind, &record.covers, at) {
-                Some(table) => (table, None),
-                None => return self.complete(kind, group, permit.token).await,
-            }
+            next_table(kind, &record.covers, at)
+        };
+        let after = if table == Some(at) { after } else { None };
+        let Some(table) = table.filter(|t| *t == kind || !record.children_unseen) else {
+            return self.complete(kind, group, permit.token).await;
         };
         if table == kind {
             self.listed_leftovers(kind, record, after, permit, ctx)
@@ -71,7 +72,7 @@ impl Backfiller {
     async fn listed_leftovers(
         &mut self,
         kind: EntityType,
-        record: PassRecord,
+        mut record: PassRecord,
         after: Option<RowKey>,
         permit: Permit,
         ctx: &PassContext<'_>,
@@ -126,6 +127,9 @@ impl Backfiller {
         let mut ops: Vec<(EntityKey, RowOp)> = Vec::new();
         let mut revived: Vec<EntityKey> = Vec::new();
         let mut handed: Vec<EntityKey> = Vec::new();
+        // Parents handed over for any reason but being gone: their children were not
+        // written, so no child row of this pass can be judged a leftover.
+        let mut unseen = false;
         for (row, key) in page.rows.iter().zip(&keys) {
             let tombstone = tombstones.get(key).copied();
             let restamp = (key.clone(), restamp(settings, kind, &row.key, &record));
@@ -152,7 +156,10 @@ impl Backfiller {
                     );
                     match planned {
                         // D16: a value that does not fit its column; the worker parks it.
-                        Err(_) => handed.push(key.clone()),
+                        Err(_) => {
+                            handed.push(key.clone());
+                            unseen = true;
+                        }
                         Ok(Step::Write {
                             ops: planned,
                             tombstone,
@@ -167,7 +174,9 @@ impl Backfiller {
                 }
                 // Not live, or a permanent error: the worker applies rule 4 with its
                 // recheck. A soft-deleted row is restamped so it stops being a leftover.
+                // Not live is D5's evidence about the children; an error is none.
                 Ok(Fetch::DeletedStub { .. } | Fetch::NotFound { .. }) | Err(_) => {
+                    unseen |= fetch.is_err();
                     handed.push(key.clone());
                     if row.deleted {
                         ops.push(restamp);
@@ -182,6 +191,7 @@ impl Backfiller {
         };
         self.revoke(permit.token, &revived).await?;
         self.tell_written(&ops, &outcomes, &record).await?;
+        record.children_unseen |= unseen;
         self.hand_over(handed, now, &mut report).await?;
         self.save_page(kind, kind, record, &page, permit).await?;
         Ok(report)
@@ -348,20 +358,22 @@ impl Backfiller {
                 kind: table,
                 after: Some(next.clone()),
             },
-            None => match next_table(kind, &record.covers, table) {
-                Some(next) => Phase::Leftovers {
-                    kind: next,
-                    after: None,
-                },
-                None => Phase::Done,
-            },
+            None => {
+                match next_table(kind, &record.covers, table).filter(|_| !record.children_unseen) {
+                    Some(next) => Phase::Leftovers {
+                        kind: next,
+                        after: None,
+                    },
+                    None => Phase::Done,
+                }
+            }
         };
         self.save(permit.token, kind, record).await
     }
 }
 
 /// The table after `table` in the walk: the first covered child type after it in
-/// `EntityType` order, or the first one at all after the listed type `kind`.
+/// `EntityType` order, or the first one at all after the listed type.
 fn next_table(
     kind: EntityType,
     covers: &BTreeMap<EntityType, Generation>,

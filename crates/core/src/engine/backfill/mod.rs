@@ -396,6 +396,7 @@ impl Backfiller {
             rows: 0,
             leftovers: 0,
             restarted: false,
+            children_unseen: false,
         };
         self.save(token, kind, record).await?;
         self.in_hand = Some(kind);

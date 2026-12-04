@@ -197,7 +197,9 @@ impl Backfiller {
         }
         observers.deliver(events).await?;
 
-        // Step 7: what could not be written goes to the worker (D16).
+        // Step 7: what could not be written goes to the worker (D16). Its children were
+        // not written: their absence from this pass proves nothing.
+        record.children_unseen |= !handed.is_empty();
         self.hand_over(handed, now, &mut report).await?;
 
         // Step 8: the progress.

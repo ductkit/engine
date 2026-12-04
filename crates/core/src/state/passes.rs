@@ -31,6 +31,11 @@ pub struct PassRecord {
     pub leftovers: u64,
     /// The listing was restarted after a refused cursor.
     pub restarted: bool,
+    /// A parent was handed to the worker in this pass without its child list having
+    /// been written, so absence from this pass is no evidence about any child row: the
+    /// pass settles no child type's leftovers.
+    #[serde(default)]
+    pub children_unseen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,6 +227,7 @@ mod tests {
             rows: 40,
             leftovers: 1,
             restarted: false,
+            children_unseen: false,
         }
     }
 

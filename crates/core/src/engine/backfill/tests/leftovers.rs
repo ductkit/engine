@@ -573,3 +573,104 @@ async fn a_child_leftover_page_scans_under_the_gate() {
     assert!(w.row(&line("il_2")).is_none());
     assert!(w.row(&line("il_1")).is_some());
 }
+
+/// Invoices whose `total` goes into a `BigInt` column: a non-number cannot be projected.
+async fn totals_world() -> World {
+    World::build(&[Invoice, InvoiceLineItem], true, |s| {
+        s.mappings
+            .get_mut(&Invoice)
+            .unwrap()
+            .columns
+            .push(ColumnMap {
+                path: "total".into(),
+                column: "total".into(),
+                ty: ColumnType::BigInt,
+            });
+    })
+    .await
+}
+
+/// An invoice with its line items embedded and a `total`.
+fn invoice_with_total(w: &World, id: &str, lines: &[&str], total: serde_json::Value) {
+    let data: Vec<_> = lines
+        .iter()
+        .map(|line| json!({"id": line, "invoice": id}))
+        .collect();
+    w.stripe.put(
+        &Scope::Platform,
+        Invoice,
+        json!({"id": id, "total": total, "lines": {"data": data, "has_more": false}}),
+    );
+}
+
+/// The pass completed with `done` records for both types, started at `at`.
+async fn completed_both(w: &World, at: Timestamp) {
+    let state = w.state().await;
+    assert!(state.passes.is_empty(), "the pass completed");
+    for kind in [Invoice, InvoiceLineItem] {
+        assert_eq!(state.done[&kind].started_at, at, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn children_of_a_parent_that_could_not_be_projected_are_not_removed() {
+    let w = totals_world().await;
+    invoice_with_total(&w, "in_1", &["il_1a", "il_1b"], json!(5));
+    invoice_with_total(&w, "in_2", &["il_2a", "il_2b"], json!(7));
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    invoice_with_total(&w, "in_1", &["il_1a", "il_1b"], json!("lots"));
+    invoice_with_total(&w, "in_2", &["il_2a"], json!(7));
+    w.run(&mut bf, 20).await;
+
+    for kept in ["il_1a", "il_1b", "il_2a", "il_2b"] {
+        assert!(w.row(&line(kept)).is_some(), "{kept}");
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    assert!(!deleted_any(&w), "no child is removed in this pass");
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key(Invoice, "in_1"));
+    completed_both(&w, t(SWEEP)).await;
+
+    // With the projection problem gone, the next sweep removes the removed line item.
+    invoice_with_total(&w, "in_1", &["il_1a", "il_1b"], json!(5));
+    let next = SWEEP + 86_400;
+    w.advance_to(t(next));
+    w.run(&mut bf, 20).await;
+    assert!(w.row(&line("il_2b")).is_none());
+    assert_eq!(
+        w.tombstone(&line("il_2b")).await,
+        Some(Tombstone::Revocable { at: t(next) })
+    );
+    for kept in ["il_1a", "il_1b", "il_2a"] {
+        assert!(w.row(&line(kept)).is_some(), "{kept}");
+    }
+    completed_both(&w, t(next)).await;
+}
+
+#[tokio::test]
+async fn children_of_a_parent_that_could_not_be_retrieved_are_not_removed() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1a", "il_1b"]);
+    let stripe = Arc::new(RefusesOne {
+        inner: w.stripe.clone(),
+        id: "in_1".into(),
+    });
+    let mut bf = w.backfiller_on(stripe);
+    first_pass(&w, &mut bf).await;
+
+    w.stripe.hide_from_lists("in_1");
+    w.run(&mut bf, 20).await;
+
+    for kept in ["il_1a", "il_1b"] {
+        assert!(w.row(&line(kept)).is_some(), "{kept}");
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    assert!(!deleted_any(&w));
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key(Invoice, "in_1"));
+    completed_both(&w, t(SWEEP)).await;
+}

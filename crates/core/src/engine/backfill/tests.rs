@@ -922,6 +922,7 @@ async fn the_pass_of_a_type_no_longer_mapped_is_deleted() {
         rows: 5,
         leftovers: 0,
         restarted: false,
+        children_unseen: false,
     };
     w.put(keys::pass(&Scope::Platform, Product), &record).await;
     let mut bf = w.backfiller();
