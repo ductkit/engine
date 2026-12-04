@@ -2,7 +2,7 @@
 
 Status: approved · Crates: `crates/core`, `crates/sync`, new `crates/relay`, `crates/agent`, `crates/store-sqlite` · Tested against `crates/stripe-mock`
 
-Section 12 lists every decision. All were made or confirmed in conversation on 2026-12-02.
+Section 12 lists every decision. All were made or confirmed in conversation on 2026-12-02, except the later groups, which carry their own dates; stage 4's await confirmation.
 
 ## 1. Intent
 
@@ -74,7 +74,7 @@ These are the engine's contract. Each is a pure function or a trait contract, te
 
 1. **Events are hints.** A webhook or polled event only says "entity X may have changed". The engine always refetches the entity from Stripe and writes what it fetched. Event payloads are never written.
 2. **Entity identity is (account, type, id).** For the platform's own objects, `account` is the platform's account ID, never null. The engine reads that ID from `GET /v1/account` at start, which also checks the key; the mock gains that endpoint, and the test verifier maps the mock's null platform scope to it. An optional setting states the expected ID: the engine checks the fetched ID against it, and uses it alone when the key is not permitted to read the account. If neither source gives an ID, the pipeline halts. On first run the engine stores the ID in its datastore; if a later start resolves to a different account, the pipeline halts with a permanent error and writes nothing. Refetches for a connected account send `Stripe-Context`.
-3. **Fetch-time guard.** Every fetched object carries `fetched_at`: the engine clock's reading just before the request was sent. A write replaces a row only if its `fetched_at` is newer than the row's. For rows from a list page, `fetched_at` is that of the page request.
+3. **Fetch-time guard.** Every fetched object carries `fetched_at`: the engine clock's reading just before the request was sent, which is when the rate limiter lets it through, not when the caller asked, so two fetches of one entity on different lanes are ordered by when they were sent. A write replaces a row only if its `fetched_at` is newer than the row's. For rows from a list page, `fetched_at` is that of the page request.
 4. **A confirmed delete is final.** Stripe never reuses IDs. Once an entity's deletion is confirmed, it is never written as live again.
    - The engine keeps a permanent tombstone (entity key and time) in its datastore for every confirmed delete, whatever the table's delete mode, and checks it before writing. In a soft-delete table the row is also marked with `deleted_at` if it exists; no stub row is inserted for an entity that was never written.
    - A delete is **confirmed** by a deleted stub from Stripe (`deleted: true`), or by a "not found" for an entity that a delete event has named. The registry says which event types are real deletes (`customer.subscription.deleted` is a cancel, not a delete).
@@ -163,7 +163,7 @@ The engine renews well before expiry. If it cannot renew, it stops all work befo
 
 Two sides, so webhook ingest can run without the engine.
 
-- **Publish** (not fenced; used by ingest and the event poller): a batch of `{account, type, id, source, observed_at, delete_seen}`. The store assigns the sequence and merges into the entity's pending record. `delete_seen` is set when the source was a real delete event, and stays set on the record once any notification set it (rule 4).
+- **Publish** (not fenced; used by ingest and the event poller, and by the engine for a resync command, a confirming refetch, and a row a backfill or sweep cannot settle itself, with source `Leftover`; section 9.4): a batch of `{account, type, id, source, observed_at, delete_seen}`. The store assigns the sequence and merges into the entity's pending record. `delete_seen` is set when the source was a real delete event, and stays set on the record once any notification set it (rule 4).
 - **Pending** (engine): up to N due records, each with its entity and current sequence, plus the time the next record becomes due. The query can exclude entity types, accounts and individual entities, so halted types, disconnected accounts and entities already being processed do not crowd out the rest. The long-poll wakes only on a publish; the engine sleeps on its own clock until the next-due time.
 - **Acknowledge** (fenced): a batch of `(entity, sequence)`; clears per rule 5.
 - **Defer** (fenced): a batch; retry an entity later, recording the attempt and error. Each item carries the sequence the engine started from and is ignored if a newer notification has arrived since. A new notification makes an error-deferred record due at once, but does not shorten the wait of a record deferred for a delete recheck (rule 4).
@@ -217,13 +217,13 @@ Not a trait: the engine exposes a snapshot any host can serve. It contains:
 - pipeline state (standby, running, paused, halted) and lease details;
 - each task's state, restart count and last error;
 - applied config version;
-- per entity type: generation, backfill progress, last sweep and next sweep, whether halted;
+- per entity type: generation, whether halted, the pass under way on a listed type (reason, start, phase shown as "listing" or "leftovers", rows written, leftovers scanned), the last completed pass that covered the type (backfill or sweep, with its reason, start, end and counts), and when the next scheduled sweep is due;
 - notification stats (section 7.6);
 - event-poll lag for v1 and v2, time of the last webhook;
 - Stripe: last successful call, rate-limit usage;
 - target: last write, latency, clock skew, connected agents;
 - open error conditions;
-- whether convergence is guaranteed (rule 10).
+- whether convergence is guaranteed (rule 10): true exactly when scheduled sweeps are on.
 
 ## 8. Settings and mappings
 
@@ -257,7 +257,8 @@ Mappings are validated twice: against the OpenAPI spec (the field path exists on
 
 - Limits, schedules, thresholds and secret references apply at once.
 - Any change to an entity type's mapping gives that type a new generation, with one exception: a change that only removes columns applies at once with no new generation, since it needs no data. A rename counts as a removal plus an addition and does start one. Generations are per type. The engine stores each applied mapping to detect and classify changes.
-- A new type starts at its first generation and is backfilled. A removed type stops syncing; its rows are left alone.
+- A new type starts at its first generation and is backfilled. A removed type stops syncing; its rows are left alone. A type removed and added again gets a new generation.
+- A type whose mapping has a problem (a `settings/{type}` or `target/{type}` error) keeps its applied mapping and generation until the problem is cleared.
 
 **Generations are in place.** The key stays (account, id). A write overwrites the row and stamps the current generation. When the type's backfill completes, rows still on an older generation are leftovers (section 9.4).
 
@@ -270,9 +271,10 @@ The supervisor owns these tasks:
 - **Lease keeper.** Acquires and renews the lease. Without it the instance is on standby: it serves status and nothing else.
 - **Event pollers**, one for v1 and one for v2, each if enabled.
 - **Notification workers.**
-- **Backfiller.**
-- **Sweeper.**
+- **Backfiller.** It runs every backfill and every sweep, one pass at a time (section 9.4). A separate sweeper would only take turns with it.
 - **Control handler.**
+
+The worker and the backfiller share one lock, the unit gate, so they never write at the same time (rule 9). The worker holds it from reading its records to settling them; the backfiller holds it from reading tombstones to saving its progress, and never during a Stripe call. A page of a child type's leftovers makes no Stripe call and holds it from its scan to its save.
 
 Webhook ingest is not an engine task (section 9.6).
 
@@ -282,7 +284,7 @@ Webhook ingest is not an engine task (section 9.6).
   - Connect webhooks are the live source for connected accounts. Sweeps are the safety net.
   - Connected accounts' events are polled as well, **on by default**, behind a setting that can turn it off. A second setting gives the share of the events rate limit that connected accounts may use; the platform scope keeps the rest. Accounts are polled in rotation, the one polled longest ago first, so no account is starved and an outage is caught up in the same order. The choice of which account is next is a separate scheduling policy, so it can be replaced later (for example by one weighted towards active accounts).
   - One full rotation takes the number of accounts divided by the connected accounts' share of the events rate, per stream: at the defaults (5 requests a second, half of them for connected accounts) about 7 minutes for 1,000 accounts and about 11 hours for 100,000. Gap detection for a connected scope has to allow for that (section 15.5).
-  - With that polling off, a connected account has no event cursor and so no gap detection of its own. Its changes are lost only if the webhook receiver was unreachable for longer than Stripe keeps retrying (about three days). So two signals backfill every scope: the platform's cursor falling out of retention, and **receiver silence**, a gap in the receiver's heartbeat (section 9.6) longer than a configurable threshold, which defaults to a little under Stripe's retry window. The engine merely being offline does not backfill connected accounts, because a receiver that stayed up kept queueing their notifications.
+  - With that polling off, a connected account has no event cursor and so no gap detection of its own. Its changes are lost only if the webhook receiver was unreachable for longer than Stripe keeps retrying (about three days). So two signals backfill every scope: the platform's cursor falling out of retention, and **receiver silence**, a gap in the receiver's heartbeat (section 9.6) longer than a configurable threshold, which defaults to a little under Stripe's retry window. The engine merely being offline does not backfill connected accounts, because a receiver that stayed up kept queueing their notifications. Stage 4 runs the platform scope only, so receiver silence counts there only while no event poller is on; with a poller on, the cursor already detects gaps (section 12, stage 4 decision 10). Connected scopes are stage 9's (section 15.5).
 - Cursors, gap detection and backfill state are keyed by scope.
 - Each poller keeps a cursor per scope in the datastore. The event lists are eventually consistent: an event can become visible after a newer one did. So the cursor advances only to the newest event that is at least a **settle age** old (a setting, in seconds, measured from the event's `created` against the engine clock). Younger events are still acted on at once, but stay ahead of the cursor and are read again on later polls until they have aged past it.
 - The poller drops event IDs it has already acted on, so a re-read publishes nothing new. That set is held in memory only: after a restart or failover the events ahead of the cursor are published once more, which is harmless because notifications only cause a refetch.
@@ -301,27 +303,37 @@ The first build covers seven types. Five are the ones the reference consumer com
 
 ### 9.4 Backfill, generations and sweeps
 
-A backfill pages each type's list in each scope and writes rows straight from the pages. Progress is saved per page, so it resumes after a restart. Event polling is running before a backfill starts, so changes made during it arrive as notifications.
+A backfill and a sweep are one kind of **pass**; only the reason differs, and with it the observer events. A pass covers one listed type in one scope and the mapped child types under it, which have no pass of their own. It pages the listed type's list and writes rows straight from the pages, each parent with its whole child list. Then it settles the leftovers (below) and completes. Progress is saved per unit (a list page, a page of leftovers, the completion), in the same order of effects as the worker's (rule 6, section 7.9), so a pass resumes after a restart and a repeated unit sends the same event IDs. The backfiller runs one pass at a time, listed types in a fixed order.
 
-A backfill starts when:
+Event polling is running before a pass starts, so changes made during it arrive as notifications: no pass starts in a scope before every poller that is on has its event cursor there.
 
-- a type has no completed backfill for its current generation (first run, new type, mapping change);
-- a poller reports a gap for a scope;
-- the platform's cursor fell out of retention, or the webhook receiver was silent past its threshold (every scope; section 9.2);
-- Connect is enabled and a connected account is new to the engine (connected accounts are backfilled exactly like the platform account);
-- a control command asks.
+A type needs a pass when:
 
-A **sweep** is the same pass on a schedule, without a generation change.
+- it has no completed pass for its current generation (first run, new type, mapping change);
+- a poller reported a gap for the scope;
+- the webhook receiver was silent past its threshold while no poller is on (section 9.2);
+- Connect is enabled and a connected account is new to the engine (connected accounts are backfilled exactly like the platform account; stage 9);
+- a control command asks, or an error is cleared (section 9.5);
+- the sweep interval has run out since its last pass started, or a sweep command asks. That pass is a **sweep**.
 
-When a connected account disconnects (its requests return `account_invalid`), the engine marks that scope disconnected, stops all work for it, leaves its rows untouched and emits an observer event. This is not an error and halts nothing. Sweeps skip the scope, so its rows are never leftovers. Status lists disconnected scopes. A scope that reconnects is backfilled like a new one.
+The triggers are times, not flags: a gap report, a silence detection or a command stores when it happened, and a type needs a pass when the earliest start among its group's last completed passes is before it. Gap reports and demands are never deleted.
 
-After either pass, **leftovers** are rows the pass did not touch: rows on an older generation after a backfill, or rows with `fetched_at` before the sweep began. Each leftover is retrieved from Stripe before anything is removed, because a list can omit an entity that still exists. A live one is written normally. A deleted one is handled per rule 4 and the table's delete mode. A leftover the engine already holds a confirmed tombstone for is not retrieved: its row, which can only be a soft-deleted one, is restamped with the new generation and fetch time and kept.
+A list cursor that Stripe refuses (its object was deleted) restarts the listing once, in the same pass. A second refusal is an error of the type. A row that cannot be written from a page (a value that does not fit its column, or a child list that fails because the parent was deleted meanwhile) is handed to the notification worker, which defers and parks it like any other; the page goes on.
+
+When a connected account disconnects (its requests return `account_invalid`), the engine marks that scope disconnected, stops all work for it, leaves its rows untouched and emits an observer event. This is not an error and halts nothing. Sweeps skip the scope, so its rows are never leftovers. Status lists disconnected scopes. A scope that reconnects is backfilled like a new one. This is stage 9's and not built yet (section 15.5).
+
+After the listing, **leftovers** are the rows of a covered table that the pass did not touch: rows with a generation below the type's current one, or with `fetched_at` before the pass started. They are settled table by table, the listed type first.
+
+- **Leftovers of the listed type** are retrieved from Stripe before anything is removed, because a list can omit an entity that still exists. A live one is written like a page row, with its children. One that is not live (a deleted stub or "not found") is handed to the notification worker as a notification with source `Leftover`, and the worker applies rule 4 with its recheck; if its row is soft-deleted, the row is also restamped with the pass's start and generation, so it stops being a leftover of this pass. One whose retrieve fails with a permanent error is handed over the same way but not restamped, so a repeat of the unit retrieves it again.
+- **Leftovers of a child type** are removed without a retrieve, per the table's delete mode, with a revocable tombstone dated at the pass's start (rule 4). The pass wrote each parent's whole child list, so absence from it is the evidence. For subscription items, which do have a retrieve endpoint, this departs from "each leftover is retrieved".
+- That evidence is missing when a parent was handed to the worker for a reason other than being gone: a value that does not fit its column, a child list that failed, or a retrieve that failed with a permanent error. The pass then removes and restamps no child row. The child types still get their completion record, so their stale rows wait for a later pass.
+- A leftover the engine already holds a confirmed tombstone for is not retrieved: its row, which can only be a soft-deleted one, is restamped with the pass's start and generation and kept.
 
 ### 9.5 Errors, pausing and halting
 
 - A task that fails is restarted with backoff (1 s, doubling to 60 s). Its failures are counted and timed: a streak of failures starts at the first and ends at the next success. A streak does not span a period in which the task was not running.
 - When a task fails again after failing continuously for the threshold (`halt_failing_task_after`, 10 minutes by default), or on a permanent error, the affected entity type is halted if the problem is confined to one type (schema mismatch, missing key permission). Otherwise the pipeline is halted. A setting makes any type-level halt stop the whole pipeline instead, for users who need their tables to move together.
-- A halted type's notifications keep collecting, merged per entity. When its error is cleared it drains them, or is backfilled if it was halted longer than the offline threshold.
+- A halted type's notifications keep collecting, merged per entity. A pass over a halted listed type is set aside and resumes when the type does; a halted child type drops out of its parent's pass, and its rows are left as they are. When a type's error is cleared it drains its notifications. Clearing also asks for a backfill of the type's listed type when the type is a child type, because the live path skipped its rows while it was halted, or when the error was first seen longer ago than the offline threshold. This holds whether the error is cleared through control or clears itself.
 - A halted or paused pipeline keeps its lease keeper, control handler and status running and does no other work.
 - Each error is a record with an ID, kind, component, first and last time seen, count and message. Clearing it through control resumes the work.
 
@@ -487,13 +499,40 @@ These answer the questions section 15.1 left to stage 3b (1 to 8), and record wh
 26. *(confirmed)* `ErrorScope` is stored in snake_case, externally tagged: `"pipeline"`, `"notice"`, `{"type": "customer"}`.
 27. *(confirmed by the user, 2026-12-03)* A task halts on time, not on a count: a failing step halts its type or the pipeline once the task has been failing continuously for `halt_failing_task_after` (default 10 minutes; zero halts on the first counted failure), measured on the engine clock from the first failure of the streak. Earlier failures are retried with backoff and a `TaskRestarted` notice. This replaces `max_task_restarts`, which halted after about half a minute of outage. Session start steps follow the same rule; permanent errors halt at once. A streak does not span a period in which the task was not running: it starts clean with each session, each start of the loops, and each time the pipeline stops or starts running, and a fenced session's reason is shown in status without starting one.
 
+**Decided while building stage 4 (2026-12-04), awaiting confirmation**
+
+Items 1 to 16 are the stage 4 plan's decisions D1 to D16, each recorded with any change made while building. Items 17 to 22 were decided while building. None has been confirmed yet.
+
+1. *(awaiting confirmation)* A backfill and a sweep are one pass. Its leftovers are the rows of a covered table with a generation below the current one, or with `fetched_at` before the pass started (section 9.4).
+2. *(awaiting confirmation)* One task, the backfiller, runs every pass, one at a time, listed types in `EntityType` order. Section 9.1 listed a backfiller and a sweeper; they would only take turns.
+3. *(awaiting confirmation)* A pass over a listed type covers the mapped child types under it. A child type has no pass of its own.
+4. *(awaiting confirmation)* Each leftover of a listed type is retrieved, on the background lane of the rate limiter. A live one is written like a page row, with its children. One that is not live is handed to the notification worker as a notification with source `Leftover`, which applies rule 4 with its recheck. A row with a confirmed tombstone is restamped without a retrieve. Changed while building: a soft-deleted leftover is restamped only when its retrieve was not live, not when the retrieve failed. A restamp after a failed retrieve hid the row from a repeat of the unit, so a failed save lost item 5's flag and the repeat removed the children of a parent it had not seen. A leftover whose retrieve fails with a permanent error is handed over and stays a leftover.
+5. *(awaiting confirmation)* The leftovers of a child type are removed without a retrieve, with a revocable tombstone dated at the pass's start, because their parent was listed or retrieved in the pass with its whole child list. This departs from "each leftover is retrieved" for subscription items, which do have a retrieve endpoint. Changed while building, narrowed: a pass removes child leftovers only when it saw every parent's child list. The pass record's `children_unseen` is set when a parent is handed to the worker for a reason other than being gone (a projection error, a failed child list, a permanent retrieve error). With it set the pass removes and restamps no child row, and the child types still get their completion record, so their stale rows wait for a later pass. The plan's version removed live child rows on weak evidence, against rule 4. The cost: child rows of children really deleted stay until the first pass in which every parent could be written.
+6. *(awaiting confirmation)* Rule 9 between the worker and the backfiller is one lock, the unit gate. The worker holds it from reading its records to settling them; the backfiller holds it from reading tombstones to saving progress, not during its Stripe calls (section 9.1).
+7. *(awaiting confirmation)* `fetched_at` is the engine clock's reading when the rate limiter lets the request through, not when the caller asked (rule 3).
+8. *(awaiting confirmation)* Generations are published with the settings version they were computed for, and a loop skips its step while the two differ. A type removed from the settings and added again gets a new generation.
+9. *(awaiting confirmation)* Passes are triggered by times, not flags: a type needs a pass when its group's last completed pass started before the newest demand (gap, silence, command) or is older than the sweep interval. Gap reports and demands are never deleted.
+10. *(awaiting confirmation)* Receiver silence backfills a scope only when no event poller is on for it, and at most once per threshold. With a poller on, the cursor already detects gaps. As built, silence counts only when webhooks are on and both pollers are off.
+11. *(awaiting confirmation)* No pass starts before the scope has an event cursor for every poller that is on (section 9.4).
+12. *(awaiting confirmation)* A list page request that carries a cursor and fails as invalid (the cursor's object was deleted) restarts the listing once, keeping the pass's start time. A second refusal is a type error.
+13. *(awaiting confirmation)* Event identity for a page: `{account}/{type}/{id}#p{pass start in µs}.{unit}#{tag}`, so a repeated unit sends the same IDs. A pass's own events (started, completed) are `{account}/{type}#p{pass start in µs}#{tag}`.
+14. *(awaiting confirmation)* Clearing a type error asks for a backfill of the type's listed type when the type is a child type (the live path skipped it while halted), or when the error is older than `offline_backfill_after` (section 9.5).
+15. *(awaiting confirmation)* `convergence_guaranteed` in status is true exactly when `schedule.sweep_interval` is set.
+16. *(awaiting confirmation)* A row that cannot be written from a page (a projection error, or a child list that fails as invalid because the parent was deleted meanwhile) is handed to the worker as a notification, which defers and parks it like any other. The page goes on.
+17. *(awaiting confirmation)* A pass record has a third phase, `Done`, between the last page of leftovers and the completion. Status shows it as "leftovers".
+18. *(awaiting confirmation)* A type with a `settings/{type}` or `target/{type}` error keeps its applied mapping. If its stored record is marked removed, it is reconciled against no mapping, so it stays removed and its generation does not move; reconciling it against its own mapping would have bumped it. Applying mappings runs again after an error is cleared, not only when the settings version changes, so a type whose target error is cleared under the same version gets its new generation.
+19. *(awaiting confirmation)* The rows and leftovers counts in each covered type's completion record are those of the whole pass, since the pass record keeps one count of each.
+20. *(awaiting confirmation)* A pass over a listed type that is halted keeps its record and resumes when the type does; one over a type no longer mapped is deleted.
+21. *(awaiting confirmation)* `Backfill` and `SweepNow` are accepted while the pipeline is paused or halted. The pass runs once it runs again.
+22. *(awaiting confirmation)* Item 14 applies to every type error, whatever component raised it. It asks for no pass when the listed type is no longer mapped.
+
 **Open, not blocking**
 
 Nothing at present. The last open question, connected-account polling, was settled on 2026-12-04: it is on by default when Connect is enabled, and accounts are polled in rotation (section 9.2). Weighting towards active accounts, or polling only to catch up after an outage, were the alternatives; either can replace rotation later through the scheduling policy.
 
 ## 13. Build order
 
-Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, throttle, account resolution, HTTP Stripe client, event poller) and 3b (the rest). Stages 1, 2, 3a and 3b are built. Section 15 lists what they left open and which stage picks it up.
+Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, throttle, account resolution, HTTP Stripe client, event poller) and 3b (the rest). Stages 1, 2, 3a, 3b and 4 are built. Section 15 lists what they left open and which stage picks it up.
 
 1. Core types, traits, rules, fakes, settings and mapping validation.
 2. SQLite store.
@@ -514,9 +553,9 @@ Each stage gets its own plan. Stage 3 was split in two: 3a (lease keeper, thrott
 - Where the shared OpenAPI reading code lives.
 - How the engine clock is driven from the mock's virtual clock in tests.
 
-## 15. Deferred from stages 1, 2, 3a and 3b
+## 15. Deferred from stages 1, 2, 3a, 3b and 4
 
-These items were put off in the plans and reviews of stages 1, 2, 3a and 3b. The stage 1 to 3a items were checked against the code on 2026-12-03 (branch `feat/engine-live-3a`, commit `9163ecd`); stage 3b's were added when it was built (branch `feat/engine-live-3b`, commit `c003eb2`). Each is listed under the stage that should pick it up. The plan for that stage takes its items from here and deletes them when done. Items that were deferred and have since been fixed are not listed.
+These items were put off in the plans and reviews of stages 1, 2, 3a, 3b and 4. The stage 1 to 3a items were checked against the code on 2026-12-03 (branch `feat/engine-live-3a`, commit `9163ecd`); stage 3b's were added when it was built (branch `feat/engine-live-3b`, commit `c003eb2`), and stage 4's when it was built (branch `feat/engine-backfill-4`, commit `0c58d6d`), before its whole-branch review. Each is listed under the stage that should pick it up. The plan for that stage takes its items from here and deletes them when done. Items that were deferred and have since been fixed are not listed.
 
 An item marked **(overdue)** was assigned to a stage that is already built, or is required of code that is already built, and was missed there.
 
@@ -526,27 +565,11 @@ Built; nothing is left here. Every item the earlier stages assigned to 3b is don
 
 - the four `pending` items of the SQLite store, to 15.6 (the largest backlog the end-to-end runs reached was 9 pending records, so nothing showed a problem);
 - the call timeout staying a constant, to 15.6;
-- the listing of a deleted parent's children, to 15.2.
+- the listing of a deleted parent's children, to 15.2 (done in stage 4).
 
 ### 15.2 Stage 4 (backfill, generations, sweeps)
 
-- **Act on gap reports.** The poller writes `gap/{scope}` and nothing reads it.
-- **Keep the earliest gap.** A second gap report for a scope overwrites the first and loses its `last_polled_at`. The v1 and v2 pollers share the key, and `GapReport.stream` records only the last writer. Read the existing report and keep the earlier time.
-- **Receiver silence** (section 9.2). The heartbeat and `longest_silence` exist; nothing checks them.
-- **Events from before the first start.** The first poll starts the cursor at now and publishes nothing, on the assumption that the first backfill covers everything earlier.
-- **Gap detection measures from the last poll, not from the cursor.** A cursor that is old while polls were recent reports no gap. That was judged safe in 3a; confirm it when the backfill trigger is built.
-- **A typed wrapper for applied mappings** (`keys::applied_mapping`), which generations need.
-- **A heartbeat stamped in the far future prunes real heartbeats** in the SQLite store. Clamp the prune bound to the store's clock.
-- **Silent changes.** Stripe objects can change without an event (seen in the end-to-end runs: a customer's `next_invoice_sequence`, subscription items' periods); only sweeps repair them. The end-to-end comparison therefore accepts a row at any state from its last announced change onward, and counts such rows (56 in the two-hour faulty runs, 24 in the stale-writes run, 21 in the killed-holder run). Once sweeps exist the comparison should require the latest state.
-- **Child rows without a parent.** A child row whose child was removed from its parent, and the child rows of a deleted parent, stay until a sweep: the target has no query by parent, so the live path cannot find them (3 orphaned rows in the killed-holder run). Listing the children of a deleted parent returns `Invalid`, not "not found"; on the live path that can only happen when the parent is deleted between its retrieve and its child list, and is then an entity failure (deferred, then parked). Backfill must expect it.
-- **`fetched_at` is read before the throttle wait** (`worker/fetch.rs`), not just before the request is sent as rule 3 requires. That is harmless while the worker is the only fetcher, but a background fetch racing a live one could write older data under a newer stamp. A precondition of backfill: the stamp moves to after the throttle grants the call.
-- **Children of a halted child type** are not written while it is halted (the type is skipped like an unmapped child, so it does not block its parent). A sweep or resync after the halt clears must bring them.
-- **Generations** are the constant `FIRST_GENERATION`; `WorkContext::generations` is the seam.
-- **A type halted for longer than the offline threshold** is only drained when its error is cleared; section 9.5 wants it backfilled.
-- **A pipeline paused or halted for longer than the offline threshold** relies on the poller's gap report when it resumes.
-- **`Backfill` and `SweepNow` commands are refused** until this stage.
-- **Status has no backfill or sweep progress** (`TypeStatus` fields, sweep times), and `convergence_guaranteed` is always false.
-- **`Work` needs a variant for a list page,** so backfill events have a stable identity (section 12, stage 3b decision 1).
+Built; nothing is left here. Every item the earlier stages assigned to stage 4 is done (the decisions are in section 12). The items stage 4 itself put off are listed under the stages below and in 15.6.
 
 ### 15.3 Stage 5 (relay, agent, target drivers, local wiring)
 
@@ -571,6 +594,10 @@ Built; nothing is left here. Every item the earlier stages assigned to 3b is don
 - **Gap detection against the rotation.** A gap is measured from a scope's last poll. When one full rotation takes longer than the offline threshold, every connected account would report a gap, and be backfilled, on each turn. The threshold for a connected scope must allow for the rotation's length.
 - **What real Stripe returns for a revoked connected account.** The client maps the mock's 403 `account_invalid` to `AccountDisconnected`. This is unverified against Stripe; if it is wrong, a revoked account shows up as a rejected key or an invalid request.
 - **An `AccountDisconnected` answer** defers the entity and then parks it; the scope is not marked disconnected (decision 15). Records naming a connected account are fetched in that scope whether or not Connect is on.
+- **Passes run in the platform scope only.** Pass state, demands and gap reports are keyed by scope, but the backfiller and the coordinator use a fixed `Scope::Platform` (a `SCOPE` constant in both `backfill/mod.rs` and `session/commands.rs`).
+- **A disconnected scope is not skipped by sweeps,** since no scope is marked disconnected yet (section 9.4).
+- **A new connected account is not backfilled.**
+- **Receiver silence for connected scopes.** It counts only while no event poller is on (stage 4 decision 10), and the poller covers the platform scope only. With Connect on, silence must backfill every scope whose events are not polled (section 9.2).
 
 ### 15.6 Not tied to a stage
 
@@ -596,6 +623,33 @@ Behaviour:
 - **Status reports `Running`, not standby,** while a session's pipeline state is not loaded yet, and lease commands (and `Resync`, `RetryParked`, which need no state) are refused as "not ready" in that window.
 - **Throttle fairness.** Waiters within a lane are served in arrival order, but draws from the events bucket are not.
 - **Settings accept an infinite rate.** `api_rps` and `events_rps` reject NaN and non-positive values but not `+inf`. JSON cannot carry it, so only settings built in code are affected.
+- **Passes (stage 4), cost:**
+  - a soft-deleted row with a revocable tombstone is a leftover of every pass, not only the first: each pass retrieves it, hands it to the worker (which fetches it once more) and restamps it. One with a confirmed tombstone costs a restamp per pass;
+  - a soft-deleted row with no tombstone that Stripe reports live is answered "skipped as deleted" by the target, so it stays a leftover and every pass retrieves it again;
+  - child leftovers of a child type that has a retrieve endpoint (subscription items) are removed without a retrieve (stage 4 decision 5);
+  - the status snapshot clones the whole pass state after every backfill step.
+- **Passes (stage 4), behaviour:**
+  - a listed type halted mid-pass keeps its pass record. Its saved list cursor may be refused when it resumes; that is handled once (decision 12), and a second refusal in the same pass is a type error;
+  - when the target refuses an op in a page, the unit returns before its tombstone changes, observer events and handover, though the target applied the other ops. A revived row can then sit beside its revocable tombstone if the type is halted next, and in a page of child leftovers an applied removal can be left without its tombstone. To decide in the final review of stage 4;
+  - a pass in hand that restarts for a generation change does not check that every poller has its cursor (decision 11);
+  - a failed start is repeated with a new start time, so the "started" event IDs differ between attempts;
+  - a pass's `rows` counts every op applied, children and unchanged rows included, and every covered type's completion record gets the pass's totals (decision 19);
+  - a pass in hand does not reload the pass state, so a demand or gap report that arrives meanwhile is seen only once it completes;
+  - a demand stamped in the same clock tick as a pass's start is absorbed by that pass, because a demand must be strictly later than the start. Compare with `>=`, or stamp the demand after the latest start;
+  - a command does not wake the backfill loop: the pass it asks for starts up to `PASS_IDLE` (10 s) later, or after the pass in hand;
+  - while receiver silence counts, a failing heartbeat read or silence-record write fails the whole choosing step, so no pass starts meanwhile. Decide whether to fail or skip the check;
+  - silence is checked only while no pass is in hand, so a silence that begins and ends within one pass longer than twice the threshold can be missed;
+  - the v1 and v2 pollers merge the gap report with a read and then a write, not atomically, so two pollers under one token could interleave and drop a stream from `streams`;
+  - the worker reads the time before it waits on the unit gate, so after a wait its defer, recheck and confirm times are early and its skew check can be skipped once;
+  - the worker's wait on the unit gate has no bound and ignores a stop; it relies on backfill units being short;
+  - the worker looks for newly published generations every `WORKER_IDLE` (1 s) instead of waking on them;
+  - the fetch stamp is set even when the call fails (judged harmless in review);
+  - status keeps showing the last session's generations and passes on standby;
+  - status computes a type's next sweep from that type's own last pass, while the backfiller uses the earliest start in its group, so a child type can show a later time than the real one.
+- **Passes (stage 4), code tidiness:**
+  - `state` depends on `engine`: `state::generations` imports `FIRST_GENERATION` (move it next to `Generation` in `ids`) and `state::passes` imports `engine::poller::GapReport`;
+  - the coordinator's `has_type_error` could also look at `type_problems` directly;
+  - `Covered` has no `Debug`; `PassStore::load` uses `expect("length checked")`; a closure in `backfill/mod.rs` has a redundant type annotation; the backfiller's discarded `take_lease_lapsed()` call has no comment saying why.
 - **SQLite store:**
   - `SQLITE_FULL`, `SQLITE_CANTOPEN` and `SQLITE_READONLY` are classed permanent;
   - `open` switches to WAL outside a transaction, which can hit `BUSY` when two first opens race;
@@ -634,6 +688,10 @@ Documentation:
 - The notification port says sequences are strictly increasing, but not that this holds across a cleared record, which the contract suite's race probe assumes.
 - `fail_writes_after` in the SQLite store does not say that clones share it.
 - Building the Stripe client's rustls backend (`aws-lc-sys`) may need extra tooling on other Windows machines. Unchecked.
+- Stage 4:
+  - the module docs of `engine/backfill/mod.rs` and `engine/backfill/silence.rs` cite design section 9.5 where 9.4 (passes) and 9.2 (receiver silence) are meant, and the first is not re-wrapped;
+  - a child leftover's tombstone is dated at the later of the pass's start and an existing revocable tombstone's time, which no doc states;
+  - `shut_down` in the end-to-end harness (`stripe-client/tests/common/mod.rs`) names the wrong parameter in its doc.
 
 Test gaps:
 
@@ -679,3 +737,19 @@ Test gaps:
 - **Mock:**
   - `/v1/account` is untested without a header when Connect is on;
   - `an_unknown_key_is_401` ends with an unrelated assertion.
+- **Generations, passes and the unit gate (stage 4):**
+  - no test for a refused op in a page, a list that does not advance, a child list failing with an error other than invalid, or the lease lapsing during a page;
+  - no test for a failed child list setting `children_unseen` (it shares the projection error's path), or for a child row with a confirmed tombstone being restamped in the child phase;
+  - the `Writer` test does not show that the permit is fresh for each batch;
+  - a `fetch.rs` test orders two spawned calls with one `yield_now`;
+  - one `reconcile` test covers two cases;
+  - `FakeStripe::hide_from_lists` is keyed by ID only;
+  - no throttle test counts requests per lane when a lane borrows from the other's bucket;
+  - the test of decision 14 for a child type stores the error record before the start rather than raising and clearing it, and no test answers `Backfill` or `SweepNow` with "not ready";
+  - the SQLite store's `concurrent_first_opens_all_succeed` failed once and passed on rerun. Not investigated; the race of two first opens listed under Behaviour is a possible cause.
+- **End to end with passes (stage 4):**
+  - the first test's `live_keys` equality is close to circular, a property of the mock;
+  - the mapping-change test does not call `assert_converged` after its generation pass;
+  - in the interrupted-pass test, node B reuses node A's generations instead of applying mappings itself, and the mock is quiesced before A starts, so an interrupted pass never meets concurrent changes;
+  - only seed 11 was run; try the sweep test on other seeds once;
+  - `stripe-client/tests/common/mod.rs` is about 1,500 lines; split the harness into `common/harness.rs`.
