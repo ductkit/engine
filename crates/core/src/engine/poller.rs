@@ -41,7 +41,9 @@ pub struct CursorRecord {
 }
 
 /// Stored at `keys::gap_report(scope)` as JSON. Never deleted; later reports merge into it.
+/// Reads a report stored before stage 4, which had one `stream`, as one of `streams`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredGapReport")]
 pub struct GapReport {
     /// The latest detection.
     pub detected_at: Timestamp,
@@ -49,6 +51,31 @@ pub struct GapReport {
     pub last_polled_at: Timestamp,
     /// Every stream that reported, each once, in report order.
     pub streams: Vec<EventStream>,
+}
+
+/// A stored gap report of this stage or of stage 3b (`stream`).
+#[derive(Deserialize)]
+struct StoredGapReport {
+    detected_at: Timestamp,
+    last_polled_at: Timestamp,
+    #[serde(default)]
+    streams: Vec<EventStream>,
+    #[serde(default)]
+    stream: Option<EventStream>,
+}
+
+impl From<StoredGapReport> for GapReport {
+    fn from(stored: StoredGapReport) -> Self {
+        let mut streams = stored.streams;
+        if let Some(stream) = stored.stream.filter(|s| !streams.contains(s)) {
+            streams.insert(0, stream);
+        }
+        Self {
+            detected_at: stored.detected_at,
+            last_polled_at: stored.last_polled_at,
+            streams,
+        }
+    }
 }
 
 /// What one poll did.

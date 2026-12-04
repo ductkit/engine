@@ -1,4 +1,4 @@
-//! Receiver silence (design 9.5, D10): with webhooks the only event source, a receiver
+//! Receiver silence (design 9.2, D10): with webhooks the only event source, a receiver
 //! that stays quiet for longer than the threshold may have missed events, so every
 //! listed type is backfilled. The check reads the heartbeat history at most once per
 //! `SILENCE_CHECK_EVERY` and stores the time of the last detection.

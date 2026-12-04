@@ -276,6 +276,7 @@ mod tests {
             completed_at: t(2),
             rows: 10,
             leftovers: 0,
+            children_unseen: false,
         }
     }
 
@@ -454,6 +455,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Fenced);
+    }
+
+    #[tokio::test]
+    async fn load_reads_a_gap_report_written_before_stage_4() {
+        // Stage 3b stored one stream per report, under `stream`.
+        let old = json!({
+            "detected_at": t(8),
+            "last_polled_at": t(7),
+            "stream": "V1",
+        });
+        let report: GapReport = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(report, gap());
+        let none: GapReport = serde_json::from_value(json!({
+            "detected_at": t(8),
+            "last_polled_at": t(7),
+        }))
+        .unwrap();
+        assert!(none.streams.is_empty());
+
+        let ds = MemoryDatastore::new();
+        ds.write(
+            FencingToken(1),
+            &[put(keys::gap_report(&Scope::Platform), &old)],
+        )
+        .await
+        .unwrap();
+        let state = PassStore { store: &ds }
+            .load(&Scope::Platform)
+            .await
+            .unwrap();
+        assert_eq!(state.gap, Some(gap()));
     }
 
     #[tokio::test]

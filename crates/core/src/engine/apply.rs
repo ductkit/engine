@@ -215,7 +215,7 @@ impl Writer {
 }
 
 /// The table `op` writes to.
-fn op_table(op: &RowOp) -> &str {
+pub(crate) fn op_table(op: &RowOp) -> &str {
     match op {
         RowOp::Upsert { table, .. }
         | RowOp::MarkDeleted { table, .. }

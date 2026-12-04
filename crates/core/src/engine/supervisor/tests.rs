@@ -356,6 +356,7 @@ impl Rig {
             completed_at: now,
             rows: 0,
             leftovers: 0,
+            children_unseen: false,
         };
         let ops: Vec<StoreOp> = self
             .settings

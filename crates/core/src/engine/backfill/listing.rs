@@ -68,6 +68,14 @@ impl Backfiller {
                 self.save(permit.token, kind, record).await?;
                 return Ok(report);
             }
+            Err(e) if e.kind == PortErrorKind::Invalid && cursor.is_some() => {
+                // A second refused cursor: the pass is dropped, so that once the type
+                // error is cleared a new pass starts from the first page instead of
+                // resuming at the same cursor.
+                self.drop_pass(permit.token, kind).await?;
+                report.type_error(kind, e);
+                return Ok(report);
+            }
             Err(e) => {
                 report.type_error(kind, e);
                 return Ok(report);
@@ -168,22 +176,35 @@ impl Backfiller {
             }
         }
 
-        // Step 4: the write. Refused ops: nothing is saved, the page is repeated.
-        let Some(outcomes) = self.write(&ops, permit, now, settings, &mut report).await? else {
-            return Ok(report);
-        };
-
-        // Step 5: the tombstones of revived rows and children, in one fenced write.
-        self.revoke(permit.token, &revived).await?;
-
-        // Step 6: the observers. IDs follow the pass and the unit, so a repeat sends
-        // the same ones.
-        let rows = record.rows + report.rows_written as u64;
-        let observers = &self.deps.observers;
+        // Step 4: the write. IDs of events follow the pass and the unit, so a repeat
+        // sends the same ones. Refused ops: what the applied ones need is finished,
+        // nothing is saved, and the page is repeated.
         let work = Work::Page {
             pass: record.started_at,
             unit: record.unit,
         };
+        let written = self.write(&ops, permit, now, settings, &mut report).await?;
+        let outcomes = written.outcomes;
+        if written.refused {
+            self.finish_refused(
+                permit.token,
+                &ops,
+                &outcomes,
+                &revived,
+                &work,
+                now,
+                &record.covers,
+            )
+            .await?;
+            return Ok(report);
+        }
+
+        // Step 5: the tombstones of revived rows and children, in one fenced write.
+        self.revoke(permit.token, &revived).await?;
+
+        // Step 6: the observers.
+        let rows = record.rows + report.rows_written as u64;
+        let observers = &self.deps.observers;
         let mut events = self.written_events(&ops, &outcomes, &work, now, &record.covers);
         if !record.reason.is_sweep() {
             let tag = format!("progress{}", record.unit);

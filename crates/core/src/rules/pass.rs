@@ -35,6 +35,10 @@ pub struct PassDone {
     pub completed_at: Timestamp,
     pub rows: u64,
     pub leftovers: u64,
+    /// The pass handed a parent to the worker without its child list written, so it
+    /// settled no child type's leftovers: child rows whose entity is gone were kept.
+    #[serde(default)]
+    pub children_unseen: bool,
 }
 
 /// One covered type as the rule sees it.
@@ -56,7 +60,7 @@ pub struct Demands {
 
 /// The earliest start among the group's done entries; `None` if any type was never done
 /// or an empty group.
-fn earliest_start(group: &[Covered<'_>]) -> Option<Timestamp> {
+pub fn earliest_start(group: &[Covered<'_>]) -> Option<Timestamp> {
     group
         .iter()
         .map(|c| c.done.map(|d| d.started_at))
@@ -65,6 +69,10 @@ fn earliest_start(group: &[Covered<'_>]) -> Option<Timestamp> {
         .min()
 }
 
+/// Whether `demand` asks for a pass after one that started at `started`. Strictly
+/// later: a pass that started at T makes every fetch at or after T, so it already
+/// satisfies a demand stamped at T. (A child type cleared from a halt at T and not yet in
+/// that pass's `covers` is still picked up: its own done record is older.)
 fn after(demand: Option<Timestamp>, started: Timestamp) -> bool {
     demand.is_some_and(|at| at > started)
 }
@@ -117,6 +125,7 @@ mod tests {
             completed_at: t(started + 1),
             rows: 0,
             leftovers: 0,
+            children_unseen: false,
         }
     }
 

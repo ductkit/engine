@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use super::*;
+use crate::engine::apply::op_table;
 use crate::engine::lease_keeper::Permit;
 use crate::engine::observers::Observers;
 use crate::engine::poller::{CursorRecord, GapReport};
@@ -20,7 +21,7 @@ use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Pip
 use crate::mapping::{ColumnMap, ColumnType, Mapping};
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::notify::{NotificationSource, PendingQuery};
-use crate::ports::observer::{Delivery, Event, EventKind};
+use crate::ports::observer::{Delivery, Event, EventKind, Work};
 use crate::ports::stripe::{
     EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest, Retrieved, StripeApi,
 };
@@ -65,6 +66,8 @@ fn unavailable() -> PortError {
 struct GatedWrites {
     inner: MemoryDatastore,
     writes: Faults,
+    /// `Some(n)`: the write after the next `n` fails once.
+    fail_after: Arc<Mutex<Option<u32>>>,
 }
 
 #[async_trait]
@@ -84,6 +87,17 @@ impl Datastore for GatedWrites {
 
     async fn write(&self, token: FencingToken, ops: &[StoreOp]) -> Result<(), PortError> {
         self.writes.check().await?;
+        {
+            let mut fail_after = self.fail_after.lock().unwrap();
+            match *fail_after {
+                Some(0) => {
+                    *fail_after = None;
+                    return Err(unavailable());
+                }
+                Some(n) => *fail_after = Some(n - 1),
+                None => {}
+            }
+        }
         self.inner.write(token, ops).await
     }
 }
@@ -149,6 +163,8 @@ impl StripeApi for ListSpy {
 struct Seen {
     ops: Vec<RowOp>,
     scans: Vec<LeftoverScan>,
+    /// Apply batches for this table are refused (`Invalid`), not recorded.
+    refuse: Option<String>,
 }
 
 /// A `Target` over a shared `MemoryTarget` that records the ops and scans it is given.
@@ -164,7 +180,14 @@ impl Target for TargetSpy {
     }
 
     async fn apply(&self, batch: &ApplyBatch) -> Result<Vec<RowOutcome>, PortError> {
-        self.seen.lock().unwrap().ops.extend(batch.ops.clone());
+        {
+            let mut seen = self.seen.lock().unwrap();
+            let table = batch.ops.first().map(|op| op_table(op).to_string());
+            if seen.refuse.is_some() && table == seen.refuse {
+                return Err(PortError::new(PortErrorKind::Invalid, "no such column"));
+            }
+            seen.ops.extend(batch.ops.clone());
+        }
         self.inner.apply(batch).await
     }
 
@@ -185,6 +208,7 @@ struct World {
     store: MemoryDatastore,
     /// Gates the datastore writes of backfillers made by `backfiller`.
     writes: Faults,
+    fail_after: Arc<Mutex<Option<u32>>>,
     target: MemoryTarget,
     seen: Arc<Mutex<Seen>>,
     observer: RecordingObserver,
@@ -214,6 +238,7 @@ impl World {
             notes: MemoryNotifications::new(),
             store: MemoryDatastore::new(),
             writes: Faults::default(),
+            fail_after: Arc::default(),
             target,
             seen: Arc::default(),
             observer: RecordingObserver::new(),
@@ -250,6 +275,7 @@ impl World {
             store: Arc::new(GatedWrites {
                 inner: self.store.clone(),
                 writes: self.writes.clone(),
+                fail_after: self.fail_after.clone(),
             }),
             target: Arc::new(TargetSpy {
                 inner: self.target.clone(),
@@ -306,6 +332,11 @@ impl World {
 
     fn now(&self) -> Timestamp {
         self.clock.now()
+    }
+
+    /// Fails the backfillers' datastore write after the next `n`, once.
+    fn fail_write_after(&self, n: u32) {
+        *self.fail_after.lock().unwrap() = Some(n);
     }
 
     /// Moves the clock on to `at`.
@@ -659,7 +690,8 @@ async fn a_refused_cursor_restarts_the_listing_once() {
     let done = &w.state().await.done[&Customer];
     assert_eq!(done.started_at, t(1000), "the pass kept its start");
 
-    // A second refusal is a type error.
+    // A second refusal is a type error, and drops the pass: once the error is cleared,
+    // a new pass starts from the first page.
     let w = World::new(&[Customer]).await;
     w.customers(250);
     let mut bf = w.backfiller_on(ListSpy::new(&w.stripe, None));
@@ -675,9 +707,21 @@ async fn a_refused_cursor_restarts_the_listing_once() {
     let kinds: Vec<(EntityType, PortErrorKind)> =
         errors.iter().map(|(k, e)| (*k, e.kind)).collect();
     assert_eq!(kinds, [(Customer, PortErrorKind::Invalid)]);
-    let record = &w.state().await.passes[&Customer];
-    assert!(record.restarted);
-    assert_eq!(record.started_at, t(1000));
+    assert!(w.state().await.passes.is_empty(), "no pass record is left");
+    assert!(bf.state().passes.is_empty());
+
+    w.clock.advance(S(1));
+    let spy = ListSpy::new(&w.stripe, Some(0));
+    let mut bf = w.backfiller_on(spy.clone());
+    let reports = w.run(&mut bf, 20).await;
+    assert_eq!(reports[0].did, Did::Started);
+    assert_eq!(spy.cursors()[0], None, "from the first page");
+    for i in 0..250 {
+        assert!(w.row(&cus(i)).is_some(), "cus_{i:03}");
+    }
+    let state = w.state().await;
+    assert!(state.passes.is_empty());
+    assert!(state.done[&Customer].started_at > t(1000), "a new pass");
 }
 
 #[tokio::test]
@@ -825,6 +869,7 @@ async fn a_gap_report_newer_than_the_last_pass_starts_a_backfill() {
         completed_at: t(501),
         rows: 0,
         leftovers: 0,
+        children_unseen: false,
     };
     w.put(keys::pass_done(&Scope::Platform, Customer), &done)
         .await;
@@ -910,6 +955,52 @@ async fn a_sweep_is_due_one_interval_after_the_last_pass_started() {
     assert_eq!(w.state().await.done[&Customer].reason, PassReason::Sweep);
 }
 
+fn done_at(started: i64) -> PassDone {
+    PassDone {
+        generation: Generation(1),
+        reason: PassReason::Generation,
+        started_at: t(started),
+        completed_at: t(started + 1),
+        rows: 0,
+        leftovers: 0,
+        children_unseen: false,
+    }
+}
+
+#[tokio::test]
+async fn of_two_due_sweeps_the_longer_waiting_goes_first() {
+    let w = World::build(&[Customer, Product], true, |s| {
+        s.schedule.sweep_interval = Some(S(100));
+    })
+    .await;
+    // Customer comes first in `EntityType` order but was swept more recently.
+    w.put(keys::pass_done(&Scope::Platform, Customer), &done_at(800))
+        .await;
+    w.put(keys::pass_done(&Scope::Platform, Product), &done_at(500))
+        .await;
+    let mut bf = w.backfiller();
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.kind), (Did::Started, Some(Product)));
+    assert_eq!(w.state().await.passes[&Product].reason, PassReason::Sweep);
+}
+
+#[tokio::test]
+async fn a_type_never_done_goes_before_a_due_sweep() {
+    let w = World::build(&[Customer, Product], true, |s| {
+        s.schedule.sweep_interval = Some(S(100));
+    })
+    .await;
+    w.put(keys::pass_done(&Scope::Platform, Customer), &done_at(100))
+        .await;
+    let mut bf = w.backfiller();
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.kind), (Did::Started, Some(Product)));
+    assert_eq!(
+        w.state().await.passes[&Product].reason,
+        PassReason::Generation
+    );
+}
+
 #[tokio::test]
 async fn the_pass_of_a_type_no_longer_mapped_is_deleted() {
     let w = World::new(&[Customer]).await;
@@ -943,3 +1034,46 @@ async fn no_permit_does_nothing() {
 
 mod leftovers;
 mod silence;
+
+#[tokio::test]
+async fn a_page_the_target_refuses_in_part_finishes_what_was_applied() {
+    use EntityType::{Invoice, InvoiceLineItem};
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    w.stripe.put(
+        &Scope::Platform,
+        Invoice,
+        json!({"id": "in_1", "lines": {"data": [{"id": "il_1", "invoice": "in_1"}], "has_more": false}}),
+    );
+    let invoice = key(Invoice, "in_1");
+    // Removed before the pass: the page revives it.
+    w.put_tombstone(&invoice, Tombstone::Revocable { at: t(10) })
+        .await;
+    w.seen.lock().unwrap().refuse = Some("invoice_line_item".into());
+    let mut bf = w.backfiller();
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
+    w.clock.advance(S(1));
+    let before = w.state().await.passes[&Invoice].clone();
+
+    let report = w.step(&mut bf).await.unwrap();
+    let kinds: Vec<(EntityType, PortErrorKind)> = report
+        .type_errors
+        .iter()
+        .map(|(k, e)| (*k, e.kind))
+        .collect();
+    assert_eq!(kinds, [(InvoiceLineItem, PortErrorKind::Invalid)]);
+    assert!(w.row(&invoice).is_some());
+    assert!(w.row(&key(InvoiceLineItem, "il_1")).is_none());
+    assert_eq!(w.tombstone(&invoice).await, None, "the revive is finished");
+    let work = Work::Page {
+        pass: t(1000),
+        unit: 0,
+    };
+    let ids: Vec<String> = w.events().into_iter().map(|e| e.id).collect();
+    assert!(ids.contains(&Event::entity_event_id(&invoice, &work, "written")));
+    assert!(!ids.contains(&Event::entity_event_id(
+        &key(InvoiceLineItem, "il_1"),
+        &work,
+        "written"
+    )));
+    assert_eq!(w.state().await.passes[&Invoice], before, "nothing saved");
+}

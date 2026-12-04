@@ -48,17 +48,33 @@ pub async fn fetch_entity(
     settings: &Settings,
     skip_children: &BTreeSet<EntityType>,
 ) -> Result<Fetch, PortError> {
+    fetch_entity_by_type(stripe, clock, platform, key, settings, skip_children)
+        .await
+        .map_err(|(_, e)| e)
+}
+
+/// `fetch_entity`, with each error paired with the type whose request failed: the
+/// entity's, or the child type whose list failed.
+pub(crate) async fn fetch_entity_by_type(
+    stripe: &dyn StripeApi,
+    clock: &dyn Clock,
+    platform: &AccountId,
+    key: &EntityKey,
+    settings: &Settings,
+    skip_children: &BTreeSet<EntityType>,
+) -> Result<Fetch, (EntityType, PortError)> {
+    let entity = |e: PortError| (key.kind, e);
     if matches!(registry::info(key.kind).retrieve, Retrieve::None) {
-        return Err(PortError::new(
+        return Err(entity(PortError::new(
             PortErrorKind::Invalid,
             format!("{} is fetched through its parent", key.kind.as_str()),
-        ));
+        )));
     }
     let mapping = settings.mappings.get(&key.kind).ok_or_else(|| {
-        PortError::new(
+        entity(PortError::new(
             PortErrorKind::Invalid,
             format!("{} has no mapping", key.kind.as_str()),
-        )
+        ))
     })?;
     let scope = if key.account == *platform {
         Scope::Platform
@@ -75,7 +91,7 @@ pub async fn fetch_entity(
         api_version: mapping.api_version.clone(),
     }))
     .await;
-    let retrieved = retrieved?;
+    let retrieved = retrieved.map_err(entity)?;
     let fetched_at = stamp.unwrap_or(before);
     let object = match retrieved {
         Retrieved::DeletedStub => return Ok(Fetch::DeletedStub { fetched_at }),
@@ -89,7 +105,8 @@ pub async fn fetch_entity(
                 children_of(
                     stripe, clock, &scope, key, &object, fetched_at, child, settings,
                 )
-                .await?,
+                .await
+                .map_err(|e| (child, e))?,
             );
         }
     }
@@ -138,18 +155,17 @@ pub(crate) async fn children_of(
         })
     };
 
-    if same_version {
-        match &parent_object[embedded_field] {
-            Value::Null => return Ok(Vec::new()),
-            Value::Object(list) if list.get("has_more") != Some(&Value::Bool(true)) => {
-                let data = list.get("data").and_then(Value::as_array);
-                return data
-                    .into_iter()
-                    .flatten()
-                    .map(|o| row(o.clone(), parent_fetched_at))
-                    .collect();
-            }
-            _ => {}
+    // Only a whole embedded list object is the parent's child list. An absent or `null`
+    // field is not "no children" (the response left it out, say on another API
+    // version): the children are listed, since a pass takes their absence as evidence
+    // that their rows are gone.
+    if same_version && let Value::Object(list) = &parent_object[embedded_field] {
+        let whole = list.get("has_more") != Some(&Value::Bool(true));
+        if let Some(data) = list.get("data").and_then(Value::as_array).filter(|_| whole) {
+            return data
+                .iter()
+                .map(|o| row(o.clone(), parent_fetched_at))
+                .collect();
         }
     }
 
@@ -470,12 +486,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_embedded_field_means_no_children() {
+    async fn a_missing_embedded_list_is_listed_not_taken_as_empty() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::SubscriptionItem,
+            json!({"id": "si_1", "subscription": "sub_1"}),
+        );
+        // Absent, `null`, and an object that is not a list.
+        for parent in [
+            json!({"id": "sub_1"}),
+            json!({"id": "sub_1", "items": null}),
+            json!({"id": "sub_1", "items": {"has_more": false}}),
+        ] {
+            stripe.put(&Scope::Platform, EntityType::Subscription, parent.clone());
+            let k = key_of(EntityType::Subscription, "sub_1");
+            let before = stripe.requests().len();
+            let Fetch::Live { children, .. } =
+                fetch(&stripe, &clock, &k, &sub_settings()).await.unwrap()
+            else {
+                panic!("live")
+            };
+            assert_eq!(children.len(), 1, "{parent}");
+            assert_eq!(children[0].key.id, "si_1");
+            assert_eq!(
+                stripe.requests()[before..],
+                ["retrieve subscription sub_1", "list subscription_item"],
+                "{parent}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_embedded_list_means_no_children() {
         let (stripe, clock) = setup();
         stripe.put(
             &Scope::Platform,
             EntityType::Subscription,
-            json!({"id": "sub_1"}),
+            json!({"id": "sub_1", "items": {"data": [], "has_more": false}}),
         );
         let k = key_of(EntityType::Subscription, "sub_1");
         let Fetch::Live { children, .. } =

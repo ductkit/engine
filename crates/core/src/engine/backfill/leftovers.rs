@@ -7,6 +7,17 @@
 //! rule 4 with its recheck. A child type's leftovers are removed without a retrieve
 //! (D5): their parent was listed or retrieved in this pass with its whole child list. A
 //! row with a confirmed tombstone is restamped either way.
+//!
+//! Unlike a list page, a page of leftovers is found by a scan that its own target write
+//! changes: a written, restamped or removed row is no longer a leftover, so a repeat
+//! after a failure past the write does not see it again. A child type's page therefore
+//! writes the revocable tombstones of the rows it removes before it removes them, an
+//! exception to the order of effects (rule 6) for this unit only: a tombstone dated at
+//! the pass start beside a row not yet removed is harmless, and the repeat scans and
+//! removes the row again. The listed type's page keeps the usual order (write, then
+//! revoke): revoking first would leave a soft-deleted row without the tombstone that
+//! lets a later sighting revive it, should the write fail. The `EntityWritten` events of
+//! a leftovers unit that fails after its target write are not sent on the repeat.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -15,10 +26,11 @@ use std::pin::Pin;
 use tokio::sync::Semaphore;
 
 use super::{Backfiller, Did, Group, LEFTOVER_PAGE, PassContext, PassReport, fails_the_step};
-use crate::engine::join_all;
 use crate::engine::lease_keeper::Permit;
+use crate::engine::worker::fetch::fetch_entity_by_type;
 use crate::engine::worker::plan::delete_op;
-use crate::engine::worker::{Fetch, Step, fetch_entity, plan_sighting};
+use crate::engine::worker::{Fetch, Step, plan_sighting};
+use crate::engine::{APPLY_BATCH, join_all};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{EntityKey, EntityType, Generation};
 use crate::ports::observer::Work;
@@ -30,6 +42,10 @@ use crate::state::passes::{PassRecord, Phase};
 use crate::state::tombstones::Tombstones;
 
 type Fetched = Result<Fetch, PortError>;
+
+// A child type's page of leftovers is one table of at most `LEFTOVER_PAGE` rows, so it is
+// one apply batch: a refusal refuses all of its ops, and none is applied.
+const _: () = assert!(LEFTOVER_PAGE as usize <= APPLY_BATCH);
 
 impl Backfiller {
     /// One page of leftovers of the pass of `kind`, which is in its leftovers phase. A
@@ -98,13 +114,15 @@ impl Backfiller {
             .collect();
         let results = self.fetch_all(&to_fetch, settings, &skip).await;
         let errors = || results.iter().filter_map(|r| r.as_ref().err());
-        if let Some(e) = errors().find(|e| fails_the_step(e)) {
+        if let Some((_, e)) = errors().find(|(_, e)| fails_the_step(e)) {
             return Err(e.clone());
         }
-        if let Some(e) = errors().find(|e| e.kind == PortErrorKind::NotPermitted) {
-            report.type_error(kind, e.clone());
+        // A list of children not permitted is the child type's error (as in a list page).
+        if let Some((failed, e)) = errors().find(|(_, e)| e.kind == PortErrorKind::NotPermitted) {
+            report.type_error(*failed, e.clone());
             return Ok(report);
         }
+        let results = results.into_iter().map(|r| r.map_err(|(_, e)| e));
         let mut fetched: HashMap<EntityKey, Fetched> = to_fetch.into_iter().zip(results).collect();
 
         // Step 4: the gate, until the save; the tombstones again, with the children's.
@@ -191,10 +209,23 @@ impl Backfiller {
             }
         }
 
-        // Step 7: write, revoke, observers, handover, save.
-        let Some(outcomes) = self.write(&ops, permit, now, settings, &mut report).await? else {
+        // Step 7: write, revoke, observers, handover, save. Refused ops: what the
+        // applied ones need is finished, nothing is saved, and the unit is repeated.
+        let written = self.write(&ops, permit, now, settings, &mut report).await?;
+        let outcomes = written.outcomes;
+        if written.refused {
+            self.finish_refused(
+                permit.token,
+                &ops,
+                &outcomes,
+                &revived,
+                &work(&record),
+                record.started_at,
+                &record.covers,
+            )
+            .await?;
             return Ok(report);
-        };
+        }
         self.revoke(permit.token, &revived).await?;
         self.tell_written(&ops, &outcomes, &record).await?;
         record.children_unseen |= unseen;
@@ -237,19 +268,12 @@ impl Backfiller {
                 (key.clone(), op)
             })
             .collect();
-        let Some(outcomes) = self.write(&ops, permit, now, settings, &mut report).await? else {
-            return Ok(report);
-        };
-
-        // A revocable tombstone for each row the target removed, never moved back.
+        // A revocable tombstone for each row about to be removed, never moved back,
+        // written before the removal (see the module doc).
         let removed: Vec<(EntityKey, Tombstone)> = ops
             .iter()
-            .zip(&outcomes)
-            .filter(|((_, op), outcome)| {
-                !matches!(op, RowOp::Restamp { .. })
-                    && outcome.is_some_and(|o| o != RowOutcome::NotFound)
-            })
-            .map(|((key, _), _)| {
+            .filter(|(_, op)| !matches!(op, RowOp::Restamp { .. }))
+            .map(|(key, _)| {
                 let at = match tombstones.get(key) {
                     Some(Tombstone::Revocable { at }) => (*at).max(started_at),
                     _ => started_at,
@@ -263,6 +287,22 @@ impl Backfiller {
             };
             self.bounded("tombstone write", store.put(permit.token, &removed))
                 .await?;
+        }
+
+        let written = self.write(&ops, permit, now, settings, &mut report).await?;
+        let outcomes = written.outcomes;
+        if written.refused {
+            self.finish_refused(
+                permit.token,
+                &ops,
+                &outcomes,
+                &[],
+                &work(&record),
+                record.started_at,
+                &record.covers,
+            )
+            .await?;
+            return Ok(report);
         }
         self.tell_written(&ops, &outcomes, &record).await?;
         self.save_page(kind, table, record, &page, permit).await?;
@@ -309,7 +349,7 @@ impl Backfiller {
         keys: &[EntityKey],
         settings: &Settings,
         skip: &BTreeSet<EntityType>,
-    ) -> Vec<Fetched> {
+    ) -> Vec<Result<Fetch, (EntityType, PortError)>> {
         let permits = Semaphore::new(settings.limits.worker_concurrency.max(1) as usize);
         let fetches = keys
             .iter()
@@ -317,7 +357,7 @@ impl Backfiller {
                 let permits = &permits;
                 Box::pin(async move {
                     let _permit = permits.acquire().await.expect("the semaphore stays open");
-                    fetch_entity(
+                    fetch_entity_by_type(
                         &*self.deps.stripe,
                         &*self.deps.clock,
                         &self.deps.platform,
@@ -326,7 +366,7 @@ impl Backfiller {
                         skip,
                     )
                     .await
-                }) as Pin<Box<dyn Future<Output = Fetched> + Send + '_>>
+                }) as Pin<Box<dyn Future<Output = _> + Send + '_>>
             })
             .collect();
         join_all(fetches).await
@@ -339,11 +379,13 @@ impl Backfiller {
         outcomes: &[Option<RowOutcome>],
         record: &PassRecord,
     ) -> Result<(), PortError> {
-        let work = Work::Page {
-            pass: record.started_at,
-            unit: record.unit,
-        };
-        let events = self.written_events(ops, outcomes, &work, record.started_at, &record.covers);
+        let events = self.written_events(
+            ops,
+            outcomes,
+            &work(record),
+            record.started_at,
+            &record.covers,
+        );
         self.deps.observers.deliver(events).await
     }
 
@@ -375,6 +417,14 @@ impl Backfiller {
             }
         };
         self.save(permit.token, kind, record).await
+    }
+}
+
+/// The unit of the pass that `record` is at, for event IDs.
+fn work(record: &PassRecord) -> Work {
+    Work::Page {
+        pass: record.started_at,
+        unit: record.unit,
     }
 }
 

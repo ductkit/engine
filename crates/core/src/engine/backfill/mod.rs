@@ -1,12 +1,14 @@
-//! The backfiller (design 9.5): one pass at a time over a listed type and the mapped
+//! The backfiller (design 9.4): one pass at a time over a listed type and the mapped
 //! child types under it (a group). A pass lists the type page by page, writes rows
 //! straight from the pages, then settles the rows it did not touch and completes. Only
 //! its reason tells a backfill from a sweep, and with it the observer events.
 //!
 //! `Backfiller::step` does one unit (start a pass, one list page, one page of leftovers,
-//! or completion) and saves progress per unit. The order of effects per unit is fixed: target write,
-//! tombstone change, required observers, notifications handed to the worker, progress
-//! save (rule 6, design 7.9). Everything before the save is safe to repeat.
+//! or completion) and saves progress per unit. The order of effects per unit is fixed:
+//! target write, tombstone change, required observers, notifications handed to the
+//! worker, progress save (rule 6, design 7.9); a child type's page of leftovers writes
+//! its tombstones before its target write (see `leftovers`). Everything before the save
+//! is safe to repeat.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -31,7 +33,9 @@ use crate::ports::stripe::{EventStream, StripeApi};
 use crate::ports::target::{RowOp, RowOutcome, Target};
 use crate::registry::{self, List};
 use crate::rules::delete::Tombstone;
-use crate::rules::pass::{Covered, Demands, PassDone, PassReason, next_sweep_at, pass_reason};
+use crate::rules::pass::{
+    Covered, Demands, PassDone, PassReason, earliest_start, next_sweep_at, pass_reason,
+};
 use crate::settings::Settings;
 use crate::state::passes::{PassRecord, PassState, PassStore, Phase, SilenceRecord};
 use crate::state::tombstones::Tombstones;
@@ -134,6 +138,13 @@ impl PassReport {
 /// The types a pass over a listed type covers, the listed type included, each with its
 /// current generation.
 type Group = BTreeMap<EntityType, Generation>;
+
+/// What `Backfiller::write` did: one outcome slot per op, `None` where refused.
+struct Written {
+    outcomes: Vec<Option<RowOutcome>>,
+    /// The target refused some ops: nothing of the unit is saved.
+    refused: bool,
+}
 
 /// What a step does when it has no pass in hand.
 enum Choice {
@@ -336,7 +347,11 @@ impl Backfiller {
         Ok(())
     }
 
-    /// The first group, in `EntityType` order, with a stored pass or a reason for one.
+    /// The group to work on, in this order: one with a stored pass (in `EntityType`
+    /// order); then one never done or on a new generation (`PassReason::Generation`, in
+    /// `EntityType` order); then, of those with another reason, the one whose last pass
+    /// started longest ago (the earliest start among its done records), so that a type
+    /// whose pass outlasts the sweep interval does not starve the others.
     fn choose(
         &self,
         now: Timestamp,
@@ -354,19 +369,32 @@ impl Backfiller {
         for (&kind, group) in groups {
             if self.state.passes.contains_key(&kind) {
                 match self.resume_or_restart(kind, group) {
-                    Choice::Start(..) if !may_start => continue,
+                    Choice::Start(..) if !may_start => {}
                     choice => return choice,
                 }
             }
-            if !may_start {
-                continue;
+        }
+        if may_start {
+            let mut due: Option<(Timestamp, EntityType, PassReason)> = None;
+            for (&kind, group) in groups {
+                if self.state.passes.contains_key(&kind) {
+                    continue;
+                }
+                let covered = self.covered(kind, group);
+                let Some(reason) = pass_reason(now, &covered, &self.demands(kind, settings)) else {
+                    continue;
+                };
+                // Every type of a group with another reason has a done record.
+                match earliest_start(&covered) {
+                    Some(started) if reason != PassReason::Generation => {
+                        if due.is_none_or(|(oldest, ..)| started < oldest) {
+                            due = Some((started, kind, reason));
+                        }
+                    }
+                    _ => return Choice::Start(kind, reason),
+                }
             }
-            let reason = pass_reason(
-                now,
-                &self.covered(kind, group),
-                &self.demands(kind, settings),
-            );
-            if let Some(reason) = reason {
+            if let Some((_, kind, reason)) = due {
                 return Choice::Start(kind, reason);
             }
         }
@@ -503,6 +531,7 @@ impl Backfiller {
                     completed_at: now,
                     rows: record.rows,
                     leftovers: record.leftovers,
+                    children_unseen: record.children_unseen,
                 };
                 (*covered, done)
             })
@@ -563,9 +592,10 @@ impl Backfiller {
     }
 
     /// Writes `ops` (rule 8: not while the target's clock is off), under a fresh permit
-    /// for `permit`'s token per target call. One outcome slot per op, or `None` when
-    /// the target refused some of them: each refusal is a type error, and nothing of
-    /// the unit is to be saved, so the unit is repeated.
+    /// for `permit`'s token per target call. One outcome slot per op, `None` for an op
+    /// the target refused. Each refusal is a type error, and nothing of the unit is to
+    /// be saved, so the unit is repeated: the caller finishes what the applied ops need
+    /// (`finish_refused`) and returns.
     async fn write(
         &mut self,
         ops: &[(EntityKey, RowOp)],
@@ -573,9 +603,12 @@ impl Backfiller {
         now: Timestamp,
         settings: &Settings,
         report: &mut PassReport,
-    ) -> Result<Option<Vec<Option<RowOutcome>>>, PortError> {
+    ) -> Result<Written, PortError> {
         if ops.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Written {
+                outcomes: Vec::new(),
+                refused: false,
+            });
         }
         self.writer.permit(permit)?;
         report.skew = self.writer.check_skew(now, settings).await?;
@@ -583,13 +616,45 @@ impl Backfiller {
         let applied = self.writer.apply(&refs, permit).await?;
         report.last_apply = applied.last_apply;
         report.rows_written = applied.outcomes.iter().flatten().count();
-        if !applied.refused.is_empty() {
-            for (i, e) in applied.refused {
-                report.type_error(ops[i].0.kind, e);
-            }
-            return Ok(None);
+        let refused = !applied.refused.is_empty();
+        for (i, e) in applied.refused {
+            report.type_error(ops[i].0.kind, e);
         }
-        Ok(Some(applied.outcomes))
+        Ok(Written {
+            outcomes: applied.outcomes,
+            refused,
+        })
+    }
+
+    /// After a write the target refused in part, before returning without a save: the
+    /// tombstones of `revived` keys whose op was applied are dropped, and the observers
+    /// are told about every applied op, so no applied op is left without its tombstone
+    /// change or its event. The repeat sends the same event IDs.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_refused(
+        &self,
+        token: FencingToken,
+        ops: &[(EntityKey, RowOp)],
+        outcomes: &[Option<RowOutcome>],
+        revived: &[EntityKey],
+        work: &Work,
+        at: Timestamp,
+        covers: &BTreeMap<EntityType, Generation>,
+    ) -> Result<(), PortError> {
+        let applied: BTreeSet<&EntityKey> = ops
+            .iter()
+            .zip(outcomes)
+            .filter(|(_, outcome)| outcome.is_some())
+            .map(|((key, _), _)| key)
+            .collect();
+        let revived: Vec<EntityKey> = revived
+            .iter()
+            .filter(|key| applied.contains(key))
+            .cloned()
+            .collect();
+        self.revoke(token, &revived).await?;
+        let events = self.written_events(ops, outcomes, work, at, covers);
+        self.deps.observers.deliver(events).await
     }
 
     /// An `EntityWritten` for every op the target applied, with IDs that follow the
@@ -646,6 +711,18 @@ impl Backfiller {
         self.bounded("handover publish", self.deps.sink.publish(&notes))
             .await?;
         report.handed_over = notes.len();
+        Ok(())
+    }
+
+    /// Deletes the pass record of `kind`, in one fenced write, and puts the pass down.
+    async fn drop_pass(&mut self, token: FencingToken, kind: EntityType) -> Result<(), PortError> {
+        self.bounded(
+            "pass record delete",
+            self.passes().delete_passes(token, &SCOPE, &[kind]),
+        )
+        .await?;
+        self.state.passes.remove(&kind);
+        self.in_hand = None;
         Ok(())
     }
 

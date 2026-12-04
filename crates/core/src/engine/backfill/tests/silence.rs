@@ -20,6 +20,7 @@ async fn world(poll_v1: bool) -> World {
             completed_at: t(501),
             rows: 0,
             leftovers: 0,
+            children_unseen: false,
         };
         w.put(keys::pass_done(&Scope::Platform, kind), &done).await;
     }

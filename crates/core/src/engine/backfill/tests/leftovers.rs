@@ -175,6 +175,103 @@ impl StripeApi for RefusesOne {
     }
 }
 
+/// A `StripeApi` over a `FakeStripe` that answers every list of one type with an error.
+struct RefusesList {
+    inner: FakeStripe,
+    kind: EntityType,
+    error: PortErrorKind,
+}
+
+#[async_trait]
+impl StripeApi for RefusesList {
+    async fn account(&self) -> Result<AccountId, PortError> {
+        self.inner.account().await
+    }
+
+    async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
+        self.inner.retrieve(req).await
+    }
+
+    async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        if req.kind == self.kind {
+            return Err(PortError::new(self.error, "refused"));
+        }
+        self.inner.list(req).await
+    }
+
+    async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+        self.inner.events(req).await
+    }
+}
+
+/// An invoice whose line items are not all embedded: they are listed per invoice.
+fn invoice_paged(w: &World, id: &str) {
+    w.stripe.put(
+        &Scope::Platform,
+        Invoice,
+        json!({"id": id, "lines": {"data": [], "has_more": true}}),
+    );
+}
+
+#[tokio::test]
+async fn a_child_list_not_permitted_for_a_listed_leftover_is_the_child_types_error() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1"]);
+    let stripe = Arc::new(RefusesList {
+        inner: w.stripe.clone(),
+        kind: InvoiceLineItem,
+        error: PortErrorKind::NotPermitted,
+    });
+    let mut bf = w.backfiller_on(stripe);
+    first_pass(&w, &mut bf).await;
+
+    invoice_paged(&w, "in_1");
+    w.stripe.hide_from_lists("in_1");
+    for did in [Did::Started, Did::Listed] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    let report = w.step(&mut bf).await.unwrap();
+    let kinds: Vec<(EntityType, PortErrorKind)> = report
+        .type_errors
+        .iter()
+        .map(|(k, e)| (*k, e.kind))
+        .collect();
+    assert_eq!(kinds, [(InvoiceLineItem, PortErrorKind::NotPermitted)]);
+    assert!(w.row(&line("il_1")).is_some());
+    assert!(!deleted_any(&w));
+}
+
+#[tokio::test]
+async fn a_child_list_refused_in_a_list_page_removes_no_child_row() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1a"]);
+    invoice(&w, "in_2", &["il_2a", "il_2b"]);
+    let stripe = Arc::new(RefusesList {
+        inner: w.stripe.clone(),
+        kind: InvoiceLineItem,
+        error: PortErrorKind::Invalid,
+    });
+    let mut bf = w.backfiller_on(stripe);
+    first_pass(&w, &mut bf).await;
+
+    // `in_1`'s line items must be listed, and the list is refused; `il_2b` is gone.
+    invoice_paged(&w, "in_1");
+    invoice(&w, "in_2", &["il_2a"]);
+    w.run(&mut bf, 20).await;
+
+    for kept in ["il_1a", "il_2a", "il_2b"] {
+        assert!(w.row(&line(kept)).is_some(), "{kept}");
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    assert!(!deleted_any(&w));
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key(Invoice, "in_1"));
+    completed_both(&w, t(SWEEP)).await;
+    children_unseen(&w, true).await;
+}
+
 #[tokio::test]
 async fn a_live_entity_the_list_left_out_keeps_its_row_and_children() {
     let w = World::new(&[Invoice, InvoiceLineItem]).await;
@@ -351,6 +448,39 @@ async fn child_rows_whose_child_or_parent_is_gone_are_removed() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].key, key(Invoice, "in_2"));
     assert_eq!(w.state().await.done[&InvoiceLineItem].started_at, t(SWEEP));
+}
+
+#[tokio::test]
+async fn a_parent_without_its_embedded_list_has_its_children_listed() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1", "il_2"]);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    // The invoice now comes without `lines`; its line items are only on their list.
+    w.stripe
+        .put(&Scope::Platform, Invoice, json!({"id": "in_1"}));
+    for id in ["il_1", "il_2"] {
+        w.stripe.put(
+            &Scope::Platform,
+            InvoiceLineItem,
+            json!({"id": id, "invoice": "in_1"}),
+        );
+    }
+    w.run(&mut bf, 20).await;
+
+    for kept in ["il_1", "il_2"] {
+        let row = w.row(&line(kept)).expect("kept");
+        assert!(row.fetched_at > t(SWEEP), "{kept}: {}", row.fetched_at);
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    assert!(!deleted_any(&w));
+    assert!(
+        w.stripe
+            .requests()
+            .contains(&"list invoice_line_item".to_string())
+    );
+    completed_both(&w, t(SWEEP)).await;
 }
 
 /// 150 invoices with one line item each: two list pages.
@@ -612,6 +742,14 @@ async fn completed_both(w: &World, at: Timestamp) {
     }
 }
 
+/// The last pass of both types settled child leftovers (`false`) or did not (`true`).
+async fn children_unseen(w: &World, unseen: bool) {
+    let state = w.state().await;
+    for kind in [Invoice, InvoiceLineItem] {
+        assert_eq!(state.done[&kind].children_unseen, unseen, "{kind:?}");
+    }
+}
+
 #[tokio::test]
 async fn children_of_a_parent_that_could_not_be_projected_are_not_removed() {
     let w = totals_world().await;
@@ -633,6 +771,7 @@ async fn children_of_a_parent_that_could_not_be_projected_are_not_removed() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].key, key(Invoice, "in_1"));
     completed_both(&w, t(SWEEP)).await;
+    children_unseen(&w, true).await;
 
     // With the projection problem gone, the next sweep removes the removed line item.
     invoice_with_total(&w, "in_1", &["il_1a", "il_1b"], json!(5));
@@ -648,6 +787,7 @@ async fn children_of_a_parent_that_could_not_be_projected_are_not_removed() {
         assert!(w.row(&line(kept)).is_some(), "{kept}");
     }
     completed_both(&w, t(next)).await;
+    children_unseen(&w, false).await;
 }
 
 #[tokio::test]
@@ -712,4 +852,72 @@ async fn a_repeated_unit_keeps_the_children_of_a_parent_that_could_not_be_retrie
     }
     assert!(!deleted_any(&w));
     completed_both(&w, t(SWEEP)).await;
+}
+
+#[tokio::test]
+async fn a_child_leftover_unit_that_fails_leaves_every_removed_row_its_tombstone() {
+    // The unit fails at its first datastore write, then at its second.
+    for n in [0, 1] {
+        let w = World::new(&[Invoice, InvoiceLineItem]).await;
+        invoice(&w, "in_1", &["il_1a", "il_1b", "il_1c"]);
+        let mut bf = w.backfiller();
+        first_pass(&w, &mut bf).await;
+
+        invoice(&w, "in_1", &["il_1a"]);
+        for did in [Did::Started, Did::Listed, Did::Leftovers] {
+            assert_eq!(w.step(&mut bf).await.unwrap().did, did, "{n}");
+            w.clock.advance(S(1));
+        }
+        w.fail_write_after(n);
+        assert_eq!(
+            w.step(&mut bf).await.unwrap_err().kind,
+            PortErrorKind::Unavailable,
+            "{n}"
+        );
+        w.clock.advance(S(1));
+        w.run(&mut bf, 20).await;
+
+        for gone in ["il_1b", "il_1c"] {
+            assert!(w.row(&line(gone)).is_none(), "{n}: {gone}");
+            assert_eq!(
+                w.tombstone(&line(gone)).await,
+                Some(Tombstone::Revocable { at: t(SWEEP) }),
+                "{n}: {gone}"
+            );
+        }
+        assert!(w.row(&line("il_1a")).is_some(), "{n}");
+        assert_eq!(w.tombstone(&line("il_1a")).await, None, "{n}");
+        completed_both(&w, t(SWEEP)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_revived_leftover_whose_save_fails_stays_live_without_its_tombstone() {
+    let w = World::build(&[Customer], true, soft).await;
+    w.customers(1);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    soft_delete(&w, &cus(0), t(1500)).await;
+    w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
+        .await;
+    w.stripe.hide_from_lists("cus_000");
+    for did in [Did::Started, Did::Listed] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    // The unit's writes: the revoke, then the save.
+    w.fail_write_after(1);
+    assert_eq!(
+        w.step(&mut bf).await.unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    w.clock.advance(S(1));
+    w.run(&mut bf, 20).await;
+
+    let row = w.row(&cus(0)).unwrap();
+    assert_eq!(row.deleted_at, None);
+    assert!(row.fetched_at > t(SWEEP));
+    assert_eq!(w.tombstone(&cus(0)).await, None);
+    assert_eq!(w.state().await.done[&Customer].started_at, t(SWEEP));
 }
