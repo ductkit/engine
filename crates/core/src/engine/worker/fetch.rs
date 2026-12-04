@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::CHILD_PAGE_LIMIT;
+use crate::engine::throttle::stamped;
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, Scope};
 use crate::ports::stripe::{ListRequest, RetrieveRequest, Retrieved, StripeApi};
@@ -12,7 +13,8 @@ use crate::registry::{self, List, Retrieve};
 use crate::settings::Settings;
 use crate::time::{Clock, Timestamp};
 
-/// An object as fetched, with the time read just before its request was made.
+/// An object as fetched, with the engine clock's reading when the throttle let its
+/// request through (just before the request, without a throttle).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchedRow {
     pub key: EntityKey,
@@ -63,15 +65,18 @@ pub async fn fetch_entity(
     } else {
         Scope::Connected(key.account.clone())
     };
-    let fetched_at = clock.now();
-    let retrieved = stripe
-        .retrieve(&RetrieveRequest {
-            scope: scope.clone(),
-            kind: key.kind,
-            id: key.id.clone(),
-            api_version: mapping.api_version.clone(),
-        })
-        .await?;
+    // The throttle's reading when it let the request through; the time before the call
+    // when there is no throttle.
+    let before = clock.now();
+    let (retrieved, stamp) = stamped(stripe.retrieve(&RetrieveRequest {
+        scope: scope.clone(),
+        kind: key.kind,
+        id: key.id.clone(),
+        api_version: mapping.api_version.clone(),
+    }))
+    .await;
+    let retrieved = retrieved?;
+    let fetched_at = stamp.unwrap_or(before);
     let object = match retrieved {
         Retrieved::DeletedStub => return Ok(Fetch::DeletedStub { fetched_at }),
         Retrieved::NotFound => return Ok(Fetch::NotFound { fetched_at }),
@@ -81,7 +86,7 @@ pub async fn fetch_entity(
     for child in registry::children(key.kind) {
         if settings.mappings.contains_key(&child) && !skip_children.contains(&child) {
             children.extend(
-                fetch_children(
+                children_of(
                     stripe, clock, &scope, key, &object, fetched_at, child, settings,
                 )
                 .await?,
@@ -99,7 +104,7 @@ pub async fn fetch_entity(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_children(
+pub(crate) async fn children_of(
     stripe: &dyn StripeApi,
     clock: &dyn Clock,
     scope: &Scope,
@@ -151,17 +156,18 @@ async fn fetch_children(
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let fetched_at = clock.now();
-        let page = stripe
-            .list(&ListRequest {
-                scope: scope.clone(),
-                kind: child,
-                parent_id: Some(parent.id.clone()),
-                cursor: cursor.clone(),
-                limit: CHILD_PAGE_LIMIT,
-                api_version: child_version.clone(),
-            })
-            .await?;
+        let before = clock.now();
+        let (page, stamp) = stamped(stripe.list(&ListRequest {
+            scope: scope.clone(),
+            kind: child,
+            parent_id: Some(parent.id.clone()),
+            cursor: cursor.clone(),
+            limit: CHILD_PAGE_LIMIT,
+            api_version: child_version.clone(),
+        }))
+        .await;
+        let page = page?;
+        let fetched_at = stamp.unwrap_or(before);
         for object in page.items {
             rows.push(row(object, fetched_at)?);
         }
@@ -184,13 +190,19 @@ async fn fetch_children(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
+    use crate::engine::testutil::finish;
+    use crate::engine::{Lane, Throttle};
     use crate::fakes::settings::with_mappings;
     use crate::fakes::{FakeClock, FakeStripe};
     use crate::ids::ApiVersion;
     use crate::rules::testutil::t;
+    use crate::settings::Limits;
 
     fn acct() -> AccountId {
         AccountId("acct_test".into())
@@ -342,6 +354,87 @@ mod tests {
             .filter(|r| *r == "list subscription_item")
             .count();
         assert_eq!(lists, 2);
+    }
+
+    /// A Live-lane throttle at one request a second over `stripe`.
+    fn slow_api(stripe: &FakeStripe, clock: &FakeClock) -> Arc<dyn StripeApi> {
+        let limits = Limits {
+            api_rps: 1.0,
+            events_rps: 5.0,
+            backfill_reserved_share: 0.0,
+            worker_concurrency: 8,
+        };
+        Throttle::new(Arc::new(clock.clone()), &limits).stripe(Arc::new(stripe.clone()), Lane::Live)
+    }
+
+    #[tokio::test]
+    async fn fetched_at_is_read_after_the_throttle_wait() {
+        let (stripe, clock) = setup();
+        for id in ["cus_1", "cus_2"] {
+            stripe.put(&Scope::Platform, EntityType::Customer, json!({"id": id}));
+        }
+        let api = slow_api(&stripe, &clock);
+        let settings = with_mappings(&[EntityType::Customer]);
+        let mut calls = Vec::new();
+        for id in ["cus_1", "cus_2"] {
+            let (api, clock, settings) = (api.clone(), clock.clone(), settings.clone());
+            let key = key_of(EntityType::Customer, id);
+            calls.push(tokio::spawn(async move {
+                fetch_entity(&*api, &clock, &acct(), &key, &settings, &BTreeSet::new()).await
+            }));
+            // The first call is through (the burst token) before the second starts.
+            tokio::task::yield_now().await;
+        }
+        let mut at = Vec::new();
+        for call in calls {
+            let got = finish(&clock, call, Duration::from_secs(10)).await.unwrap();
+            let Fetch::Live { row, .. } = got else {
+                panic!("live")
+            };
+            at.push(row.fetched_at);
+        }
+        assert_eq!(at, [t(100), t(101)]);
+    }
+
+    #[tokio::test]
+    async fn a_paged_child_list_is_stamped_per_page_after_the_wait() {
+        let (stripe, clock) = setup();
+        stripe.put(
+            &Scope::Platform,
+            EntityType::Subscription,
+            json!({"id": "sub_1", "items": {"data": [], "has_more": true}}),
+        );
+        for i in 0..150 {
+            stripe.put(
+                &Scope::Platform,
+                EntityType::SubscriptionItem,
+                json!({"id": format!("si_{i:03}"), "subscription": "sub_1"}),
+            );
+        }
+        let api = slow_api(&stripe, &clock);
+        let (task_clock, settings) = (clock.clone(), sub_settings());
+        let key = key_of(EntityType::Subscription, "sub_1");
+        let call = tokio::spawn(async move {
+            fetch_entity(
+                &*api,
+                &task_clock,
+                &acct(),
+                &key,
+                &settings,
+                &BTreeSet::new(),
+            )
+            .await
+        });
+        let Fetch::Live { row, children } =
+            finish(&clock, call, Duration::from_secs(10)).await.unwrap()
+        else {
+            panic!("live")
+        };
+        // The parent took the burst token; each page waited a second for its own.
+        assert_eq!(row.fetched_at, t(100));
+        assert_eq!(children.len(), 150);
+        assert_eq!(children[0].fetched_at, t(101));
+        assert_eq!(children[149].fetched_at, t(102));
     }
 
     #[tokio::test]

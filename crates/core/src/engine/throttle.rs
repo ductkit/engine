@@ -7,6 +7,7 @@
 //! lane are served in arrival order. The background share is guaranteed only while a
 //! background request is waiting: an idle lane's tokens may be borrowed.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,25 @@ use crate::ports::stripe::{
 };
 use crate::settings::Limits;
 use crate::time::{Clock, Timestamp};
+
+tokio::task_local! {
+    /// The engine clock's reading at which a throttle last let a retrieve or list through
+    /// on this task, inside a `stamped` scope.
+    static STAMP: Cell<Option<Timestamp>>;
+}
+
+/// Runs `call`. With its result, the engine clock's reading at which a throttle let the
+/// call's last request through on this task; `None` if the call passed no throttle.
+/// The reading is only visible on the task that runs `call`: a request made on a
+/// spawned task is not stamped.
+pub async fn stamped<T>(call: impl Future<Output = T>) -> (T, Option<Timestamp>) {
+    STAMP
+        .scope(Cell::new(None), async {
+            let out = call.await;
+            (out, STAMP.with(Cell::get))
+        })
+        .await
+}
 
 /// What the throttle has seen of Stripe's answers, for the status snapshot.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -406,9 +426,15 @@ impl Throttled {
     async fn call<T>(
         &self,
         draw: Draw,
+        stamp: bool,
         f: impl Future<Output = Result<T, PortError>>,
     ) -> Result<T, PortError> {
         self.throttle.acquire(draw).await;
+        if stamp {
+            // Outside a `stamped` scope there is no cell and nothing is set.
+            let now = self.throttle.shared.clock.now();
+            let _ = STAMP.try_with(|cell| cell.set(Some(now)));
+        }
         let result = f.await;
         self.throttle.observe(&result);
         result
@@ -418,20 +444,21 @@ impl Throttled {
 #[async_trait]
 impl StripeApi for Throttled {
     async fn account(&self) -> Result<AccountId, PortError> {
-        self.call(Draw::Events, self.inner.account()).await
+        self.call(Draw::Events, false, self.inner.account()).await
     }
 
     async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
-        self.call(Draw::Lane(self.lane), self.inner.retrieve(req))
+        self.call(Draw::Lane(self.lane), true, self.inner.retrieve(req))
             .await
     }
 
     async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
-        self.call(Draw::Lane(self.lane), self.inner.list(req)).await
+        self.call(Draw::Lane(self.lane), true, self.inner.list(req))
+            .await
     }
 
     async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
-        self.call(Draw::Events, self.inner.events(req)).await
+        self.call(Draw::Events, false, self.inner.events(req)).await
     }
 }
 
