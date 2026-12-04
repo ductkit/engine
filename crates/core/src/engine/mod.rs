@@ -1,6 +1,8 @@
 //! The engine's long-running tasks (design section 9.1).
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,7 +34,8 @@ pub use crate::state::pipeline::{
 pub use account::{AccountError, resolve_platform_account};
 pub use apply::{APPLY_BATCH, Applied, SKEW_CHECK_EVERY, Writer};
 pub use backfill::{
-    BackfillDeps, Backfiller, Did, LIST_PAGE_LIMIT, PASS_IDLE, PassContext, PassReport,
+    BackfillDeps, Backfiller, Did, LEFTOVER_PAGE, LIST_PAGE_LIMIT, PASS_IDLE, PassContext,
+    PassReport,
 };
 pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
@@ -132,6 +135,38 @@ impl StripeApi for BoundedStripe {
         )
         .await
     }
+}
+
+/// Runs the futures concurrently in this task and returns their outputs in order.
+pub(crate) async fn join_all<'a, T>(
+    futures: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
+) -> Vec<T> {
+    let mut futures: Vec<_> = futures.into_iter().map(Some).collect();
+    let mut outputs: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if let Some(future) = slot {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(value) => {
+                        *output = Some(value);
+                        *slot = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    outputs
+        .into_iter()
+        .map(|o| o.expect("every future finished"))
+        .collect()
 }
 
 #[cfg(test)]

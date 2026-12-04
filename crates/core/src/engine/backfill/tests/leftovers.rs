@@ -1,0 +1,575 @@
+//! The leftovers phase (D4, D5). Each test runs a first pass, changes the world, and
+//! runs the sweep that falls due one `sweep_interval` after the first pass started.
+
+use crate::engine::worker::{WorkContext, WorkReport, Worker, WorkerDeps};
+use crate::mapping::DeleteMode;
+use crate::ports::notify::{Notification, NotificationSink, Source};
+use crate::ports::target::TableRef;
+
+use super::*;
+
+use EntityType::{Invoice, InvoiceLineItem};
+
+/// When the sweep starts: the first pass started at `t(1000)`, and the default sweep
+/// interval is a day.
+const SWEEP: i64 = 1000 + 86_400;
+
+/// Runs a first pass to idle, then moves the clock to when the sweep is due.
+async fn first_pass(w: &World, bf: &mut Backfiller) {
+    w.run(bf, 50).await;
+    w.advance_to(t(SWEEP));
+}
+
+fn soft(settings: &mut Settings) {
+    settings.mappings.get_mut(&Customer).unwrap().delete = DeleteMode::Soft {
+        deleted_at_column: "deleted_at".into(),
+    };
+}
+
+fn row_key(key: &EntityKey) -> RowKey {
+    RowKey {
+        account: key.account.clone(),
+        id: key.id.clone(),
+    }
+}
+
+/// An invoice with its line items embedded.
+fn invoice(w: &World, id: &str, lines: &[&str]) {
+    let data: Vec<_> = lines
+        .iter()
+        .map(|line| json!({"id": line, "invoice": id}))
+        .collect();
+    w.stripe.put(
+        &Scope::Platform,
+        Invoice,
+        json!({"id": id, "lines": {"data": data, "has_more": false}}),
+    );
+}
+
+fn line(id: &str) -> EntityKey {
+    key(InvoiceLineItem, id)
+}
+
+/// Soft-deletes `key`'s row at `at`, as a confirmed or provisional delete would.
+async fn soft_delete(w: &World, key: &EntityKey, at: Timestamp) {
+    let op = RowOp::MarkDeleted {
+        table: TableRef::from(&w.settings.mappings[&key.kind]),
+        key: row_key(key),
+        deleted_at: at,
+        fetched_at: at,
+        generation: Generation(1),
+    };
+    let batch = ApplyBatch {
+        deadline: t(1_000_000_000),
+        ops: vec![op],
+    };
+    w.target.apply(&batch).await.unwrap();
+}
+
+/// Retrieves of `id` made so far.
+fn retrieves(w: &World, kind: EntityType, id: &str) -> usize {
+    let request = format!("retrieve {} {id}", kind.as_str());
+    w.stripe
+        .requests()
+        .iter()
+        .filter(|r| **r == request)
+        .count()
+}
+
+/// Whether the target was given a delete op.
+fn deleted_any(w: &World) -> bool {
+    w.seen
+        .lock()
+        .unwrap()
+        .ops
+        .iter()
+        .any(|op| matches!(op, RowOp::HardDelete { .. } | RowOp::MarkDeleted { .. }))
+}
+
+/// The `after` of every scan of `table` made by the pass started at `pass`.
+fn scans_after(w: &World, table: &str, pass: Timestamp) -> Vec<Option<RowKey>> {
+    w.seen
+        .lock()
+        .unwrap()
+        .scans
+        .iter()
+        .filter(|s| s.table.table == table && s.fetched_before == Some(pass))
+        .map(|s| s.after.clone())
+        .collect()
+}
+
+/// A notification worker on the world's notifications, store, target and gate.
+fn worker(w: &World) -> Worker {
+    let clock: Arc<dyn Clock> = Arc::new(w.clock.clone());
+    Worker::new(WorkerDeps {
+        stripe: Arc::new(w.stripe.clone()),
+        source: Arc::new(w.notes.clone()),
+        sink: Arc::new(w.notes.clone()),
+        store: Arc::new(w.store.clone()),
+        target: Arc::new(w.target.clone()),
+        observers: Observers::new(PipelineId("p".into()), clock.clone(), vec![]),
+        clock,
+        platform: platform(),
+        lease: None,
+        stop: None,
+        units: Some(w.units.clone()),
+    })
+}
+
+async fn work(w: &World, worker: &mut Worker) -> WorkReport {
+    let ctx = WorkContext {
+        settings: &w.settings,
+        halted: &w.halted,
+        generations: &w.generations,
+        wait: Duration::ZERO,
+    };
+    worker
+        .work_once(Some(World::permit()), &ctx)
+        .await
+        .unwrap()
+        .expect("a permit was given")
+}
+
+/// Runs one step of `bf` in a task, under this world's context.
+fn spawn_step(
+    w: &World,
+    mut bf: Backfiller,
+) -> tokio::task::JoinHandle<Result<Option<PassReport>, PortError>> {
+    let (settings, halted, generations) =
+        (w.settings.clone(), w.halted.clone(), w.generations.clone());
+    tokio::spawn(async move {
+        let ctx = PassContext {
+            settings: &settings,
+            halted: &halted,
+            generations: &generations,
+        };
+        bf.step(Some(World::permit()), &ctx).await
+    })
+}
+
+/// A `StripeApi` over a `FakeStripe` that answers `Invalid` to every retrieve of one ID.
+struct RefusesOne {
+    inner: FakeStripe,
+    id: String,
+}
+
+#[async_trait]
+impl StripeApi for RefusesOne {
+    async fn account(&self) -> Result<AccountId, PortError> {
+        self.inner.account().await
+    }
+
+    async fn retrieve(&self, req: &RetrieveRequest) -> Result<Retrieved, PortError> {
+        if req.id == self.id {
+            return Err(PortError::new(PortErrorKind::Invalid, "no such object"));
+        }
+        self.inner.retrieve(req).await
+    }
+
+    async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        self.inner.list(req).await
+    }
+
+    async fn events(&self, req: &EventsRequest) -> Result<EventPage, PortError> {
+        self.inner.events(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_live_entity_the_list_left_out_keeps_its_row_and_children() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1", "il_2"]);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    w.stripe.hide_from_lists("in_1");
+    let reports = w.run(&mut bf, 20).await;
+    assert!(dids(&reports).contains(&Did::Leftovers), "{reports:?}");
+
+    for key in [key(Invoice, "in_1"), line("il_1"), line("il_2")] {
+        let row = w.row(&key).expect("the row is kept");
+        assert!(row.fetched_at > t(SWEEP), "{}: {}", key.id, row.fetched_at);
+    }
+    assert!(w.records().await.is_empty(), "nothing is handed over");
+    assert!(!deleted_any(&w), "the target saw no delete op");
+    let done = &w.state().await.done[&Invoice];
+    assert_eq!(
+        (done.reason, done.started_at),
+        (PassReason::Sweep, t(SWEEP))
+    );
+    assert_eq!(done.leftovers, 1);
+}
+
+#[tokio::test]
+async fn a_leftover_that_is_gone_is_handed_to_the_worker() {
+    let w = World::new(&[Customer]).await;
+    w.customers(2);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    w.stripe
+        .delete(&Scope::Platform, Customer, "cus_000", false);
+    w.run(&mut bf, 20).await;
+    assert!(w.row(&cus(0)).is_some(), "the pass removes nothing itself");
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 1);
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, cus(0));
+    assert!(!records[0].delete_seen);
+    assert_eq!(w.state().await.done[&Customer].leftovers, 1);
+
+    // The worker applies rule 4 with its recheck.
+    let mut worker = worker(&w);
+    w.clock.advance(w.settings.schedule.refetch_wait);
+    let report = work(&w, &mut worker).await;
+    assert_eq!(report.rechecks, 1);
+    assert!(w.row(&cus(0)).is_some());
+    w.clock.advance(w.settings.schedule.delete_recheck_after);
+    let report = work(&w, &mut worker).await;
+    assert_eq!(report.acked, 1);
+    assert!(w.row(&cus(0)).is_none());
+    assert_eq!(
+        w.tombstone(&cus(0)).await,
+        Some(Tombstone::Revocable { at: w.now() })
+    );
+    assert!(w.row(&cus(1)).is_some());
+}
+
+#[tokio::test]
+async fn a_leftover_with_a_confirmed_tombstone_is_restamped_unfetched() {
+    let w = World::build(&[Customer], true, soft).await;
+    w.customers(1);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    soft_delete(&w, &cus(0), t(1500)).await;
+    w.put_tombstone(&cus(0), Tombstone::Confirmed { at: t(1500) })
+        .await;
+    w.stripe.delete(&Scope::Platform, Customer, "cus_000", true);
+    w.run(&mut bf, 20).await;
+
+    let row = w.row(&cus(0)).unwrap();
+    assert_eq!(
+        (row.generation, row.fetched_at, row.deleted_at),
+        (Generation(1), t(SWEEP), Some(t(1500)))
+    );
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 0);
+    assert!(w.records().await.is_empty());
+    assert_eq!(
+        w.tombstone(&cus(0)).await,
+        Some(Tombstone::Confirmed { at: t(1500) })
+    );
+    assert_eq!(w.state().await.done[&Customer].leftovers, 1);
+}
+
+#[tokio::test]
+async fn a_soft_deleted_leftover_that_is_still_gone_is_restamped() {
+    let w = World::build(&[Customer], true, soft).await;
+    w.customers(1);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    soft_delete(&w, &cus(0), t(1500)).await;
+    w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
+        .await;
+    w.stripe
+        .delete(&Scope::Platform, Customer, "cus_000", false);
+    w.run(&mut bf, 20).await;
+
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 1);
+    let row = w.row(&cus(0)).unwrap();
+    assert_eq!(
+        (row.generation, row.fetched_at, row.deleted_at),
+        (Generation(1), t(SWEEP), Some(t(1500)))
+    );
+    assert_eq!(w.records().await.len(), 1, "the worker settles it");
+    assert_eq!(
+        w.tombstone(&cus(0)).await,
+        Some(Tombstone::Revocable { at: t(1500) })
+    );
+
+    // It is no longer a leftover of this sweep: the same scan does not find it.
+    let scan = LeftoverScan {
+        table: TableRef::from(&w.settings.mappings[&Customer]),
+        below_generation: Some(Generation(1)),
+        fetched_before: Some(t(SWEEP)),
+        after: None,
+        limit: 100,
+    };
+    let page = w.target.scan_leftovers(&scan).await.unwrap();
+    assert!(page.rows.is_empty(), "{page:?}");
+}
+
+#[tokio::test]
+async fn a_soft_deleted_leftover_that_is_live_again_is_revived() {
+    let w = World::build(&[Customer], true, soft).await;
+    w.customers(1);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    soft_delete(&w, &cus(0), t(1500)).await;
+    w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
+        .await;
+    w.stripe.hide_from_lists("cus_000");
+    w.run(&mut bf, 20).await;
+
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 1);
+    let row = w.row(&cus(0)).unwrap();
+    assert_eq!(row.deleted_at, None);
+    assert!(row.fetched_at > t(SWEEP));
+    assert_eq!(w.tombstone(&cus(0)).await, None);
+    assert!(w.records().await.is_empty());
+}
+
+#[tokio::test]
+async fn child_rows_whose_child_or_parent_is_gone_are_removed() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1a", "il_1b", "il_1c"]);
+    invoice(&w, "in_2", &["il_2a", "il_2b"]);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    invoice(&w, "in_1", &["il_1a", "il_1c"]);
+    w.stripe.delete(&Scope::Platform, Invoice, "in_2", true);
+    w.run(&mut bf, 20).await;
+
+    for gone in ["il_1b", "il_2a", "il_2b"] {
+        assert!(w.row(&line(gone)).is_none(), "{gone}");
+        assert_eq!(
+            w.tombstone(&line(gone)).await,
+            Some(Tombstone::Revocable { at: t(SWEEP) }),
+            "{gone}"
+        );
+    }
+    for kept in ["il_1a", "il_1c"] {
+        assert!(w.row(&line(kept)).unwrap().fetched_at > t(SWEEP), "{kept}");
+        assert_eq!(w.tombstone(&line(kept)).await, None, "{kept}");
+    }
+    // The deleted invoice itself goes through the worker.
+    assert!(w.row(&key(Invoice, "in_2")).is_some());
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key(Invoice, "in_2"));
+    assert_eq!(w.state().await.done[&InvoiceLineItem].started_at, t(SWEEP));
+}
+
+/// 150 invoices with one line item each: two list pages.
+fn invoices(w: &World) {
+    for i in 0..150 {
+        invoice(w, &format!("in_{i:03}"), &[&format!("il_{i:03}")]);
+    }
+}
+
+#[tokio::test]
+async fn a_child_type_halted_during_the_pass_keeps_its_rows() {
+    let mut w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoices(&w);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+    let line_done = w.state().await.done[&InvoiceLineItem].clone();
+
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
+    w.clock.advance(S(1));
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Listed);
+    w.clock.advance(S(1));
+    w.halted.insert(InvoiceLineItem);
+    w.run(&mut bf, 20).await;
+
+    for i in 0..150 {
+        assert!(w.row(&line(&format!("il_{i:03}"))).is_some(), "il_{i:03}");
+    }
+    assert!(!deleted_any(&w));
+    let state = w.state().await;
+    assert_eq!(state.done[&InvoiceLineItem], line_done);
+    let done = &state.done[&Invoice];
+    assert_eq!(
+        (done.reason, done.started_at),
+        (PassReason::Sweep, t(SWEEP))
+    );
+}
+
+#[tokio::test]
+async fn a_child_mapping_change_during_the_pass_removes_nothing() {
+    let mut w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoices(&w);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
+    w.clock.advance(S(1));
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Listed);
+    w.clock.advance(S(1));
+    w.generations.insert(InvoiceLineItem, Generation(2));
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!(report.did, Did::Started, "the pass restarts");
+    w.clock.advance(S(1));
+    w.run(&mut bf, 20).await;
+
+    for i in 0..150 {
+        let row = w.row(&line(&format!("il_{i:03}"))).expect("kept");
+        assert_eq!(row.generation, Generation(2));
+    }
+    assert!(!deleted_any(&w));
+    let done = &w.state().await.done[&InvoiceLineItem];
+    assert_eq!(
+        (done.generation, done.reason),
+        (Generation(2), PassReason::Generation)
+    );
+}
+
+#[tokio::test]
+async fn a_row_the_worker_wrote_during_the_pass_is_not_a_leftover() {
+    let w = World::new(&[Customer]).await;
+    w.customers(2);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    w.stripe.hide_from_lists("cus_000");
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
+    w.clock.advance(S(3));
+    let note = Notification {
+        key: cus(0),
+        source: Source::Webhook,
+        observed_at: t(SWEEP),
+        delete_seen: false,
+    };
+    w.notes.publish(&[note]).await.unwrap();
+    let mut worker = worker(&w);
+    assert_eq!(work(&w, &mut worker).await.acked, 1);
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 1);
+    w.clock.advance(S(1));
+    w.run(&mut bf, 20).await;
+
+    assert_eq!(retrieves(&w, Customer, "cus_000"), 1, "only the worker's");
+    let done = &w.state().await.done[&Customer];
+    assert_eq!((done.started_at, done.leftovers), (t(SWEEP), 0));
+}
+
+#[tokio::test]
+async fn a_leftover_scan_resumes_after_its_saved_key() {
+    let w = World::new(&[Customer]).await;
+    w.customers(250);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    for i in 0..250 {
+        w.stripe.hide_from_lists(&format!("cus_{i:03}"));
+    }
+    for did in [Did::Started, Did::Listed, Did::Leftovers] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    // The second leftover unit writes its rows, then its save fails.
+    w.writes.fail_next(1, unavailable());
+    assert_eq!(
+        w.step(&mut bf).await.unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    w.clock.advance(S(1));
+    w.run(&mut bf, 20).await;
+
+    let first_last = Some(row_key(&cus(99)));
+    assert_eq!(
+        scans_after(&w, "customer", t(SWEEP)),
+        [None, first_last.clone(), first_last]
+    );
+    for i in 0..250 {
+        assert!(w.row(&cus(i)).unwrap().fetched_at > t(SWEEP), "cus_{i:03}");
+    }
+    // The rows of the unit whose save failed were written: the repeat no longer
+    // finds them, so they are not counted.
+    let done = &w.state().await.done[&Customer];
+    assert_eq!((done.started_at, done.leftovers), (t(SWEEP), 150));
+}
+
+#[tokio::test]
+async fn a_leftover_that_cannot_be_fetched_is_handed_to_the_worker() {
+    let w = World::new(&[Customer]).await;
+    w.customers(3);
+    let stripe = Arc::new(RefusesOne {
+        inner: w.stripe.clone(),
+        id: "cus_001".into(),
+    });
+    let mut bf = w.backfiller_on(stripe);
+    first_pass(&w, &mut bf).await;
+
+    w.stripe.hide_from_lists("cus_001");
+    let reports = w.run(&mut bf, 20).await;
+    assert!(reports.iter().all(|r| r.type_errors.is_empty()));
+
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, cus(1));
+    assert!(!records[0].delete_seen);
+    assert!(w.row(&cus(1)).is_some());
+    let state = w.state().await;
+    assert!(state.passes.is_empty(), "the pass completed");
+    assert_eq!(state.done[&Customer].started_at, t(SWEEP));
+}
+
+#[tokio::test]
+async fn a_leftover_page_fetches_before_it_waits_for_the_gate() {
+    let w = World::new(&[Customer]).await;
+    w.customers(1);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    w.stripe.hide_from_lists("cus_000");
+    for did in [Did::Started, Did::Listed] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    let unit = w.state().await.passes[&Customer].unit;
+    let gate = w.units.clone().lock_owned().await;
+    let task = spawn_step(&w, bf);
+    settle().await;
+    assert!(!task.is_finished());
+    assert_eq!(
+        retrieves(&w, Customer, "cus_000"),
+        1,
+        "fetched without the gate"
+    );
+    assert!(
+        w.row(&cus(0)).unwrap().fetched_at < t(SWEEP),
+        "nothing written"
+    );
+    assert_eq!(
+        w.state().await.passes[&Customer].unit,
+        unit,
+        "nothing saved"
+    );
+
+    drop(gate);
+    let report = task.await.unwrap().unwrap().unwrap();
+    assert_eq!((report.did, report.rows_written), (Did::Leftovers, 1));
+    assert!(w.row(&cus(0)).unwrap().fetched_at > t(SWEEP));
+}
+
+#[tokio::test]
+async fn a_child_leftover_page_scans_under_the_gate() {
+    let w = World::new(&[Invoice, InvoiceLineItem]).await;
+    invoice(&w, "in_1", &["il_1", "il_2"]);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    invoice(&w, "in_1", &["il_1"]);
+    for did in [Did::Started, Did::Listed, Did::Leftovers] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    let gate = w.units.clone().lock_owned().await;
+    let task = spawn_step(&w, bf);
+    settle().await;
+    assert!(!task.is_finished());
+    assert!(
+        scans_after(&w, "invoice_line_item", t(SWEEP)).is_empty(),
+        "no scan without the gate"
+    );
+    assert!(w.row(&line("il_2")).is_some());
+
+    drop(gate);
+    let report = task.await.unwrap().unwrap().unwrap();
+    assert_eq!((report.did, report.rows_written), (Did::Leftovers, 1));
+    assert!(w.row(&line("il_2")).is_none());
+    assert!(w.row(&line("il_1")).is_some());
+}

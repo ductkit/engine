@@ -17,14 +17,16 @@ use crate::fakes::{
     RecordingObserver,
 };
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope};
-use crate::mapping::{ColumnMap, ColumnType};
+use crate::mapping::{ColumnMap, ColumnType, Mapping};
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::notify::{NotificationSource, PendingQuery};
 use crate::ports::observer::{Delivery, Event, EventKind};
 use crate::ports::stripe::{
     EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest, Retrieved, StripeApi,
 };
-use crate::ports::target::RowKey;
+use crate::ports::target::{
+    ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOp, RowOutcome, TableReport, Target,
+};
 use crate::rules::delete::Tombstone;
 use crate::rules::notify::PendingRecord;
 use crate::rules::pass::{PassDone, PassReason};
@@ -142,6 +144,40 @@ impl StripeApi for ListSpy {
     }
 }
 
+/// What the target of backfillers made by `World::backfiller` was asked to do.
+#[derive(Default)]
+struct Seen {
+    ops: Vec<RowOp>,
+    scans: Vec<LeftoverScan>,
+}
+
+/// A `Target` over a shared `MemoryTarget` that records the ops and scans it is given.
+struct TargetSpy {
+    inner: MemoryTarget,
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[async_trait]
+impl Target for TargetSpy {
+    async fn validate(&self, mappings: &[Mapping]) -> Result<Vec<TableReport>, PortError> {
+        self.inner.validate(mappings).await
+    }
+
+    async fn apply(&self, batch: &ApplyBatch) -> Result<Vec<RowOutcome>, PortError> {
+        self.seen.lock().unwrap().ops.extend(batch.ops.clone());
+        self.inner.apply(batch).await
+    }
+
+    async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
+        self.seen.lock().unwrap().scans.push(scan.clone());
+        self.inner.scan_leftovers(scan).await
+    }
+
+    async fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now().await
+    }
+}
+
 struct World {
     clock: FakeClock,
     stripe: FakeStripe,
@@ -150,6 +186,7 @@ struct World {
     /// Gates the datastore writes of backfillers made by `backfiller`.
     writes: Faults,
     target: MemoryTarget,
+    seen: Arc<Mutex<Seen>>,
     observer: RecordingObserver,
     settings: Settings,
     halted: BTreeSet<EntityType>,
@@ -178,6 +215,7 @@ impl World {
             store: MemoryDatastore::new(),
             writes: Faults::default(),
             target,
+            seen: Arc::default(),
             observer: RecordingObserver::new(),
             settings,
             halted: BTreeSet::new(),
@@ -213,7 +251,10 @@ impl World {
                 inner: self.store.clone(),
                 writes: self.writes.clone(),
             }),
-            target: Arc::new(self.target.clone()),
+            target: Arc::new(TargetSpy {
+                inner: self.target.clone(),
+                seen: self.seen.clone(),
+            }),
             observers: Observers::new(
                 PipelineId("p".into()),
                 clock.clone(),
@@ -898,3 +939,5 @@ async fn no_permit_does_nothing() {
     assert!(w.state().await.passes.is_empty());
     assert!(w.events().is_empty());
 }
+
+mod leftovers;

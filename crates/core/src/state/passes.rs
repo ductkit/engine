@@ -39,10 +39,14 @@ pub enum Phase {
     Listing {
         cursor: Option<String>,
     },
+    /// Settling the rows of the table of `kind` that the pass did not touch, from the
+    /// row after `after`.
     Leftovers {
         kind: EntityType,
         after: Option<RowKey>,
     },
+    /// Every table's leftovers are settled; the next step completes the pass.
+    Done,
 }
 
 /// Stored at `keys::demand(scope)` as JSON. Written by the coordinator only.
@@ -275,6 +279,7 @@ mod tests {
                 id: "in_1".into(),
             }),
         }));
+        round_trip(pass_record(Phase::Done));
         round_trip(done());
         round_trip(demand());
         round_trip(Demand::default());

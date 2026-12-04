@@ -3,12 +3,12 @@
 //! straight from the pages, then settles the rows it did not touch and completes. Only
 //! its reason tells a backfill from a sweep, and with it the observer events.
 //!
-//! `Backfiller::step` does one unit (start a pass, one list page, or completion) and
-//! saves progress per unit. The order of effects per unit is fixed: target write,
+//! `Backfiller::step` does one unit (start a pass, one list page, one page of leftovers,
+//! or completion) and saves progress per unit. The order of effects per unit is fixed: target write,
 //! tombstone change, required observers, notifications handed to the worker, progress
 //! save (rule 6, design 7.9). Everything before the save is safe to repeat.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,25 +19,31 @@ use tokio::sync::watch;
 use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
-use crate::engine::worker::FIRST_GENERATION;
+use crate::engine::worker::unit::op_stamp;
+use crate::engine::worker::{FIRST_GENERATION, TombstoneChange};
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
-use crate::ids::{AccountId, EntityType, FencingToken, Generation, Scope};
+use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Scope};
 use crate::ports::datastore::Datastore;
-use crate::ports::notify::{NotificationSink, NotificationSource};
-use crate::ports::observer::{Event, EventKind};
+use crate::ports::notify::{Notification, NotificationSink, NotificationSource, Source};
+use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::{EventStream, StripeApi};
-use crate::ports::target::Target;
+use crate::ports::target::{RowOp, RowOutcome, Target};
 use crate::registry::{self, List};
+use crate::rules::delete::Tombstone;
 use crate::rules::pass::{Covered, Demands, PassDone, PassReason, next_sweep_at, pass_reason};
 use crate::settings::Settings;
 use crate::state::passes::{PassRecord, PassState, PassStore, Phase};
+use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
+mod leftovers;
 mod listing;
 
 /// Items per list page.
 pub const LIST_PAGE_LIMIT: u32 = 100;
+/// Rows per page of leftovers.
+pub const LEFTOVER_PAGE: u32 = 100;
 /// How long a step with nothing to do waits before it looks again.
 pub const PASS_IDLE: Duration = Duration::from_secs(10);
 
@@ -60,8 +66,9 @@ pub struct BackfillDeps {
     /// was given (for tests that pass a fixed one). Read once, by `Backfiller::new`.
     pub lease: Option<watch::Receiver<LeaseStatus>>,
     /// The unit gate (rule 9, plan decision D6), shared with the notification worker:
-    /// a list page holds it from reading tombstones to saving progress, never during
-    /// a Stripe call.
+    /// a list page, or a page of a listed type's leftovers, holds it from reading
+    /// tombstones (again) to saving progress, never during a Stripe call; a page of a
+    /// child type's leftovers holds it from its scan to its save.
     pub units: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -226,8 +233,8 @@ impl Backfiller {
                 let group = &groups[&kind];
                 match self.state.passes[&kind].phase {
                     Phase::Listing { .. } => self.list_page(kind, group, permit, ctx).await,
-                    // Until leftovers units exist, a listing that is done completes.
-                    Phase::Leftovers { .. } => self.complete(kind, group, permit.token).await,
+                    Phase::Leftovers { .. } => self.leftovers(kind, group, permit, ctx).await,
+                    Phase::Done => self.complete(kind, group, permit.token).await,
                 }
             }
         }
@@ -462,6 +469,124 @@ impl Backfiller {
         observers.deliver(vec![observers.event(id, event)]).await
     }
 
+    /// The tombstones of `keys`, in one read: those that have one.
+    async fn read_tombstones(
+        &self,
+        keys: Vec<EntityKey>,
+    ) -> Result<HashMap<EntityKey, Tombstone>, PortError> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let store = Tombstones {
+            store: &*self.deps.store,
+        };
+        let found = self.bounded("tombstone read", store.get(&keys)).await?;
+        Ok(keys
+            .into_iter()
+            .zip(found)
+            .filter_map(|(key, tombstone)| Some((key, tombstone?)))
+            .collect())
+    }
+
+    /// Drops the tombstones of `keys`, in one fenced write.
+    async fn revoke(&self, token: FencingToken, keys: &[EntityKey]) -> Result<(), PortError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let store = Tombstones {
+            store: &*self.deps.store,
+        };
+        self.bounded("tombstone write", store.revoke(token, keys))
+            .await
+    }
+
+    /// Writes `ops` (rule 8: not while the target's clock is off), under a fresh permit
+    /// for `permit`'s token per target call. One outcome slot per op, or `None` when
+    /// the target refused some of them: each refusal is a type error, and nothing of
+    /// the unit is to be saved, so the unit is repeated.
+    async fn write(
+        &mut self,
+        ops: &[(EntityKey, RowOp)],
+        permit: Permit,
+        now: Timestamp,
+        settings: &Settings,
+        report: &mut PassReport,
+    ) -> Result<Option<Vec<Option<RowOutcome>>>, PortError> {
+        if ops.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.writer.permit(permit)?;
+        report.skew = self.writer.check_skew(now, settings).await?;
+        let refs: Vec<&RowOp> = ops.iter().map(|(_, op)| op).collect();
+        let applied = self.writer.apply(&refs, permit).await?;
+        report.last_apply = applied.last_apply;
+        report.rows_written = applied.outcomes.iter().flatten().count();
+        if !applied.refused.is_empty() {
+            for (i, e) in applied.refused {
+                report.type_error(ops[i].0.kind, e);
+            }
+            return Ok(None);
+        }
+        Ok(Some(applied.outcomes))
+    }
+
+    /// An `EntityWritten` for every op the target applied, with IDs that follow the
+    /// unit (`work`), so a repeat sends the same ones. A hard delete carries no stamp:
+    /// its event has `at` and its type's generation in `covers`.
+    fn written_events(
+        &self,
+        ops: &[(EntityKey, RowOp)],
+        outcomes: &[Option<RowOutcome>],
+        work: &Work,
+        at: Timestamp,
+        covers: &BTreeMap<EntityType, Generation>,
+    ) -> Vec<Event> {
+        let observers = &self.deps.observers;
+        ops.iter()
+            .zip(outcomes)
+            .filter_map(|((key, op), outcome)| {
+                let outcome = (*outcome)?;
+                let (fetched_at, generation) = op_stamp(op).unwrap_or_else(|| {
+                    let generation = covers.get(&key.kind).copied();
+                    (at, generation.unwrap_or(FIRST_GENERATION))
+                });
+                let event = EventKind::EntityWritten {
+                    key: key.clone(),
+                    fetched_at,
+                    outcome,
+                    generation,
+                };
+                Some(observers.event(Event::entity_event_id(key, work, "written"), event))
+            })
+            .collect()
+    }
+
+    /// Hands what the unit could not settle to the notification worker
+    /// (`Source::Leftover`, no delete seen), observed at `now`.
+    async fn hand_over(
+        &self,
+        keys: Vec<EntityKey>,
+        now: Timestamp,
+        report: &mut PassReport,
+    ) -> Result<(), PortError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let notes: Vec<Notification> = keys
+            .into_iter()
+            .map(|key| Notification {
+                key,
+                source: Source::Leftover,
+                observed_at: now,
+                delete_seen: false,
+            })
+            .collect();
+        self.bounded("handover publish", self.deps.sink.publish(&notes))
+            .await?;
+        report.handed_over = notes.len();
+        Ok(())
+    }
+
     /// Saves the pass record of `kind`, in one fenced write, and keeps it.
     async fn save(
         &mut self,
@@ -501,6 +626,19 @@ fn groups(ctx: &PassContext<'_>) -> BTreeMap<EntityType, Group> {
                 .collect();
             (kind, group)
         })
+        .collect()
+}
+
+/// The keys whose tombstone a planned sighting drops once it is written: the entity's
+/// (the first op's) when it revives, and every child's written with `revive` set.
+fn revived(ops: &[(EntityKey, RowOp)], change: &TombstoneChange) -> Vec<EntityKey> {
+    ops.iter()
+        .enumerate()
+        .filter(|(i, (_, op))| match i {
+            0 => *change == TombstoneChange::Revoke,
+            _ => matches!(op, RowOp::Upsert { revive: true, .. }),
+        })
+        .map(|(_, (key, _))| key.clone())
         .collect()
 }
 

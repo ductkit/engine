@@ -10,16 +10,14 @@ use super::{
 use crate::engine::lease_keeper::Permit;
 use crate::engine::throttle::stamped;
 use crate::engine::worker::fetch::children_of;
-use crate::engine::worker::{FetchedRow, Step, TombstoneChange, plan_sighting};
+use crate::engine::worker::{FetchedRow, Step, plan_sighting};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{EntityKey, EntityType};
-use crate::ports::notify::{Notification, Source};
 use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::ListRequest;
 use crate::ports::target::RowOp;
 use crate::rules::delete::Tombstone;
 use crate::state::passes::Phase;
-use crate::state::tombstones::Tombstones;
 
 /// A listed entity with the children fetched under it.
 struct Item {
@@ -163,48 +161,20 @@ impl Backfiller {
                     ops: planned,
                     tombstone,
                 }) => {
-                    if tombstone == TombstoneChange::Revoke {
-                        revived.push(item.row.key.clone());
-                    }
-                    let children = planned.iter().skip(1);
-                    revived.extend(
-                        children
-                            .filter(|(_, op)| matches!(op, RowOp::Upsert { revive: true, .. }))
-                            .map(|(key, _)| key.clone()),
-                    );
+                    revived.extend(super::revived(&planned, &tombstone));
                     ops.extend(planned);
                 }
                 Ok(_) => {}
             }
         }
 
-        // Step 4: the write (rule 8: not while the target's clock is off).
-        let mut outcomes = Vec::new();
-        if !ops.is_empty() {
-            self.writer.permit(permit)?;
-            report.skew = self.writer.check_skew(now, settings).await?;
-            let refs: Vec<&RowOp> = ops.iter().map(|(_, op)| op).collect();
-            let applied = self.writer.apply(&refs, permit).await?;
-            report.last_apply = applied.last_apply;
-            report.rows_written = applied.outcomes.iter().flatten().count();
-            if !applied.refused.is_empty() {
-                // Nothing is saved: the page is repeated.
-                for (i, e) in applied.refused {
-                    report.type_error(ops[i].0.kind, e);
-                }
-                return Ok(report);
-            }
-            outcomes = applied.outcomes;
-        }
+        // Step 4: the write. Refused ops: nothing is saved, the page is repeated.
+        let Some(outcomes) = self.write(&ops, permit, now, settings, &mut report).await? else {
+            return Ok(report);
+        };
 
         // Step 5: the tombstones of revived rows and children, in one fenced write.
-        if !revived.is_empty() {
-            let store = Tombstones {
-                store: &*self.deps.store,
-            };
-            self.bounded("tombstone write", store.revoke(permit.token, &revived))
-                .await?;
-        }
+        self.revoke(permit.token, &revived).await?;
 
         // Step 6: the observers. IDs follow the pass and the unit, so a repeat sends
         // the same ones.
@@ -214,27 +184,7 @@ impl Backfiller {
             pass: record.started_at,
             unit: record.unit,
         };
-        let mut events = Vec::new();
-        for ((key, op), outcome) in ops.iter().zip(outcomes) {
-            let (
-                Some(outcome),
-                RowOp::Upsert {
-                    fetched_at,
-                    generation,
-                    ..
-                },
-            ) = (outcome, op)
-            else {
-                continue;
-            };
-            let event = EventKind::EntityWritten {
-                key: key.clone(),
-                fetched_at: *fetched_at,
-                outcome,
-                generation: *generation,
-            };
-            events.push(observers.event(Event::entity_event_id(key, &work, "written"), event));
-        }
+        let mut events = self.written_events(&ops, &outcomes, &work, now, &record.covers);
         if !record.reason.is_sweep() {
             let tag = format!("progress{}", record.unit);
             let id = Event::pass_event_id(&self.deps.platform, kind, record.started_at, &tag);
@@ -248,20 +198,7 @@ impl Backfiller {
         observers.deliver(events).await?;
 
         // Step 7: what could not be written goes to the worker (D16).
-        if !handed.is_empty() {
-            let notes: Vec<Notification> = handed
-                .into_iter()
-                .map(|key| Notification {
-                    key,
-                    source: Source::Leftover,
-                    observed_at: now,
-                    delete_seen: false,
-                })
-                .collect();
-            self.bounded("handover publish", self.deps.sink.publish(&notes))
-                .await?;
-            report.handed_over = notes.len();
-        }
+        self.hand_over(handed, now, &mut report).await?;
 
         // Step 8: the progress.
         record.phase = match page.next_cursor {
@@ -281,17 +218,6 @@ impl Backfiller {
             .flat_map(|item| std::iter::once(&item.row).chain(&item.children))
             .map(|row| row.key.clone())
             .collect();
-        if keys.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let store = Tombstones {
-            store: &*self.deps.store,
-        };
-        let found = self.bounded("tombstone read", store.get(&keys)).await?;
-        Ok(keys
-            .into_iter()
-            .zip(found)
-            .filter_map(|(key, tombstone)| Some((key, tombstone?)))
-            .collect())
+        self.read_tombstones(keys).await
     }
 }

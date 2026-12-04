@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use chrono::TimeDelta;
@@ -17,7 +16,7 @@ use super::{FIRST_GENERATION, Fetch, Step, TombstoneChange, fetch_entity, plan};
 use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
-use crate::engine::{CALL_TIMEOUT, bounded};
+use crate::engine::{CALL_TIMEOUT, bounded, join_all};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Seq};
 use crate::ports::datastore::Datastore;
@@ -764,7 +763,7 @@ fn op_at(items: &[Item], i: usize, j: usize) -> &(EntityKey, RowOp) {
 }
 
 /// The `fetched_at` and generation an op carries; a hard delete carries neither.
-fn op_stamp(op: &RowOp) -> Option<(Timestamp, Generation)> {
+pub(crate) fn op_stamp(op: &RowOp) -> Option<(Timestamp, Generation)> {
     match op {
         RowOp::Upsert {
             fetched_at,
@@ -799,36 +798,6 @@ fn later(at: Timestamp, d: Duration) -> Timestamp {
 fn earlier(at: Timestamp, d: Duration) -> Timestamp {
     at.checked_sub_signed(delta(d))
         .unwrap_or(Timestamp::MIN_UTC)
-}
-
-/// Runs the futures concurrently in this task and returns their outputs in order.
-async fn join_all<'a, T>(futures: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>) -> Vec<T> {
-    let mut futures: Vec<_> = futures.into_iter().map(Some).collect();
-    let mut outputs: Vec<Option<T>> = futures.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut pending = false;
-        for (slot, output) in futures.iter_mut().zip(outputs.iter_mut()) {
-            if let Some(future) = slot {
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(value) => {
-                        *output = Some(value);
-                        *slot = None;
-                    }
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    })
-    .await;
-    outputs
-        .into_iter()
-        .map(|o| o.expect("every future finished"))
-        .collect()
 }
 
 #[cfg(test)]
