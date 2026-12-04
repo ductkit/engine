@@ -1,9 +1,9 @@
 //! Control input (design 7.10): the loop that reads commands, and the changes they
 //! make to the pipeline state.
 //!
-//! The loop answers `Shutdown`, `Backfill` and `SweepNow` itself and hands every other
-//! command to the coordinator, the only owner of the `PipelineState`. The coordinator
-//! answers it once the change is saved (or refuses it on standby).
+//! The loop answers `Shutdown` itself and hands every other command to the coordinator,
+//! the only owner of the `PipelineState` and the only writer of the pass `Demand`. The
+//! coordinator answers it once the change is saved (or refuses it on standby).
 
 use std::sync::Arc;
 
@@ -18,8 +18,6 @@ use crate::time::{Clock, Timestamp};
 
 /// The answer to a command that needs the lease, on standby.
 pub const STANDBY: &str = "standby: this instance does not hold the lease";
-/// The answer to `Backfill` and `SweepNow` until stage 4.
-pub const NOT_BUILT: &str = "not available: backfill and sweeps are not built yet";
 /// The answer to a command that changes the state before the session has read it.
 pub const NOT_READY: &str = "not ready: the pipeline state is not loaded yet";
 
@@ -51,9 +49,6 @@ pub(crate) async fn control_loop(
                 if let Some(shutdown) = shutdown.take() {
                     let _ = shutdown.send(());
                 }
-            }
-            Command::Backfill { .. } | Command::SweepNow => {
-                let _ = request.reply.send(Err(NOT_BUILT.into()));
             }
             _ => forward(request),
         }

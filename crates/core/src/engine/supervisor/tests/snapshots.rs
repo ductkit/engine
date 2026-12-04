@@ -8,13 +8,15 @@ use crate::engine::status::{STATUS_REFRESH, TypeStatus};
 use crate::ports::notify::NotificationStats;
 use crate::settings::SettingsVersion;
 
-/// An instance that has synced `cus_1`.
+/// An instance that has synced `cus_1` and completed its first pass.
 async fn synced(rig: &Rig) -> Instance {
     let engine = rig.start();
     rig.polling().await;
     rig.notify(Customer, "cus_1");
-    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
-        .await;
+    rig.until("the row and the first pass", || {
+        rig.row(Customer, "cus_1").is_some() && last_pass(&engine, Customer).is_some()
+    })
+    .await;
     engine
 }
 
@@ -86,13 +88,19 @@ async fn a_running_snapshot() {
         (snap.config.rejected, snap.config.rejected_problems),
         (None, 0)
     );
+    let done = last_pass(&engine, Customer).unwrap();
+    assert_eq!(done.reason, PassReason::Generation);
+    let interval = rig.settings.schedule.sweep_interval.unwrap();
     assert_eq!(
         snap.types,
         BTreeMap::from([(
             Customer,
             TypeStatus {
                 generation: FIRST_GENERATION,
-                halted: false
+                halted: false,
+                pass: None,
+                next_sweep_at: Some(done.started_at + interval),
+                last_pass: Some(done),
             }
         )])
     );
@@ -108,7 +116,7 @@ async fn a_running_snapshot() {
     assert!(snap.stripe.last_ok_at.is_some());
     assert_eq!(snap.stripe.blocked_until, None);
     assert_eq!(snap.last_webhook_at, None);
-    assert!(!snap.convergence_guaranteed);
+    assert!(snap.convergence_guaranteed, "sweeps are on by default");
     assert!(snap.errors.is_empty());
     let worker = snap.tasks.iter().find(|t| t.task == TaskName::Worker);
     assert!(worker.is_some_and(|w| w.running));

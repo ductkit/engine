@@ -1,7 +1,8 @@
 //! The supervisor (design 9.1 and 9.5): the `Engine` runs the lease keeper always and,
 //! while this instance may write under the lease, a session of loops: one per event
-//! poller and one for the notification worker. It restarts a failed step with backoff,
-//! and halts a type or the whole pipeline through persisted error records.
+//! poller, one for the notification worker and one for the backfiller. It restarts a
+//! failed step with backoff, and halts a type or the whole pipeline through persisted
+//! error records.
 //!
 //! One coordinator owns the `PipelineState` and decides what runs. The keeper and the
 //! loops are spawned tasks. A loop asks the coordinator to raise an error by sending it
@@ -99,13 +100,13 @@ impl Engine {
         let observers = Observers::new(options.pipeline.clone(), clock.clone(), deps.observers);
         // The gate sets the configured limits when it applies the first version.
         let throttle = Throttle::new(clock.clone(), &Limits::default());
-        // One stack for every Stripe call: bounded under the throttle, so time spent
-        // waiting for a token does not count against the bound. Events and account
-        // reads draw from the events bucket whatever the lane.
-        let stripe = throttle.stripe(
-            bounded_stripe(deps.stripe, clock.clone(), CALL_TIMEOUT),
-            Lane::Live,
-        );
+        // The Stripe client is bounded once and put under the throttle twice, on the
+        // Live lane and on the Background lane: bounded under the throttle, so time
+        // spent waiting for a token does not count against the bound. Events and
+        // account reads draw from the events bucket whatever the lane.
+        let bounded = bounded_stripe(deps.stripe, clock.clone(), CALL_TIMEOUT);
+        let stripe = throttle.stripe(bounded.clone(), Lane::Live);
+        let stripe_background = throttle.stripe(bounded, Lane::Background);
         let gate = Arc::new(SettingsGate::new(
             deps.config,
             clock.clone(),
@@ -137,6 +138,7 @@ impl Engine {
             ctx: Arc::new(Context {
                 clock,
                 stripe,
+                stripe_background,
                 gate,
                 health,
                 observers,
@@ -280,6 +282,8 @@ struct Context {
     clock: Arc<dyn Clock>,
     /// Bounded and throttled on the Live lane.
     stripe: Arc<dyn StripeApi>,
+    /// The same client, bounded and throttled on the Background lane: the backfiller's.
+    stripe_background: Arc<dyn StripeApi>,
     gate: Arc<SettingsGate>,
     health: Health,
     observers: Observers,
@@ -317,8 +321,7 @@ enum Message {
         raise: Raise,
         done: oneshot::Sender<()>,
     },
-    /// A control command other than `Shutdown`, `Backfill` and `SweepNow`, which the
-    /// control loop answers itself.
+    /// A control command other than `Shutdown`, which the control loop answers itself.
     Control(ControlRequest),
 }
 

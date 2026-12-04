@@ -1,5 +1,5 @@
-//! The session's loops: each repeats one step (a poll or a unit of work) under the
-//! session's permit until it is stopped.
+//! The session's loops: each repeats one step (a poll, a unit of work or a unit of a
+//! pass) under the session's permit until it is stopped.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use super::{
     Context, Failed, Generations, Message, Raise, TASK_BACKOFF_BASE, WORKER_IDLE, kind_name,
     step_failed,
 };
+use crate::engine::backfill::{BackfillDeps, Backfiller, Did, PASS_IDLE, PassContext};
 use crate::engine::health::TaskName;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::poller::EventPoller;
@@ -106,6 +107,30 @@ impl Runner {
             }
         }
         self.last.clone()
+    }
+
+    /// The halted types under `current`: those the error records halt, and those whose
+    /// mapping has a problem in these settings, whatever the error records say (its
+    /// `settings/{type}` record may not be raised yet, or may have been cleared).
+    fn halted(&self, current: &AppliedSettings) -> BTreeSet<EntityType> {
+        let mut halted = self.halted.borrow().clone();
+        halted.extend(current.type_problems.keys().copied());
+        halted
+    }
+
+    /// Raises each of a step's type errors as `{component}/{type}/{kind}`, which halts
+    /// the type; returns once the coordinator has.
+    async fn raise_type_errors(&self, component: &str, errors: &[(EntityType, PortError)]) {
+        for (kind, error) in errors {
+            let error_kind = kind_name(error.kind);
+            self.raise(Raise {
+                id: format!("{component}/{}/{error_kind}", kind.as_str()),
+                scope: ErrorScope::Type(*kind),
+                kind: error_kind.into(),
+                message: error.to_string(),
+            })
+            .await;
+        }
     }
 
     /// The session's permit, if the lease still gives it now.
@@ -268,11 +293,7 @@ pub(super) async fn work_loop(
             wait = WORKER_IDLE;
             continue;
         };
-        // A type whose mapping has a problem in these settings is never worked,
-        // whatever the error records say (its `settings/{type}` record may not be
-        // raised yet, or may have been cleared).
-        let mut halted = runner.halted.borrow().clone();
-        halted.extend(current.type_problems.keys().copied());
+        let halted = runner.halted(&current);
         let settings = &current.settings.settings;
         let unit = WorkContext {
             settings,
@@ -284,17 +305,9 @@ pub(super) async fn work_loop(
             Ok(Some(report)) => {
                 let now = ctx.clock.now();
                 ctx.health.ok(runner.task, now);
-                for (kind, error) in &report.type_errors {
-                    let error_kind = kind_name(error.kind);
-                    runner
-                        .raise(Raise {
-                            id: format!("worker/{}/{error_kind}", kind.as_str()),
-                            scope: ErrorScope::Type(*kind),
-                            kind: error_kind.into(),
-                            message: error.to_string(),
-                        })
-                        .await;
-                }
+                runner
+                    .raise_type_errors("worker", &report.type_errors)
+                    .await;
                 let next = if report.read > 0 {
                     Duration::ZERO
                 } else {
@@ -309,6 +322,82 @@ pub(super) async fn work_loop(
             // The lease lapsed or moved on: the session ends as lost, and the keeper
             // keeps the token (it may still win the lease back).
             Err(_) if worker.take_lease_lapsed() => return LoopExit::Lost,
+            Err(e) => match runner.failed(e, settings).await {
+                Ok(retry) => retry,
+                Err(exit) => return exit,
+            },
+        };
+    }
+}
+
+/// The backfiller's loop. It goes on at once after a step that did something, and after
+/// an idle one sleeps until the step's `idle_until`. A type error halts its type: the
+/// backfiller repeats the unit until the type is in the halted set, which is read again
+/// before every step.
+pub(super) async fn backfill_loop(
+    mut runner: Runner,
+    platform: AccountId,
+    delay: Duration,
+) -> LoopExit {
+    let ctx = runner.ctx.clone();
+    let mut backfiller = Backfiller::new(BackfillDeps {
+        stripe: ctx.stripe_background.clone(),
+        sink: ctx.sink.clone(),
+        source: ctx.source.clone(),
+        store: ctx.store.clone(),
+        target: ctx.target.clone(),
+        observers: ctx.observers.clone(),
+        clock: ctx.clock.clone(),
+        platform,
+        lease: Some(runner.lease.clone()),
+        units: ctx.units.clone(),
+    });
+    let mut wait = delay;
+    loop {
+        if !runner.pause(wait).await {
+            return LoopExit::Stopped;
+        }
+        let Some(current) = runner.settings().await else {
+            wait = TASK_BACKOFF_BASE;
+            continue;
+        };
+        // A pass stamps its rows and records with the generations of the settings it
+        // runs under: none is taken until the coordinator has applied this version's
+        // mappings.
+        let Some(generations) = runner.generations_for(&current) else {
+            wait = WORKER_IDLE;
+            continue;
+        };
+        let Some(permit) = runner.permit() else {
+            wait = WORKER_IDLE;
+            continue;
+        };
+        let halted = runner.halted(&current);
+        let settings = &current.settings.settings;
+        let pass = PassContext {
+            settings,
+            halted: &halted,
+            generations: &generations.by_type,
+        };
+        wait = match backfiller.step(Some(permit), &pass).await {
+            Ok(Some(report)) => {
+                let now = ctx.clock.now();
+                ctx.health.ok(runner.task, now);
+                runner
+                    .raise_type_errors("backfill", &report.type_errors)
+                    .await;
+                ctx.live(|live| live.passed(now, &report, backfiller.state()));
+                match report.did {
+                    Did::Idle => report.idle_until.map_or(PASS_IDLE, |until| {
+                        (until - now).to_std().unwrap_or_default()
+                    }),
+                    _ => Duration::ZERO,
+                }
+            }
+            Ok(None) => WORKER_IDLE,
+            // The lease lapsed or moved on: the session ends as lost, and the keeper
+            // keeps the token (it may still win the lease back).
+            Err(_) if backfiller.take_lease_lapsed() => return LoopExit::Lost,
             Err(e) => match runner.failed(e, settings).await {
                 Ok(retry) => retry,
                 Err(exit) => return exit,

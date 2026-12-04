@@ -164,6 +164,29 @@ impl PassStore<'_> {
         self.store.write(token, &[op]).await
     }
 
+    /// The demand record of `scope`; the default when there is none.
+    pub async fn demand(&self, scope: &Scope) -> Result<Demand, PortError> {
+        let mut got = self.store.get(&[keys::demand(scope)]).await?;
+        let bytes = got.pop().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Invalid,
+                "the store gave no value for one key",
+            )
+        })?;
+        Ok(parse("demand record", bytes)?.unwrap_or_default())
+    }
+
+    /// Puts `demand` as the demand record of `scope`, in one fenced write.
+    pub async fn put_demand(
+        &self,
+        token: FencingToken,
+        scope: &Scope,
+        demand: &Demand,
+    ) -> Result<(), PortError> {
+        let op = put(keys::demand(scope), "demand record", demand)?;
+        self.store.write(token, &[op]).await
+    }
+
     /// Puts `record` as the receiver silence record, in one fenced write.
     pub async fn put_silence(
         &self,
@@ -412,6 +435,25 @@ mod tests {
             state.done,
             BTreeMap::from([(Invoice, done()), (EntityType::InvoiceLineItem, line_items)])
         );
+    }
+
+    #[tokio::test]
+    async fn the_demand_is_read_and_written_alone() {
+        let ds = MemoryDatastore::new();
+        let store = PassStore { store: &ds };
+        let scope = Scope::Platform;
+        assert_eq!(store.demand(&scope).await.unwrap(), Demand::default());
+        store
+            .put_demand(FencingToken(2), &scope, &demand())
+            .await
+            .unwrap();
+        assert_eq!(store.demand(&scope).await.unwrap(), demand());
+        assert_eq!(store.load(&scope).await.unwrap().demand, demand());
+        let err = store
+            .put_demand(FencingToken(1), &scope, &Demand::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Fenced);
     }
 
     #[tokio::test]

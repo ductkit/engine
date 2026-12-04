@@ -3,6 +3,7 @@
 use super::*;
 use crate::ids::{EntityKey, Seq};
 use crate::ports::notify::ParkItem;
+use crate::state::passes::Demand;
 
 use EntityType::InvoiceLineItem;
 
@@ -28,7 +29,12 @@ fn clear(id: &str) -> Command {
 
 /// How many of the session's loops run, by the status snapshot.
 fn loops_running(engine: &Instance) -> usize {
-    let loops = [TaskName::PollerV1, TaskName::PollerV2, TaskName::Worker];
+    let loops = [
+        TaskName::PollerV1,
+        TaskName::PollerV2,
+        TaskName::Worker,
+        TaskName::Backfiller,
+    ];
     let tasks = engine.status.snapshot().tasks;
     tasks
         .iter()
@@ -59,7 +65,7 @@ async fn pause_stops_work_and_resume_continues() {
     assert_eq!(paused.reason, "maintenance");
 
     assert_eq!(engine.control.send(Command::Resume).await, Ok(()));
-    assert_eq!(loops_running(&engine), 3, "started before the reply");
+    assert_eq!(loops_running(&engine), 4, "started before the reply");
     rig.until("the row", || rig.row(Customer, "cus_1").is_some())
         .await;
     assert_eq!(rig.state().paused, None);
@@ -82,7 +88,7 @@ async fn pause_stops_work_and_resume_continues() {
 
 #[tokio::test]
 async fn a_pause_is_answered_once_the_unit_under_way_has_finished() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let engine = rig.start();
     rig.polling().await;
     rig.target.faults().hold();
@@ -210,7 +216,7 @@ async fn clearing_a_type_error_drains_its_backlog() {
 
 #[tokio::test]
 async fn resync_fetches_the_entity_again() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let engine = rig.start();
     rig.polling().await;
     // Changed in Stripe without an event.
@@ -256,7 +262,7 @@ async fn resync_of_a_line_item_is_refused() {
 
 #[tokio::test]
 async fn retry_parked_processes_parked_entities() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     rig.stripe.put(
         &Scope::Platform,
         Customer,
@@ -286,26 +292,6 @@ async fn retry_parked_processes_parked_entities() {
         .await;
     let stats = ready(rig.notes.stats()).unwrap();
     assert_eq!((stats.pending, stats.parked), (0, 0));
-    engine.shutdown(&rig).await;
-}
-
-#[tokio::test]
-async fn backfill_and_sweep_are_refused_for_now() {
-    let rig = Rig::new(&[Customer]);
-    let engine = rig.start();
-    rig.polling().await;
-    for command in [
-        Command::Backfill { kind: None },
-        Command::Backfill {
-            kind: Some(Customer),
-        },
-        Command::SweepNow,
-    ] {
-        assert_eq!(
-            rig.command(&engine, command).await,
-            Err("not available: backfill and sweeps are not built yet".into())
-        );
-    }
     engine.shutdown(&rig).await;
 }
 
@@ -361,4 +347,189 @@ async fn the_shutdown_command_ends_run() {
         .unwrap()
         .expect("the lease was released");
     assert!(next.previous_released_cleanly);
+}
+
+/// The demand record in the rig's store.
+fn demand(rig: &Rig) -> Option<Demand> {
+    let key = keys::demand(&Scope::Platform);
+    let bytes = ready(rig.store.get(&[key])).unwrap().remove(0)?;
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_backfill_command_starts_a_pass_for_that_type() {
+    let rig = Rig::new(&[Customer, Invoice, InvoiceLineItem]);
+    let engine = rig.start();
+    rig.until("the first passes", || {
+        last_pass(&engine, Customer).is_some() && last_pass(&engine, Invoice).is_some()
+    })
+    .await;
+    let customer = last_pass(&engine, Customer);
+    let lists = rig.lists().len();
+    // A demand counts when it is later than the start of the last pass.
+    rig.idle(S(1)).await;
+
+    let backfill = Command::Backfill {
+        kind: Some(InvoiceLineItem),
+    };
+    assert_eq!(rig.command(&engine, backfill).await, Ok(()));
+    let asked = demand(&rig).expect("the demand is saved before the answer");
+    assert_eq!(
+        asked.backfill.keys().copied().collect::<Vec<_>>(),
+        [Invoice]
+    );
+    rig.until("the invoice pass", || {
+        last_pass(&engine, Invoice).is_some_and(|d| d.reason == PassReason::Backfill)
+    })
+    .await;
+    let line_items = last_pass(&engine, InvoiceLineItem).unwrap();
+    assert_eq!(
+        line_items.reason,
+        PassReason::Backfill,
+        "covered by the pass"
+    );
+    rig.idle(S(30)).await;
+    assert_eq!(rig.lists()[lists..], ["list invoice"]);
+    assert_eq!(last_pass(&engine, Customer), customer, "not listed again");
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_backfill_command_for_an_unmapped_type_is_refused() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    let backfill = Command::Backfill {
+        kind: Some(Invoice),
+    };
+    assert_eq!(
+        rig.command(&engine, backfill).await,
+        Err("invoice is not mapped".into())
+    );
+    assert_eq!(demand(&rig), None);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn backfill_and_sweep_commands_are_refused_on_standby() {
+    let rig = Rig::new(&[Customer]);
+    let a = rig.start();
+    rig.polling().await;
+    let b = rig.start_on(Arc::new(rig.stripe.clone()), "b");
+    let standby = Err("standby: this instance does not hold the lease".to_string());
+    for command in [
+        Command::Backfill { kind: None },
+        Command::Backfill {
+            kind: Some(Customer),
+        },
+        Command::SweepNow,
+    ] {
+        assert_eq!(rig.command(&b, command).await, standby);
+    }
+    assert_eq!(demand(&rig), None);
+    b.shutdown(&rig).await;
+    a.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn sweep_now_sweeps_every_type() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start();
+    rig.until("the first passes", || {
+        last_pass(&engine, Customer).is_some() && last_pass(&engine, Invoice).is_some()
+    })
+    .await;
+    rig.idle(S(1)).await;
+    assert_eq!(rig.command(&engine, Command::SweepNow).await, Ok(()));
+    rig.until("the sweeps", || {
+        [Customer, Invoice]
+            .iter()
+            .all(|kind| last_pass(&engine, *kind).is_some_and(|d| d.reason == PassReason::Sweep))
+    })
+    .await;
+    for kind in [Customer, Invoice] {
+        let account = platform();
+        assert_eq!(
+            rig.count(
+                |k| matches!(k, EventKind::SweepStarted { kind: k, account: a } if *k == kind && *a == account)
+            ),
+            1,
+            "{kind:?}"
+        );
+        assert_eq!(
+            rig.count(|k| matches!(k, EventKind::SweepCompleted { kind: k, .. } if *k == kind)),
+            1,
+            "{kind:?}"
+        );
+    }
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn clearing_a_child_types_error_backfills_its_parent() {
+    let rig = Rig::new(&[Invoice, InvoiceLineItem]);
+    rig.passes_done();
+    let id = "worker/invoice_line_item/not_permitted";
+    rig.store_type_error(id, InvoiceLineItem, rig.clock.now());
+    let engine = rig.start();
+    rig.polling().await;
+    rig.idle(S(1)).await;
+    assert_eq!(rig.command(&engine, clear(id)).await, Ok(()));
+    let asked = demand(&rig).expect("the demand is saved");
+    assert_eq!(
+        asked.backfill.keys().copied().collect::<Vec<_>>(),
+        [Invoice]
+    );
+    rig.until("the invoice pass", || {
+        last_pass(&engine, Invoice).is_some_and(|d| d.reason == PassReason::Backfill)
+    })
+    .await;
+    assert_eq!(
+        last_pass(&engine, InvoiceLineItem).map(|d| d.reason),
+        Some(PassReason::Backfill)
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn clearing_a_fresh_error_of_a_listed_type_backfills_nothing() {
+    let rig = Rig::new(&[Customer]);
+    rig.passes_done();
+    let id = "worker/customer/not_permitted";
+    rig.store_type_error(id, Customer, rig.clock.now());
+    let engine = rig.start();
+    rig.polling().await;
+    rig.idle(S(1)).await;
+    assert_eq!(rig.command(&engine, clear(id)).await, Ok(()));
+    rig.idle(S(60)).await;
+    assert_eq!(demand(&rig), None);
+    assert!(rig.lists().is_empty(), "{:?}", rig.stripe.requests());
+    assert_eq!(
+        last_pass(&engine, Customer).map(|d| d.reason),
+        Some(PassReason::Generation)
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn clearing_an_old_error_of_a_listed_type_backfills_it() {
+    let rig = Rig::new(&[Customer]);
+    rig.passes_done();
+    let offline = rig.settings.thresholds.offline_backfill_after;
+    let id = "worker/customer/not_permitted";
+    rig.store_type_error(id, Customer, rig.clock.now() - offline - S(1));
+    let engine = rig.start();
+    rig.polling().await;
+    rig.idle(S(1)).await;
+    assert_eq!(rig.command(&engine, clear(id)).await, Ok(()));
+    let asked = demand(&rig).expect("the demand is saved");
+    assert_eq!(
+        asked.backfill.keys().copied().collect::<Vec<_>>(),
+        [Customer]
+    );
+    rig.until("the customer pass", || {
+        last_pass(&engine, Customer).is_some_and(|d| d.reason == PassReason::Backfill)
+    })
+    .await;
+    engine.shutdown(&rig).await;
 }

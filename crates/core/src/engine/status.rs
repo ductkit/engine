@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::TimeDelta;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use super::backfill::PassReport;
 use super::health::{Health, TaskHealth, TaskName};
 use super::lease_keeper::LeaseStatus;
 use super::observers::Observers;
@@ -19,7 +21,9 @@ use super::{CALL_TIMEOUT, bounded};
 use crate::ids::{EntityType, FencingToken, Generation, PipelineId};
 use crate::ports::notify::{NotificationSource, NotificationStats};
 use crate::ports::stripe::EventStream;
+use crate::rules::pass::{PassDone, PassReason};
 use crate::settings::{Schedule, SettingsVersion};
+use crate::state::passes::{PassRecord, PassState, Phase};
 use crate::state::pipeline::{ErrorRecord, Paused, PipelineState, RunState};
 use crate::time::{Clock, Timestamp};
 
@@ -45,7 +49,8 @@ pub struct StatusSnapshot {
     pub target: TargetStatus,
     pub errors: Vec<ErrorRecord>,
     pub observer_drops: u64,
-    /// False until sweeps exist (stage 4); rule 10.
+    /// Whether scheduled sweeps are on, which alone guarantee that the target converges
+    /// on Stripe whatever events were missed (rule 10, D15).
     pub convergence_guaranteed: bool,
 }
 
@@ -68,6 +73,22 @@ pub struct ConfigStatus {
 pub struct TypeStatus {
     pub generation: Generation,
     pub halted: bool,
+    /// The pass under way or set aside; on its listed type only.
+    pub pass: Option<PassStatus>,
+    /// The last completed pass that covered this type.
+    pub last_pass: Option<PassDone>,
+    /// `None` with sweeps off or before a first pass completed.
+    pub next_sweep_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PassStatus {
+    pub reason: PassReason,
+    pub started_at: Timestamp,
+    /// "listing" or "leftovers".
+    pub phase: &'static str,
+    pub rows: u64,
+    pub leftovers: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -106,20 +127,54 @@ pub(crate) struct Live {
     pub(crate) target: TargetStatus,
     /// The generations the coordinator last published.
     pub(crate) generations: BTreeMap<EntityType, Generation>,
+    /// The pass and done records as the backfill loop last published them.
+    pub(crate) passes: PassState,
 }
 
 impl Live {
     /// Takes in a unit's report made at `now`. A value the unit did not measure keeps
     /// the last one.
     pub(crate) fn worked(&mut self, now: Timestamp, report: &WorkReport) {
-        if report.rows_written > 0 {
+        self.wrote(now, report.rows_written, report.last_apply, report.skew);
+    }
+
+    /// Takes in a backfill step's report made at `now`, as `worked` does, and the pass
+    /// state the backfiller holds after it.
+    pub(crate) fn passed(&mut self, now: Timestamp, report: &PassReport, passes: &PassState) {
+        self.wrote(now, report.rows_written, report.last_apply, report.skew);
+        self.passes = passes.clone();
+    }
+
+    fn wrote(
+        &mut self,
+        now: Timestamp,
+        rows_written: usize,
+        last_apply: Option<Duration>,
+        skew: Option<TimeDelta>,
+    ) {
+        if rows_written > 0 {
             self.target.last_write_at = Some(now);
         }
-        if let Some(apply) = report.last_apply {
+        if let Some(apply) = last_apply {
             self.target.last_apply_ms = Some(u64::try_from(apply.as_millis()).unwrap_or(u64::MAX));
         }
-        if let Some(skew) = report.skew {
+        if let Some(skew) = skew {
             self.target.skew_ms = Some(skew.num_milliseconds());
+        }
+    }
+}
+
+impl PassStatus {
+    fn of(record: &PassRecord) -> Self {
+        Self {
+            reason: record.reason,
+            started_at: record.started_at,
+            phase: match record.phase {
+                Phase::Listing { .. } => "listing",
+                Phase::Leftovers { .. } | Phase::Done => "leftovers",
+            },
+            rows: record.rows,
+            leftovers: record.leftovers,
         }
     }
 }
@@ -183,10 +238,12 @@ impl StatusHandle {
             .as_ref()
             .map(PipelineState::halted_types)
             .unwrap_or_default();
+        let sweep_interval = settings.and_then(|s| s.schedule.sweep_interval);
         let types = settings
             .iter()
             .flat_map(|s| s.mappings.keys())
             .map(|kind| {
+                let last_pass = live.passes.done.get(kind).cloned();
                 let status = TypeStatus {
                     // The first until a generation is published for the type.
                     generation: live
@@ -195,6 +252,11 @@ impl StatusHandle {
                         .copied()
                         .unwrap_or(FIRST_GENERATION),
                     halted: halted.contains(kind),
+                    pass: live.passes.passes.get(kind).map(PassStatus::of),
+                    next_sweep_at: last_pass
+                        .as_ref()
+                        .and_then(|done| later(done.started_at, sweep_interval?)),
+                    last_pass,
                 };
                 (*kind, status)
             })
@@ -247,7 +309,7 @@ impl StatusHandle {
                 .map(|s| s.errors.into_values().collect())
                 .unwrap_or_default(),
             observer_drops: parts.observers.dropped(),
-            convergence_guaranteed: false,
+            convergence_guaranteed: settings.is_some_and(|s| s.schedule.sweep_interval.is_some()),
         }
     }
 
@@ -258,6 +320,11 @@ impl StatusHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(stats);
     }
+}
+
+/// `at + d`; `None` past the end of time.
+fn later(at: Timestamp, d: Duration) -> Option<Timestamp> {
+    at.checked_add_signed(TimeDelta::from_std(d).ok()?)
 }
 
 /// The status task: reads the notification stats at once and then every

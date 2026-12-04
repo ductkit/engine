@@ -29,8 +29,8 @@ use tokio::sync::{Notify, mpsc, watch};
 mod common;
 
 use common::{
-    Comparison, Lockstep, PIPELINE, REAL_CALL_TIMEOUT, Recorder, RowLog, Signalling, TYPES, Truth,
-    assert_lag_within_settle_age, http, platform, row_of,
+    BEGINNING, Comparison, Lockstep, PIPELINE, REAL_CALL_TIMEOUT, Recorder, RowLog, Signalling,
+    TYPES, Truth, assert_lag_within_settle_age, http, platform, row_of,
 };
 
 /// Simulated time per step.
@@ -1003,10 +1003,8 @@ async fn the_engine_rides_out_faults_end_to_end() {
     let run = tokio::spawn(engine.run(std::future::pending()));
     let real = Instant::now() + Duration::from_secs(120);
 
-    // The first poll sets the cursor the expected set starts at.
     let cursor = || status.snapshot().polling.v1.and_then(|p| p.cursor);
     until("the first poll", real, || cursor().is_some()).await;
-    let since = cursor().expect("polled");
 
     let tick = Duration::from_millis(250);
     let mut ticks = 0u64;
@@ -1058,7 +1056,8 @@ async fn the_engine_rides_out_faults_end_to_end() {
         "no 5xx or reset"
     );
     assert!(answers.rate_limited.load(Ordering::SeqCst) > 0, "no 429");
-    let comparison = Truth::new(&ls.mock).compare(&target, since);
+    // The engine backfills at start: every announced object is expected.
+    let comparison = Truth::new(&ls.mock).compare(&target, BEGINNING);
     println!(
         "engine run with faults: {} requests, {} rate limited, {} unavailable; {} \
          expected live ({} equal, {} silently behind), {} expected deleted; largest \

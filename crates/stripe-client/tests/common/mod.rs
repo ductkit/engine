@@ -26,6 +26,9 @@ use tokio::sync::mpsc;
 pub const KEY_REF: &str = "stripe_key";
 pub const PLATFORM: &str = "acct_1PlatformMock000";
 pub const PIPELINE: &str = "live";
+/// The start of time: what a comparison starts from when the engine backfills, so every
+/// announced object is expected.
+pub const BEGINNING: Timestamp = Timestamp::MIN_UTC;
 /// Real time a single engine call may take before the test fails instead of hanging
 /// (a call blocked on the throttle would wait for a clock nobody advances).
 pub const REAL_CALL_TIMEOUT: Duration = Duration::from_secs(60);

@@ -43,7 +43,7 @@ pub use observers::Observers;
 pub use poller::{CursorRecord, EventPoller, GapReport, PollReport};
 pub use settings_gate::{AppliedSettings, SettingsGate};
 pub use status::{
-    ConfigStatus, LeaseInfo, PollStatus, PollingStatus, STATUS_REFRESH, StatusHandle,
+    ConfigStatus, LeaseInfo, PassStatus, PollStatus, PollingStatus, STATUS_REFRESH, StatusHandle,
     StatusSnapshot, TargetStatus, TypeStatus,
 };
 pub use supervisor::{

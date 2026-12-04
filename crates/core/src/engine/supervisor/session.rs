@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 
 use self::commands::Answer;
-use super::loops::{LoopExit, Runner, poll_loop, work_loop};
+use super::loops::{LoopExit, Runner, backfill_loop, poll_loop, work_loop};
 use super::{
     Context, Failed, Generations, Message, Raise, SHUTDOWN_GRACE, TASK_BACKOFF_BASE,
     TASK_BACKOFF_MAX, add, kind_name, lease_gone, sleep_until, step_failed,
@@ -394,7 +394,8 @@ impl Coordinator {
 
     /// Step 5: a `Type` error per type the settings cannot serve (`settings/{type}`)
     /// and per table the target reports problems with (`target/{type}`). An error of
-    /// either kind is cleared once this version is clean for its type (D7).
+    /// either kind is cleared once this version is clean for its type (D7), after the
+    /// pass its clearing calls for is demanded (D14).
     async fn check_types(
         &mut self,
         session: &mut Session,
@@ -497,6 +498,17 @@ impl Coordinator {
             })
             .map(|record| record.id.clone())
             .collect();
+        // D14: the passes the cleared records call for are demanded first, saved before
+        // the pipeline state that no longer has them. A failed save fails the check,
+        // which is run again.
+        let errors = session.records.state.as_ref().map(|s| &s.errors);
+        let cleared = clears.iter().filter_map(|id| errors?.get(id));
+        let backfills = self.backfills_on_clearing(cleared);
+        if !backfills.is_empty()
+            && let Err(e) = self.demand_backfills(session.token, &backfills).await
+        {
+            return Err(self.start_failed(session, e, None).await);
+        }
         session.types_checked = Some(applied.settings.version.clone());
         match self
             .apply_changes(&mut session.records, raises, clears)
@@ -857,7 +869,13 @@ impl Coordinator {
             stop: watch::channel(false).0,
             grace_ends: None,
         });
-        for task in [TaskName::PollerV1, TaskName::PollerV2, TaskName::Worker] {
+        let tasks = [
+            TaskName::PollerV1,
+            TaskName::PollerV2,
+            TaskName::Worker,
+            TaskName::Backfiller,
+        ];
+        for task in tasks {
             // A streak never spans the time the loops did not run.
             self.ctx.health.end_streak(task);
             self.spawn_loop(session, task, Duration::ZERO);
@@ -890,6 +908,7 @@ impl Coordinator {
                     .set
                     .spawn(poll_loop(runner, EventStream::V2, platform, delay))
             }
+            TaskName::Backfiller => loops.set.spawn(backfill_loop(runner, platform, delay)),
             _ => loops.set.spawn(work_loop(runner, platform, delay)),
         };
         loops.names.insert(handle.id(), task);

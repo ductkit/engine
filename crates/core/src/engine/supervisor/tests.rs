@@ -9,7 +9,9 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::engine::FIRST_GENERATION;
 use crate::engine::status::StatusHandle;
+use crate::engine::status::TypeStatus;
 use crate::engine::testutil::finish;
 use crate::error::{PortError, PortErrorKind};
 use crate::fakes::settings::with_mappings;
@@ -33,6 +35,7 @@ use crate::ports::stripe::{
 use crate::ports::target::{
     ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOutcome, TableReport, Target,
 };
+use crate::rules::pass::{PassDone, PassReason};
 use crate::rules::testutil::t;
 use crate::settings::{Settings, SettingsVersion};
 use crate::state::generations::{AppliedMapping, GenerationStore};
@@ -118,19 +121,26 @@ impl Observer for SwitchObserver {
     }
 }
 
-/// A `FakeStripe` with faults of its own on `events`, a number of `events` calls that
-/// panic, and a type whose retrieves are not permitted.
+/// A `FakeStripe` with faults of its own on `events`, retrieves and lists, a number of
+/// `events` calls that panic, a type whose retrieves are not permitted and one whose
+/// lists are not.
 struct Rigged {
     inner: FakeStripe,
     events: Faults,
     retrieves: Faults,
+    lists: Faults,
     panics: AtomicU32,
     deny: Mutex<Option<EntityType>>,
+    deny_lists: Mutex<Option<EntityType>>,
 }
 
 impl Rigged {
     fn deny(&self, kind: Option<EntityType>) {
         *self.deny.lock().unwrap() = kind;
+    }
+
+    fn deny_lists(&self, kind: Option<EntityType>) {
+        *self.deny_lists.lock().unwrap() = kind;
     }
 }
 
@@ -153,6 +163,15 @@ impl StripeApi for Rigged {
     }
 
     async fn list(&self, req: &ListRequest) -> Result<Page, PortError> {
+        // Counted before the denial, so `lists.calls()` counts denied lists too.
+        self.lists.check().await?;
+        let denied = *self.deny_lists.lock().unwrap() == Some(req.kind);
+        if denied {
+            return Err(PortError::new(
+                PortErrorKind::NotPermitted,
+                "the key may not list this type",
+            ));
+        }
         self.inner.list(req).await
     }
 
@@ -317,8 +336,64 @@ impl Rig {
         }
     }
 
+    /// For a test about the live path alone: no scheduled sweeps, and a completed pass
+    /// stored for every mapped type, so no pass runs unless a demand or a new
+    /// generation asks for one.
+    fn live(kinds: &[EntityType]) -> Self {
+        let rig = Self::with(kinds, no_sweeps);
+        rig.passes_done();
+        rig
+    }
+
+    /// Stores a completed pass on the first generation, started now, for every mapped
+    /// type.
+    fn passes_done(&self) {
+        let now = self.clock.now();
+        let done = PassDone {
+            generation: FIRST_GENERATION,
+            reason: PassReason::Generation,
+            started_at: now,
+            completed_at: now,
+            rows: 0,
+            leftovers: 0,
+        };
+        let ops: Vec<StoreOp> = self
+            .settings
+            .mappings
+            .keys()
+            .map(|kind| StoreOp::Put {
+                key: keys::pass_done(&Scope::Platform, *kind),
+                value: serde_json::to_vec(&done).unwrap(),
+            })
+            .collect();
+        ready(self.store.write(FencingToken(0), &ops)).unwrap();
+    }
+
+    /// Stores the error `id` of `kind`'s type, first seen at `first_seen`, before a start.
+    fn store_type_error(&self, id: &str, kind: EntityType, first_seen: Timestamp) {
+        let mut state = self.state();
+        let component = id.split('/').next().unwrap();
+        state.raise(id, ErrorScope::Type(kind), component, "x", "m", first_seen);
+        ready(PipelineStore { store: &self.store }.save(FencingToken(0), &state)).unwrap();
+    }
+
     fn create_table(&self, kind: EntityType) {
         self.target.create_table(&self.settings.mappings[&kind]);
+    }
+
+    /// Stores a customer object in Stripe, without an event.
+    fn put_customer(&self, id: &str) {
+        self.stripe.put(
+            &Scope::Platform,
+            Customer,
+            json!({ "id": id, "object": "customer" }),
+        );
+    }
+
+    /// The list requests made so far.
+    fn lists(&self) -> Vec<String> {
+        let requests = self.stripe.requests().into_iter();
+        requests.filter(|r| r.starts_with("list ")).collect()
     }
 
     /// A `Rigged` over the rig's `FakeStripe`.
@@ -327,8 +402,10 @@ impl Rig {
             inner: self.stripe.clone(),
             events: Faults::default(),
             retrieves: Faults::default(),
+            lists: Faults::default(),
             panics: AtomicU32::new(0),
             deny: Mutex::new(deny),
+            deny_lists: Mutex::new(None),
         })
     }
 
@@ -509,6 +586,21 @@ impl Rig {
     }
 }
 
+/// Settings without scheduled sweeps.
+fn no_sweeps(s: &mut Settings) {
+    s.schedule.sweep_interval = None;
+}
+
+/// What `engine`'s status shows for `kind`.
+fn type_status(engine: &Instance, kind: EntityType) -> Option<TypeStatus> {
+    engine.status.snapshot().types.get(&kind).cloned()
+}
+
+/// The last completed pass `engine`'s status shows for `kind`.
+fn last_pass(engine: &Instance, kind: EntityType) -> Option<PassDone> {
+    type_status(engine, kind).and_then(|t| t.last_pass)
+}
+
 fn restarts_of(task: &str) -> impl Fn(&EventKind) -> bool + '_ {
     move |k| matches!(k, EventKind::TaskRestarted { task: t, .. } if t == task)
 }
@@ -667,7 +759,7 @@ async fn a_task_failing_for_the_threshold_halts() {
 
 #[tokio::test]
 async fn a_short_outage_is_ridden_out() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let stripe = rig.rigged(None);
     let engine = rig.start_on(stripe.clone(), "a");
     rig.polling().await;
@@ -871,7 +963,7 @@ async fn a_panicking_step_is_restarted() {
 
 #[tokio::test]
 async fn shutdown_stops_work_before_the_release() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let mut engine = rig.start();
     rig.polling().await;
     rig.target.faults().hold();
@@ -904,7 +996,7 @@ async fn shutdown_stops_work_before_the_release() {
 
 #[tokio::test]
 async fn a_shutdown_while_a_halt_stops_the_loops_keeps_the_grace() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let stripe = rig.rigged(None);
     let mut engine = rig.start_on(stripe.clone(), "a");
     rig.polling().await;
@@ -1067,7 +1159,11 @@ fn health_of(engine: &Instance, task: TaskName) -> Option<crate::engine::TaskHea
 async fn a_unit_that_outlasts_the_lease_window_still_completes() {
     // The default lease (30 s, margin 5 s) and one Stripe call a second: a unit of 40
     // entities takes longer than the window left on the permit it starts with.
-    let rig = Rig::with(&[Customer], |s| s.limits.api_rps = 1.0);
+    let rig = Rig::with(&[Customer], |s| {
+        no_sweeps(s);
+        s.limits.api_rps = 1.0;
+    });
+    rig.passes_done();
     let lease = crate::settings::LeaseSettings::default();
     assert_eq!(
         (rig.settings.lease.duration, rig.settings.lease.margin),
@@ -1192,7 +1288,7 @@ async fn a_type_with_a_problem_is_not_worked_before_its_error_is_raised() {
 
 #[tokio::test]
 async fn an_aborted_unit_keeps_the_lease_from_a_clean_release() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let mut engine = rig.start();
     rig.polling().await;
     rig.target.faults().hold();
@@ -1226,7 +1322,7 @@ fn since(rig: &Rig, at: Timestamp) -> Duration {
 // engine; the fake clock moves meanwhile.
 #[tokio::test]
 async fn a_long_poll_is_woken_by_work_and_cut_short_by_pause_and_shutdown() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let engine = rig.start_with(Arc::new(rig.stripe.clone()), "a", S(5));
     rig.polling().await;
 
@@ -1383,7 +1479,7 @@ async fn a_streak_does_not_span_a_pause() {
 
 #[tokio::test]
 async fn a_lapsed_lease_ends_the_session_as_lost_and_keeps_the_token() {
-    let rig = Rig::new(&[Customer]);
+    let rig = Rig::live(&[Customer]);
     let stripe = rig.rigged(None);
     let engine = rig.start_on(stripe.clone(), "a");
     rig.polling().await;
@@ -1642,5 +1738,211 @@ async fn the_worker_waits_for_the_generations_of_its_settings() {
     );
     assert_eq!(generation_of(&engine, Customer), Some(Generation(2)));
     assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn the_engine_backfills_every_type_on_first_run() {
+    let rig = Rig::new(&[Customer]);
+    for id in ["cus_1", "cus_2", "cus_3"] {
+        rig.put_customer(id);
+    }
+    let engine = rig.start();
+    rig.until("the first pass", || last_pass(&engine, Customer).is_some())
+        .await;
+    for id in ["cus_1", "cus_2", "cus_3"] {
+        assert!(rig.row(Customer, id).is_some(), "{id}");
+    }
+    let status = type_status(&engine, Customer).unwrap();
+    let done = status.last_pass.clone().unwrap();
+    assert_eq!(done.reason, PassReason::Generation);
+    assert_eq!(done.generation, FIRST_GENERATION);
+    assert_eq!(status.pass, None);
+    let interval = rig.settings.schedule.sweep_interval.unwrap();
+    assert_eq!(status.next_sweep_at, Some(done.started_at + interval));
+    assert!(rig.kinds().contains(&EventKind::BackfillCompleted {
+        kind: Customer,
+        account: platform(),
+        rows: 3
+    }));
+    assert!(!rig.halted());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn the_backfiller_draws_from_the_background_lane() {
+    let rig = Rig::new(&[Customer]);
+    for id in ["cus_1", "cus_2", "cus_3"] {
+        rig.put_customer(id);
+    }
+    // The rig's `FakeStripe` counts the requests that reach it.
+    let engine = rig.start();
+    rig.until("the first pass", || last_pass(&engine, Customer).is_some())
+        .await;
+    let lists = rig.lists().len() as u64;
+    assert!(lists > 0);
+    let stats = engine.status.snapshot().stripe;
+    assert_eq!(
+        (stats.live_requests, stats.background_requests),
+        (0, lists),
+        "{:?}",
+        rig.stripe.requests()
+    );
+
+    // The worker's retrieve is on the Live lane.
+    rig.notify(Customer, "cus_4");
+    rig.until("the row", || rig.row(Customer, "cus_4").is_some())
+        .await;
+    let stats = engine.status.snapshot().stripe;
+    assert_eq!((stats.live_requests, stats.background_requests), (1, lists));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_type_error_from_the_backfiller_halts_only_that_type() {
+    let rig = Rig::new(&[Customer, EntityType::Product]);
+    rig.stripe.put(
+        &Scope::Platform,
+        EntityType::Product,
+        json!({ "id": "prod_1", "object": "product" }),
+    );
+    let stripe = rig.rigged(None);
+    stripe.deny_lists(Some(Customer));
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.until("the error", || {
+        rig.has_error("backfill/customer/not_permitted")
+    })
+    .await;
+    rig.until("the product's pass", || {
+        last_pass(&engine, EntityType::Product).is_some()
+    })
+    .await;
+    assert!(rig.row(EntityType::Product, "prod_1").is_some());
+    let record = rig.state().errors["backfill/customer/not_permitted"].clone();
+    assert_eq!(record.scope, ErrorScope::Type(Customer));
+    assert_eq!(record.component, "backfill");
+    let customer = type_status(&engine, Customer).unwrap();
+    assert!(customer.halted);
+    assert_eq!(customer.last_pass, None);
+    assert_eq!(rig.state().run_state(false), RunState::Running);
+    assert!(!rig.halted());
+    // A halted type is not listed again (nor is the product, its pass done).
+    let lists = stripe.lists.calls();
+    rig.idle(S(60)).await;
+    assert_eq!(stripe.lists.calls(), lists);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_paused_pipeline_runs_no_pass() {
+    let rig = Rig::new(&[Customer]);
+    rig.put_customer("cus_1");
+    let mut state = PipelineState::default();
+    state.paused = Some(crate::state::pipeline::Paused {
+        reason: "ops".into(),
+        at: rig.clock.now(),
+    });
+    ready(PipelineStore { store: &rig.store }.save(FencingToken(0), &state)).unwrap();
+    let engine = rig.start();
+    rig.until("the session", || {
+        rig.kinds().contains(&EventKind::LeaseAcquired {
+            token: FencingToken(1),
+        })
+    })
+    .await;
+    rig.idle(S(60)).await;
+    assert!(rig.lists().is_empty(), "{:?}", rig.stripe.requests());
+    assert_eq!(engine.status.snapshot().state, RunState::Paused);
+
+    assert_eq!(rig.command(&engine, Command::Resume).await, Ok(()));
+    rig.until("the pass", || last_pass(&engine, Customer).is_some())
+        .await;
+    assert!(rig.row(Customer, "cus_1").is_some());
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn status_says_whether_convergence_is_guaranteed() {
+    for (edit, guaranteed) in [(None, true), (Some(no_sweeps as fn(&mut Settings)), false)] {
+        let rig = Rig::with(&[Customer], |s| {
+            if let Some(edit) = edit {
+                edit(s)
+            }
+        });
+        let engine = rig.start();
+        rig.polling().await;
+        assert_eq!(
+            engine.status.snapshot().convergence_guaranteed,
+            guaranteed,
+            "{:?}",
+            rig.settings.schedule.sweep_interval
+        );
+        engine.shutdown(&rig).await;
+    }
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_ends_the_backfillers_session_as_lost() {
+    let rig = Rig::new(&[Customer]);
+    rig.put_customer("cus_1");
+    let stripe = rig.rigged(None);
+    stripe.lists.hold();
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.until("a pass is listing", || stripe.lists.calls() > 0)
+        .await;
+
+    // The renewals fail until the deadline passes; then the unit goes on and finds no
+    // permit for its token.
+    rig.lock_down.store(true, Ordering::SeqCst);
+    rig.until("past the deadline", || {
+        engine.status.snapshot().lease.is_none()
+    })
+    .await;
+    stripe.lists.release();
+    rig.lock_down.store(false, Ordering::SeqCst);
+
+    // A late renew wins the same lease back: the token was not given up.
+    rig.until("the pass", || last_pass(&engine, Customer).is_some())
+        .await;
+    assert!(rig.row(Customer, "cus_1").is_some());
+    let acquired: Vec<EventKind> = rig
+        .kinds()
+        .into_iter()
+        .filter(|k| matches!(k, EventKind::LeaseAcquired { .. }))
+        .collect();
+    let one = EventKind::LeaseAcquired {
+        token: FencingToken(1),
+    };
+    assert_eq!(acquired, [one.clone(), one]);
+    // The lapsed unit ended its loop as lost; it was not a failed step.
+    assert_eq!(rig.count(restarts_of("backfiller")), 0, "{:?}", rig.kinds());
+    let backfiller = health_of(&engine, TaskName::Backfiller).unwrap();
+    assert_eq!(backfiller.restarts, 0, "{backfiller:?}");
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_fixed_child_table_backfills_its_parent() {
+    let rig = Rig::bare(&[Invoice, EntityType::InvoiceLineItem], |_| {});
+    rig.create_table(Invoice);
+    rig.passes_done();
+    let engine = rig.start();
+    rig.until("the error", || rig.has_error("target/invoice_line_item"))
+        .await;
+    rig.polling().await;
+    rig.idle(S(1)).await;
+
+    // The type checks clear the error: the line items' parent gets a pass.
+    rig.create_table(EntityType::InvoiceLineItem);
+    rig.config.set(rig.settings.clone());
+    rig.until("the invoice pass", || {
+        last_pass(&engine, Invoice).is_some_and(|d| d.reason == PassReason::Backfill)
+    })
+    .await;
+    assert!(rig.state().errors.is_empty());
+    assert_eq!(
+        last_pass(&engine, EntityType::InvoiceLineItem).map(|d| d.reason),
+        Some(PassReason::Backfill)
+    );
     engine.shutdown(&rig).await;
 }

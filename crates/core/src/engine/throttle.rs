@@ -50,6 +50,12 @@ pub struct ThrottleStats {
     pub last_rate_limited_at: Option<Timestamp>,
     /// Set while a 429 blocks the buckets.
     pub blocked_until: Option<Timestamp>,
+    /// Retrieve and list requests let through on the Live lane, whichever bucket gave
+    /// the token.
+    pub live_requests: u64,
+    /// Retrieve and list requests let through on the Background lane, whichever bucket
+    /// gave the token.
+    pub background_requests: u64,
 }
 
 /// Which share of the general limit a request draws from.
@@ -183,6 +189,8 @@ struct State {
     last_ok_at: Option<Timestamp>,
     /// When a call through the throttle last returned a 429.
     last_rate_limited_at: Option<Timestamp>,
+    /// Requests let through per lane, indexed by `Lane::index`.
+    requests: [u64; 2],
 }
 
 impl State {
@@ -234,12 +242,14 @@ impl State {
                 }
                 if self.lanes[own].ready() {
                     self.lanes[own].take();
+                    self.requests[own] += 1;
                     return Ok(());
                 }
                 // Borrow only while the other lane has nobody waiting for its tokens.
                 let may_borrow = self.queues[other].is_empty();
                 if may_borrow && self.lanes[other].ready() {
                     self.lanes[other].take();
+                    self.requests[own] += 1;
                     return Ok(());
                 }
                 let own_wait = self.lanes[own].until_ready();
@@ -297,6 +307,7 @@ impl Throttle {
             blocked_until: None,
             last_ok_at: None,
             last_rate_limited_at: None,
+            requests: [0; 2],
         };
         Self {
             shared: Arc::new(Shared {
@@ -326,6 +337,8 @@ impl Throttle {
             last_ok_at: s.last_ok_at,
             last_rate_limited_at: s.last_rate_limited_at,
             blocked_until: s.blocked_until.filter(|until| *until > now),
+            live_requests: s.requests[Lane::Live.index()],
+            background_requests: s.requests[Lane::Background.index()],
         }
     }
 
@@ -761,6 +774,8 @@ mod tests {
                 last_ok_at: Some(t(0)),
                 last_rate_limited_at: Some(t(1)),
                 blocked_until: Some(t(4)),
+                live_requests: 2,
+                background_requests: 0,
             }
         );
         // After the block, another error is neither an ok nor a 429.
@@ -775,6 +790,8 @@ mod tests {
                 last_ok_at: Some(t(0)),
                 last_rate_limited_at: Some(t(1)),
                 blocked_until: None,
+                live_requests: 3,
+                background_requests: 0,
             }
         );
     }
