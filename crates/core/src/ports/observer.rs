@@ -28,23 +28,46 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-/// The unit of work an entity event belongs to. Stage 4 adds list pages.
+/// The unit of work an entity event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
     Notification(Seq),
+    /// One saved unit of a pass, the pass named by its start.
+    Page {
+        pass: Timestamp,
+        unit: u32,
+    },
 }
 
 impl Event {
-    /// "{account}/{type}/{id}#n{seq}#{tag}". The same after a crash repeat.
+    /// "{account}/{type}/{id}#n{seq}#{tag}" for a notification,
+    /// "{account}/{type}/{id}#p{pass µs}.{unit}#{tag}" for a page. The same after a
+    /// crash repeat.
     pub fn entity_event_id(key: &EntityKey, work: &Work, tag: &str) -> String {
-        let Work::Notification(seq) = work;
+        let at = match work {
+            Work::Notification(seq) => format!("n{}", seq.0),
+            Work::Page { pass, unit } => format!("p{}.{unit}", pass.timestamp_micros()),
+        };
         format!(
-            "{}/{}/{}#n{}#{}",
+            "{}/{}/{}#{at}#{tag}",
             key.account.0,
             key.kind.as_str(),
-            key.id,
-            seq.0,
-            tag
+            key.id
+        )
+    }
+
+    /// "{account}/{type}#p{pass µs}#{tag}": a pass's own events.
+    pub fn pass_event_id(
+        account: &AccountId,
+        kind: EntityType,
+        pass: Timestamp,
+        tag: &str,
+    ) -> String {
+        format!(
+            "{}/{}#p{}#{tag}",
+            account.0,
+            kind.as_str(),
+            pass.timestamp_micros()
         )
     }
 }
@@ -181,6 +204,21 @@ mod tests {
         assert_eq!(id, Event::entity_event_id(&k, &w(7), "written"));
         assert_ne!(id, Event::entity_event_id(&k, &w(8), "written"));
         assert_ne!(id, Event::entity_event_id(&k, &w(7), "fetched"));
+    }
+
+    #[test]
+    fn page_event_ids_follow_the_unit() {
+        use chrono::TimeZone;
+        let pass = chrono::Utc.timestamp_opt(7, 0).unwrap();
+        let k = key("cus_1");
+        let w = |unit| Work::Page { pass, unit };
+        let id = Event::entity_event_id(&k, &w(3), "written");
+        assert_eq!(id, "acct_test/customer/cus_1#p7000000.3#written");
+        assert_ne!(id, Event::entity_event_id(&k, &w(4), "written"));
+        assert_eq!(
+            Event::pass_event_id(&k.account, EntityType::Customer, pass, "started"),
+            "acct_test/customer#p7000000#started"
+        );
     }
 
     #[test]

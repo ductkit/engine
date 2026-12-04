@@ -40,6 +40,24 @@ pub fn gap_report(scope: &Scope) -> StoreKey {
     StoreKey(format!("gap/{}", scope_segment(scope)))
 }
 
+/// The receiver silence record, written by the backfiller.
+pub const RECEIVER_SILENCE: &str = "silence";
+
+/// `pass/{account|platform}/{type}` — the pass in progress for a listed type.
+pub fn pass(scope: &Scope, kind: EntityType) -> StoreKey {
+    StoreKey(format!("pass/{}/{}", scope_segment(scope), kind.as_str()))
+}
+
+/// `done/{account|platform}/{type}` — the last completed pass covering a type.
+pub fn pass_done(scope: &Scope, kind: EntityType) -> StoreKey {
+    StoreKey(format!("done/{}/{}", scope_segment(scope), kind.as_str()))
+}
+
+/// `demand/{account|platform}`
+pub fn demand(scope: &Scope) -> StoreKey {
+    StoreKey(format!("demand/{}", scope_segment(scope)))
+}
+
 /// `mapping/{type}`
 pub fn applied_mapping(kind: EntityType) -> StoreKey {
     StoreKey(format!("mapping/{}", kind.as_str()))
@@ -96,5 +114,18 @@ mod tests {
             applied_mapping(EntityType::InvoiceLineItem).0,
             "mapping/invoice_line_item"
         );
+        assert_eq!(
+            pass(&Scope::Platform, EntityType::Customer).0,
+            "pass/platform/customer"
+        );
+        assert_eq!(
+            pass_done(
+                &Scope::Connected(AccountId("acct_1".into())),
+                EntityType::Invoice
+            )
+            .0,
+            "done/acct_1/invoice"
+        );
+        assert_eq!(demand(&Scope::Platform).0, "demand/platform");
     }
 }

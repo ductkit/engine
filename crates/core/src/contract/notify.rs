@@ -339,7 +339,8 @@ fn note(key: &EntityKey, at: Timestamp, delete_seen: bool) -> Notification {
         Source::PollV2,
         Source::Control,
         Source::Confirm,
-    ][(NEXT.fetch_add(1, Ordering::Relaxed) % 5) as usize];
+        Source::Leftover,
+    ][(NEXT.fetch_add(1, Ordering::Relaxed) % 6) as usize];
     Notification {
         key: key.clone(),
         source,

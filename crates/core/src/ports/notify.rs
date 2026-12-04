@@ -23,6 +23,8 @@ pub enum Source {
     Control,
     /// The engine's own confirming refetch (rule 10).
     Confirm,
+    /// A row a pass could not settle itself.
+    Leftover,
 }
 
 /// A hint that one entity may have changed.
