@@ -1,14 +1,15 @@
 //! The session's loops: each repeats one step (a poll or a unit of work) under the
 //! session's permit until it is stopped.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    Context, Failed, Message, Raise, TASK_BACKOFF_BASE, WORKER_IDLE, kind_name, step_failed,
+    Context, Failed, Generations, Message, Raise, TASK_BACKOFF_BASE, WORKER_IDLE, kind_name,
+    step_failed,
 };
 use crate::engine::health::TaskName;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
@@ -41,6 +42,8 @@ pub(super) struct Runner {
     lease: watch::Receiver<LeaseStatus>,
     stop: watch::Receiver<bool>,
     halted: watch::Receiver<BTreeSet<EntityType>>,
+    /// The generations the coordinator last published; `None` before it has.
+    generations: watch::Receiver<Option<Generations>>,
     /// The settings last read, with the types they cannot serve.
     last: Option<Arc<AppliedSettings>>,
 }
@@ -53,6 +56,7 @@ impl Runner {
         lease: watch::Receiver<LeaseStatus>,
         stop: watch::Receiver<bool>,
         halted: watch::Receiver<BTreeSet<EntityType>>,
+        generations: watch::Receiver<Option<Generations>>,
     ) -> Self {
         Self {
             ctx,
@@ -61,8 +65,18 @@ impl Runner {
             lease,
             stop,
             halted,
+            generations,
             last: None,
         }
+    }
+
+    /// The published generations if they are for `settings`' version.
+    fn generations_for(&self, settings: &AppliedSettings) -> Option<Generations> {
+        self.generations
+            .borrow()
+            .as_ref()
+            .filter(|g| g.version == settings.settings.version)
+            .cloned()
     }
 
     /// Sleeps `d` on the clock (yields when it is zero). False once the loop is to stop.
@@ -233,8 +247,6 @@ pub(super) async fn work_loop(
         lease: Some(runner.lease.clone()),
         stop: Some(runner.stop.clone()),
     });
-    // Every type is on `FIRST_GENERATION` until stage 4.
-    let generations = BTreeMap::new();
     let mut wait = delay;
     loop {
         if !runner.pause(wait).await {
@@ -242,6 +254,13 @@ pub(super) async fn work_loop(
         }
         let Some(current) = runner.settings().await else {
             wait = TASK_BACKOFF_BASE;
+            continue;
+        };
+        // Rows are stamped with the generations of the settings they are written
+        // under: none is written until the coordinator has applied this version's
+        // mappings.
+        let Some(generations) = runner.generations_for(&current) else {
+            wait = WORKER_IDLE;
             continue;
         };
         let Some(permit) = runner.permit() else {
@@ -257,7 +276,7 @@ pub(super) async fn work_loop(
         let unit = WorkContext {
             settings,
             halted: &halted,
-            generations: &generations,
+            generations: &generations.by_type,
             wait: ctx.long_poll,
         };
         wait = match worker.work_once(Some(permit), &unit).await {

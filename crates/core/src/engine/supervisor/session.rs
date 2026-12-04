@@ -1,6 +1,6 @@
 //! The coordinator: one session per holding of the lease, from the fence to the end.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use tokio::task::{JoinError, JoinSet};
 use self::commands::Answer;
 use super::loops::{LoopExit, Runner, poll_loop, work_loop};
 use super::{
-    Context, Failed, Message, Raise, SHUTDOWN_GRACE, TASK_BACKOFF_BASE, TASK_BACKOFF_MAX, add,
-    kind_name, lease_gone, sleep_until, step_failed,
+    Context, Failed, Generations, Message, Raise, SHUTDOWN_GRACE, TASK_BACKOFF_BASE,
+    TASK_BACKOFF_MAX, add, kind_name, lease_gone, sleep_until, step_failed,
 };
 use crate::engine::account::{AccountError, resolve_platform_account};
 use crate::engine::control::STANDBY;
@@ -22,12 +22,13 @@ use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::settings_gate::AppliedSettings;
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
-use crate::ids::{AccountId, EntityType, FencingToken};
+use crate::ids::{AccountId, EntityType, FencingToken, Generation};
 use crate::mapping::Mapping;
 use crate::ports::config::ConfigProvider;
 use crate::ports::observer::EventKind;
 use crate::ports::stripe::EventStream;
 use crate::settings::{SettingsVersion, Thresholds};
+use crate::state::generations::{AppliedMapping, GenerationStore, reconcile};
 use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState};
 use crate::time::{Clock, Timestamp};
 
@@ -51,6 +52,8 @@ pub(super) struct Coordinator {
     applied: watch::Receiver<Option<Arc<AppliedSettings>>>,
     /// The halted types, for the worker.
     halted: watch::Sender<BTreeSet<EntityType>>,
+    /// The generations of the settings version mappings were last applied for.
+    generations: watch::Sender<Option<Generations>>,
     /// `PipelineStarted` was sent.
     started: bool,
     /// Command answers not yet sent, oldest first.
@@ -72,6 +75,8 @@ struct Session {
     records: Records,
     /// The settings version the type checks last ran for.
     types_checked: Option<SettingsVersion>,
+    /// The settings version `apply_mappings` last ran for.
+    mappings_applied: Option<SettingsVersion>,
     platform: Option<AccountId>,
     loops: Option<Loops>,
     /// A failed start step is retried at this time.
@@ -113,6 +118,7 @@ impl Coordinator {
             messages,
             lease,
             halted: watch::channel(BTreeSet::new()).0,
+            generations: watch::channel(None).0,
             started: false,
             answers: Vec::new(),
             recheck_types: false,
@@ -142,6 +148,7 @@ impl Coordinator {
                 unsaved: false,
             },
             types_checked: None,
+            mappings_applied: None,
             platform: None,
             loops: None,
             retry_at: None,
@@ -249,8 +256,8 @@ impl Coordinator {
         None
     }
 
-    /// Runs the start steps not yet done (fence, state, types, and the account before
-    /// the loops first start), then starts the loops if the pipeline runs. Stops at
+    /// Runs the start steps not yet done (fence, state, types, mappings, and the account
+    /// before the loops first start), then starts the loops if the pipeline runs. Stops at
     /// the first failed step, which is retried at `retry_at`.
     async fn start(&mut self, session: &mut Session) -> Option<End> {
         if session.retry_at.is_some() {
@@ -270,10 +277,17 @@ impl Coordinator {
             return end;
         }
         if std::mem::take(&mut self.recheck_types) {
+            // A type whose error the check no longer finds is applied too.
             session.types_checked = None;
+            session.mappings_applied = None;
         }
         if session.types_checked.as_ref() != Some(&applied.settings.version)
             && let Err(end) = self.check_types(session, &applied).await
+        {
+            return end;
+        }
+        if session.mappings_applied.as_ref() != Some(&applied.settings.version)
+            && let Err(end) = self.apply_mappings(session, &applied).await
         {
             return end;
         }
@@ -491,6 +505,74 @@ impl Coordinator {
             None => Ok(()),
             end => Err(end),
         }
+    }
+
+    /// After the type checks: reconciles every type's applied mapping with the mapping
+    /// in force, saves the changes in one fenced write and publishes the generations
+    /// for this version. A type with a `settings/{type}` or `target/{type}` error keeps
+    /// what is stored.
+    async fn apply_mappings(
+        &mut self,
+        session: &mut Session,
+        applied: &AppliedSettings,
+    ) -> Result<(), Option<End>> {
+        let ctx = self.ctx.clone();
+        let store = GenerationStore { store: &*ctx.store };
+        let read = bounded(
+            &*ctx.clock,
+            CALL_TIMEOUT,
+            "applied mappings read",
+            store.load(),
+        )
+        .await;
+        let mut stored = match read {
+            Ok(stored) => stored,
+            Err(e) => return Err(self.start_failed(session, e, None).await),
+        };
+        let errors = session.records.state.as_ref().map(|s| &s.errors);
+        let has_type_error = |kind: EntityType| {
+            errors.is_some_and(|errors| {
+                errors.values().any(|record| {
+                    record.scope == ErrorScope::Type(kind)
+                        && matches!(record.component.as_str(), "settings" | "target")
+                })
+            })
+        };
+        let mappings = &applied.settings.settings.mappings;
+        let changes: Vec<(EntityType, AppliedMapping)> = EntityType::all()
+            .iter()
+            .filter_map(|kind| {
+                let old = stored.get(kind);
+                let current = if has_type_error(*kind) {
+                    old.filter(|a| !a.removed).map(|a| &a.mapping)
+                } else {
+                    mappings.get(kind)
+                };
+                reconcile(old, current).map(|new| (*kind, new))
+            })
+            .collect();
+        if !changes.is_empty() {
+            let save = store.save(session.token, &changes);
+            let saved = bounded(&*ctx.clock, CALL_TIMEOUT, "applied mappings write", save).await;
+            if let Err(e) = saved {
+                return Err(self.start_failed(session, e, None).await);
+            }
+            stored.extend(changes);
+        }
+        ctx.health.ok(TaskName::Session, ctx.clock.now());
+        let by_type: BTreeMap<EntityType, Generation> = stored
+            .into_iter()
+            .filter(|(_, a)| !a.removed)
+            .map(|(kind, a)| (kind, a.generation))
+            .collect();
+        ctx.live(|live| live.generations = by_type.clone());
+        let version = applied.settings.version.clone();
+        self.generations.send_replace(Some(Generations {
+            version: version.clone(),
+            by_type,
+        }));
+        session.mappings_applied = Some(version);
+        Ok(())
     }
 
     /// Step 3, before the loops first start in this session (rule 2).
@@ -795,6 +877,7 @@ impl Coordinator {
             self.lease.clone(),
             loops.stop.subscribe(),
             self.halted.subscribe(),
+            self.generations.subscribe(),
         );
         let handle = match task {
             TaskName::PollerV1 => {

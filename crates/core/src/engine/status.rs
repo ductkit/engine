@@ -104,6 +104,8 @@ pub(crate) struct Live {
     /// Each poller's last report and when it was made.
     pub(crate) polls: HashMap<EventStream, (Timestamp, PollReport)>,
     pub(crate) target: TargetStatus,
+    /// The generations the coordinator last published.
+    pub(crate) generations: BTreeMap<EntityType, Generation>,
 }
 
 impl Live {
@@ -186,8 +188,12 @@ impl StatusHandle {
             .flat_map(|s| s.mappings.keys())
             .map(|kind| {
                 let status = TypeStatus {
-                    // Every type is on its first generation until stage 4.
-                    generation: FIRST_GENERATION,
+                    // The first until a generation is published for the type.
+                    generation: live
+                        .generations
+                        .get(kind)
+                        .copied()
+                        .unwrap_or(FIRST_GENERATION),
                     halted: halted.contains(kind),
                 };
                 (*kind, status)

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use crate::fakes::{
     ControlHandle, FakeClock, FakeStripe, Faults, MemoryDatastore, MemoryLock, MemoryNotifications,
     MemoryTarget, RecordingObserver, StaticConfig, control_channel,
 };
-use crate::ids::{AccountId, EntityType, FencingToken, PipelineId, Scope};
+use crate::ids::{AccountId, EntityType, FencingToken, Generation, PipelineId, Scope};
 use crate::mapping::Mapping;
 use crate::ports::control::Command;
 use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
@@ -33,7 +34,8 @@ use crate::ports::target::{
     ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOutcome, TableReport, Target,
 };
 use crate::rules::testutil::t;
-use crate::settings::Settings;
+use crate::settings::{Settings, SettingsVersion};
+use crate::state::generations::{AppliedMapping, GenerationStore};
 use crate::state::keys;
 use crate::state::pipeline::{ErrorScope, PipelineState, PipelineStore, RunState};
 use crate::time::{Clock, Timestamp};
@@ -194,11 +196,12 @@ impl Target for GatedTarget {
 }
 
 /// The rig's datastore: a `MemoryDatastore` whose writes of the pipeline state have
-/// faults of their own.
+/// faults of their own, and whose writes of applied mappings fail while `mappings_down`.
 struct GatedStore {
     inner: MemoryDatastore,
     state_writes: Faults,
     writes: Faults,
+    mappings_down: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -222,6 +225,14 @@ impl Datastore for GatedStore {
         };
         if ops.iter().any(state) {
             self.state_writes.check().await?;
+        }
+        let mapping = |op: &StoreOp| match op {
+            StoreOp::Put { key, .. } | StoreOp::Delete { key } => EntityType::all()
+                .iter()
+                .any(|kind| keys::applied_mapping(*kind) == *key),
+        };
+        if ops.iter().any(mapping) && self.mappings_down.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "mappings down"));
         }
         self.writes.check().await?;
         self.inner.write(token, ops).await
@@ -263,6 +274,8 @@ struct Rig {
     state_writes: Faults,
     /// Checked before every datastore write, the fence's included.
     writes: Faults,
+    /// While true, every datastore write of an applied mapping fails.
+    mappings_down: Arc<AtomicBool>,
 }
 
 impl Rig {
@@ -299,6 +312,7 @@ impl Rig {
             validate: Faults::default(),
             state_writes: Faults::default(),
             writes: Faults::default(),
+            mappings_down: Arc::default(),
             clock,
         }
     }
@@ -332,6 +346,7 @@ impl Rig {
                 inner: self.store.clone(),
                 state_writes: self.state_writes.clone(),
                 writes: self.writes.clone(),
+                mappings_down: self.mappings_down.clone(),
             }),
             target: Arc::new(GatedTarget {
                 inner: self.target.clone(),
@@ -1453,5 +1468,179 @@ async fn an_account_step_failing_continuously_still_halts() {
     let halted = first_at(&rig, |k| matches!(k, EventKind::Halted { .. })).unwrap();
     assert_eq!((halted - first).to_std().unwrap(), S(603));
     assert!(rig.has_error("session/unavailable"));
+    engine.shutdown(&rig).await;
+}
+
+/// Adds an `email` column to the customer mapping.
+fn with_email(s: &mut Settings) {
+    s.mappings
+        .get_mut(&Customer)
+        .unwrap()
+        .columns
+        .push(crate::mapping::ColumnMap {
+            path: "email".into(),
+            column: "email".into(),
+            ty: crate::mapping::ColumnType::Text,
+        });
+}
+
+/// The applied mappings in the rig's store.
+fn applied_mappings(rig: &Rig) -> BTreeMap<EntityType, AppliedMapping> {
+    ready(GenerationStore { store: &rig.store }.load()).unwrap()
+}
+
+/// The generation `engine`'s status shows for `kind`.
+fn generation_of(engine: &Instance, kind: EntityType) -> Option<Generation> {
+    engine
+        .status
+        .snapshot()
+        .types
+        .get(&kind)
+        .map(|t| t.generation)
+}
+
+#[tokio::test]
+async fn a_mapping_change_bumps_the_generation_once() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the first row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(
+        rig.row(Customer, "cus_1").unwrap().generation,
+        Generation(1)
+    );
+
+    let mut v2 = rig.settings.clone();
+    with_email(&mut v2);
+    rig.target.create_table(&v2.mappings[&Customer]);
+    rig.config.set(v2.clone());
+    rig.until("generation 2", || {
+        generation_of(&engine, Customer) == Some(Generation(2))
+    })
+    .await;
+    rig.notify(Customer, "cus_2");
+    rig.until("the second row", || rig.row(Customer, "cus_2").is_some())
+        .await;
+    assert_eq!(
+        rig.row(Customer, "cus_2").unwrap().generation,
+        Generation(2)
+    );
+    assert_eq!(generation_of(&engine, Invoice), Some(Generation(1)));
+
+    // Version 3 with the same mappings: worked under it, still on generation 2.
+    rig.config.set(v2.clone());
+    rig.notify(Customer, "cus_3");
+    rig.until("the third row", || rig.row(Customer, "cus_3").is_some())
+        .await;
+    let snap = engine.status.snapshot();
+    assert_eq!(snap.config.applied, Some(SettingsVersion("3".into())));
+    assert_eq!(
+        rig.row(Customer, "cus_3").unwrap().generation,
+        Generation(2)
+    );
+    assert_eq!(generation_of(&engine, Customer), Some(Generation(2)));
+    assert_eq!(generation_of(&engine, Invoice), Some(Generation(1)));
+    let stored = applied_mappings(&rig);
+    assert_eq!(
+        stored[&Customer],
+        AppliedMapping {
+            mapping: v2.mappings[&Customer].clone(),
+            generation: Generation(2),
+            removed: false,
+        }
+    );
+    assert_eq!(stored[&Invoice].generation, Generation(1));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn removing_a_column_keeps_the_generation() {
+    let rig = Rig::with(&[Customer], with_email);
+    let engine = rig.start();
+    rig.polling().await;
+    let mut v2 = rig.settings.clone();
+    v2.mappings
+        .get_mut(&Customer)
+        .unwrap()
+        .columns
+        .retain(|c| c.column != "email");
+    rig.config.set(v2.clone());
+    rig.until("the new mapping is applied", || {
+        applied_mappings(&rig)
+            .get(&Customer)
+            .is_some_and(|a| a.mapping == v2.mappings[&Customer])
+    })
+    .await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(
+        rig.row(Customer, "cus_1").unwrap().generation,
+        Generation(1)
+    );
+    assert_eq!(applied_mappings(&rig)[&Customer].generation, Generation(1));
+    assert_eq!(generation_of(&engine, Customer), Some(Generation(1)));
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_type_with_a_target_problem_keeps_its_generation() {
+    let rig = Rig::new(&[Customer, Invoice]);
+    let engine = rig.start();
+    rig.polling().await;
+    // The customer table lacks the new column.
+    let mut v2 = rig.settings.clone();
+    with_email(&mut v2);
+    rig.config.set(v2);
+    rig.until("the error", || rig.has_error("target/customer"))
+        .await;
+    // Worked under version 2, so its generations were published.
+    rig.notify(Invoice, "in_1");
+    rig.until("the invoice", || rig.row(Invoice, "in_1").is_some())
+        .await;
+    assert_eq!(
+        applied_mappings(&rig)[&Customer],
+        AppliedMapping {
+            mapping: rig.settings.mappings[&Customer].clone(),
+            generation: Generation(1),
+            removed: false,
+        }
+    );
+    assert_eq!(generation_of(&engine, Customer), Some(Generation(1)));
+    assert_eq!(
+        rig.state().errors["target/customer"].scope,
+        ErrorScope::Type(Customer)
+    );
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn the_worker_waits_for_the_generations_of_its_settings() {
+    let rig = Rig::new(&[Customer]);
+    let engine = rig.start();
+    rig.polling().await;
+    rig.mappings_down.store(true, Ordering::SeqCst);
+    let mut v2 = rig.settings.clone();
+    with_email(&mut v2);
+    rig.target.create_table(&v2.mappings[&Customer]);
+    rig.config.set(v2);
+    rig.notify(Customer, "cus_1");
+    rig.idle(S(30)).await;
+    assert!(rig.count(restarts_of("session")) > 0, "{:?}", rig.kinds());
+    assert!(rig.row(Customer, "cus_1").is_none(), "worked meanwhile");
+    assert_eq!(rig.pending(), 1);
+    assert_eq!(generation_of(&engine, Customer), Some(Generation(1)));
+
+    rig.mappings_down.store(false, Ordering::SeqCst);
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    assert_eq!(
+        rig.row(Customer, "cus_1").unwrap().generation,
+        Generation(2)
+    );
+    assert_eq!(generation_of(&engine, Customer), Some(Generation(2)));
+    assert!(!rig.halted());
     engine.shutdown(&rig).await;
 }

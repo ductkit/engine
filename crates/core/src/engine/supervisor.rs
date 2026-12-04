@@ -11,6 +11,7 @@
 //! coordinator refuses them. `Live` holds what it and its loops know for the status
 //! snapshot.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +28,7 @@ use super::status::{Live, StatusHandle, StatusParts, refresh_notifications};
 use super::throttle::{Lane, Throttle};
 use super::{CALL_TIMEOUT, bounded_stripe};
 use crate::error::{PortError, PortErrorKind};
-use crate::ids::{FencingToken, PipelineId};
+use crate::ids::{EntityType, FencingToken, Generation, PipelineId};
 use crate::ports::config::ConfigProvider;
 use crate::ports::control::{Command, ControlRequest, ControlSource};
 use crate::ports::datastore::Datastore;
@@ -36,7 +37,7 @@ use crate::ports::notify::{NotificationSink, NotificationSource};
 use crate::ports::observer::{Delivery, EventKind, Observer};
 use crate::ports::stripe::StripeApi;
 use crate::ports::target::Target;
-use crate::settings::Limits;
+use crate::settings::{Limits, SettingsVersion};
 use crate::state::pipeline::ErrorScope;
 use crate::time::{Clock, Timestamp};
 
@@ -294,6 +295,14 @@ impl Context {
     fn live(&self, f: impl FnOnce(&mut Live)) {
         f(&mut self.live.lock().unwrap_or_else(|p| p.into_inner()));
     }
+}
+
+/// What the coordinator hands the loops: the generation of each type the applied
+/// mappings hold (and do not mark removed), for one settings version.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Generations {
+    pub(crate) version: SettingsVersion,
+    pub(crate) by_type: BTreeMap<EntityType, Generation>,
 }
 
 /// What the coordinator is told.
