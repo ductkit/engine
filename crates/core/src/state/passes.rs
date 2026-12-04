@@ -164,6 +164,20 @@ impl PassStore<'_> {
         self.store.write(token, &[op]).await
     }
 
+    /// Puts `record` as the receiver silence record, in one fenced write.
+    pub async fn put_silence(
+        &self,
+        token: FencingToken,
+        record: &SilenceRecord,
+    ) -> Result<(), PortError> {
+        let op = put(
+            StoreKey(keys::RECEIVER_SILENCE.to_string()),
+            "silence record",
+            record,
+        )?;
+        self.store.write(token, &[op]).await
+    }
+
     /// Deletes the pass records of `kinds`, in one fenced write.
     pub async fn delete_passes(
         &self,

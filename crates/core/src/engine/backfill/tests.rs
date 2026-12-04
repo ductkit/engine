@@ -942,3 +942,4 @@ async fn no_permit_does_nothing() {
 }
 
 mod leftovers;
+mod silence;

@@ -33,12 +33,13 @@ use crate::registry::{self, List};
 use crate::rules::delete::Tombstone;
 use crate::rules::pass::{Covered, Demands, PassDone, PassReason, next_sweep_at, pass_reason};
 use crate::settings::Settings;
-use crate::state::passes::{PassRecord, PassState, PassStore, Phase};
+use crate::state::passes::{PassRecord, PassState, PassStore, Phase, SilenceRecord};
 use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
 mod leftovers;
 mod listing;
+mod silence;
 
 /// Items per list page.
 pub const LIST_PAGE_LIMIT: u32 = 100;
@@ -151,6 +152,8 @@ pub struct Backfiller {
     writer: Writer,
     state: PassState,
     in_hand: Option<EntityType>,
+    /// When the heartbeat history was last read (or the watch started).
+    silence_checked: Option<Timestamp>,
 }
 
 impl Backfiller {
@@ -161,6 +164,7 @@ impl Backfiller {
             writer,
             state: PassState::default(),
             in_hand: None,
+            silence_checked: None,
         }
     }
 
@@ -215,6 +219,7 @@ impl Backfiller {
             Some(kind) => self.resume_or_restart(kind, &groups[&kind]),
             None => {
                 self.load(permit.token, ctx.settings).await?;
+                self.check_silence(now, permit.token, ctx.settings).await?;
                 self.choose(now, &groups, ctx.settings)
             }
         };
@@ -279,6 +284,55 @@ impl Backfiller {
                 self.state.passes.remove(&kind);
             }
         }
+        Ok(())
+    }
+
+    /// Whether receiver silence counts: webhooks are the only event source.
+    fn silence_counts(settings: &Settings) -> bool {
+        let sources = &settings.stripe.sources;
+        sources.webhooks && !sources.poll_v1 && !sources.poll_v2
+    }
+
+    /// Reads the heartbeat history, at most every `SILENCE_CHECK_EVERY`, and stores
+    /// what the check finds. Does nothing unless silence counts.
+    async fn check_silence(
+        &mut self,
+        now: Timestamp,
+        token: FencingToken,
+        settings: &Settings,
+    ) -> Result<(), PortError> {
+        if !Self::silence_counts(settings) {
+            return Ok(());
+        }
+        let due = self
+            .silence_checked
+            .is_none_or(|at| later(at, silence::SILENCE_CHECK_EVERY) <= now);
+        if !due {
+            return Ok(());
+        }
+        let threshold = settings.thresholds.receiver_silence_backfill_after;
+        let longest = match &self.state.silence {
+            None => Duration::ZERO,
+            Some(stored) => {
+                let since = silence::since(stored, now, threshold);
+                self.bounded(
+                    "heartbeat history read",
+                    self.deps.source.longest_silence(since, now),
+                )
+                .await?
+            }
+        };
+        if let Some(record) =
+            silence::after_check(self.state.silence.as_ref(), now, longest, threshold)
+        {
+            self.bounded(
+                "silence record write",
+                self.passes().put_silence(token, &record),
+            )
+            .await?;
+            self.state.silence = Some(record);
+        }
+        self.silence_checked = Some(now);
         Ok(())
     }
 
@@ -359,7 +413,14 @@ impl Backfiller {
         let demand = &self.state.demand;
         Demands {
             gap: self.state.gap.as_ref().map(|gap| gap.detected_at),
-            silence: None,
+            silence: if Self::silence_counts(settings) {
+                self.state
+                    .silence
+                    .as_ref()
+                    .and_then(|s: &SilenceRecord| s.detected_at)
+            } else {
+                None
+            },
             backfill: demand.backfill_all.max(demand.backfill.get(&kind).copied()),
             sweep: demand.sweep,
             sweep_interval: settings.schedule.sweep_interval,
