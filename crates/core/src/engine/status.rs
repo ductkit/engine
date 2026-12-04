@@ -49,8 +49,10 @@ pub struct StatusSnapshot {
     pub target: TargetStatus,
     pub errors: Vec<ErrorRecord>,
     pub observer_drops: u64,
-    /// Whether scheduled sweeps are on, which alone guarantee that the target converges
-    /// on Stripe whatever events were missed (rule 10, D15).
+    /// Whether the target is sure to converge on Stripe whatever events were missed
+    /// (rule 10): scheduled sweeps are on, and no type's last pass left child rows
+    /// unsettled (`PassDone::children_unseen`). A parent that stays unwritable keeps
+    /// every pass from removing child rows, so sweeps alone do not promise it.
     pub convergence_guaranteed: bool,
 }
 
@@ -261,6 +263,7 @@ impl StatusHandle {
                 (*kind, status)
             })
             .collect();
+        let convergence_guaranteed = converges(sweep_interval.is_some(), &types);
         let poll = |stream| {
             live.polls
                 .get(&stream)
@@ -309,7 +312,7 @@ impl StatusHandle {
                 .map(|s| s.errors.into_values().collect())
                 .unwrap_or_default(),
             observer_drops: parts.observers.dropped(),
-            convergence_guaranteed: settings.is_some_and(|s| s.schedule.sweep_interval.is_some()),
+            convergence_guaranteed,
         }
     }
 
@@ -320,6 +323,16 @@ impl StatusHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(stats);
     }
+}
+
+/// Sweeps are on and no type's last pass left child rows unsettled.
+fn converges(sweeps_on: bool, types: &BTreeMap<EntityType, TypeStatus>) -> bool {
+    sweeps_on
+        && !types.values().any(|t| {
+            t.last_pass
+                .as_ref()
+                .is_some_and(|done| done.children_unseen)
+        })
 }
 
 /// `at + d`; `None` past the end of time.
@@ -347,5 +360,40 @@ pub(crate) async fn refresh_notifications(
             }
         }
         clock.sleep(STATUS_REFRESH).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(children_unseen: Option<bool>) -> BTreeMap<EntityType, TypeStatus> {
+        let last_pass = children_unseen.map(|children_unseen| PassDone {
+            generation: FIRST_GENERATION,
+            reason: PassReason::Sweep,
+            started_at: Timestamp::UNIX_EPOCH,
+            completed_at: Timestamp::UNIX_EPOCH,
+            rows: 0,
+            leftovers: 0,
+            children_unseen,
+        });
+        BTreeMap::from([(
+            EntityType::Customer,
+            TypeStatus {
+                generation: FIRST_GENERATION,
+                halted: false,
+                pass: None,
+                last_pass,
+                next_sweep_at: None,
+            },
+        )])
+    }
+
+    #[test]
+    fn convergence_needs_sweeps_and_every_child_list_seen() {
+        assert!(converges(true, &types(None)), "no pass yet");
+        assert!(converges(true, &types(Some(false))));
+        assert!(!converges(true, &types(Some(true))), "child rows unsettled");
+        assert!(!converges(false, &types(Some(false))), "sweeps off");
     }
 }
