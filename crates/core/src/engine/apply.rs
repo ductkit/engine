@@ -219,7 +219,6 @@ pub(crate) fn op_table(op: &RowOp) -> &str {
     match op {
         RowOp::Upsert { table, .. }
         | RowOp::MarkDeleted { table, .. }
-        | RowOp::HardDelete { table, .. }
         | RowOp::Restamp { table, .. } => &table.table,
     }
 }

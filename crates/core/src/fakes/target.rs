@@ -87,7 +87,8 @@ fn named_columns(m: &Mapping) -> Vec<String> {
         t.changed_at_column,
         Some(t.generation_column),
         Some(t.snapshot_column),
-        t.deleted_at_column,
+        Some(t.deleted_at_column),
+        Some(t.delete_confirmed_column),
     ]
     .into_iter()
     .flatten()
@@ -209,7 +210,6 @@ fn op_target(op: &RowOp) -> (&TableRef, &RowKey) {
     match op {
         RowOp::Upsert { table, key, .. }
         | RowOp::MarkDeleted { table, key, .. }
-        | RowOp::HardDelete { table, key }
         | RowOp::Restamp { table, key, .. } => (table, key),
     }
 }
@@ -290,10 +290,6 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOut
                 }
             }
         },
-        RowOp::HardDelete { .. } => match rows.remove(&slot) {
-            Some(_) => RowOutcome::Deleted,
-            None => RowOutcome::NotFound,
-        },
         RowOp::Restamp {
             fetched_at,
             generation,
@@ -316,13 +312,13 @@ mod tests {
     use super::*;
     use crate::error::{ErrorClass, PortError, PortErrorKind};
     use crate::ids::{AccountId, ApiVersion, Generation};
-    use crate::mapping::{ColumnMap, ColumnType, DeleteMode, Mapping};
+    use crate::mapping::{ColumnMap, ColumnType, Mapping};
     use crate::ports::target::{ApplyBatch, RowKey, RowOp, RowOutcome, TableRef, Target};
     use crate::rules::testutil::t;
 
-    fn mapping(table: &str, delete: DeleteMode) -> Mapping {
+    fn customers_mapping() -> Mapping {
         Mapping {
-            table: table.into(),
+            table: "customers".into(),
             api_version: ApiVersion("2026-11-18.endive".into()),
             columns: vec![
                 ColumnMap {
@@ -342,21 +338,9 @@ mod tests {
             changed_at_column: Some("changed_at".into()),
             generation_column: "generation".into(),
             snapshot_column: "snapshot".into(),
-            delete,
+            deleted_at_column: "deleted_at".into(),
+            delete_confirmed_column: "delete_confirmed".into(),
         }
-    }
-
-    fn soft_mapping() -> Mapping {
-        mapping(
-            "customers_soft",
-            DeleteMode::Soft {
-                deleted_at_column: "deleted_at".into(),
-            },
-        )
-    }
-
-    fn hard_mapping() -> Mapping {
-        mapping("customers", DeleteMode::Hard)
     }
 
     fn row_key(id: &str) -> RowKey {
@@ -368,7 +352,7 @@ mod tests {
 
     fn upsert(id: &str, fetched_at: Timestamp, snapshot: Value) -> RowOp {
         RowOp::Upsert {
-            table: TableRef::from(&hard_mapping()),
+            table: TableRef::from(&customers_mapping()),
             key: row_key(id),
             columns: vec![("email".into(), ColumnValue::Text("a@b.c".into()))],
             snapshot,
@@ -381,17 +365,16 @@ mod tests {
     #[tokio::test]
     async fn memory_target_passes_the_contract() {
         let target = MemoryTarget::new(FakeClock::new(t(1_000)));
-        let (soft, hard) = (soft_mapping(), hard_mapping());
-        target.create_table(&soft);
-        target.create_table(&hard);
-        crate::contract::target::run(&target, &target, &soft, &hard).await;
+        let mapping = customers_mapping();
+        target.create_table(&mapping);
+        crate::contract::target::run(&target, &target, &mapping).await;
     }
 
     #[tokio::test]
     async fn a_write_at_the_deadline_is_refused() {
         let clock = FakeClock::new(t(100));
         let target = MemoryTarget::new(clock.clone());
-        target.create_table(&hard_mapping());
+        target.create_table(&customers_mapping());
         let batch = ApplyBatch {
             deadline: t(100),
             ops: vec![upsert("cus_1", t(99), json!({"id": "cus_1"}))],
@@ -407,7 +390,7 @@ mod tests {
     async fn changed_at_moves_only_when_the_snapshot_changes() {
         let clock = FakeClock::new(t(100));
         let target = MemoryTarget::new(clock.clone());
-        target.create_table(&hard_mapping());
+        target.create_table(&customers_mapping());
         let apply = |fetched_at: Timestamp, snapshot: Value| {
             let batch = ApplyBatch {
                 deadline: t(10_000),
@@ -441,8 +424,8 @@ mod tests {
     async fn timestamps_are_kept_and_compared_at_microsecond_precision() {
         let clock = FakeClock::new(t(100) + chrono::Duration::nanoseconds(700));
         let target = MemoryTarget::new(clock);
-        target.create_table(&soft_mapping());
-        let table = TableRef::from(&soft_mapping());
+        target.create_table(&customers_mapping());
+        let table = TableRef::from(&customers_mapping());
         let apply = |op: RowOp| {
             let batch = ApplyBatch {
                 deadline: t(10_000),
@@ -460,7 +443,7 @@ mod tests {
             generation: Generation(1),
             revive: false,
         };
-        let row = || target.row("customers_soft", &row_key("cus_1")).unwrap();
+        let row = || target.row("customers", &row_key("cus_1")).unwrap();
         let base = t(1) + chrono::Duration::microseconds(5);
 
         assert_eq!(

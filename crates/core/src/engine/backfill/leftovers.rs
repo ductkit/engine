@@ -4,18 +4,18 @@
 //!
 //! A listed type's leftovers are retrieved (D4): a live one is written like a page row,
 //! with its children; any other is handed to the notification worker, which applies
-//! rule 4 with its recheck. A child type's leftovers are removed without a retrieve
+//! rule 4 with its recheck. A child type's leftovers are marked deleted without a retrieve
 //! (D5): their parent was listed or retrieved in this pass with its whole child list. A
 //! row with a confirmed tombstone is restamped either way.
 //!
 //! Unlike a list page, a page of leftovers is found by a scan that its own target write
-//! changes: a written, restamped or removed row is no longer a leftover, so a repeat
+//! changes: a written, restamped or marked row is no longer a leftover, so a repeat
 //! after a failure past the write does not see it again. A child type's page therefore
-//! writes the revocable tombstones of the rows it removes before it removes them, an
+//! writes the revocable tombstones of the rows it marks before it marks them, an
 //! exception to the order of effects (rule 6) for this unit only: a tombstone dated at
-//! the pass start beside a row not yet removed is harmless, and the repeat scans and
-//! removes the row again. The listed type's page keeps the usual order (write, then
-//! revoke): revoking first would leave a soft-deleted row without the tombstone that
+//! the pass start beside a row not yet marked is harmless, and the repeat scans and
+//! marks the row again. The listed type's page keeps the usual order (write, then
+//! revoke): revoking first would leave a deleted row without the tombstone that
 //! lets a later sighting revive it, should the write fail. The `EntityWritten` events of
 //! a leftovers unit that fails after its target write are not sent on the repeat.
 
@@ -186,12 +186,12 @@ impl Backfiller {
                             ops.extend(planned);
                         }
                         // A revocable tombstone no older than the retrieve: the worker
-                        // removed the row since.
+                        // marked the row since.
                         Ok(_) => {}
                     }
                 }
                 // Not live: the worker applies rule 4 with its recheck, and it is D5's
-                // evidence about the children. A soft-deleted row is restamped so it
+                // evidence about the children. A deleted row is restamped so it
                 // stops being a leftover.
                 Ok(Fetch::DeletedStub { .. } | Fetch::NotFound { .. }) => {
                     handed.push(key.clone());
@@ -214,16 +214,8 @@ impl Backfiller {
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(
-                permit.token,
-                &ops,
-                &outcomes,
-                &revived,
-                &work(&record),
-                record.started_at,
-                &record.covers,
-            )
-            .await?;
+            self.finish_refused(permit.token, &ops, &outcomes, &revived, &work(&record))
+                .await?;
             return Ok(report);
         }
         self.revoke(permit.token, &revived).await?;
@@ -235,7 +227,7 @@ impl Backfiller {
     }
 
     /// A page of a child type's leftovers (D5), all of it under the gate, so the worker
-    /// cannot write a row between the scan and its removal.
+    /// cannot write a row between the scan and its mark.
     async fn child_leftovers(
         &mut self,
         kind: EntityType,
@@ -268,9 +260,9 @@ impl Backfiller {
                 (key.clone(), op)
             })
             .collect();
-        // A revocable tombstone for each row about to be removed, never moved back,
-        // written before the removal (see the module doc).
-        let removed: Vec<(EntityKey, Tombstone)> = ops
+        // A revocable tombstone for each row about to be marked, never moved back,
+        // written before the mark (see the module doc).
+        let marked: Vec<(EntityKey, Tombstone)> = ops
             .iter()
             .filter(|(_, op)| !matches!(op, RowOp::Restamp { .. }))
             .map(|(key, _)| {
@@ -281,27 +273,19 @@ impl Backfiller {
                 (key.clone(), Tombstone::Revocable { at })
             })
             .collect();
-        if !removed.is_empty() {
+        if !marked.is_empty() {
             let store = Tombstones {
                 store: &*self.deps.store,
             };
-            self.bounded("tombstone write", store.put(permit.token, &removed))
+            self.bounded("tombstone write", store.put(permit.token, &marked))
                 .await?;
         }
 
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(
-                permit.token,
-                &ops,
-                &outcomes,
-                &[],
-                &work(&record),
-                record.started_at,
-                &record.covers,
-            )
-            .await?;
+            self.finish_refused(permit.token, &ops, &outcomes, &[], &work(&record))
+                .await?;
             return Ok(report);
         }
         self.tell_written(&ops, &outcomes, &record).await?;
@@ -379,13 +363,7 @@ impl Backfiller {
         outcomes: &[Option<RowOutcome>],
         record: &PassRecord,
     ) -> Result<(), PortError> {
-        let events = self.written_events(
-            ops,
-            outcomes,
-            &work(record),
-            record.started_at,
-            &record.covers,
-        );
+        let events = self.written_events(ops, outcomes, &work(record));
         self.deps.observers.deliver(events).await
     }
 

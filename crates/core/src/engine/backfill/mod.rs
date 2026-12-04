@@ -638,8 +638,6 @@ impl Backfiller {
         outcomes: &[Option<RowOutcome>],
         revived: &[EntityKey],
         work: &Work,
-        at: Timestamp,
-        covers: &BTreeMap<EntityType, Generation>,
     ) -> Result<(), PortError> {
         let applied: BTreeSet<&EntityKey> = ops
             .iter()
@@ -653,30 +651,24 @@ impl Backfiller {
             .cloned()
             .collect();
         self.revoke(token, &revived).await?;
-        let events = self.written_events(ops, outcomes, work, at, covers);
+        let events = self.written_events(ops, outcomes, work);
         self.deps.observers.deliver(events).await
     }
 
     /// An `EntityWritten` for every op the target applied, with IDs that follow the
-    /// unit (`work`), so a repeat sends the same ones. A hard delete carries no stamp:
-    /// its event has `at` and its type's generation in `covers`.
+    /// unit (`work`), so a repeat sends the same ones.
     fn written_events(
         &self,
         ops: &[(EntityKey, RowOp)],
         outcomes: &[Option<RowOutcome>],
         work: &Work,
-        at: Timestamp,
-        covers: &BTreeMap<EntityType, Generation>,
     ) -> Vec<Event> {
         let observers = &self.deps.observers;
         ops.iter()
             .zip(outcomes)
             .filter_map(|((key, op), outcome)| {
                 let outcome = (*outcome)?;
-                let (fetched_at, generation) = op_stamp(op).unwrap_or_else(|| {
-                    let generation = covers.get(&key.kind).copied();
-                    (at, generation.unwrap_or(FIRST_GENERATION))
-                });
+                let (fetched_at, generation) = op_stamp(op);
                 let event = EventKind::EntityWritten {
                     key: key.clone(),
                     fetched_at,

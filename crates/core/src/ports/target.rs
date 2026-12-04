@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PortError;
 use crate::ids::{AccountId, Generation};
-use crate::mapping::{ColumnType, ColumnValue, DeleteMode, Mapping};
+use crate::mapping::{ColumnType, ColumnValue, Mapping};
 use crate::time::Timestamp;
 
 /// The user's database. Operations are logical, not SQL, so document stores fit.
@@ -64,7 +64,8 @@ pub struct TableRef {
     pub changed_at_column: Option<String>,
     pub generation_column: String,
     pub snapshot_column: String,
-    pub deleted_at_column: Option<String>,
+    pub deleted_at_column: String,
+    pub delete_confirmed_column: String,
 }
 
 impl From<&Mapping> for TableRef {
@@ -77,10 +78,8 @@ impl From<&Mapping> for TableRef {
             changed_at_column: m.changed_at_column.clone(),
             generation_column: m.generation_column.clone(),
             snapshot_column: m.snapshot_column.clone(),
-            deleted_at_column: match &m.delete {
-                DeleteMode::Hard => None,
-                DeleteMode::Soft { deleted_at_column } => Some(deleted_at_column.clone()),
-            },
+            deleted_at_column: m.deleted_at_column.clone(),
+            delete_confirmed_column: m.delete_confirmed_column.clone(),
         }
     }
 }
@@ -115,7 +114,7 @@ pub enum RowOp {
         generation: Generation,
         revive: bool,
     },
-    /// Soft-delete a row whatever its `fetched_at`. A live row gets `deleted_at`, the
+    /// Mark a row deleted whatever its `fetched_at`. A live row gets `deleted_at`, the
     /// generation and changed-at (the target's clock) and gives `Deleted`; an already
     /// deleted row keeps `deleted_at` and changed-at and gives `Unchanged`. Either way
     /// `fetched_at` only moves forwards.
@@ -125,10 +124,6 @@ pub enum RowOp {
         deleted_at: Timestamp,
         fetched_at: Timestamp,
         generation: Generation,
-    },
-    HardDelete {
-        table: TableRef,
-        key: RowKey,
     },
     Restamp {
         table: TableRef,

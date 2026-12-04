@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use tokio::sync::{Semaphore, watch};
 
-use super::{FIRST_GENERATION, Fetch, Step, TombstoneChange, fetch_entity, plan};
+use super::{Fetch, Step, TombstoneChange, fetch_entity, plan};
 use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
@@ -235,7 +235,7 @@ impl Worker {
         self.write_tombstones(&items, permit.token).await?;
         // Observers before the confirm: a failed delivery then leaves the record's
         // sequence as read, so the repeat sends the same event IDs.
-        self.tell_observers(&items, ctx.generations).await?;
+        self.tell_observers(&items).await?;
         self.confirm(&items, now, ctx.settings, &mut report).await?;
         self.settle(&items, permit.token, &mut report).await?;
         Ok(Some(report))
@@ -586,11 +586,7 @@ impl Worker {
     /// Step 10: one delivery to the observers; required ones must accept it before
     /// anything is acknowledged. Event IDs follow the record's sequence, so a repeat
     /// after a crash sends the same IDs.
-    async fn tell_observers(
-        &self,
-        items: &[Item],
-        generations: &BTreeMap<EntityType, Generation>,
-    ) -> Result<(), PortError> {
+    async fn tell_observers(&self, items: &[Item]) -> Result<(), PortError> {
         let observers = &self.deps.observers;
         let mut events = Vec::new();
         for item in items {
@@ -613,13 +609,7 @@ impl Worker {
                         let Some(outcome) = *outcome else {
                             continue;
                         };
-                        let (fetched_at, generation) = op_stamp(op).unwrap_or_else(|| {
-                            let generation = generations
-                                .get(&key.kind)
-                                .copied()
-                                .unwrap_or(FIRST_GENERATION);
-                            (item.fetched_at.expect("written after a fetch"), generation)
-                        });
+                        let (fetched_at, generation) = op_stamp(op);
                         let kind = EventKind::EntityWritten {
                             key: key.clone(),
                             fetched_at,
@@ -762,8 +752,8 @@ fn op_at(items: &[Item], i: usize, j: usize) -> &(EntityKey, RowOp) {
     }
 }
 
-/// The `fetched_at` and generation an op carries; a hard delete carries neither.
-pub(crate) fn op_stamp(op: &RowOp) -> Option<(Timestamp, Generation)> {
+/// The `fetched_at` and generation an op carries.
+pub(crate) fn op_stamp(op: &RowOp) -> (Timestamp, Generation) {
     match op {
         RowOp::Upsert {
             fetched_at,
@@ -779,8 +769,7 @@ pub(crate) fn op_stamp(op: &RowOp) -> Option<(Timestamp, Generation)> {
             fetched_at,
             generation,
             ..
-        } => Some((*fetched_at, *generation)),
-        RowOp::HardDelete { .. } => None,
+        } => (*fetched_at, *generation),
     }
 }
 

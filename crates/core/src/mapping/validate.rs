@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use ductkit_stripe_schema::{FieldKind, Lookup, lookup};
 use serde::Serialize;
 
-use super::{ColumnType, DeleteMode, Mapping};
+use super::{ColumnType, Mapping};
 use crate::ids::EntityType;
 use crate::registry;
 
@@ -73,12 +73,11 @@ pub fn validate(kind: EntityType, mapping: &Mapping) -> Vec<MappingProblem> {
         ("fetched_at_column", &mapping.fetched_at_column),
         ("generation_column", &mapping.generation_column),
         ("snapshot_column", &mapping.snapshot_column),
+        ("deleted_at_column", &mapping.deleted_at_column),
+        ("delete_confirmed_column", &mapping.delete_confirmed_column),
     ];
     if let Some(c) = &mapping.changed_at_column {
         reserved.push(("changed_at_column", c));
-    }
-    if let DeleteMode::Soft { deleted_at_column } = &mapping.delete {
-        reserved.push(("deleted_at_column", deleted_at_column));
     }
 
     if mapping.table.is_empty() {

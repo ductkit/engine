@@ -23,7 +23,8 @@ pub struct Mapping {
     pub changed_at_column: Option<String>,
     pub generation_column: String,
     pub snapshot_column: String,
-    pub delete: DeleteMode,
+    pub deleted_at_column: String,
+    pub delete_confirmed_column: String,
 }
 
 /// One mapped column: the dotted entity path it reads and the column it fills.
@@ -45,13 +46,6 @@ pub enum ColumnType {
     Boolean,
     Timestamp,
     Json,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum DeleteMode {
-    Hard,
-    Soft { deleted_at_column: String },
 }
 
 /// What a change of mapping means for the data already written.
@@ -114,7 +108,8 @@ mod tests {
             changed_at_column: None,
             generation_column: "generation".into(),
             snapshot_column: "snapshot".into(),
-            delete: DeleteMode::Hard,
+            deleted_at_column: "deleted_at".into(),
+            delete_confirmed_column: "delete_confirmed".into(),
         }
     }
 
@@ -265,9 +260,6 @@ mod tests {
     fn a_misspelt_key_is_a_deserialize_error() {
         let mut m = customer_mapping();
         m.changed_at_column = Some("changed_at".into());
-        m.delete = DeleteMode::Soft {
-            deleted_at_column: "deleted_at".into(),
-        };
         let good = serde_json::to_value(&m).unwrap();
         assert_eq!(serde_json::from_value::<Mapping>(good.clone()).unwrap(), m);
 
@@ -281,13 +273,42 @@ mod tests {
         let err = serde_json::from_value::<Mapping>(bad).unwrap_err();
         assert!(err.to_string().contains("changed_at_colum"), "{err}");
 
-        let mut bad = good.clone();
+        let mut bad = good;
         bad["columns"][0]["colum"] = json!("x");
         assert!(serde_json::from_value::<Mapping>(bad).is_err());
+    }
 
-        let mut bad = good;
-        bad["delete"]["soft"]["deleted_at_colum"] = json!("x");
-        assert!(serde_json::from_value::<Mapping>(bad).is_err());
+    #[test]
+    fn the_delete_columns_are_reserved_and_required() {
+        let mut m = customer_mapping();
+        m.delete_confirmed_column = String::new();
+        assert!(
+            validate(EntityType::Customer, &m).contains(&MappingProblem::EmptyName {
+                what: "delete_confirmed_column"
+            })
+        );
+        let mut m = customer_mapping();
+        m.deleted_at_column = "email".into();
+        assert!(
+            validate(EntityType::Customer, &m).contains(&MappingProblem::DuplicateColumn {
+                column: "email".into()
+            })
+        );
+    }
+
+    #[test]
+    fn renaming_a_delete_column_is_a_new_generation() {
+        let old = customer_mapping();
+        let mut new = old.clone();
+        new.delete_confirmed_column = "gone_for_good".into();
+        assert_eq!(classify_change(&old, &new), MappingChange::NewGeneration);
+    }
+
+    #[test]
+    fn a_mapping_with_a_delete_mode_is_a_deserialize_error() {
+        let mut v = serde_json::to_value(customer_mapping()).unwrap();
+        v["delete"] = json!("soft");
+        assert!(serde_json::from_value::<Mapping>(v).is_err());
     }
 
     #[test]

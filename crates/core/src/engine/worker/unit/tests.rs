@@ -20,7 +20,7 @@ use crate::fakes::{
 use crate::ids::{
     AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
-use crate::mapping::{DeleteMode, Mapping};
+use crate::mapping::Mapping;
 use crate::ports::lock::Lease;
 use crate::ports::notify::{
     DeferItem, Notification, NotificationSink, NotificationSource, NotificationStats, ParkItem,
@@ -419,16 +419,6 @@ async fn settle() {
     }
 }
 
-fn soft(settings: &mut Settings) {
-    settings
-        .mappings
-        .get_mut(&EntityType::Customer)
-        .unwrap()
-        .delete = DeleteMode::Soft {
-        deleted_at_column: "deleted_at".into(),
-    };
-}
-
 // The path.
 
 #[tokio::test]
@@ -610,41 +600,30 @@ async fn fetches_respect_worker_concurrency() {
 // Deletes.
 
 #[tokio::test]
-async fn a_deleted_stub_removes_the_row_and_leaves_a_confirmed_tombstone() {
-    for soft_delete in [false, true] {
-        let w = World::with(&[EntityType::Customer], |s| {
-            if soft_delete {
-                soft(s);
-            }
-        });
-        let mut worker = w.worker();
-        w.put(EntityType::Customer, json!({"id": "cus_1"}));
-        w.notify(&cus("cus_1")).await;
-        w.run(&mut worker).await.unwrap();
+async fn a_deleted_stub_marks_the_row_and_leaves_a_confirmed_tombstone() {
+    let w = World::customers();
+    let mut worker = w.worker();
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    w.run(&mut worker).await.unwrap();
 
-        w.advance(S(1));
-        w.stripe
-            .delete(&Scope::Platform, EntityType::Customer, "cus_1", true);
-        w.notify(&cus("cus_1")).await;
-        let report = w.run(&mut worker).await.unwrap();
-        assert_eq!(report.acked, 1);
-        match w.row(&cus("cus_1")) {
-            None => assert!(!soft_delete, "a hard delete removes the row"),
-            Some(row) => {
-                assert!(soft_delete);
-                assert_eq!(row.deleted_at, Some(t(1001)));
-            }
-        }
-        assert_eq!(
-            w.tombstone(&cus("cus_1")).await,
-            Some(Tombstone::Confirmed { at: t(1001) })
-        );
-        assert_eq!(w.stats().await.pending, 0);
-        assert_eq!(
-            w.written().last(),
-            Some(&(cus("cus_1"), RowOutcome::Deleted))
-        );
-    }
+    w.advance(S(1));
+    w.stripe
+        .delete(&Scope::Platform, EntityType::Customer, "cus_1", true);
+    w.notify(&cus("cus_1")).await;
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(report.acked, 1);
+    let row = w.row(&cus("cus_1")).expect("a delete keeps the row");
+    assert_eq!(row.deleted_at, Some(t(1001)));
+    assert_eq!(
+        w.tombstone(&cus("cus_1")).await,
+        Some(Tombstone::Confirmed { at: t(1001) })
+    );
+    assert_eq!(w.stats().await.pending, 0);
+    assert_eq!(
+        w.written().last(),
+        Some(&(cus("cus_1"), RowOutcome::Deleted))
+    );
 }
 
 #[tokio::test]
@@ -679,7 +658,7 @@ async fn bare_not_found(w: &World) -> Worker {
     w.notify(&cus("cus_1")).await;
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!((report.rechecks, report.acked), (1, 0));
-    assert!(w.row(&cus("cus_1")).is_some(), "nothing is removed yet");
+    assert!(w.row(&cus("cus_1")).is_some(), "nothing is marked yet");
     assert_eq!(w.tombstone(&cus("cus_1")).await, None);
     let due = w.now() + S(60);
     assert_eq!(w.record(&cus("cus_1")).await.deferred_until, Some(due));
@@ -692,7 +671,7 @@ async fn bare_not_found(w: &World) -> Worker {
 }
 
 #[tokio::test]
-async fn a_bare_not_found_is_rechecked_before_anything_is_removed() {
+async fn a_bare_not_found_is_rechecked_before_anything_is_marked() {
     let w = World::customers();
     let mut worker = bare_not_found(&w).await;
 
@@ -701,7 +680,7 @@ async fn a_bare_not_found_is_rechecked_before_anything_is_removed() {
     w.advance(S(1));
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!(report.acked, 1);
-    assert!(w.row(&cus("cus_1")).is_none());
+    assert!(w.row(&cus("cus_1")).unwrap().deleted_at.is_some());
     assert_eq!(
         w.tombstone(&cus("cus_1")).await,
         Some(Tombstone::Revocable { at: w.now() })

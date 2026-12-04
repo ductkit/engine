@@ -22,7 +22,7 @@ pub use error::{ErrorClass, PortError, PortErrorKind};
 pub use ids::{
     AccountId, ApiVersion, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
-pub use mapping::{ColumnMap, ColumnType, ColumnValue, DeleteMode, Mapping};
+pub use mapping::{ColumnMap, ColumnType, ColumnValue, Mapping};
 pub use ports::config::{ConfigProvider, VersionedSettings};
 pub use ports::control::{Command, ControlRequest, ControlSource};
 pub use ports::datastore::{Datastore, StoreKey, StoreOp};

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{FIRST_GENERATION, Fetch, FetchedRow};
 use crate::ids::{EntityKey, EntityType, Generation};
-use crate::mapping::{DeleteMode, Mapping, ProjectError, project_row};
+use crate::mapping::{Mapping, ProjectError, project_row};
 use crate::ports::target::{RowKey, RowOp, TableRef};
 use crate::rules::delete::{DeleteDecision, DeleteInput, FetchOutcome, Tombstone, decide_delete};
 use crate::rules::notify::PendingRecord;
@@ -197,27 +197,20 @@ fn upsert(
     Ok((row.key.clone(), op))
 }
 
-/// The op that removes `key`'s row under its table's delete mode.
+/// The op that marks `key`'s row deleted.
 pub(crate) fn delete_op(
     key: &EntityKey,
     fetched_at: Timestamp,
     settings: &Settings,
     generation: Generation,
 ) -> RowOp {
-    let mapping = mapping_of(settings, key.kind);
-    let table = TableRef::from(mapping);
-    match mapping.delete {
-        DeleteMode::Hard => RowOp::HardDelete {
-            table,
-            key: row_key(key),
-        },
-        DeleteMode::Soft { .. } => RowOp::MarkDeleted {
-            table,
-            key: row_key(key),
-            deleted_at: fetched_at,
-            fetched_at,
-            generation,
-        },
+    let table = TableRef::from(mapping_of(settings, key.kind));
+    RowOp::MarkDeleted {
+        table,
+        key: row_key(key),
+        deleted_at: fetched_at,
+        fetched_at,
+        generation,
     }
 }
 
@@ -256,34 +249,27 @@ mod tests {
         }
     }
 
-    fn settings(soft: bool) -> Settings {
-        let mut s = with_mappings(&[EntityType::Customer]);
-        if soft {
-            s.mappings.get_mut(&EntityType::Customer).unwrap().delete = DeleteMode::Soft {
-                deleted_at_column: "deleted_at".into(),
-            };
-        }
-        s
+    fn settings() -> Settings {
+        with_mappings(&[EntityType::Customer])
     }
 
     fn run(
         rec: &PendingRecord,
         tomb: Option<Tombstone>,
         fetch: &Fetch,
-        soft: bool,
     ) -> Result<Step, ProjectError> {
         plan(
             rec,
             tomb,
             fetch,
-            &settings(soft),
+            &settings(),
             &BTreeMap::new(),
             &HashMap::new(),
         )
     }
 
-    fn delete_step(soft: bool, tombstone: Tombstone) -> Step {
-        let s = settings(soft);
+    fn delete_step(tombstone: Tombstone) -> Step {
+        let s = settings();
         let op = delete_op(&key("cus_1"), t(10), &s, FIRST_GENERATION);
         Step::Write {
             ops: vec![(key("cus_1"), op)],
@@ -293,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_live_entity_is_upserted() {
-        let step = run(&record(false, false), None, &live("cus_1"), false).unwrap();
+        let step = run(&record(false, false), None, &live("cus_1")).unwrap();
         let Step::Write { ops, tombstone } = step else {
             panic!("write")
         };
@@ -320,28 +306,22 @@ mod tests {
     }
 
     #[test]
-    fn a_stub_confirms_the_delete_in_both_modes() {
-        for soft in [false, true] {
-            let fetch = Fetch::DeletedStub { fetched_at: t(10) };
-            assert_eq!(
-                run(&record(false, false), None, &fetch, soft).unwrap(),
-                delete_step(soft, Tombstone::Confirmed { at: t(10) })
-            );
-        }
+    fn a_stub_confirms_the_delete() {
+        let fetch = Fetch::DeletedStub { fetched_at: t(10) };
+        assert_eq!(
+            run(&record(false, false), None, &fetch).unwrap(),
+            delete_step(Tombstone::Confirmed { at: t(10) })
+        );
     }
 
     #[test]
-    fn the_delete_op_matches_the_delete_mode() {
+    fn the_delete_op_marks_the_row() {
         let fetch = Fetch::DeletedStub { fetched_at: t(10) };
-        let hard = run(&record(false, false), None, &fetch, false).unwrap();
-        let soft = run(&record(false, false), None, &fetch, true).unwrap();
-        let op = |s: Step| match s {
-            Step::Write { mut ops, .. } => ops.remove(0).1,
-            _ => panic!("write"),
+        let Step::Write { mut ops, .. } = run(&record(false, false), None, &fetch).unwrap() else {
+            panic!("write")
         };
-        assert!(matches!(op(hard), RowOp::HardDelete { .. }));
         assert!(matches!(
-            op(soft),
+            ops.remove(0).1,
             RowOp::MarkDeleted {
                 deleted_at,
                 fetched_at,
@@ -354,37 +334,31 @@ mod tests {
     #[test]
     fn a_missing_entity_with_a_delete_event_confirms_the_delete() {
         let fetch = Fetch::NotFound { fetched_at: t(10) };
-        for soft in [false, true] {
-            assert_eq!(
-                run(&record(true, false), None, &fetch, soft).unwrap(),
-                delete_step(soft, Tombstone::Confirmed { at: t(10) })
-            );
-        }
+        assert_eq!(
+            run(&record(true, false), None, &fetch).unwrap(),
+            delete_step(Tombstone::Confirmed { at: t(10) })
+        );
     }
 
     #[test]
     fn a_missing_entity_on_recheck_is_deleted_provisionally() {
         let fetch = Fetch::NotFound { fetched_at: t(10) };
-        for soft in [false, true] {
-            assert_eq!(
-                run(&record(false, true), None, &fetch, soft).unwrap(),
-                delete_step(soft, Tombstone::Revocable { at: t(10) })
-            );
-        }
+        assert_eq!(
+            run(&record(false, true), None, &fetch).unwrap(),
+            delete_step(Tombstone::Revocable { at: t(10) })
+        );
     }
 
     #[test]
     fn a_missing_entity_is_looked_at_again_later() {
         let fetch = Fetch::NotFound { fetched_at: t(10) };
-        for soft in [false, true] {
-            assert_eq!(
-                run(&record(false, false), None, &fetch, soft).unwrap(),
-                Step::Recheck
-            );
-        }
+        assert_eq!(
+            run(&record(false, false), None, &fetch).unwrap(),
+            Step::Recheck
+        );
         // A delete event with a live answer waits too.
         assert_eq!(
-            run(&record(true, false), None, &live("cus_1"), false).unwrap(),
+            run(&record(true, false), None, &live("cus_1")).unwrap(),
             Step::Recheck
         );
     }
@@ -398,19 +372,14 @@ mod tests {
             Fetch::NotFound { fetched_at: t(10) },
         ];
         for fetch in &fetches {
-            for soft in [false, true] {
-                assert_eq!(
-                    run(&record(true, false), tomb, fetch, soft).unwrap(),
-                    Step::Skip
-                );
-            }
+            assert_eq!(run(&record(true, false), tomb, fetch).unwrap(), Step::Skip);
         }
     }
 
     #[test]
     fn a_revived_entity_drops_its_tombstone() {
         let tomb = Some(Tombstone::Revocable { at: t(5) });
-        let step = run(&record(false, false), tomb, &live("cus_1"), false).unwrap();
+        let step = run(&record(false, false), tomb, &live("cus_1")).unwrap();
         let Step::Write { ops, tombstone } = step else {
             panic!("write")
         };
@@ -422,7 +391,7 @@ mod tests {
     fn a_revocable_tombstone_newer_than_the_fetch_skips() {
         let tomb = Some(Tombstone::Revocable { at: t(20) });
         assert_eq!(
-            run(&record(false, false), tomb, &live("cus_1"), false).unwrap(),
+            run(&record(false, false), tomb, &live("cus_1")).unwrap(),
             Step::Skip
         );
     }
@@ -498,7 +467,7 @@ mod tests {
             &children,
             tombstone,
             &HashMap::new(),
-            &settings(false),
+            &settings(),
             &BTreeMap::new(),
         )
         .unwrap()
@@ -550,7 +519,7 @@ mod tests {
             },
             children: vec![],
         };
-        let err = run(&record(false, false), None, &fetch, false).unwrap_err();
+        let err = run(&record(false, false), None, &fetch).unwrap_err();
         assert_eq!(err.column, "stripe_id");
     }
 }

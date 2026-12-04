@@ -227,13 +227,13 @@ pub struct Truth {
 }
 
 /// How a target compares with the truth. Children follow their parent: a child row
-/// whose child was removed, or whose parent was deleted, stays until a sweep (stage 4)
-/// and is tolerated here, but counted.
+/// whose child was removed, or whose parent was deleted, stays live until a sweep (stage 4)
+/// and is tolerated here, but counted; a marked row is the sweep's result and is not.
 #[derive(Debug, Default)]
 pub struct Comparison {
     /// Live objects and children expected to have a row.
     pub expected_live: usize,
-    /// Deleted objects expected to have no row.
+    /// Deleted objects expected to have no row, or a row marked deleted.
     pub expected_deleted: usize,
     /// Expected rows equal to the latest state.
     pub equal: usize,
@@ -242,9 +242,9 @@ pub struct Comparison {
     pub silently_behind: usize,
     /// Expected objects whose row holds a state older than their last announced change.
     pub behind: Vec<EntityKey>,
-    /// Child rows kept after their child was removed.
+    /// Live child rows kept after their child was removed.
     pub removed_children: usize,
-    /// Child rows kept after their parent was deleted.
+    /// Live child rows kept after their parent was deleted.
     pub orphaned_children: usize,
     /// Everything else that is wrong, one line each.
     pub problems: Vec<String>,
@@ -384,9 +384,12 @@ impl Truth {
                         "{key:?}: a row, but no announced change since the first poll"
                     )),
                     (true, None, None) => c.expected_deleted += 1,
-                    (true, None, Some(_)) => {
+                    (true, None, Some(row)) => {
                         c.expected_deleted += 1;
-                        c.problems.push(format!("{key:?}: deleted, but has a row"));
+                        if row.deleted_at.is_none() {
+                            c.problems
+                                .push(format!("{key:?}: deleted, but its row is live"));
+                        }
                     }
                     (true, Some(state), row) => {
                         c.expected_live += 1;
@@ -406,7 +409,7 @@ impl Truth {
                 continue;
             };
             if !self.is_live(&p) {
-                c.orphaned_children += row.is_some() as usize;
+                c.orphaned_children += row.is_some_and(|r| r.deleted_at.is_none()) as usize;
                 continue;
             }
             // What the parent's last announced change carried.
@@ -416,7 +419,7 @@ impl Truth {
                 .0;
             match (latest, row) {
                 (None, None) => {}
-                (None, Some(_)) => c.removed_children += 1,
+                (None, Some(row)) => c.removed_children += row.deleted_at.is_none() as usize,
                 (Some(state), row) => {
                     c.expected_live += 1;
                     self.judge_live(key, o, state, horizon, row, &mut c);
@@ -462,6 +465,9 @@ impl Truth {
                 .any(|s| s.value == *snapshot)
         };
         match row {
+            Some(row) if row.deleted_at.is_some() => c
+                .problems
+                .push(format!("{key:?}: live, but its row is marked deleted")),
             Some(row) if row.snapshot == *state => {
                 c.equal += 1;
                 *c.equal_by_type.entry(key.kind).or_default() += 1;
@@ -515,7 +521,6 @@ impl Target for Recorder {
                 let (table, key) = match op {
                     RowOp::Upsert { table, key, .. }
                     | RowOp::MarkDeleted { table, key, .. }
-                    | RowOp::HardDelete { table, key }
                     | RowOp::Restamp { table, key, .. } => (table, key),
                 };
                 let kind = *EntityType::all()

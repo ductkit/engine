@@ -186,16 +186,8 @@ impl Backfiller {
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(
-                permit.token,
-                &ops,
-                &outcomes,
-                &revived,
-                &work,
-                now,
-                &record.covers,
-            )
-            .await?;
+            self.finish_refused(permit.token, &ops, &outcomes, &revived, &work)
+                .await?;
             return Ok(report);
         }
 
@@ -205,7 +197,7 @@ impl Backfiller {
         // Step 6: the observers.
         let rows = record.rows + report.rows_written as u64;
         let observers = &self.deps.observers;
-        let mut events = self.written_events(&ops, &outcomes, &work, now, &record.covers);
+        let mut events = self.written_events(&ops, &outcomes, &work);
         if !record.reason.is_sweep() {
             let tag = format!("progress{}", record.unit);
             let id = Event::pass_event_id(&self.deps.platform, kind, record.started_at, &tag);

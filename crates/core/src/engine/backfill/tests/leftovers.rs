@@ -2,7 +2,6 @@
 //! runs the sweep that falls due one `sweep_interval` after the first pass started.
 
 use crate::engine::worker::{WorkContext, WorkReport, Worker, WorkerDeps};
-use crate::mapping::DeleteMode;
 use crate::ports::notify::{Notification, NotificationSink, Source};
 use crate::ports::target::TableRef;
 
@@ -18,12 +17,6 @@ const SWEEP: i64 = 1000 + 86_400;
 async fn first_pass(w: &World, bf: &mut Backfiller) {
     w.run(bf, 50).await;
     w.advance_to(t(SWEEP));
-}
-
-fn soft(settings: &mut Settings) {
-    settings.mappings.get_mut(&Customer).unwrap().delete = DeleteMode::Soft {
-        deleted_at_column: "deleted_at".into(),
-    };
 }
 
 fn row_key(key: &EntityKey) -> RowKey {
@@ -50,8 +43,8 @@ fn line(id: &str) -> EntityKey {
     key(InvoiceLineItem, id)
 }
 
-/// Soft-deletes `key`'s row at `at`, as a confirmed or provisional delete would.
-async fn soft_delete(w: &World, key: &EntityKey, at: Timestamp) {
+/// Marks `key`'s row deleted at `at`, as a confirmed or provisional delete would.
+async fn mark_row_deleted(w: &World, key: &EntityKey, at: Timestamp) {
     let op = RowOp::MarkDeleted {
         table: TableRef::from(&w.settings.mappings[&key.kind]),
         key: row_key(key),
@@ -83,7 +76,7 @@ fn deleted_any(w: &World) -> bool {
         .unwrap()
         .ops
         .iter()
-        .any(|op| matches!(op, RowOp::HardDelete { .. } | RowOp::MarkDeleted { .. }))
+        .any(|op| matches!(op, RowOp::MarkDeleted { .. }))
 }
 
 /// The `after` of every scan of `table` made by the pass started at `pass`.
@@ -324,7 +317,7 @@ async fn a_leftover_that_is_gone_is_handed_to_the_worker() {
     w.clock.advance(w.settings.schedule.delete_recheck_after);
     let report = work(&w, &mut worker).await;
     assert_eq!(report.acked, 1);
-    assert!(w.row(&cus(0)).is_none());
+    assert!(w.row(&cus(0)).unwrap().deleted_at.is_some());
     assert_eq!(
         w.tombstone(&cus(0)).await,
         Some(Tombstone::Revocable { at: w.now() })
@@ -334,12 +327,12 @@ async fn a_leftover_that_is_gone_is_handed_to_the_worker() {
 
 #[tokio::test]
 async fn a_leftover_with_a_confirmed_tombstone_is_restamped_unfetched() {
-    let w = World::build(&[Customer], true, soft).await;
+    let w = World::build(&[Customer], true, |_| {}).await;
     w.customers(1);
     let mut bf = w.backfiller();
     first_pass(&w, &mut bf).await;
 
-    soft_delete(&w, &cus(0), t(1500)).await;
+    mark_row_deleted(&w, &cus(0), t(1500)).await;
     w.put_tombstone(&cus(0), Tombstone::Confirmed { at: t(1500) })
         .await;
     w.stripe.delete(&Scope::Platform, Customer, "cus_000", true);
@@ -360,13 +353,13 @@ async fn a_leftover_with_a_confirmed_tombstone_is_restamped_unfetched() {
 }
 
 #[tokio::test]
-async fn a_soft_deleted_leftover_that_is_still_gone_is_restamped() {
-    let w = World::build(&[Customer], true, soft).await;
+async fn a_deleted_leftover_that_is_still_gone_is_restamped() {
+    let w = World::build(&[Customer], true, |_| {}).await;
     w.customers(1);
     let mut bf = w.backfiller();
     first_pass(&w, &mut bf).await;
 
-    soft_delete(&w, &cus(0), t(1500)).await;
+    mark_row_deleted(&w, &cus(0), t(1500)).await;
     w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
         .await;
     w.stripe
@@ -398,13 +391,13 @@ async fn a_soft_deleted_leftover_that_is_still_gone_is_restamped() {
 }
 
 #[tokio::test]
-async fn a_soft_deleted_leftover_that_is_live_again_is_revived() {
-    let w = World::build(&[Customer], true, soft).await;
+async fn a_deleted_leftover_that_is_live_again_is_revived() {
+    let w = World::build(&[Customer], true, |_| {}).await;
     w.customers(1);
     let mut bf = w.backfiller();
     first_pass(&w, &mut bf).await;
 
-    soft_delete(&w, &cus(0), t(1500)).await;
+    mark_row_deleted(&w, &cus(0), t(1500)).await;
     w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
         .await;
     w.stripe.hide_from_lists("cus_000");
@@ -419,7 +412,7 @@ async fn a_soft_deleted_leftover_that_is_live_again_is_revived() {
 }
 
 #[tokio::test]
-async fn child_rows_whose_child_or_parent_is_gone_are_removed() {
+async fn child_rows_whose_child_or_parent_is_gone_are_marked_deleted() {
     let w = World::new(&[Invoice, InvoiceLineItem]).await;
     invoice(&w, "in_1", &["il_1a", "il_1b", "il_1c"]);
     invoice(&w, "in_2", &["il_2a", "il_2b"]);
@@ -431,7 +424,7 @@ async fn child_rows_whose_child_or_parent_is_gone_are_removed() {
     w.run(&mut bf, 20).await;
 
     for gone in ["il_1b", "il_2a", "il_2b"] {
-        assert!(w.row(&line(gone)).is_none(), "{gone}");
+        assert!(w.row(&line(gone)).unwrap().deleted_at.is_some(), "{gone}");
         assert_eq!(
             w.tombstone(&line(gone)).await,
             Some(Tombstone::Revocable { at: t(SWEEP) }),
@@ -700,8 +693,8 @@ async fn a_child_leftover_page_scans_under_the_gate() {
     drop(gate);
     let report = task.await.unwrap().unwrap().unwrap();
     assert_eq!((report.did, report.rows_written), (Did::Leftovers, 1));
-    assert!(w.row(&line("il_2")).is_none());
-    assert!(w.row(&line("il_1")).is_some());
+    assert!(w.row(&line("il_2")).unwrap().deleted_at.is_some());
+    assert!(w.row(&line("il_1")).unwrap().deleted_at.is_none());
 }
 
 /// Invoices whose `total` goes into a `BigInt` column: a non-number cannot be projected.
@@ -778,7 +771,7 @@ async fn children_of_a_parent_that_could_not_be_projected_are_not_removed() {
     let next = SWEEP + 86_400;
     w.advance_to(t(next));
     w.run(&mut bf, 20).await;
-    assert!(w.row(&line("il_2b")).is_none());
+    assert!(w.row(&line("il_2b")).unwrap().deleted_at.is_some());
     assert_eq!(
         w.tombstone(&line("il_2b")).await,
         Some(Tombstone::Revocable { at: t(next) })
@@ -817,12 +810,7 @@ async fn children_of_a_parent_that_could_not_be_retrieved_are_not_removed() {
 
 #[tokio::test]
 async fn a_repeated_unit_keeps_the_children_of_a_parent_that_could_not_be_retrieved() {
-    let w = World::build(&[Invoice, InvoiceLineItem], true, |s| {
-        s.mappings.get_mut(&Invoice).unwrap().delete = DeleteMode::Soft {
-            deleted_at_column: "deleted_at".into(),
-        };
-    })
-    .await;
+    let w = World::build(&[Invoice, InvoiceLineItem], true, |_| {}).await;
     invoice(&w, "in_1", &["il_1a", "il_1b"]);
     let stripe = Arc::new(RefusesOne {
         inner: w.stripe.clone(),
@@ -831,7 +819,7 @@ async fn a_repeated_unit_keeps_the_children_of_a_parent_that_could_not_be_retrie
     let mut bf = w.backfiller_on(stripe);
     first_pass(&w, &mut bf).await;
 
-    soft_delete(&w, &key(Invoice, "in_1"), t(1500)).await;
+    mark_row_deleted(&w, &key(Invoice, "in_1"), t(1500)).await;
     w.stripe.hide_from_lists("in_1");
     for did in [Did::Started, Did::Listed] {
         assert_eq!(w.step(&mut bf).await.unwrap().did, did);
@@ -855,7 +843,7 @@ async fn a_repeated_unit_keeps_the_children_of_a_parent_that_could_not_be_retrie
 }
 
 #[tokio::test]
-async fn a_child_leftover_unit_that_fails_leaves_every_removed_row_its_tombstone() {
+async fn a_child_leftover_unit_that_fails_leaves_every_marked_row_its_tombstone() {
     // The unit fails at its first datastore write, then at its second.
     for n in [0, 1] {
         let w = World::new(&[Invoice, InvoiceLineItem]).await;
@@ -878,7 +866,10 @@ async fn a_child_leftover_unit_that_fails_leaves_every_removed_row_its_tombstone
         w.run(&mut bf, 20).await;
 
         for gone in ["il_1b", "il_1c"] {
-            assert!(w.row(&line(gone)).is_none(), "{n}: {gone}");
+            assert!(
+                w.row(&line(gone)).unwrap().deleted_at.is_some(),
+                "{n}: {gone}"
+            );
             assert_eq!(
                 w.tombstone(&line(gone)).await,
                 Some(Tombstone::Revocable { at: t(SWEEP) }),
@@ -893,12 +884,12 @@ async fn a_child_leftover_unit_that_fails_leaves_every_removed_row_its_tombstone
 
 #[tokio::test]
 async fn a_revived_leftover_whose_save_fails_stays_live_without_its_tombstone() {
-    let w = World::build(&[Customer], true, soft).await;
+    let w = World::build(&[Customer], true, |_| {}).await;
     w.customers(1);
     let mut bf = w.backfiller();
     first_pass(&w, &mut bf).await;
 
-    soft_delete(&w, &cus(0), t(1500)).await;
+    mark_row_deleted(&w, &cus(0), t(1500)).await;
     w.put_tombstone(&cus(0), Tombstone::Revocable { at: t(1500) })
         .await;
     w.stripe.hide_from_lists("cus_000");

@@ -339,7 +339,8 @@ mod tests {
             "changed_at_column": null,
             "generation_column": "generation",
             "snapshot_column": "snapshot",
-            "delete": "hard",
+            "deleted_at_column": "deleted_at",
+            "delete_confirmed_column": "delete_confirmed",
         })
     }
 

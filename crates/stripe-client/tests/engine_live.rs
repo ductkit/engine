@@ -274,7 +274,10 @@ visibility_lag = { distribution = "lognormal", median_ms = 500, p99_ms = 3000 }
     .await;
 
     ls.mock.delete_customer(&id).expect("delete");
-    until("the delete", deadline, || email(&target).is_none()).await;
+    until("the delete", deadline, || {
+        row_of(&target, &key).is_some_and(|r| r.deleted_at.is_some())
+    })
+    .await;
     assert_eq!(status.snapshot().state, RunState::Running);
 
     let left = deadline.saturating_duration_since(Instant::now());
