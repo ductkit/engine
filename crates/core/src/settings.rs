@@ -79,7 +79,7 @@ impl Default for ConnectSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            poll_events: false,
+            poll_events: true,
             poll_share: 0.5,
         }
     }
@@ -387,7 +387,7 @@ mod tests {
             s.thresholds.receiver_silence_backfill_after,
             Duration::from_secs(60 * 3600)
         );
-        assert!(!s.connect.enabled && !s.connect.poll_events);
+        assert!(!s.connect.enabled && s.connect.poll_events);
         assert!(s.validate().is_empty());
     }
 
