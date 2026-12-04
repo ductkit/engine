@@ -1,6 +1,6 @@
 //! In-memory `StripeApi` for tests.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ struct State {
     deleted: HashMap<ObjectKey, bool>,
     events: HashMap<(Scope, EventStream), Vec<EventHint>>,
     scripts: HashMap<String, VecDeque<Retrieved>>,
+    /// IDs lists leave out.
+    hidden: HashSet<String>,
     requests: Vec<String>,
 }
 
@@ -83,6 +85,11 @@ impl FakeStripe {
             .entry(id.to_string())
             .or_default()
             .extend(answers);
+    }
+
+    /// Lists leave this object out from now on; a retrieve still finds it.
+    pub fn hide_from_lists(&self, id: &str) {
+        self.state.lock().unwrap().hidden.insert(id.to_string());
     }
 
     /// "retrieve customer cus_1", "list customer", "events v1", in call order.
@@ -169,7 +176,9 @@ impl StripeApi for FakeStripe {
         let items: Vec<serde_json::Value> = s
             .objects
             .iter()
-            .filter(|((scope, kind, _), _)| *scope == req.scope && *kind == req.kind)
+            .filter(|((scope, kind, id), _)| {
+                *scope == req.scope && *kind == req.kind && !s.hidden.contains(id)
+            })
             .map(|(_, object)| object)
             .filter(|object| {
                 parent_field.is_none_or(|(field, id)| object[field].as_str() == Some(id))
@@ -378,6 +387,29 @@ mod tests {
             s.retrieve(&req).await.unwrap_err().kind,
             PortErrorKind::Invalid
         );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_object_is_left_out_of_lists_only() {
+        let s = FakeStripe::new(AccountId("acct_p".into()));
+        for id in ["cus_1", "cus_2"] {
+            s.put(&Scope::Platform, EntityType::Customer, json!({ "id": id }));
+        }
+        s.hide_from_lists("cus_1");
+        let page = s
+            .list(&list(EntityType::Customer, None, None, 10))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cus_2"]);
+        assert!(matches!(
+            s.retrieve(&retrieve("cus_1")).await.unwrap(),
+            Retrieved::Live(_)
+        ));
     }
 
     #[tokio::test]

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::poller::GapReport;
 use crate::error::{PortError, PortErrorKind};
-use crate::ids::{EntityType, Generation, Scope};
-use crate::ports::datastore::{Datastore, StoreKey};
+use crate::ids::{EntityType, FencingToken, Generation, Scope};
+use crate::ports::datastore::{Datastore, StoreKey, StoreOp};
 use crate::ports::stripe::EventStream;
 use crate::ports::target::RowKey;
 use crate::state::keys;
@@ -142,6 +142,59 @@ impl PassStore<'_> {
         }
         Ok(state)
     }
+
+    /// Puts `record` as the pass of the listed type `kind`, in one fenced write.
+    pub async fn put_pass(
+        &self,
+        token: FencingToken,
+        scope: &Scope,
+        kind: EntityType,
+        record: &PassRecord,
+    ) -> Result<(), PortError> {
+        let op = put(keys::pass(scope, kind), "pass record", record)?;
+        self.store.write(token, &[op]).await
+    }
+
+    /// Deletes the pass records of `kinds`, in one fenced write.
+    pub async fn delete_passes(
+        &self,
+        token: FencingToken,
+        scope: &Scope,
+        kinds: &[EntityType],
+    ) -> Result<(), PortError> {
+        let ops: Vec<StoreOp> = kinds
+            .iter()
+            .map(|kind| StoreOp::Delete {
+                key: keys::pass(scope, *kind),
+            })
+            .collect();
+        self.store.write(token, &ops).await
+    }
+
+    /// Puts `done` and deletes the pass of the listed type `kind`, in one fenced write.
+    pub async fn complete(
+        &self,
+        token: FencingToken,
+        scope: &Scope,
+        kind: EntityType,
+        done: &[(EntityType, PassDone)],
+    ) -> Result<(), PortError> {
+        let mut ops = done
+            .iter()
+            .map(|(covered, done)| put(keys::pass_done(scope, *covered), "done record", done))
+            .collect::<Result<Vec<_>, PortError>>()?;
+        ops.push(StoreOp::Delete {
+            key: keys::pass(scope, kind),
+        });
+        self.store.write(token, &ops).await
+    }
+}
+
+fn put<T: Serialize>(key: StoreKey, what: &str, value: &T) -> Result<StoreOp, PortError> {
+    Ok(StoreOp::Put {
+        key,
+        value: serde_json::to_vec(value).map_err(|e| bad(what, e))?,
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +335,57 @@ mod tests {
                 silence: Some(silence()),
                 cursors: vec![EventStream::V2],
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_are_fenced_and_complete_replaces_the_pass_with_done_records() {
+        let ds = MemoryDatastore::new();
+        let store = PassStore { store: &ds };
+        let scope = Scope::Platform;
+        let pass = pass_record(Phase::Listing { cursor: None });
+        store
+            .put_pass(FencingToken(2), &scope, Invoice, &pass)
+            .await
+            .unwrap();
+        store
+            .put_pass(FencingToken(2), &scope, Customer, &pass)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .put_pass(FencingToken(1), &scope, Invoice, &pass)
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Fenced
+        );
+
+        let line_items = PassDone {
+            reason: PassReason::Generation,
+            ..done()
+        };
+        store
+            .complete(
+                FencingToken(2),
+                &scope,
+                Invoice,
+                &[
+                    (Invoice, done()),
+                    (EntityType::InvoiceLineItem, line_items.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .delete_passes(FencingToken(2), &scope, &[Customer])
+            .await
+            .unwrap();
+        let state = store.load(&scope).await.unwrap();
+        assert!(state.passes.is_empty());
+        assert_eq!(
+            state.done,
+            BTreeMap::from([(Invoice, done()), (EntityType::InvoiceLineItem, line_items)])
         );
     }
 

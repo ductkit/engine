@@ -14,6 +14,7 @@ use crate::time::Clock;
 
 pub mod account;
 pub mod apply;
+pub mod backfill;
 pub mod control;
 pub mod health;
 pub mod lease_keeper;
@@ -30,6 +31,9 @@ pub use crate::state::pipeline::{
 };
 pub use account::{AccountError, resolve_platform_account};
 pub use apply::{APPLY_BATCH, Applied, SKEW_CHECK_EVERY, Writer};
+pub use backfill::{
+    BackfillDeps, Backfiller, Did, LIST_PAGE_LIMIT, PASS_IDLE, PassContext, PassReport,
+};
 pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 pub use observers::Observers;
