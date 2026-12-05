@@ -27,9 +27,13 @@ pub trait Target: Send + Sync {
     /// One page of rows that an older generation or fetch left behind, leaving out rows
     /// with a confirmed delete.
     async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError>;
-    /// Removes up to `limit` rows whose `deleted_at` is before `deleted_before`, in one
-    /// atomic statement, and returns how many. Once the target's clock reaches `deadline`
-    /// it removes nothing and fails with `PortErrorKind::Unavailable`.
+    /// Removes at most `limit` rows of `table` whose `deleted_at` is set and before
+    /// `deleted_before`, and returns how many it removed. The condition is checked on each
+    /// row atomically with its removal, so a row restored, or not deleted, at that moment
+    /// stays. The removal need not be atomic across rows: a call that fails may have
+    /// removed some qualifying rows, and a repeat counts only those left. A row is removed
+    /// only while the target's clock is before `deadline`; once the clock reaches it, the
+    /// call removes nothing and fails with `PortErrorKind::Unavailable`.
     ///
     /// The only operation that removes a row; a delete marks a row and never removes it.
     async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError>;

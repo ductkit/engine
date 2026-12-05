@@ -165,6 +165,8 @@ struct Seen {
     removes: Vec<RemoveDeleted>,
     /// Apply batches and removals for this table are refused (`Invalid`), not recorded.
     refuse: Option<String>,
+    /// The next removal fails with this error, once, and is not recorded.
+    fail_remove: Option<PortError>,
 }
 
 /// A `Target` over a shared `MemoryTarget` that records the ops and scans it is given.
@@ -199,6 +201,9 @@ impl Target for TargetSpy {
     async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
         {
             let mut seen = self.seen.lock().unwrap();
+            if let Some(e) = seen.fail_remove.take() {
+                return Err(e);
+            }
             if seen.refuse.as_ref() == Some(&batch.table.table) {
                 return Err(PortError::new(PortErrorKind::Invalid, "no such column"));
             }

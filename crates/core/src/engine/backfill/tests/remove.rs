@@ -189,12 +189,17 @@ async fn a_transient_error_fails_the_step_and_the_removal_is_tried_again() {
     let w = world(&[Customer], Some(S(30 * DAY))).await;
     let old = key(Customer, "cus_old");
     deleted_at(&w, std::slice::from_ref(&old), before(w.now(), S(31 * DAY))).await;
-    w.target.faults().fail_next(1, unavailable());
+    // The removal call itself fails, after the skew check succeeded.
+    w.seen.lock().unwrap().fail_remove = Some(unavailable());
     let mut bf = w.backfiller();
 
     assert_eq!(
         w.step(&mut bf).await.unwrap_err().kind,
         PortErrorKind::Unavailable
+    );
+    assert!(
+        w.seen.lock().unwrap().fail_remove.is_none(),
+        "the removal was tried"
     );
     assert!(w.row(&old).is_some());
     let report = w.step(&mut bf).await.unwrap();
