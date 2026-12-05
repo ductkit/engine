@@ -28,14 +28,12 @@ use crate::ports::stripe::{
 use crate::ports::target::{
     ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOp, RowOutcome, TableReport, Target,
 };
-use crate::rules::delete::Tombstone;
 use crate::rules::notify::PendingRecord;
 use crate::rules::pass::{PassDone, PassReason};
 use crate::rules::testutil::t;
 use crate::settings::Settings;
 use crate::state::keys;
 use crate::state::passes::{PassRecord, PassState, PassStore, Phase};
-use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
 use EntityType::{Customer, Product, Subscription, SubscriptionItem};
@@ -380,20 +378,6 @@ impl World {
             .unwrap()
     }
 
-    async fn put_tombstone(&self, key: &EntityKey, tombstone: Tombstone) {
-        Tombstones { store: &self.store }
-            .put(FencingToken(1), &[(key.clone(), tombstone)])
-            .await
-            .unwrap();
-    }
-
-    async fn tombstone(&self, key: &EntityKey) -> Option<Tombstone> {
-        Tombstones { store: &self.store }
-            .get(std::slice::from_ref(key))
-            .await
-            .unwrap()[0]
-    }
-
     /// Every unparked record, due or not.
     async fn records(&self) -> Vec<PendingRecord> {
         let end = t(1_000_000_000);
@@ -571,8 +555,8 @@ async fn a_repeated_page_sends_the_same_event_ids() {
     w.clock.advance(S(1));
     let started = w.events().len();
 
-    // The page's progress save fails: its target write, tombstones, observers and
-    // notifications are done.
+    // The page's progress save fails: its target write, observers and notifications
+    // are done.
     w.writes.fail_next(1, unavailable());
     let err = w.step(&mut bf).await.unwrap_err();
     assert_eq!(err.kind, PortErrorKind::Unavailable);
@@ -608,7 +592,7 @@ async fn a_page_does_not_write_back_a_deleted_entity() {
     let w = World::new(&[Customer]).await;
     w.customers(3);
     leftovers::mark_row_deleted(&w, &cus(0), t(0), true).await;
-    // After the page's read.
+    // Marked with evidence newer than the page's read, at t(1001).
     leftovers::mark_row_deleted(&w, &cus(1), t(5000), false).await;
     leftovers::mark_row_deleted(&w, &cus(2), t(10), false).await;
     let before = [cus(0), cus(1)].map(|key| w.row(&key).unwrap());

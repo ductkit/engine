@@ -15,14 +15,12 @@ use crate::error::{PortError, PortErrorKind};
 use crate::fakes::settings::with_mappings;
 use crate::fakes::target::MemoryRow;
 use crate::fakes::{
-    FakeClock, FakeStripe, Faults, MemoryDatastore, MemoryLock, MemoryNotifications, MemoryTarget,
-    RecordingObserver,
+    FakeClock, FakeStripe, Faults, MemoryLock, MemoryNotifications, MemoryTarget, RecordingObserver,
 };
 use crate::ids::{
     AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
 use crate::mapping::Mapping;
-use crate::ports::datastore::{Datastore, StoreKey};
 use crate::ports::lock::Lease;
 use crate::ports::notify::{
     DeferItem, Notification, NotificationSink, NotificationSource, NotificationStats, ParkItem,
@@ -157,7 +155,6 @@ struct World {
     clock: FakeClock,
     stripe: FakeStripe,
     notes: MemoryNotifications,
-    store: MemoryDatastore,
     target: MemoryTarget,
     /// Gates the `apply` of workers made by `worker`.
     apply: Faults,
@@ -192,7 +189,6 @@ impl World {
         Self {
             stripe: FakeStripe::new(platform()),
             notes: MemoryNotifications::new(),
-            store: MemoryDatastore::new(),
             target,
             apply: Faults::default(),
             acks: Faults::default(),
@@ -229,7 +225,6 @@ impl World {
                 acks: self.acks.clone(),
             }),
             sink: Arc::new(self.notes.clone()),
-            store: Arc::new(self.store.clone()),
             target,
             observers: Observers::new(
                 PipelineId("p".into()),
@@ -1398,10 +1393,10 @@ async fn a_child_with_a_provisional_delete_follows_rule_3() {
     assert!(w.written().contains(&(item, RowOutcome::SkippedOlder)));
 }
 
-// No tombstones: the row is the record of a delete.
+// The row is the record of a delete; the worker has no datastore of its own.
 
 #[tokio::test]
-async fn a_unit_reads_and_writes_no_tombstone() {
+async fn a_unit_keeps_the_record_of_a_delete_in_the_row() {
     let w = World::customers();
     w.put(EntityType::Customer, json!({"id": "cus_1"}));
     w.stripe
@@ -1409,20 +1404,13 @@ async fn a_unit_reads_and_writes_no_tombstone() {
     w.notify(&cus("cus_1")).await;
     w.notify(&cus("cus_2")).await;
 
-    let calls = w.store.faults().calls();
     let report = w.run(&mut w.worker()).await.unwrap();
     assert_eq!((report.read, report.rows_written, report.acked), (2, 2, 2));
-    // The unit's notification calls go to the notification store; it has no state
-    // of its own to read or write in the datastore.
-    assert_eq!(w.store.faults().calls(), calls, "no datastore call");
-    let tombstones = w
-        .store
-        .scan(&StoreKey("tomb/".into()), None, 100)
-        .await
-        .unwrap();
-    assert!(tombstones.is_empty());
     assert_eq!(w.row(&cus("cus_1")).unwrap().deleted_at, None);
-    assert!(w.row(&cus("cus_2")).unwrap().delete_confirmed);
+    // A stub row for an entity never written: its delete is the row's mark.
+    let deleted = w.row(&cus("cus_2")).unwrap();
+    assert!(deleted.deleted_at.is_some());
+    assert!(deleted.delete_confirmed);
 }
 
 #[tokio::test]
@@ -1445,7 +1433,7 @@ async fn a_notification_for_a_confirmed_delete_is_fetched_and_skipped() {
     assert_eq!(
         w.stripe.requests(),
         ["retrieve customer cus_1", "retrieve customer cus_1"],
-        "fetched, with no tombstone to stop it"
+        "fetched: no delete state is read first"
     );
     assert_eq!(
         w.written().last(),

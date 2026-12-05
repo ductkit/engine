@@ -1,21 +1,11 @@
 //! The one place the datastore key layout is defined.
 
-use crate::ids::{EntityKey, EntityType, Scope};
+use crate::ids::{EntityType, Scope};
 use crate::ports::datastore::StoreKey;
 use crate::ports::stripe::EventStream;
 
 pub const PIPELINE_ACCOUNT: &str = "pipeline/account";
 pub const PIPELINE_STATE: &str = "pipeline/state";
-
-/// `tomb/{account}/{type}/{id}`
-pub fn tombstone(key: &EntityKey) -> StoreKey {
-    StoreKey(format!(
-        "tomb/{}/{}/{}",
-        key.account.0,
-        key.kind.as_str(),
-        key.id
-    ))
-}
 
 /// `platform`, or the connected account's ID.
 fn scope_segment(scope: &Scope) -> &str {
@@ -69,30 +59,7 @@ mod tests {
     use crate::ids::AccountId;
 
     #[test]
-    fn tombstone_keys_keep_entities_apart() {
-        let k = |acct: &str, kind, id: &str| {
-            tombstone(&EntityKey {
-                account: AccountId(acct.into()),
-                kind,
-                id: id.into(),
-            })
-        };
-        assert_ne!(
-            k("acct_1", EntityType::Customer, "x"),
-            k("acct_2", EntityType::Customer, "x")
-        );
-        assert_ne!(
-            k("acct_1", EntityType::Customer, "x"),
-            k("acct_1", EntityType::Product, "x")
-        );
-        assert_eq!(
-            k("acct_1", EntityType::Customer, "cus_1").0,
-            "tomb/acct_1/customer/cus_1"
-        );
-    }
-
-    #[test]
-    fn the_other_keys_follow_the_layout() {
+    fn keys_follow_the_layout() {
         assert_eq!(
             event_cursor(&Scope::Platform, EventStream::V1).0,
             "cursor/platform/v1"

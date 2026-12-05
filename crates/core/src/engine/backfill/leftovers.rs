@@ -2,24 +2,24 @@
 //! generation below the type's or a fetch from before the pass started. The tables are
 //! taken in order: the listed type, then each covered child type in `EntityType` order.
 //!
-//! A listed type's leftovers are retrieved (D4): a live one is written like a page row,
-//! with its children; any other is handed to the notification worker, which applies
-//! rule 4 with its recheck. A child type's leftovers are marked deleted without a retrieve
-//! (D5): their parent was listed or retrieved in this pass with its whole child list. A
-//! row with a confirmed tombstone is restamped either way.
+//! The scan leaves out rows with a confirmed delete, so they cost a pass nothing; a
+//! leftover marked deleted is provisionally deleted.
 //!
-//! Unlike a list page, a page of leftovers is found by a scan that its own target write
-//! changes: a written, restamped or marked row is no longer a leftover, so a repeat
-//! after a failure past the write does not see it again. A child type's page therefore
-//! writes the revocable tombstones of the rows it marks before it marks them, an
-//! exception to the order of effects (rule 6) for this unit only: a tombstone dated at
-//! the pass start beside a row not yet marked is harmless, and the repeat scans and
-//! marks the row again. The listed type's page keeps the usual order (write, then
-//! revoke): revoking first would leave a deleted row without the tombstone that
-//! lets a later sighting revive it, should the write fail. The `EntityWritten` events of
-//! a leftovers unit that fails after its target write are not sent on the repeat.
+//! A listed type's leftovers are retrieved (D4). A live one is written like a page row,
+//! with its children; the target decides whether that restores a deleted row. A live
+//! row that is not live in Stripe is handed to the notification worker, which applies
+//! rule 4 with its recheck. A provisionally deleted row is settled here and never handed
+//! over: a deleted stub confirms its delete, and "not found" restamps it. A child type's
+//! leftovers each get one provisional mark dated at the pass's start, without a retrieve
+//! (D5): their parent was listed or retrieved in this pass with its whole child list.
+//!
+//! Every unit keeps the usual order of effects (rule 6). A page of leftovers is found by
+//! a scan that its own target write changes: a written, restamped or marked row is no
+//! longer a leftover, so a repeat after a failure past the write does not see it again,
+//! and the `EntityWritten` events of a unit that fails after its target write are not
+//! sent on the repeat.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -36,10 +36,8 @@ use crate::ids::{EntityKey, EntityType, Generation};
 use crate::ports::observer::Work;
 use crate::ports::target::{LeftoverPage, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef};
 use crate::registry;
-use crate::rules::delete::Tombstone;
 use crate::settings::Settings;
 use crate::state::passes::{PassRecord, Phase};
-use crate::state::tombstones::Tombstones;
 
 type Fetched = Result<Fetch, PortError>;
 
@@ -96,23 +94,17 @@ impl Backfiller {
         let settings = ctx.settings;
         let mut report = PassReport::new(Did::Leftovers, Some(kind));
 
-        // Step 1: the page and its tombstones, without the gate.
+        // Step 1: the page, without the gate.
         let page = self.scan(kind, &record, after, permit, settings).await?;
         let keys = self.entity_keys(kind, &page);
-        let first = self.read_tombstones(keys.clone()).await?;
 
-        // Steps 2 and 3: the rows without a confirmed tombstone are retrieved, without
-        // the gate, with the children still covered.
-        let to_fetch: Vec<EntityKey> = keys
-            .iter()
-            .filter(|key| !matches!(first.get(key), Some(Tombstone::Confirmed { .. })))
-            .cloned()
-            .collect();
+        // Step 2: every row is retrieved, without the gate, with the children still
+        // covered.
         let skip: BTreeSet<EntityType> = registry::children(kind)
             .into_iter()
             .filter(|child| !record.covers.contains_key(child))
             .collect();
-        let results = self.fetch_all(&to_fetch, settings, &skip).await;
+        let results = self.fetch_all(&keys, settings, &skip).await;
         let errors = || results.iter().filter_map(|r| r.as_ref().err());
         if let Some((_, e)) = errors().find(|(_, e)| fails_the_step(e)) {
             return Err(e.clone());
@@ -123,40 +115,26 @@ impl Backfiller {
             return Ok(report);
         }
         let results = results.into_iter().map(|r| r.map_err(|(_, e)| e));
-        let mut fetched: HashMap<EntityKey, Fetched> = to_fetch.into_iter().zip(results).collect();
+        let fetched: Vec<Fetched> = results.collect();
 
-        // Step 4: the gate, until the save; the tombstones again, with the children's.
+        // Step 3: the gate, until the save.
         let _gate = self.deps.units.clone().lock_owned().await;
         let now = self.deps.clock.now();
-        let children = fetched.values().flat_map(|fetched| match fetched {
-            Ok(Fetch::Live { children, .. }) => children.as_slice(),
-            _ => &[],
-        });
-        let tombstones = self
-            .read_tombstones(
-                keys.iter()
-                    .cloned()
-                    .chain(children.map(|c| c.key.clone()))
-                    .collect(),
-            )
-            .await?;
 
-        // Steps 5 and 6: write what is live; hand over the rest.
+        // Step 4: plan each row; a live row not live in Stripe is handed over.
+        let generation = record.covers[&kind];
         let mut ops: Vec<(EntityKey, RowOp)> = Vec::new();
         let mut handed: Vec<EntityKey> = Vec::new();
-        // Parents handed over for any reason but being gone: their children were not
+        // Parents not written for any reason but being gone: their children were not
         // written, so no child row of this pass can be judged a leftover.
         let mut unseen = false;
-        for (row, key) in page.rows.iter().zip(&keys) {
-            let tombstone = tombstones.get(key).copied();
-            let restamp = (key.clone(), restamp(settings, kind, &row.key, &record));
-            let fetch = fetched.remove(key);
-            let Some(fetch) =
-                fetch.filter(|_| !matches!(tombstone, Some(Tombstone::Confirmed { .. })))
-            else {
-                // Rule 4: a confirmed delete is final, whatever a retrieve says.
-                ops.push(restamp);
-                continue;
+        for ((row, key), fetch) in page.rows.iter().zip(&keys).zip(fetched) {
+            // What cannot be settled here: a live row goes to the worker; a
+            // provisionally deleted one is left as it is, never handed over (D6).
+            let unsettled = |handed: &mut Vec<EntityKey>| {
+                if !row.deleted {
+                    handed.push(key.clone());
+                }
             };
             match fetch {
                 Ok(Fetch::Live {
@@ -167,32 +145,40 @@ impl Backfiller {
                     match plan_sighting(&live, &children, settings, ctx.generations) {
                         // D16: a value that does not fit its column; the worker parks it.
                         Err(_) => {
-                            handed.push(key.clone());
+                            unsettled(&mut handed);
                             unseen = true;
                         }
                         Ok(planned) => ops.extend(planned),
                     }
                 }
-                // Not live: the worker applies rule 4 with its recheck, and it is D5's
-                // evidence about the children. A deleted row is restamped so it
-                // stops being a leftover.
+                // A provisional delete is confirmed by a stub.
+                Ok(Fetch::DeletedStub { fetched_at }) if row.deleted => {
+                    ops.push((
+                        key.clone(),
+                        delete_op(key, fetched_at, true, settings, generation),
+                    ));
+                }
+                // A provisional delete that is still not found stays provisional; the
+                // restamp stops it being a leftover.
+                Ok(Fetch::NotFound { .. }) if row.deleted => {
+                    ops.push((key.clone(), restamp(settings, kind, &row.key, &record)));
+                }
+                // A live row not live in Stripe: the worker applies rule 4 with its
+                // recheck, and it is D5's evidence about the children.
                 Ok(Fetch::DeletedStub { .. } | Fetch::NotFound { .. }) => {
                     handed.push(key.clone());
-                    if row.deleted {
-                        ops.push(restamp);
-                    }
                 }
                 // A permanent error says nothing about the children. The row is not
                 // restamped: it stays a leftover, so a repeat of this unit after a
                 // failed save retrieves it again and sets the flag again.
                 Err(_) => {
+                    unsettled(&mut handed);
                     unseen = true;
-                    handed.push(key.clone());
                 }
             }
         }
 
-        // Step 7: write, observers, handover, save. Refused ops: what the
+        // Step 5: write, observers, handover, save. Refused ops: what the
         // applied ones need is finished, nothing is saved, and the unit is repeated.
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
@@ -223,44 +209,16 @@ impl Backfiller {
         let _gate = self.deps.units.clone().lock_owned().await;
         let now = self.deps.clock.now();
         let page = self.scan(table, &record, after, permit, settings).await?;
-        let keys = self.entity_keys(table, &page);
-        let tombstones = self.read_tombstones(keys.clone()).await?;
-
-        let started_at = record.started_at;
-        let ops: Vec<(EntityKey, RowOp)> = page
-            .rows
-            .iter()
-            .zip(&keys)
-            .map(|(row, key)| {
-                let op = match tombstones.get(key) {
-                    Some(Tombstone::Confirmed { .. }) => {
-                        restamp(settings, table, &row.key, &record)
-                    }
-                    _ => delete_op(key, started_at, false, settings, generation),
-                };
-                (key.clone(), op)
+        // One provisional mark per row, live or provisionally deleted, dated at the
+        // pass's start (D8); the target leaves an earlier mark's date alone.
+        let ops: Vec<(EntityKey, RowOp)> = self
+            .entity_keys(table, &page)
+            .into_iter()
+            .map(|key| {
+                let op = delete_op(&key, record.started_at, false, settings, generation);
+                (key, op)
             })
             .collect();
-        // A revocable tombstone for each row about to be marked, never moved back,
-        // written before the mark (see the module doc).
-        let marked: Vec<(EntityKey, Tombstone)> = ops
-            .iter()
-            .filter(|(_, op)| !matches!(op, RowOp::Restamp { .. }))
-            .map(|(key, _)| {
-                let at = match tombstones.get(key) {
-                    Some(Tombstone::Revocable { at }) => (*at).max(started_at),
-                    _ => started_at,
-                };
-                (key.clone(), Tombstone::Revocable { at })
-            })
-            .collect();
-        if !marked.is_empty() {
-            let store = Tombstones {
-                store: &*self.deps.store,
-            };
-            self.bounded("tombstone write", store.put(permit.token, &marked))
-                .await?;
-        }
 
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;

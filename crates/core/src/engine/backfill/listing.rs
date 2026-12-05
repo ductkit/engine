@@ -1,8 +1,7 @@
 //! One list page of a pass: list the type, fetch each item's children, then under the
-//! unit gate read tombstones, plan, write, tell the observers, hand over what
-//! cannot be written, and save the cursor.
-
-use std::collections::HashMap;
+//! unit gate plan, write, tell the observers, hand over what cannot be written, and
+//! save the cursor. The plan reads no delete state: whether a row is restored or
+//! skipped is the target's decision inside the write.
 
 use super::{
     Backfiller, Did, Group, LIST_PAGE_LIMIT, PassContext, PassReport, SCOPE, fails_the_step,
@@ -16,7 +15,6 @@ use crate::ids::{EntityKey, EntityType};
 use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::ListRequest;
 use crate::ports::target::RowOp;
-use crate::rules::delete::Tombstone;
 use crate::state::passes::Phase;
 
 /// A listed entity with the children fetched under it.
@@ -147,12 +145,9 @@ impl Backfiller {
             });
         }
 
-        // Step 3: the gate, until the save; then the tombstones and the plan.
+        // Step 3: the gate, until the save; then the plan.
         let _gate = self.deps.units.clone().lock_owned().await;
         let now = self.deps.clock.now();
-        // Read but no longer used: the target decides whether a row is restored or
-        // skipped. The read goes with the tombstones.
-        let _tombstones = self.tombstones(&items).await?;
         let mut ops: Vec<(EntityKey, RowOp)> = Vec::new();
         for item in &items {
             let planned = plan_sighting(&item.row, &item.children, settings, ctx.generations);
@@ -207,15 +202,5 @@ impl Backfiller {
         record.rows = rows;
         self.save(permit.token, kind, record).await?;
         Ok(report)
-    }
-
-    /// The tombstones of every item and child, in one read.
-    async fn tombstones(&self, items: &[Item]) -> Result<HashMap<EntityKey, Tombstone>, PortError> {
-        let keys: Vec<EntityKey> = items
-            .iter()
-            .flat_map(|item| std::iter::once(&item.row).chain(&item.children))
-            .map(|row| row.key.clone())
-            .collect();
-        self.read_tombstones(keys).await
     }
 }

@@ -1041,7 +1041,6 @@ impl Harness {
             stripe: self.stripe.clone(),
             source: source.clone(),
             sink: self.store.clone(),
-            store: self.store.clone(),
             target: Arc::new(self.target.clone()),
             observers: observers.clone(),
             clock: clock.clone(),

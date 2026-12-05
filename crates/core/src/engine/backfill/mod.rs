@@ -4,13 +4,13 @@
 //! its reason tells a backfill from a sweep, and with it the observer events.
 //!
 //! `Backfiller::step` does one unit (start a pass, one list page, one page of leftovers,
-//! or completion) and saves progress per unit. The order of effects per unit is fixed:
-//! target write, tombstone change, required observers, notifications handed to the
-//! worker, progress save (rule 6, design 7.9); a child type's page of leftovers writes
-//! its tombstones before its target write (see `leftovers`). Everything before the save
-//! is safe to repeat.
+//! or completion) and saves progress per unit. The order of effects per unit is fixed,
+//! with no exception: target write, required observers, notifications handed to the
+//! worker, progress save (rule 6, design 7.9). A delete is kept in the target row, so a
+//! unit reads and writes no delete state of its own. Everything before the save is safe
+//! to repeat.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,13 +32,11 @@ use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::{EventStream, StripeApi};
 use crate::ports::target::{RowOp, RowOutcome, Target};
 use crate::registry::{self, List};
-use crate::rules::delete::Tombstone;
 use crate::rules::pass::{
     Covered, Demands, PassDone, PassReason, earliest_start, next_sweep_at, pass_reason,
 };
 use crate::settings::Settings;
 use crate::state::passes::{PassRecord, PassState, PassStore, Phase, SilenceRecord};
-use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
 mod leftovers;
@@ -71,8 +69,8 @@ pub struct BackfillDeps {
     /// was given (for tests that pass a fixed one). Read once, by `Backfiller::new`.
     pub lease: Option<watch::Receiver<LeaseStatus>>,
     /// The unit gate (rule 9, plan decision D6), shared with the notification worker:
-    /// a list page, or a page of a listed type's leftovers, holds it from reading
-    /// tombstones (again) to saving progress, never during a Stripe call; a page of a
+    /// a list page, or a page of a listed type's leftovers, holds it from planning its
+    /// write to saving progress, never during a Stripe call; a page of a
     /// child type's leftovers holds it from its scan to its save.
     pub units: Arc<tokio::sync::Mutex<()>>,
 }
@@ -558,25 +556,6 @@ impl Backfiller {
         let observers = &self.deps.observers;
         let id = Event::pass_event_id(&self.deps.platform, kind, pass, tag);
         observers.deliver(vec![observers.event(id, event)]).await
-    }
-
-    /// The tombstones of `keys`, in one read: those that have one.
-    async fn read_tombstones(
-        &self,
-        keys: Vec<EntityKey>,
-    ) -> Result<HashMap<EntityKey, Tombstone>, PortError> {
-        if keys.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let store = Tombstones {
-            store: &*self.deps.store,
-        };
-        let found = self.bounded("tombstone read", store.get(&keys)).await?;
-        Ok(keys
-            .into_iter()
-            .zip(found)
-            .filter_map(|(key, tombstone)| Some((key, tombstone?)))
-            .collect())
     }
 
     /// Writes `ops` (rule 8: not while the target's clock is off), under a fresh permit

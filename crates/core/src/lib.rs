@@ -41,7 +41,6 @@ pub use ports::target::{
     ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef,
     TableReport, Target, TargetProblem,
 };
-pub use rules::delete::Tombstone;
 pub use rules::notify::PendingRecord;
 pub use settings::{SecretRef, Settings, SettingsVersion};
 pub use time::{Clock, SystemClock, Timestamp};

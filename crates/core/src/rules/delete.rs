@@ -1,9 +1,5 @@
 //! Delete evidence: what counts as proof that an entity is gone.
 
-use serde::{Deserialize, Serialize};
-
-use crate::Timestamp;
-
 /// What a fetch of the entity returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchOutcome {
@@ -18,13 +14,6 @@ pub enum FetchOutcome {
 pub enum DeleteMark {
     Provisional,
     Confirmed,
-}
-
-/// The delete marker kept for an entity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Tombstone {
-    Confirmed { at: Timestamp },
-    Revocable { at: Timestamp },
 }
 
 /// What to do after a fetch.

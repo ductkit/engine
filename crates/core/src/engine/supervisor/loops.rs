@@ -264,7 +264,6 @@ pub(super) async fn work_loop(
         stripe: ctx.stripe.clone(),
         source: ctx.source.clone(),
         sink: ctx.sink.clone(),
-        store: ctx.store.clone(),
         target: ctx.target.clone(),
         observers: ctx.observers.clone(),
         clock: ctx.clock.clone(),

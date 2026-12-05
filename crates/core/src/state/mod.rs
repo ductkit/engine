@@ -4,4 +4,3 @@ pub mod generations;
 pub mod keys;
 pub mod passes;
 pub mod pipeline;
-pub mod tombstones;

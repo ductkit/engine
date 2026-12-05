@@ -21,7 +21,6 @@ use crate::engine::observers::Observers;
 use crate::engine::{CALL_TIMEOUT, bounded, join_all};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Seq};
-use crate::ports::datastore::Datastore;
 use crate::ports::notify::{
     DeferItem, DeferReason, Notification, NotificationSink, NotificationSource, ParkItem,
     PendingPage, PendingQuery, Source,
@@ -46,7 +45,6 @@ pub struct WorkerDeps {
     pub source: Arc<dyn NotificationSource>,
     /// For the confirming refetch (rule 10).
     pub sink: Arc<dyn NotificationSink>,
-    pub store: Arc<dyn Datastore>,
     pub target: Arc<dyn Target>,
     pub observers: Observers,
     pub clock: Arc<dyn Clock>,
@@ -186,7 +184,7 @@ impl Worker {
     /// target's clock is off (`Unavailable`), a target call fails transiently, a write
     /// reaches the lease deadline (`Unavailable`: retried with a fresh permit), the
     /// lease no longer gives the token a permit (`Unavailable`, with
-    /// `take_lease_lapsed` true), a store refuses the token (`Fenced`), or a datastore,
+    /// `take_lease_lapsed` true), a store refuses the token (`Fenced`), or a
     /// notification or required observer call fails. Everything done before is safe to
     /// repeat.
     ///
@@ -239,7 +237,7 @@ impl Worker {
         Ok(Some(report))
     }
 
-    /// A datastore, notification or target call, bounded by `CALL_TIMEOUT`.
+    /// A notification or target call, bounded by `CALL_TIMEOUT`.
     async fn bounded<T>(
         &self,
         what: &str,
