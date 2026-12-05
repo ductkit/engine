@@ -669,6 +669,22 @@ nested_list_page_size = 2
     )
 }
 
+/// A mock that generates nothing of its own: no history, no actions, no churn, no
+/// faults. Renewals of subscriptions a test starts still run. Visibility lag and
+/// same-second shuffle on; embedded lists cut to two items.
+pub fn quiet_config(seed: u64) -> String {
+    format!(
+        r#"
+seed = {seed}
+[events]
+visibility_lag = {{ distribution = "lognormal", median_ms = 1000, p99_ms = 5000 }}
+same_second_shuffle = true
+[payloads]
+nested_list_page_size = 2
+"#
+    )
+}
+
 /// 5xx and connection resets; `timeout` stays off, it holds a response for 80 s of
 /// real time.
 pub const ERRORS: &str = r#"errors = { "500" = 0.01, "503" = 0.01, reset = 0.005 }"#;
@@ -946,7 +962,14 @@ pub enum Worked {
 
 impl Harness {
     pub async fn new(scenario: Scenario) -> Self {
-        let ls = Lockstep::start(&scenario.toml()).await;
+        let toml = scenario.toml();
+        Self::with_config(scenario, &toml).await
+    }
+
+    /// A harness whose mock runs `toml` rather than the scenario's own config; the
+    /// scenario still gives the settings, storms and observer.
+    pub async fn with_config(scenario: Scenario, toml: &str) -> Self {
+        let ls = Lockstep::start(toml).await;
         let settings = scenario.settings();
         let store = Arc::new(
             SqliteStore::open_in_memory(ls.clock(), StoreOptions::default()).expect("store opens"),
