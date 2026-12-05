@@ -9,10 +9,6 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ductkit/engine"
 
 [workspace.dependencies]
-ductkit-core = { path = "crates/core" }
-ductkit-stripe-schema = { path = "crates/stripe-schema" }
-ductkit-store-sqlite = { path = "crates/store-sqlite" }
-ductkit-stripe-client = { path = "crates/stripe-client" }
 ductkit-stripe-mock = { path = "crates/stripe-mock" }
 axum = { version = "0.8.9", features = ["ws"] }
 chrono = { version = "0.4.45", features = ["serde"] }
@@ -36,6 +32,3 @@ syn = { version = "3.0.10", features = ["full"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 prettyplease = "0.3.0"
-async-trait = "0.1.92"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-tempfile = "3.27.0"

@@ -402,7 +402,7 @@ The `data.object` of `account.application.*` is the platform application (`{"id"
 
 ### 5.5 Entity types of phases 7–9
 
-Coverage follows what a Stripe Connect integration needs, most-used first. Each type is there for the sync situation it adds. The full design is in `docs/superpowers/specs/2026-11-25-stripe-mock-types-and-openapi-design.md`. ID prefixes are confirmed against Stripe's examples when each type is built; phase 7's are in section 5.1.
+Coverage follows what a Stripe Connect integration needs, most-used first. Each type is there for the sync situation it adds. How the types are generated and checked is in section 14. ID prefixes are confirmed against Stripe's examples when each type is built; phase 7's are in section 5.1.
 
 **Phase 7: payments core** (built).
 
@@ -848,6 +848,16 @@ The mock supports all of these through the latest-state subscription, per-object
   - **The vendored spec** is `crates/stripe-mock/openapi/spec3.json`: `stripe/openapi` path `latest/openapi.spec3.json` at commit `0f6d4dfafe157c10df393ce8a27d00b186ab3955` ("Update OpenAPI for 2026-11-18.endive"). It covers v1 and v2. Its provenance, size and SHA-256 are in `openapi/README.md`, and a test pins them.
   - **The generated code** is committed under `crates/stripe-mock/src/stripe/generated/` and never edited by hand. Only an allowlist of root schemas, plus what they reference without expansion, is generated. An expandable reference to a type the mock doesn't model is generated as ID-only.
   - **The generator** lives in the crate's test tree. Its test regenerates the code in memory and fails if the committed files differ. Regenerate with `DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-mock --test openapi_codegen`.
+  - **Type mapping.** The generator emits each allowlisted root and everything it references without expansion, in full; it never prunes a branch to untyped JSON to save compile time, because field fidelity outranks build time.
+    - An object schema becomes a struct, fields in spec order. A required nullable field is an `Option<T>` that always serializes (`null` when `None`); a field that is not required is an `Option<T>` left out when `None`; a field that is both is an `Option<Option<T>>` (absent, `null` or a value).
+    - A string `enum` becomes a Rust enum; a one-value enum (the `object` field) becomes a type that always serializes to its value, so it can't be set wrong.
+    - An `anyOf` of a string and an expandable reference becomes `Expandable<T>` (`Id` or `Object`); one over several expandable resources (`balance_transaction.source`) becomes an enum over the allowlisted members plus an ID-only variant; any other `anyOf` or `oneOf` becomes an untagged enum.
+    - A list wrapper becomes a generic `List<T>`; string-to-string maps such as `metadata` become `BTreeMap<String, String>`; integers and Unix timestamps are `i64`, `number` is `f64`, and `format: decimal` strings stay strings.
+    - Free-form objects become `serde_json::Value`. This is the only untyped JSON allowed, and the generator lists each occurrence in a comment.
+    - Deleted-object schemas and v2 schemas are generated like any other. Every type derives `Deserialize` with unknown fields denied, for the round-trip check below.
+  - **How objects are built.** The store keeps JSON: the truth log, versions, `previous_attributes`, export and replay work on `serde_json::Value`. Construction and every mutation go through the generated structs (build a typed object, or deserialize the stored version, change the typed value, serialize it back). Model code never edits a `Value` directly, and no served object is hand-written JSON; either would quietly reopen the drift the generated types close.
+  - **The alternatives were** a hand-written runtime checker that walks each response alongside its schema, and an off-the-shelf JSON Schema validator over a closed copy of Stripe's schemas. Both catch a wrong shape only at test time; generated types catch it at compile time, at the cost of owning a generator.
+  - **Event names** come from the `enabled_events` enum of `POST /v1/webhook_endpoints` in the vendored file, and thin events are generated from `v2.core.event` (the file has no separate `v1.*` thin-event schemas).
   - **The pinned schema wins.** Where it disagrees with behavior this spec documents, the mock follows the schema, and this spec is corrected.
   - **Field presence.** The spec's `required` lists don't say which fields Stripe always returns. For example, `customer` lists only `created`, `id`, `livemode` and `object`. Generated structs therefore have no defaults, and the model code decides explicitly, for every field, whether it is present, `null` or absent. A test compares each type's served fields with the schema's, against a reviewed list of deliberate exclusions. Two phase 8 exclusions depend on the object: a destination charge that moved no money (a failed one) omits `charge.transfer`, which is not nullable, and a `pyr_` refund omits `destination_details`, which is not nullable and has no variant for a payment from a Stripe balance. A coupon's `applies_to` and `currency_options` are includable-only, so they are absent too.
 - **OpenAPI conformance is part of the regular test suite.** It runs on every full test run (`cargo test --workspace`), locally or in CI, with no extra command, flag or credentials, and offline. Three checks:
@@ -862,6 +872,43 @@ The mock supports all of these through the latest-state subscription, per-object
 - Stripe's official `stripe-mock` is stateless and doesn't fit this purpose, but its OpenAPI-based fixtures can seed realistic example values.
 - **Calibration** (deferred; not scheduled in any phase): periodically run equivalent scripted actions against real Stripe test mode and compare event fan-out, ordering and latency distributions with the mock's defaults. When it is built, calibration is a manual or scheduled job, not part of the regular test suite.
 - One pinned API version (`2026-11-18.endive`). The OpenAPI spec for that version, covering both v1 and v2 endpoints, is the source for generated types. Multi-version payload rendering is not planned.
+
+### 14.1 Shape parity checks
+
+A sync that maps Stripe fields to columns relies on two things the schema check can't see. Both are checked by tests, and the busy run of `tests/openapi_conformance.rs` has `same_second_shuffle` and a late tail on.
+
+- **`previous_attributes` describes what changed** (`previous_attributes_reconstruct_the_previous_version`, in `tests/openapi_conformance.rs`). For each snapshot `*.updated` event of the busy run, overlaying `previous_attributes` onto `data.object` gives the object's truth state at `object_version − 1`. An object merges key by key, one level deep, the way the mock diffs; anything else replaces; a `null` for a key the previous version lacks means absent. Every key names a field that changed. For the paired thin event, `changes.before` and `changes.after` have the same keys, each `after[k]` equals `data.object[k]`, and each `before[k]` equals the previous version's.
+- **Every schema-expandable field expands** (`expand_allowlist_covers_schema_expandable_fields`, in `tests/expand.rs`). For each type, each field the schema calls expandable is accepted as a retrieve expand path one level down, except a reviewed list. An entry on that list needs a reason that holds for real Stripe or for what the mock models: a target the mock doesn't model (`application`, `on_behalf_of`, `default_source`, …), a platform-scope `account`, or a field the mock never sets. The list must not grow to make the test pass.
+- **Not checked:** chained expansion (`data.latest_invoice.customer`), and `previous_attributes` against real Stripe's exact nested shape, which needs calibration; this checks the mock's own contract.
+
+### 14.2 Sync acceptance tests
+
+The other tests prove that each fault fires. The test target `tests/reference_consumer/` proves that the faults break a naive sync and that a careful one still converges. It is an acceptance test of the mock, not a sync engine; an engine's end-to-end test can reuse its driver, webhook server and truth comparison. No assertion may depend on luck in the seed or in real-HTTP timing.
+
+**The harness** (`naive_diverges_and_correct_converges`) runs two consumers against one faulty run and compares each with the truth, keyed by `(scope, type, id)`, for customers, products, prices, subscriptions and invoices.
+
+- **The run:** fixed seed, virtual clock, the platform plus 2 connected accounts, 1 day of history (history events are never delivered, so only backfill sees those objects), then about 6 simulated hours of billing-core actions and churn, deletes included.
+- **Faults on:** visibility lag with a late tail and same-second shuffle on the Events API; duplicates, a reorder window and a `["30m"]` retry schedule on webhooks; stale reads, pagination writes and a little 429/5xx on the API. The receiver fails the first attempt of about a third of events, chosen by a hash of the event ID, so their retries carry outdated snapshots. The `timeout` API fault stays off: it holds a response for 80 s of real time.
+- **The naive consumer** backfills each list in each scope, takes snapshot webhooks and polls `/v1/events?ending_before=<newest seen>`. It upserts `data.object` blindly and removes on `*.deleted`, with no dedupe and no ordering checks.
+- **The correct consumer** backfills the same way (retrying on `Stripe-Should-Retry`, resets and timeouts) and takes thin events as hints only: it GETs `related_object.url`, with `Stripe-Context` when the event has a `context`, and stores the result, or removes the object on a deleted stub or a 404. After quiesce and a step past `stale_read.max_lag` it reconciles with a full re-list.
+- **Asserted:** the correct consumer equals the truth key for key. The naive one differs, with at least one *stale* and one *resurrected* entry; a failure prints the counts by kind and the seed.
+- **Why stale and resurrected.** A failed first attempt is always retried, so the naive consumer eventually receives every event; its *missing* entries come only from treating `customer.subscription.deleted` (a cancel) as a delete. Random churn almost never updates a customer just before deleting it, so the run scripts it: 6 platform customers are each re-updated until the update event is one whose first attempt fails, then deleted a minute later.
+- **Subscriptions are backfilled with `status=all`;** the default list hides canceled ones.
+- **Refetching on events alone never converges.** Stripe objects carry no version, so a consumer can't tell a stale refetch from a fresh one. And some changes announce no event: a customer's `next_invoice_sequence` changes silently when an invoice is created, as on real Stripe. The final reconcile is needed for both.
+- **Because the reconcile replaces the copy,** a second test runs with stale reads off and no reconcile (`thin_refetches_lag_only_behind_silent_changes`). It asserts that every object is at its last announced state or later, with nothing missing, resurrected or unrecognized. Dropping `Stripe-Context` makes it fail, and so does keeping a deleted stub as an object.
+
+**The hazard tests** (`hazards.rs`) pin each sync-breaking hazard in its own small scripted run. Each shows that the hazard is observable, that the naive handling gets it wrong and, where a simple correct handling exists, that it gets it right. If a mock change removes a hazard, the test that names it fails.
+
+| Test | Hazard | Naive handling | What works |
+|---|---|---|---|
+| `stale_retry_carries_older_version` | A webhook retry's body is the state at its event, older than a later update already delivered. | Applying bodies in arrival order ends on the older state. | Keeping the event with the newest `created`. That only orders events from different seconds; a same-second tie has no safe answer from `created` or arrival, so a sync must refetch. |
+| `delete_before_create_under_reorder` | With a reorder window, `customer.deleted` is accepted before its `customer.created`, with neither first attempt rejected. | An upsert keeps the deleted customer. | Remembering deleted IDs. |
+| `ending_before_poller_misses_late_events` | A late event becomes visible after a newer one. | Polling `ending_before=<newest seen>` misses it. | Re-reading `created[gte] = newest created − window` and deduping by ID. The window must cover the total visibility lag; with an unbounded lag no fixed window does. |
+| `same_second_events_list_out_of_truth_order` | `/v1/events` lists same-second updates of one object out of truth order. | Replaying the list oldest-first ends on a state that is not the latest. | None from the list alone. |
+| `thin_fetch_after_delete_returns_stub` | The object of a thin `updated` event is deleted before the fetch; the GET returns 200 with `deleted: true`. | Storing the body as an object. | Treating the stub as gone. |
+| `stale_read_regresses_after_webhook` | After a webhook for version N, a retrieve returns an older version. | A refetch-on-event consumer goes backwards. | None from the read alone; objects carry no version. |
+
+The order in the second test comes from the delivery log's first successful attempt, not from arrival, which real HTTP doesn't order.
 
 ## 15. Performance
 

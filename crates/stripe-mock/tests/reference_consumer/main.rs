@@ -1,5 +1,4 @@
-//! Reference consumers against one faulty run (design:
-//! `docs/superpowers/specs/2026-11-28-reference-consumer-design.md`).
+//! Reference consumers against one faulty run (`docs/stripe-mock-spec.md` section 14.2).
 
 mod client;
 #[path = "../common/mod.rs"]

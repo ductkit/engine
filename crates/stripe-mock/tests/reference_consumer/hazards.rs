@@ -1,5 +1,5 @@
-//! One small scripted run per sync-breaking hazard (design:
-//! `docs/superpowers/specs/2026-11-28-sync-hazards-design.md`). Each test shows the
+//! One small scripted run per sync-breaking hazard (`docs/stripe-mock-spec.md`
+//! section 14.2). Each test shows the
 //! hazard is observable, that naive handling gets it wrong and, where one exists, that
 //! a simple correct handling gets it right.
 

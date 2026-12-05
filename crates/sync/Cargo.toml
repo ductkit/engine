@@ -1,9 +1,0 @@
-[package]
-name = "ductkit-sync"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-
-[dependencies]
-ductkit-core.workspace = true
