@@ -30,10 +30,12 @@ pub trait Target: Send + Sync {
     /// Removes at most `limit` rows of `table` whose `deleted_at` is set and before
     /// `deleted_before`, and returns how many it removed. The condition is checked on each
     /// row atomically with its removal, so a row restored, or not deleted, at that moment
-    /// stays. The removal need not be atomic across rows: a call that fails may have
-    /// removed some qualifying rows, and a repeat counts only those left. A row is removed
-    /// only while the target's clock is before `deadline`; once the clock reaches it, the
-    /// call removes nothing and fails with `PortErrorKind::Unavailable`.
+    /// stays. The condition must be part of the removing statement itself, not only of a
+    /// statement that chose the candidates. The removal need not be atomic across rows: a
+    /// call that fails may have removed some qualifying rows, and a repeat counts only
+    /// those left. The removing statement checks `deadline` against the target's clock
+    /// when it starts: a statement that starts at or after the deadline removes nothing
+    /// and fails with `PortErrorKind::Unavailable`.
     ///
     /// The only operation that removes a row; a delete marks a row and never removes it.
     async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError>;
@@ -138,8 +140,9 @@ pub enum RowOp {
     /// `delete_confirmed` from `confirmed`, changed-at where mapped, and the snapshot
     /// JSON `null`. The op names no mapped column and the stub sets none: each is what
     /// the table gives an unset column, null unless the user's table defines a default
-    /// (absent in a document store, which reads back as null). A live row gets `deleted_at` and `delete_confirmed`; a provisionally
-    /// deleted row and a confirmed mark get `delete_confirmed` set, `deleted_at` kept.
+    /// (absent in a document store, which reads back as null). A live row gets
+    /// `deleted_at` and `delete_confirmed`; a provisionally deleted row and a confirmed
+    /// mark get `delete_confirmed` set, `deleted_at` kept.
     /// Those three give `Deleted` and set changed-at (the target's clock); any other
     /// mark on a deleted row keeps `deleted_at`, the marker and changed-at and gives
     /// `Unchanged`. In every case `fetched_at` only moves forwards and the generation is

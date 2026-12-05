@@ -188,10 +188,12 @@ impl StripeApi for Rigged {
     }
 }
 
-/// The rig's target: a `MemoryTarget` whose `validate` has faults of its own.
+/// The rig's target: a `MemoryTarget` whose `validate` and `remove_deleted` have faults
+/// of their own.
 struct GatedTarget {
     inner: MemoryTarget,
     validate: Faults,
+    removes: Faults,
 }
 
 #[async_trait]
@@ -210,6 +212,7 @@ impl Target for GatedTarget {
     }
 
     async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+        self.removes.check().await?;
         self.inner.remove_deleted(batch).await
     }
 
@@ -293,6 +296,8 @@ struct Rig {
     event_ids: AtomicU64,
     /// Checked before each `target.validate`.
     validate: Faults,
+    /// Checked before each `target.remove_deleted`.
+    removes: Faults,
     /// Checked before each datastore write of the pipeline state.
     state_writes: Faults,
     /// Checked before every datastore write, the fence's included.
@@ -333,6 +338,7 @@ impl Rig {
             observer_down: Arc::default(),
             event_ids: AtomicU64::new(0),
             validate: Faults::default(),
+            removes: Faults::default(),
             state_writes: Faults::default(),
             writes: Faults::default(),
             mappings_down: Arc::default(),
@@ -433,6 +439,7 @@ impl Rig {
             target: Arc::new(GatedTarget {
                 inner: self.target.clone(),
                 validate: self.validate.clone(),
+                removes: self.removes.clone(),
             }),
             config: Arc::new(self.config.clone()),
             control: None,
@@ -1835,6 +1842,81 @@ async fn a_type_error_from_the_backfiller_halts_only_that_type() {
     let lists = stripe.lists.calls();
     rig.idle(S(60)).await;
     assert_eq!(stripe.lists.calls(), lists);
+    engine.shutdown(&rig).await;
+}
+
+/// As `Rig::live`, removing rows deleted longer ago than an hour.
+fn removing(kinds: &[EntityType]) -> Rig {
+    let rig = Rig::with(kinds, |s| {
+        no_sweeps(s);
+        s.schedule.remove_deleted_rows_after = Some(S(3600));
+    });
+    rig.passes_done();
+    rig
+}
+
+#[tokio::test]
+async fn a_removal_that_keeps_failing_is_a_notice_and_halts_nothing() {
+    let rig = removing(&[Customer]);
+    rig.removes.fail_next(10_000, unavailable("removal down"));
+    let engine = rig.start();
+    let id = "remove_deleted/customer/unavailable";
+    rig.until("the notice", || rig.has_error(id)).await;
+    assert_eq!(rig.removes.calls(), 1);
+
+    // Tried again an hour later: failing for far longer than the halt threshold.
+    rig.until_within("raised again", S(3700), || {
+        rig.state().errors.get(id).is_some_and(|r| r.count == 2)
+    })
+    .await;
+    assert_eq!(rig.removes.calls(), 2, "once an hour, not once a step");
+    let record = rig.state().errors[id].clone();
+    let failing_for = (record.last_seen - record.first_seen).to_std().unwrap();
+    assert!(failing_for > rig.settings.thresholds.halt_failing_task_after);
+    assert_eq!(record.scope, ErrorScope::Notice);
+    assert_eq!(record.component, "remove_deleted");
+    assert_eq!(record.kind, "unavailable");
+    assert!(!rig.halted());
+    assert_eq!(rig.state().run_state(true), RunState::Running);
+    assert_eq!(rig.count(restarts_of("backfiller")), 0);
+    let status = engine.status.snapshot();
+    assert_eq!(status.state, RunState::Running);
+    assert!(
+        status
+            .errors
+            .iter()
+            .any(|r| r.id == id && r.scope == ErrorScope::Notice),
+        "{:?}",
+        status.errors
+    );
+    assert!(!type_status(&engine, Customer).unwrap().halted);
+
+    // Live syncing goes on.
+    rig.polling().await;
+    rig.notify(Customer, "cus_1");
+    rig.until("the row", || rig.row(Customer, "cus_1").is_some())
+        .await;
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_successful_removal_clears_its_types_notice() {
+    let rig = removing(&[Customer]);
+    let refused = PortError::new(PortErrorKind::NotPermitted, "may not remove rows");
+    rig.removes.fail_next(1, refused);
+    let engine = rig.start();
+    let id = "remove_deleted/customer/not_permitted";
+    rig.until("the notice", || rig.has_error(id)).await;
+    assert_eq!(rig.state().errors[id].scope, ErrorScope::Notice);
+    assert!(!type_status(&engine, Customer).unwrap().halted);
+
+    rig.until_within("the next removal", S(3700), || rig.removes.calls() >= 2)
+        .await;
+    rig.until("cleared", || !rig.has_error(id)).await;
+    let cleared =
+        |k: &EventKind| matches!(k, EventKind::ErrorCleared { error_id } if error_id == id);
+    assert_eq!(rig.count(cleared), 1);
+    assert!(engine.status.snapshot().errors.is_empty());
     engine.shutdown(&rig).await;
 }
 

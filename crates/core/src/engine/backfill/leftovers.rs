@@ -151,7 +151,7 @@ impl Backfiller {
                 Ok(Fetch::DeletedStub { fetched_at }) if row.deleted => {
                     ops.push((
                         key.clone(),
-                        delete_op(key, fetched_at, true, settings, generation),
+                        delete_op(key, fetched_at, fetched_at, true, settings, generation),
                     ));
                 }
                 // A provisional delete that is still not found stays provisional; the
@@ -209,13 +209,17 @@ impl Backfiller {
         let _gate = self.deps.units.clone().lock_owned().await;
         let now = self.deps.clock.now();
         let page = self.scan(table, &record, after, permit, settings).await?;
-        // One provisional mark per row, live or provisionally deleted, dated at the
-        // pass's start (stage 4b D8); the target leaves an earlier mark's date alone.
+        // One provisional mark per row, live or provisionally deleted (stage 4b D8). It is
+        // dated now, so a row is never older as deleted than it has been marked, and a
+        // pass that started long ago cannot make it due for removal at once; its fetch
+        // time is the pass's start, the evidence. The target leaves an earlier mark's
+        // date alone, so a repeated unit keeps the first.
         let ops: Vec<(EntityKey, RowOp)> = self
             .entity_keys(table, &page)
             .into_iter()
             .map(|key| {
-                let op = delete_op(&key, record.started_at, false, settings, generation);
+                let started = record.started_at;
+                let op = delete_op(&key, now, started, false, settings, generation);
                 (key, op)
             })
             .collect();

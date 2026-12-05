@@ -513,11 +513,12 @@ async fn a_child_page_repeated_after_a_failed_save_marks_the_same_rows() {
         1,
         "the save is its one datastore write"
     );
+    // Marked at the time of the child page; fetched at the pass's start.
     let marked = gone.clone().map(|key| w.row(&key).unwrap());
     for row in &marked {
         assert_eq!(
-            (row.deleted_at, row.delete_confirmed),
-            (Some(t(SWEEP)), false)
+            (row.deleted_at, row.fetched_at, row.delete_confirmed),
+            (Some(t(SWEEP + 3)), t(SWEEP), false)
         );
     }
     let first: Vec<Event> = w.events()[events..].to_vec();
@@ -531,7 +532,8 @@ async fn a_child_page_repeated_after_a_failed_save_marks_the_same_rows() {
     )));
 
     // The repeat: the marked rows are no longer leftovers, so it gives them no op and
-    // sends no event, and they stay as the first attempt marked them.
+    // sends no event, and they stay as the first attempt marked them, its `deleted_at`
+    // included.
     w.clock.advance(S(1));
     let (writes, events) = (w.writes.calls(), w.events().len());
     let ops = gone.clone().map(|key| ops_on(&w, &key));
@@ -575,11 +577,13 @@ async fn child_rows_whose_child_or_parent_is_gone_are_marked_deleted() {
     w.stripe.delete(&Scope::Platform, Invoice, "in_2", true);
     w.run(&mut bf, 20).await;
 
+    // Marked at the time of the child page (the fourth step), fetched at the pass's
+    // start.
     for gone in ["il_1b", "il_2a", "il_2b"] {
         let row = w.row(&line(gone)).unwrap();
         assert_eq!(
-            (row.deleted_at, row.delete_confirmed),
-            (Some(t(SWEEP)), false),
+            (row.deleted_at, row.fetched_at, row.delete_confirmed),
+            (Some(t(SWEEP + 3)), t(SWEEP), false),
             "{gone}"
         );
     }
@@ -926,8 +930,8 @@ async fn children_of_a_parent_that_could_not_be_projected_are_not_marked() {
     w.run(&mut bf, 20).await;
     let row = w.row(&line("il_2b")).unwrap();
     assert_eq!(
-        (row.deleted_at, row.delete_confirmed),
-        (Some(t(next)), false)
+        (row.deleted_at, row.fetched_at, row.delete_confirmed),
+        (Some(t(next + 3)), t(next), false)
     );
     for kept in ["il_1a", "il_1b", "il_2a"] {
         assert!(w.row(&line(kept)).is_some(), "{kept}");
@@ -1053,4 +1057,50 @@ async fn a_revived_leftover_whose_save_fails_stays_live() {
     assert_eq!(row.deleted_at, None);
     assert!(row.fetched_at > t(SWEEP));
     assert_eq!(w.state().await.done[&Customer].started_at, t(SWEEP));
+}
+
+#[tokio::test]
+async fn a_child_row_marked_by_a_long_pass_is_not_removed_before_its_period() {
+    const HOUR: u64 = 3600;
+    let w = World::build(&[Invoice, InvoiceLineItem], true, |s| {
+        s.schedule.remove_deleted_rows_after = Some(S(HOUR));
+    })
+    .await;
+    invoice(&w, "in_1", &["il_1a", "il_1b"]);
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    invoice(&w, "in_1", &["il_1a"]);
+    // The removal falls due first; the sweep starts a second later.
+    for did in [Did::Removed, Did::Started, Did::Listed, Did::Leftovers] {
+        assert_eq!(w.step(&mut bf).await.unwrap().did, did);
+        w.clock.advance(S(1));
+    }
+    let start = t(SWEEP + 1);
+    assert_eq!(w.state().await.passes[&Invoice].started_at, start);
+    // The pass started two hours before its child page: the removal falls due first.
+    w.clock.advance(S(2 * HOUR));
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Removed);
+    w.clock.advance(S(1));
+    let page = w.now();
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.rows_written), (Did::Leftovers, 1));
+    let marked = w.row(&line("il_1b")).unwrap();
+    assert_eq!(
+        (
+            marked.deleted_at,
+            marked.fetched_at,
+            marked.delete_confirmed
+        ),
+        (Some(page), start, false),
+        "deleted at the time of the child page, fetched at the pass's start"
+    );
+
+    // The next removal, an hour after the last: the row has been deleted for less than
+    // the period, so it stays.
+    w.clock.advance(S(HOUR - 1));
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.rows_removed), (Did::Removed, 0));
+    assert_eq!(w.row(&line("il_1b")).unwrap(), marked);
+    assert!(w.row(&line("il_1a")).is_some());
 }

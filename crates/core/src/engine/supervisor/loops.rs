@@ -133,6 +133,43 @@ impl Runner {
         }
     }
 
+    /// Raises each failed removal of deleted rows as a notice,
+    /// `remove_deleted/{type}/{kind}`, which halts nothing; returns once the coordinator
+    /// has.
+    async fn raise_removal_errors(&self, errors: &[(EntityType, PortError)]) {
+        for (kind, error) in errors {
+            let error_kind = kind_name(error.kind);
+            self.raise(Raise {
+                id: format!("{}{error_kind}", removal_prefix(*kind)),
+                scope: ErrorScope::Notice,
+                kind: error_kind.into(),
+                message: error.to_string(),
+            })
+            .await;
+        }
+    }
+
+    /// Clears the removal notices of the types whose removal succeeded, whatever their
+    /// kind; returns once the coordinator has.
+    async fn clear_removal_notices(&self, removed_from: &[EntityType]) {
+        if removed_from.is_empty() {
+            return;
+        }
+        let prefixes = removed_from
+            .iter()
+            .map(|kind| removal_prefix(*kind))
+            .collect();
+        let (done, cleared) = oneshot::channel();
+        if self
+            .ctx
+            .messages
+            .send(Message::ClearNotices { prefixes, done })
+            .is_ok()
+        {
+            let _ = cleared.await;
+        }
+    }
+
     /// The session's permit, if the lease still gives it now.
     fn permit(&self) -> Option<Permit> {
         self.lease
@@ -170,6 +207,11 @@ impl Runner {
             let _ = raised.await;
         }
     }
+}
+
+/// The start of the ID of every removal notice of `kind`: `remove_deleted/{type}/`.
+fn removal_prefix(kind: EntityType) -> String {
+    format!("remove_deleted/{}/", kind.as_str())
 }
 
 /// Resolves once `stop` is true (or its sender is gone).
@@ -332,7 +374,8 @@ pub(super) async fn work_loop(
 /// The backfiller's loop. It goes on at once after a step that did something, and after
 /// an idle one sleeps until the step's `idle_until`. A type error halts its type: the
 /// backfiller repeats the unit until the type is in the halted set, which is read again
-/// before every step.
+/// before every step. A failed removal of deleted rows is a notice, which halts nothing,
+/// and a later successful removal for the type clears it.
 pub(super) async fn backfill_loop(
     mut runner: Runner,
     platform: AccountId,
@@ -385,6 +428,8 @@ pub(super) async fn backfill_loop(
                 runner
                     .raise_type_errors("backfill", &report.type_errors)
                     .await;
+                runner.raise_removal_errors(&report.removal_errors).await;
+                runner.clear_removal_notices(&report.removed_from).await;
                 ctx.live(|live| live.passed(now, &report, backfiller.state()));
                 match report.did {
                     Did::Idle => report.idle_until.map_or(PASS_IDLE, |until| {

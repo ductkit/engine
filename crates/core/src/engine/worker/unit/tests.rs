@@ -373,7 +373,7 @@ impl World {
 
     /// Marks `key`'s row deleted in the target, as read at `at`.
     async fn mark(&self, key: &EntityKey, at: Timestamp, confirmed: bool) {
-        let op = delete_op(key, at, confirmed, &self.settings, FIRST_GENERATION);
+        let op = delete_op(key, at, at, confirmed, &self.settings, FIRST_GENERATION);
         self.target
             .apply(&ApplyBatch {
                 deadline: t(1_000_000),

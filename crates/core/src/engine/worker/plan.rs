@@ -57,6 +57,7 @@ pub fn plan(
             let op = delete_op(
                 key,
                 fetched_at,
+                fetched_at,
                 decision == DeleteDecision::ConfirmDelete,
                 settings,
                 generation_of(generations, key.kind),
@@ -121,9 +122,13 @@ fn upsert(
     Ok((row.key.clone(), op))
 }
 
-/// The op that marks `key`'s row deleted, `confirmed` or provisionally (rule 4).
+/// The op that marks `key`'s row deleted at `deleted_at`, on evidence fetched at
+/// `fetched_at`, `confirmed` or provisionally (rule 4). The worker and a listed type's
+/// leftovers pass the fetch time for both; a child type's leftovers pass the time of
+/// their page for `deleted_at` and the pass's start for `fetched_at`.
 pub(crate) fn delete_op(
     key: &EntityKey,
+    deleted_at: Timestamp,
     fetched_at: Timestamp,
     confirmed: bool,
     settings: &Settings,
@@ -133,7 +138,7 @@ pub(crate) fn delete_op(
     RowOp::MarkDeleted {
         table,
         key: row_key(key),
-        deleted_at: fetched_at,
+        deleted_at,
         fetched_at,
         generation,
         confirmed,
@@ -185,7 +190,7 @@ mod tests {
 
     fn delete_step(confirmed: bool) -> Step {
         let s = settings();
-        let op = delete_op(&key("cus_1"), t(10), confirmed, &s, FIRST_GENERATION);
+        let op = delete_op(&key("cus_1"), t(10), t(10), confirmed, &s, FIRST_GENERATION);
         Step::Write {
             ops: vec![(key("cus_1"), op)],
         }

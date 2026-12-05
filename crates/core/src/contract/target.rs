@@ -9,6 +9,11 @@
 //!
 //! A stub sets no mapped column, and the suite expects each to read back as null, so a
 //! driver's test table must not define defaults on mapped columns.
+//!
+//! `remove_deleted` works on the whole table, not on the suite's own rows, and the
+//! `remove_deleted` block checks exact counts. So the table must hold no deleted rows
+//! from an earlier run (one stopped part-way, say) or from the driver's own tests: give
+//! each run a fresh table, or empty it first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -110,6 +110,12 @@ pub struct PassReport {
     pub handed_over: usize,
     /// With `Did::Removed`: rows the target removed.
     pub rows_removed: usize,
+    /// With `Did::Removed`: the types whose removal call succeeded.
+    pub removed_from: Vec<EntityType>,
+    /// With `Did::Removed`: the types whose removal call failed, with the error. Neither
+    /// a type error nor a failed step: the removal is optional, and is tried again an
+    /// hour later.
+    pub removal_errors: Vec<(EntityType, PortError)>,
     /// Problems confined to a type; nothing of the unit was saved.
     pub type_errors: Vec<(EntityType, PortError)>,
     /// With `Did::Idle`: when to look again at the latest.
@@ -128,6 +134,8 @@ impl PassReport {
             rows_written: 0,
             handed_over: 0,
             rows_removed: 0,
+            removed_from: Vec::new(),
+            removal_errors: Vec::new(),
             type_errors: Vec::new(),
             idle_until: None,
             last_apply: None,

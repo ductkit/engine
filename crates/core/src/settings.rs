@@ -239,6 +239,13 @@ pub enum SettingsWarning {
     /// `schedule.remove_deleted_rows_after` is set: a deleted row stays visible, marked
     /// as deleted, until it has been deleted for `after`.
     DeletedRowsStayVisible { after: Duration },
+    /// `schedule.remove_deleted_rows_after` is shorter than `schedule.sweep_interval`: a
+    /// row marked deleted by mistake can be removed before a sweep has looked at it again
+    /// and restored it.
+    RemovalBeforeNextSweep {
+        after: Duration,
+        sweep_interval: Duration,
+    },
 }
 
 impl fmt::Display for SettingsWarning {
@@ -250,6 +257,18 @@ impl fmt::Display for SettingsWarning {
                  once it has been deleted for {}. Until then it stays in the table, marked \
                  as deleted. Keep filtering on the deleted_at column in every query.",
                 duration::format(after)
+            ),
+            SettingsWarning::RemovalBeforeNextSweep {
+                after,
+                sweep_interval,
+            } => write!(
+                f,
+                "schedule.remove_deleted_rows_after ({}) is shorter than \
+                 schedule.sweep_interval ({}): a row marked deleted by mistake can be \
+                 removed before the next sweep has checked it again. Set the period longer \
+                 than the sweep interval.",
+                duration::format(after),
+                duration::format(sweep_interval)
             ),
         }
     }
@@ -364,11 +383,20 @@ impl Settings {
 
     /// What the user should know about these settings; empty when nothing.
     pub fn warnings(&self) -> Vec<SettingsWarning> {
-        self.schedule
-            .remove_deleted_rows_after
-            .map(|after| SettingsWarning::DeletedRowsStayVisible { after })
-            .into_iter()
-            .collect()
+        let mut warnings = Vec::new();
+        let Some(after) = self.schedule.remove_deleted_rows_after else {
+            return warnings;
+        };
+        warnings.push(SettingsWarning::DeletedRowsStayVisible { after });
+        if let Some(sweep_interval) = self.schedule.sweep_interval
+            && after < sweep_interval
+        {
+            warnings.push(SettingsWarning::RemovalBeforeNextSweep {
+                after,
+                sweep_interval,
+            });
+        }
+        warnings
     }
 }
 
@@ -557,6 +585,40 @@ mod tests {
             "schedule.remove_deleted_rows_after is set: a deleted row is removed only once \
              it has been deleted for 30d. Until then it stays in the table, marked as \
              deleted. Keep filtering on the deleted_at column in every query."
+        );
+    }
+
+    #[test]
+    fn a_removal_period_shorter_than_the_sweep_interval_warns() {
+        let hour = Duration::from_secs(3600);
+        let mut s = minimal();
+        s.schedule.remove_deleted_rows_after = Some(hour);
+        assert_eq!(s.schedule.sweep_interval, Some(24 * hour), "the default");
+        assert_eq!(
+            s.warnings(),
+            vec![
+                SettingsWarning::DeletedRowsStayVisible { after: hour },
+                SettingsWarning::RemovalBeforeNextSweep {
+                    after: hour,
+                    sweep_interval: 24 * hour,
+                },
+            ]
+        );
+        assert_eq!(
+            s.warnings()[1].to_string(),
+            "schedule.remove_deleted_rows_after (1h) is shorter than schedule.sweep_interval \
+             (1d): a row marked deleted by mistake can be removed before the next sweep has \
+             checked it again. Set the period longer than the sweep interval."
+        );
+
+        // Not when the period is at least the interval, nor without sweeps.
+        s.schedule.remove_deleted_rows_after = Some(24 * hour);
+        assert_eq!(s.warnings().len(), 1);
+        s.schedule.remove_deleted_rows_after = Some(hour);
+        s.schedule.sweep_interval = None;
+        assert_eq!(
+            s.warnings(),
+            vec![SettingsWarning::DeletedRowsStayVisible { after: hour }]
         );
     }
 

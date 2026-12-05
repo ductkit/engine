@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 
-use super::{Backfiller, Did, PassContext, PassReport, fails_the_step, later};
+use super::{Backfiller, Did, PassContext, PassReport, later};
 use crate::engine::lease_keeper::Permit;
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::PortError;
@@ -24,11 +24,13 @@ impl Backfiller {
     /// When the setting is on and the removal is due: one `Target::remove_deleted` call
     /// of at most `REMOVE_DELETED_LIMIT` rows for each mapped type that is not halted, in
     /// `EntityType` order, each under a fresh permit and bounded by `CALL_TIMEOUT`. The
-    /// next removal is due an hour on, or at once if a table gave a full batch. `None`
-    /// when no call was made.
+    /// next removal is due an hour on, or at once if a table gave a full batch and no
+    /// call failed. `None` when no call was made.
     ///
-    /// A permanent error is its type's error and the other types go on; any other error
-    /// fails the step, and the removal stays due.
+    /// The removal is optional, so a failing call, whatever its error, neither fails the
+    /// step nor is a type error: it is reported in `removal_errors`, the other types go
+    /// on, and the removal is tried again an hour later. The clock-skew check and a lapsed
+    /// permit still fail the step, as before any target write.
     pub(super) async fn remove_deleted(
         &mut self,
         permit: Permit,
@@ -74,13 +76,15 @@ impl Backfiller {
             match removed {
                 Ok(n) => {
                     report.rows_removed += n as usize;
+                    report.removed_from.push(kind);
                     full |= n >= REMOVE_DELETED_LIMIT;
                 }
-                Err(e) if fails_the_step(&e) => return Err(e),
-                Err(e) => report.type_error(kind, e),
+                Err(e) => report.removal_errors.push((kind, e)),
             }
         }
-        self.remove_due = (!full).then(|| later(now, REMOVE_DELETED_EVERY));
+        // A failed call waits the hour, so that pass work goes on meanwhile.
+        let again_at_once = full && report.removal_errors.is_empty();
+        self.remove_due = (!again_at_once).then(|| later(now, REMOVE_DELETED_EVERY));
         Ok(Some(report))
     }
 }

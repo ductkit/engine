@@ -772,6 +772,19 @@ impl Coordinator {
                 let _ = done.send(());
                 end
             }
+            Message::ClearNotices { prefixes, done } => {
+                let clears: Vec<String> = records
+                    .state
+                    .iter()
+                    .flat_map(|state| state.errors.values())
+                    .filter(|record| record.scope == ErrorScope::Notice)
+                    .filter(|record| prefixes.iter().any(|p| record.id.starts_with(p.as_str())))
+                    .map(|record| record.id.clone())
+                    .collect();
+                let end = self.apply_changes(records, Vec::new(), clears).await;
+                let _ = done.send(());
+                end
+            }
             Message::Control(request) => self.command(records, request).await,
         }
     }
@@ -797,11 +810,12 @@ impl Coordinator {
     }
 
     /// Answers messages while there is no session; never returns. A command that
-    /// needs the lease is refused; a raise left over from an ended session is dropped.
+    /// needs the lease is refused; a raise or clear left over from an ended session is
+    /// dropped.
     pub(super) async fn standby(&mut self) {
         while let Some(message) = self.messages.recv().await {
             match message {
-                Message::Raise { done, .. } => {
+                Message::Raise { done, .. } | Message::ClearNotices { done, .. } => {
                     let _ = done.send(());
                 }
                 Message::Control(request) => {

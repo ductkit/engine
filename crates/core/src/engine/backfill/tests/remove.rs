@@ -153,8 +153,17 @@ async fn a_full_batch_is_followed_at_once_by_another() {
     assert_eq!(removes(&w).len(), 2);
 }
 
+/// `report`'s removal errors, as (type, kind).
+fn removal_errors(report: &PassReport) -> Vec<(EntityType, PortErrorKind)> {
+    report
+        .removal_errors
+        .iter()
+        .map(|(k, e)| (*k, e.kind))
+        .collect()
+}
+
 #[tokio::test]
-async fn a_halted_type_is_left_alone_and_a_permanent_error_is_a_type_error() {
+async fn a_halted_type_is_left_alone_and_a_permanent_error_is_reported_not_a_type_error() {
     let mut w = world(&[Customer, Product, Subscription], Some(S(30 * DAY))).await;
     let rows = [
         key(Customer, "cus_1"),
@@ -168,12 +177,12 @@ async fn a_halted_type_is_left_alone_and_a_permanent_error_is_a_type_error() {
 
     let report = w.step(&mut bf).await.unwrap();
     assert_eq!((report.did, report.rows_removed), (Did::Removed, 1));
-    let errors: Vec<(EntityType, PortErrorKind)> = report
-        .type_errors
-        .iter()
-        .map(|(k, e)| (*k, e.kind))
-        .collect();
-    assert_eq!(errors, [(Customer, PortErrorKind::Invalid)]);
+    assert_eq!(
+        removal_errors(&report),
+        [(Customer, PortErrorKind::Invalid)]
+    );
+    assert!(report.type_errors.is_empty(), "not a type error");
+    assert_eq!(report.removed_from, [Subscription]);
     assert_eq!(
         removes(&w).into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
         ["subscription"],
@@ -185,24 +194,65 @@ async fn a_halted_type_is_left_alone_and_a_permanent_error_is_a_type_error() {
 }
 
 #[tokio::test]
-async fn a_transient_error_fails_the_step_and_the_removal_is_tried_again() {
-    let w = world(&[Customer], Some(S(30 * DAY))).await;
+async fn a_failing_call_is_tried_again_an_hour_later_and_passes_go_on_meanwhile() {
+    // The customer type has never had a pass; the product's is done.
+    let w = World::build(&[Customer, Product], true, |s| {
+        s.schedule.remove_deleted_rows_after = Some(S(30 * DAY));
+    })
+    .await;
+    w.put(keys::pass_done(&Scope::Platform, Product), &done_at(500))
+        .await;
+    w.customers(1);
     let old = key(Customer, "cus_old");
     deleted_at(&w, std::slice::from_ref(&old), before(w.now(), S(31 * DAY))).await;
-    // The removal call itself fails, after the skew check succeeded.
+    // More than one batch of products, so their table gives a full batch.
+    let products: Vec<EntityKey> = (0..=REMOVE_DELETED_LIMIT)
+        .map(|i| key(Product, &format!("prod_{i:04}")))
+        .collect();
+    deleted_at(&w, &products, before(w.now(), S(31 * DAY))).await;
+    // The first removal call, the customer's, fails after the skew check succeeded.
     w.seen.lock().unwrap().fail_remove = Some(unavailable());
     let mut bf = w.backfiller();
 
+    let first = w.now();
+    let report = w.step(&mut bf).await.expect("the step does not fail");
+    assert_eq!(report.did, Did::Removed);
     assert_eq!(
-        w.step(&mut bf).await.unwrap_err().kind,
-        PortErrorKind::Unavailable
+        removal_errors(&report),
+        [(Customer, PortErrorKind::Unavailable)]
     );
-    assert!(
-        w.seen.lock().unwrap().fail_remove.is_none(),
-        "the removal was tried"
+    assert!(report.type_errors.is_empty());
+    assert_eq!(
+        report.removed_from,
+        [Product],
+        "the other type is still tried"
     );
+    assert_eq!(report.rows_removed, REMOVE_DELETED_LIMIT as usize);
     assert!(w.row(&old).is_some());
+
+    // A failed call makes the next removal due an hour on, even after a full batch:
+    // the pass runs meanwhile.
+    w.clock.advance(S(1));
+    let reports = w.run(&mut bf, 20).await;
+    assert!(reports.iter().all(|r| r.did != Did::Removed), "{reports:?}");
+    assert_eq!(reports[0].did, Did::Started);
+    assert!(
+        w.state().await.done.contains_key(&Customer),
+        "the pass completed"
+    );
+    assert!(w.row(&cus(0)).is_some());
+    assert_eq!(
+        removes(&w),
+        [("product".into(), before(first, S(30 * DAY)))]
+    );
+
+    w.advance_to(first + TimeDelta::seconds(3599));
+    assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Idle);
+    w.clock.advance(S(1));
     let report = w.step(&mut bf).await.unwrap();
-    assert_eq!((report.did, report.rows_removed), (Did::Removed, 1));
-    assert!(w.row(&old).is_none());
+    assert_eq!((report.did, report.rows_removed), (Did::Removed, 2));
+    assert!(report.removal_errors.is_empty());
+    assert_eq!(report.removed_from, [Customer, Product]);
+    assert!(w.row(&old).is_none(), "tried again an hour later");
+    assert!(products.iter().all(|k| w.row(k).is_none()));
 }
