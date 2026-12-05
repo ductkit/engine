@@ -3,15 +3,17 @@
 //! taken in order: the listed type, then each covered child type in `EntityType` order.
 //!
 //! The scan leaves out rows with a confirmed delete, so they cost a pass nothing; a
-//! leftover marked deleted is provisionally deleted.
+//! leftover marked deleted is provisionally deleted (stage 4b D5).
 //!
 //! A listed type's leftovers are retrieved (D4). A live one is written like a page row,
-//! with its children; the target decides whether that restores a deleted row. A live
-//! row that is not live in Stripe is handed to the notification worker, which applies
-//! rule 4 with its recheck. A provisionally deleted row is settled here and never handed
-//! over: a deleted stub confirms its delete, and "not found" restamps it. A child type's
-//! leftovers each get one provisional mark dated at the pass's start, without a retrieve
-//! (D5): their parent was listed or retrieved in this pass with its whole child list.
+//! with its children; the target decides whether that restores a deleted row. One that
+//! cannot be projected is handed to the worker, which parks it (D16). A live row that is
+//! not live in Stripe is handed to the notification worker, which applies rule 4 with
+//! its recheck (stage 4b D7). A provisionally deleted row is settled here instead
+//! (stage 4b D6): a deleted stub confirms its delete, "not found" restamps it, and a
+//! failed retrieve leaves it as it is. A child type's leftovers each get one provisional
+//! mark dated at the pass's start, without a retrieve (D5; stage 4b D8): their parent was
+//! listed or retrieved in this pass with its whole child list.
 //!
 //! Every unit keeps the usual order of effects (rule 6). A page of leftovers is found by
 //! a scan that its own target write changes: a written, restamped or marked row is no
@@ -129,13 +131,6 @@ impl Backfiller {
         // written, so no child row of this pass can be judged a leftover.
         let mut unseen = false;
         for ((row, key), fetch) in page.rows.iter().zip(&keys).zip(fetched) {
-            // What cannot be settled here: a live row goes to the worker; a
-            // provisionally deleted one is left as it is, never handed over (D6).
-            let unsettled = |handed: &mut Vec<EntityKey>| {
-                if !row.deleted {
-                    handed.push(key.clone());
-                }
-            };
             match fetch {
                 Ok(Fetch::Live {
                     row: live,
@@ -143,9 +138,10 @@ impl Backfiller {
                 }) => {
                     // The target decides whether the row, or a child, is restored.
                     match plan_sighting(&live, &children, settings, ctx.generations) {
-                        // D16: a value that does not fit its column; the worker parks it.
+                        // D16: a value that does not fit its column; the worker parks it,
+                        // whether or not the row is deleted.
                         Err(_) => {
-                            unsettled(&mut handed);
+                            handed.push(key.clone());
                             unseen = true;
                         }
                         Ok(planned) => ops.extend(planned),
@@ -170,9 +166,13 @@ impl Backfiller {
                 }
                 // A permanent error says nothing about the children. The row is not
                 // restamped: it stays a leftover, so a repeat of this unit after a
-                // failed save retrieves it again and sets the flag again.
+                // failed save retrieves it again and sets the flag again. A live row
+                // goes to the worker; a provisionally deleted one is left as it is,
+                // never handed over (stage 4b D6).
                 Err(_) => {
-                    unsettled(&mut handed);
+                    if !row.deleted {
+                        handed.push(key.clone());
+                    }
                     unseen = true;
                 }
             }
@@ -210,7 +210,7 @@ impl Backfiller {
         let now = self.deps.clock.now();
         let page = self.scan(table, &record, after, permit, settings).await?;
         // One provisional mark per row, live or provisionally deleted, dated at the
-        // pass's start (D8); the target leaves an earlier mark's date alone.
+        // pass's start (stage 4b D8); the target leaves an earlier mark's date alone.
         let ops: Vec<(EntityKey, RowOp)> = self
             .entity_keys(table, &page)
             .into_iter()

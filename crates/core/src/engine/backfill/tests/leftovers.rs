@@ -355,7 +355,7 @@ async fn a_row_with_a_confirmed_delete_is_not_a_leftover() {
     w.stripe.delete(&Scope::Platform, Customer, "cus_000", true);
     w.run(&mut bf, 20).await;
 
-    // D5: the scan leaves out a row with a confirmed delete, so the sweep neither
+    // Stage 4b D5: the scan leaves out a row with a confirmed delete, so the sweep neither
     // retrieves nor restamps it.
     let row = w.row(&cus(0)).unwrap();
     assert_eq!(
@@ -530,24 +530,30 @@ async fn a_child_page_repeated_after_a_failed_save_marks_the_same_rows() {
         }
     )));
 
-    // The repeat: the marked rows are no longer leftovers; any mark it gives one
-    // again changes nothing.
+    // The repeat: the marked rows are no longer leftovers, so it gives them no op and
+    // sends no event, and they stay as the first attempt marked them.
     w.clock.advance(S(1));
     let (writes, events) = (w.writes.calls(), w.events().len());
+    let ops = gone.clone().map(|key| ops_on(&w, &key));
     let report = w.step(&mut bf).await.unwrap();
-    assert_eq!(report.did, Did::Leftovers);
+    assert_eq!((report.did, report.rows_written), (Did::Leftovers, 0));
     assert_eq!(
         w.writes.calls() - writes,
         1,
         "the save is its one datastore write"
     );
-    assert!(w.events()[events..].iter().all(|e| matches!(
-        e.kind,
-        EventKind::EntityWritten {
-            outcome: RowOutcome::Unchanged,
-            ..
-        }
-    )));
+    assert_eq!(
+        gone.clone().map(|key| ops_on(&w, &key)),
+        ops,
+        "no op for them"
+    );
+    let again = &w.events()[events..];
+    assert!(
+        !again
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::EntityWritten { .. })),
+        "{again:?}"
+    );
     assert_eq!(gone.clone().map(|key| w.row(&key).unwrap()), marked);
     w.run(&mut bf, 20).await;
 
@@ -928,6 +934,31 @@ async fn children_of_a_parent_that_could_not_be_projected_are_not_marked() {
     }
     completed_both(&w, t(next)).await;
     children_unseen(&w, false).await;
+}
+
+#[tokio::test]
+async fn a_deleted_leftover_live_again_that_cannot_be_projected_is_handed_to_the_worker() {
+    let w = totals_world().await;
+    invoice_with_total(&w, "in_1", &["il_1a"], json!(5));
+    let mut bf = w.backfiller();
+    first_pass(&w, &mut bf).await;
+
+    let in_1 = key(Invoice, "in_1");
+    mark_row_deleted(&w, &in_1, t(1500), false).await;
+    let before = w.row(&in_1).unwrap();
+    invoice_with_total(&w, "in_1", &["il_1a"], json!("lots"));
+    w.stripe.hide_from_lists("in_1");
+    w.run(&mut bf, 20).await;
+
+    // D16: it cannot be written, so the worker parks it, deleted or not.
+    assert_eq!(retrieves(&w, Invoice, "in_1"), 1);
+    assert_eq!(w.row(&in_1).unwrap(), before, "the row is unchanged");
+    let records = w.records().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, in_1);
+    assert!(!deleted_any(&w));
+    completed_both(&w, t(SWEEP)).await;
+    children_unseen(&w, true).await;
 }
 
 #[tokio::test]
