@@ -12,7 +12,7 @@ One collection per mapped table, one document per row. The reserved and mapped c
 - Timestamps are BSON dates, millisecond precision. The port carries microseconds and lets a driver truncate finer values, so the driver truncates every incoming timestamp (`fetched_at`, `deleted_at`) to milliseconds before it builds the pipeline AND before it feeds the same value to the Rust-side `decide_upsert` (2, Outcome). Both sides then compare the same millisecond values, and two fetches that differ only below a millisecond tie (a tie is older).
 - `snapshot` is stored as the **canonical JSON string** of the snapshot (object keys sorted recursively, numbers written as serde_json writes them). This matters: MongoDB's `$eq` on embedded documents is key-order sensitive, and on numbers it treats `1` and `1.0` as equal, while the guard (`decide_upsert`) treats key order as irrelevant and `1` and `1.0` as different. A canonical string makes plain string equality agree with the guard exactly.
 - A live row has `deleted_at: null` and `delete_confirmed: false`. A deleted row has a non-null `deleted_at`; `delete_confirmed` says whether the delete is confirmed (final) or provisional (restored by a newer sighting, rule 3). A row is never removed by a delete.
-- A stub is the row a delete of an entity never written inserts: the key, the reserved fields, every mapped field `null` and `snapshot: null` (BSON null, read back as JSON `null`).
+- A stub is the row a delete of an entity never written inserts: the key, the reserved fields and `snapshot: null` (BSON null, read back as JSON `null`). The op names no mapped field and the stub sets none, so every mapped field is absent from the document; the driver reads an absent field back as null. (The driver is never given the mapped field names in a `MarkDeleted`, and needs none.)
 - Values inside pipelines are wrapped as `{ $literal: v }` so a string starting with `$` is not read as a field path. The wrapper is left out below for readability.
 
 Notation: `K = { account: "acct_1", id: "cus_1" }`, `F` = the op's `fetched_at`, `G` = generation, `S` = canonical snapshot string, `D` = batch deadline, `DA` = `deleted_at`, `C` = the mark's `confirmed`.
@@ -125,13 +125,12 @@ db.customers.findOneAndUpdate(
 where
 
 ```js
-STUB = { email: null, created: null, /* every mapped column, null */
-         snapshot: null, fetched_at: F, generation: G,
+STUB = { snapshot: null, fetched_at: F, generation: G,     // no mapped field: each stays absent
          deleted_at: DA, delete_confirmed: C,
          changed_at: "$$NOW" }      // only when the mapping has a changed-at column
 ```
 
-The branch order is the order of `decide_mark`: insert a stub, mark a live row, confirm a provisional delete, touch. There is no fetched-at guard: a delete applies whatever the row's `fetched_at` is, and `fetched_at` only moves forwards (`$max`), so a provisional mark lifts it to its evidence's and rule 3 then decides the restore (2). The stub insert, the mark and the confirm are each this one atomic command. `changed_at` is `$$NOW`, the server's clock at the write, not `DA`; the confirm moves it, since a field the user can see changed, and keeps `deleted_at`; the touch leaves `deleted_at`, `delete_confirmed` and `changed_at` alone.
+The branch order is the order of `decide_mark`: insert a stub, mark a live row, confirm a provisional delete, touch. There is no fetched-at guard: a delete applies whatever the row's `fetched_at` is, and `fetched_at` only moves forwards (`$max`), so a provisional mark lifts it to its evidence's and rule 3 then decides the restore (2). The stub insert, the mark and the confirm are each this one atomic command: the stub branch merges `STUB` into the document just created from `K`, so the inserted document holds the key, the reserved fields and the snapshot and nothing else, built from the op's values alone. A later restore (2) writes every mapped field through `FULL`. `changed_at` is `$$NOW`, the server's clock at the write, not `DA`; the confirm moves it, since a field the user can see changed, and keeps `deleted_at`; the touch leaves `deleted_at`, `delete_confirmed` and `changed_at` alone.
 
 **Outcome.** From the pre-image, by the same `decide_mark`: no pre-image (stub inserted), a live row (marked) or a provisional row with `C` true (confirmed) is `Deleted`; anything else is `Unchanged`. A mark never answers `NotFound`. Past the deadline the command fails with the error of 2.1, mapped to `PastDeadline`. A concurrent first insert is retried on E11000 as for the upsert.
 
@@ -181,7 +180,7 @@ MongoDB has no column catalogue, so the contract's Validate line is met through 
 - `MissingColumn` for each reserved or mapped field that the validator's `properties` does not name; with no validator at all, every column is missing;
 - `IncompatibleColumn { column, expected, found }` when the validator's `bsonType` for a field cannot hold the mapped column type (`found` is that `bsonType`);
 - `KeyNotUnique` when there is no unique index on (account, id);
-- `NotNullable { column }` for each mapped field, and the snapshot field, whose `bsonType` does not admit `"null"`: a stub writes them null.
+- `NotNullable { column }` for the snapshot field when its `bsonType` does not admit `"null"` (a stub writes it null), and for each mapped field the validator lists in `required` (a stub leaves it absent, which such a validator refuses).
 
 ## 8. Differences the MongoDB driver must handle, none changing the contract
 

@@ -47,8 +47,8 @@ pub fn decide_upsert(
 /// What a delete mark does to the row it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkDecision {
-    /// No row: insert a stub, its key and reserved columns with every mapped column
-    /// null and the snapshot JSON `null`. Outcome `Deleted`.
+    /// No row: insert a stub, its key and reserved columns and the snapshot JSON
+    /// `null`, setting no mapped column. Outcome `Deleted`.
     InsertStub,
     /// A live row: set `deleted_at` and the marker. Outcome `Deleted`.
     Mark,

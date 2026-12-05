@@ -49,7 +49,8 @@ type Rows = BTreeMap<(AccountId, String), MemoryRow>;
 struct Table {
     /// Column names the table was created with.
     columns: HashSet<String>,
-    /// The mapped columns, in mapping order: a stub holds each of them null.
+    /// The mapped columns, in mapping order: the table's own knowledge of its columns,
+    /// used to read a stub's unset columns back as null.
     mapped: Vec<String>,
     /// Columns created refusing nulls.
     not_null: HashSet<String>,
@@ -314,12 +315,11 @@ fn apply_op(table: &mut Table, key: &RowKey, op: &RowOp, now: Timestamp) -> RowO
             let (deleted_at, fetched_at) = (micros(*deleted_at), micros(*fetched_at));
             let decision = decide_mark(rows.get(&slot).map(MemoryRow::mark), *confirmed);
             if decision == MarkDecision::InsertStub {
+                // The op sets no mapped column. This table defines no defaults, so its
+                // unset columns read back as null, as in a database.
+                let unset = table.mapped.iter().map(|c| (c.clone(), ColumnValue::Null));
                 let stub = MemoryRow {
-                    columns: table
-                        .mapped
-                        .iter()
-                        .map(|c| (c.clone(), ColumnValue::Null))
-                        .collect(),
+                    columns: unset.collect(),
                     snapshot: serde_json::Value::Null,
                     fetched_at,
                     changed_at: now,

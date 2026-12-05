@@ -555,12 +555,13 @@ pub struct RowLog {
 
 impl RowLog {
     /// Reads the rows `recorder` saw written since the last call. A stub (a delete of an
-    /// entity never written: snapshot JSON `null`) holds no state and is seen as no row.
+    /// entity never written: marked deleted, snapshot JSON `null`) holds no state and is
+    /// seen as no row; a live row with a null snapshot is kept, and matches no state.
     pub fn observe(&mut self, recorder: &Recorder) {
         for key in recorder.take_touched() {
             let now = row_of(&recorder.inner, &key)
-                .map(|r| r.snapshot)
-                .filter(|snapshot| !snapshot.is_null());
+                .filter(|r| !(r.snapshot.is_null() && r.deleted_at.is_some()))
+                .map(|r| r.snapshot);
             let seen = self.seen.entry(key).or_default();
             if seen.last() != Some(&now) {
                 seen.push(now);

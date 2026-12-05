@@ -6,6 +6,9 @@
 //! the `deleted` flag of a provisional delete; rows with a confirmed delete are left
 //! out), uses its own fresh account and row IDs, and never controls the target's clock:
 //! deadlines are built from `target.now()`.
+//!
+//! A stub sets no mapped column, and the suite expects each to read back as null, so a
+//! driver's test table must not define defaults on mapped columns.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -128,8 +131,8 @@ impl Want {
         }
     }
 
-    /// A stub: every mapped column null, the snapshot JSON `null`, deleted at
-    /// `deleted_at`.
+    /// A stub: no mapped column set (each reads back null, the test table having no
+    /// defaults), the snapshot JSON `null`, deleted at `deleted_at`.
     fn stub(deleted_at: i64, fetched_at: i64, generation: u32, changed: Changed) -> Self {
         Want {
             at: None,
@@ -643,7 +646,7 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         };
         cx.check("MarkDeleted stub", &k, row(mark, 50, 1)).await;
         cx.content(
-            "MarkDeleted stub: key, reserved columns, mapped columns null, snapshot null",
+            "MarkDeleted stub: key, reserved columns, snapshot null, mapped columns unset (null)",
             &k,
             want,
         )

@@ -54,7 +54,8 @@ pub enum TargetProblem {
     },
     KeyNotUnique,
     /// A mapped column, or the snapshot column, refuses nulls: a delete of an entity
-    /// never written inserts a stub with them null.
+    /// never written inserts a stub whose snapshot is JSON `null` and which sets no
+    /// mapped column, so each mapped column must accept being left unset (null).
     NotNullable {
         column: String,
     },
@@ -124,8 +125,10 @@ pub enum RowOp {
     /// Mark a row deleted whatever its `fetched_at`, as `rules::guard::decide_mark`
     /// decides from the row it finds, in one atomic write. With no row a stub is
     /// inserted: the key, `deleted_at` and `fetched_at` from the op, the generation,
-    /// `delete_confirmed` from `confirmed`, every mapped column null and the snapshot
-    /// JSON `null`. A live row gets `deleted_at` and `delete_confirmed`; a provisionally
+    /// `delete_confirmed` from `confirmed`, changed-at where mapped, and the snapshot
+    /// JSON `null`. The op names no mapped column and the stub sets none: each is what
+    /// the table gives an unset column, null unless the user's table defines a default
+    /// (absent in a document store, which reads back as null). A live row gets `deleted_at` and `delete_confirmed`; a provisionally
     /// deleted row and a confirmed mark get `delete_confirmed` set, `deleted_at` kept.
     /// Those three give `Deleted` and set changed-at (the target's clock); any other
     /// mark on a deleted row keeps `deleted_at`, the marker and changed-at and gives

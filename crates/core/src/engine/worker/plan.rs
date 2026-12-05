@@ -531,6 +531,39 @@ mod tests {
     }
 
     #[test]
+    fn only_children_with_an_older_revocable_tombstone_are_revived() {
+        let s = with_mappings(&[EntityType::Subscription, EntityType::SubscriptionItem]);
+        let row = |kind, id: &str| FetchedRow {
+            key: EntityKey {
+                account: AccountId("acct_test".into()),
+                kind,
+                id: id.into(),
+            },
+            object: json!({"id": id}),
+            fetched_at: t(10),
+        };
+        let sub = row(EntityType::Subscription, "sub_1");
+        let children = ["si_older", "si_newer", "si_none"]
+            .map(|id| row(EntityType::SubscriptionItem, id))
+            .to_vec();
+        let tombstones = HashMap::from([
+            (children[0].key.clone(), Tombstone::Revocable { at: t(5) }),
+            (children[1].key.clone(), Tombstone::Revocable { at: t(20) }),
+        ]);
+        let Step::Write {
+            ops,
+            revived_children,
+            ..
+        } = plan_sighting(&sub, &children, None, &tombstones, &s, &BTreeMap::new()).unwrap()
+        else {
+            panic!("write")
+        };
+        let ids: Vec<_> = ops.iter().map(|(k, _)| k.id.as_str()).collect();
+        assert_eq!(ids, ["sub_1", "si_older", "si_none"]);
+        assert_eq!(revived_children, [children[0].key.clone()]);
+    }
+
+    #[test]
     fn a_value_that_does_not_fit_its_column_is_a_project_error() {
         let fetch = Fetch::Live {
             row: FetchedRow {
