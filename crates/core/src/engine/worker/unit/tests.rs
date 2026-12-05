@@ -10,6 +10,7 @@ use super::*;
 use crate::engine::lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
 use crate::engine::observers::Observers;
 use crate::engine::worker::FIRST_GENERATION;
+use crate::engine::worker::plan::delete_op;
 use crate::error::{PortError, PortErrorKind};
 use crate::fakes::settings::with_mappings;
 use crate::fakes::target::MemoryRow;
@@ -21,6 +22,7 @@ use crate::ids::{
     AccountId, EntityKey, EntityType, FencingToken, Generation, PipelineId, Scope, Seq,
 };
 use crate::mapping::Mapping;
+use crate::ports::datastore::{Datastore, StoreKey};
 use crate::ports::lock::Lease;
 use crate::ports::notify::{
     DeferItem, Notification, NotificationSink, NotificationSource, NotificationStats, ParkItem,
@@ -31,11 +33,9 @@ use crate::ports::stripe::Retrieved;
 use crate::ports::target::{
     ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOutcome, TableReport, Target,
 };
-use crate::rules::delete::Tombstone;
 use crate::rules::notify::PendingRecord;
 use crate::rules::testutil::t;
 use crate::settings::Settings;
-use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
 const S: fn(u64) -> Duration = Duration::from_secs;
@@ -372,11 +372,16 @@ impl World {
         self.notes.stats().await.unwrap()
     }
 
-    async fn tombstone(&self, key: &EntityKey) -> Option<Tombstone> {
-        Tombstones { store: &self.store }
-            .get(std::slice::from_ref(key))
+    /// Marks `key`'s row deleted in the target, as read at `at`.
+    async fn mark(&self, key: &EntityKey, at: Timestamp, confirmed: bool) {
+        let op = delete_op(key, at, confirmed, &self.settings, FIRST_GENERATION);
+        self.target
+            .apply(&ApplyBatch {
+                deadline: t(1_000_000),
+                ops: vec![op],
+            })
             .await
-            .unwrap()[0]
+            .unwrap();
     }
 
     /// IDs of the events observed so far that end in `#{tag}`.
@@ -600,7 +605,7 @@ async fn fetches_respect_worker_concurrency() {
 // Deletes.
 
 #[tokio::test]
-async fn a_deleted_stub_marks_the_row_and_leaves_a_confirmed_tombstone() {
+async fn a_deleted_stub_confirms_the_delete_on_the_row() {
     let w = World::customers();
     let mut worker = w.worker();
     w.put(EntityType::Customer, json!({"id": "cus_1"}));
@@ -615,34 +620,12 @@ async fn a_deleted_stub_marks_the_row_and_leaves_a_confirmed_tombstone() {
     assert_eq!(report.acked, 1);
     let row = w.row(&cus("cus_1")).expect("a delete keeps the row");
     assert_eq!(row.deleted_at, Some(t(1001)));
-    assert_eq!(
-        w.tombstone(&cus("cus_1")).await,
-        Some(Tombstone::Confirmed { at: t(1001) })
-    );
+    assert!(row.delete_confirmed);
     assert_eq!(w.stats().await.pending, 0);
     assert_eq!(
         w.written().last(),
         Some(&(cus("cus_1"), RowOutcome::Deleted))
     );
-}
-
-#[tokio::test]
-async fn a_confirmed_tombstone_is_acked_without_a_fetch() {
-    let w = World::customers();
-    Tombstones { store: &w.store }
-        .put(
-            FencingToken(1),
-            &[(cus("cus_1"), Tombstone::Confirmed { at: t(1) })],
-        )
-        .await
-        .unwrap();
-    w.put(EntityType::Customer, json!({"id": "cus_1"}));
-    w.notify(&cus("cus_1")).await;
-    let report = w.run(&mut w.worker()).await.unwrap();
-    assert_eq!((report.acked, report.rows_written), (1, 0));
-    assert!(w.stripe.requests().is_empty());
-    assert!(w.row(&cus("cus_1")).is_none());
-    assert_eq!(w.stats().await.pending, 0);
 }
 
 /// Writes cus_1, then makes Stripe answer "not found" for it and runs a unit, which
@@ -658,8 +641,11 @@ async fn bare_not_found(w: &World) -> Worker {
     w.notify(&cus("cus_1")).await;
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!((report.rechecks, report.acked), (1, 0));
-    assert!(w.row(&cus("cus_1")).is_some(), "nothing is marked yet");
-    assert_eq!(w.tombstone(&cus("cus_1")).await, None);
+    assert_eq!(
+        w.row(&cus("cus_1")).unwrap().deleted_at,
+        None,
+        "nothing is marked yet"
+    );
     let due = w.now() + S(60);
     assert_eq!(w.record(&cus("cus_1")).await.deferred_until, Some(due));
     assert_eq!(report.next_due_at, Some(due));
@@ -680,11 +666,9 @@ async fn a_bare_not_found_is_rechecked_before_anything_is_marked() {
     w.advance(S(1));
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!(report.acked, 1);
-    assert!(w.row(&cus("cus_1")).unwrap().deleted_at.is_some());
-    assert_eq!(
-        w.tombstone(&cus("cus_1")).await,
-        Some(Tombstone::Revocable { at: w.now() })
-    );
+    let row = w.row(&cus("cus_1")).unwrap();
+    assert_eq!(row.deleted_at, Some(w.now()));
+    assert!(!row.delete_confirmed, "a not found is a provisional delete");
     assert_eq!(w.stats().await.pending, 0);
 }
 
@@ -694,15 +678,16 @@ async fn a_live_fetch_revives_a_provisional_delete() {
     let mut worker = bare_not_found(&w).await;
     w.advance(S(60));
     w.run(&mut worker).await.unwrap();
-    assert!(w.tombstone(&cus("cus_1")).await.is_some());
+    assert!(w.row(&cus("cus_1")).unwrap().deleted_at.is_some());
 
     w.advance(S(1));
     w.put(EntityType::Customer, json!({"id": "cus_1", "back": true}));
     w.notify(&cus("cus_1")).await;
     let report = w.run(&mut worker).await.unwrap();
     assert_eq!(report.acked, 1);
-    assert_eq!(w.row(&cus("cus_1")).unwrap().snapshot["back"], true);
-    assert_eq!(w.tombstone(&cus("cus_1")).await, None);
+    let row = w.row(&cus("cus_1")).unwrap();
+    assert_eq!(row.snapshot["back"], true);
+    assert_eq!(row.deleted_at, None);
 }
 
 #[tokio::test]
@@ -1072,22 +1057,6 @@ async fn a_fenced_ack_ends_the_unit() {
 }
 
 #[tokio::test]
-async fn a_fenced_tombstone_write_ends_the_unit() {
-    let w = World::customers();
-    w.stripe
-        .delete(&Scope::Platform, EntityType::Customer, "cus_1", true);
-    w.notify(&cus("cus_1")).await;
-    w.store
-        .write(FencingToken(5), &[])
-        .await
-        .expect("an empty write raises the bar");
-    let err = w.run(&mut w.worker()).await.unwrap_err();
-    assert_eq!(err.kind, PortErrorKind::Fenced);
-    assert_eq!(w.tombstone(&cus("cus_1")).await, None);
-    assert_eq!(w.stats().await.pending, 1);
-}
-
-#[tokio::test]
 async fn clock_skew_past_half_the_margin_stops_the_unit() {
     let w = World::customers();
     assert_eq!(w.settings.lease.margin, S(5));
@@ -1373,7 +1342,7 @@ async fn no_confirm_when_the_setting_is_off() {
     assert_eq!(w.stats().await.pending, 0);
 }
 
-// Children and tombstones (rule 4).
+// Children with a deleted row (rule 4).
 
 /// A subscription with items `si_1` and `si_2`, notified.
 async fn subscription_with_items(w: &World) -> EntityKey {
@@ -1389,50 +1358,139 @@ async fn subscription_with_items(w: &World) -> EntityKey {
     sub
 }
 
-async fn put_tombstone(w: &World, key: &EntityKey, tombstone: Tombstone) {
-    Tombstones { store: &w.store }
-        .put(FencingToken(1), &[(key.clone(), tombstone)])
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
-async fn a_child_with_a_confirmed_tombstone_is_not_written_through_its_parent() {
+async fn a_child_with_a_confirmed_delete_is_not_restored_through_its_parent() {
     let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
     let gone = key(EntityType::SubscriptionItem, "si_1");
-    put_tombstone(&w, &gone, Tombstone::Confirmed { at: t(1) }).await;
+    w.mark(&gone, t(1), true).await;
+    let before = w.row(&gone).unwrap();
     // A stale read of the subscription still lists the deleted item.
     let sub = subscription_with_items(&w).await;
 
     let report = w.run(&mut w.worker()).await.unwrap();
-    assert_eq!((report.rows_written, report.acked), (2, 1));
+    assert_eq!((report.rows_written, report.acked), (3, 1));
     assert!(w.row(&sub).is_some());
-    assert!(w.row(&gone).is_none(), "a confirmed delete is final");
+    assert_eq!(w.row(&gone).unwrap(), before, "a confirmed delete is final");
     assert!(w.row(&key(EntityType::SubscriptionItem, "si_2")).is_some());
-    assert_eq!(
-        w.tombstone(&gone).await,
-        Some(Tombstone::Confirmed { at: t(1) })
-    );
+    assert!(w.written().contains(&(gone, RowOutcome::SkippedDeleted)));
 }
 
 #[tokio::test]
-async fn a_child_with_a_revocable_tombstone_follows_rule_4() {
-    // Older than the read: the child is live again, and its tombstone goes.
+async fn a_child_with_a_provisional_delete_follows_rule_3() {
+    // Read after the delete's evidence: the child is live again.
     let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
     let item = key(EntityType::SubscriptionItem, "si_1");
-    put_tombstone(&w, &item, Tombstone::Revocable { at: t(1) }).await;
+    w.mark(&item, t(1), false).await;
     subscription_with_items(&w).await;
     w.run(&mut w.worker()).await.unwrap();
-    assert!(w.row(&item).is_some());
-    assert_eq!(w.tombstone(&item).await, None);
+    let row = w.row(&item).unwrap();
+    assert_eq!(row.deleted_at, None);
+    assert_eq!(row.snapshot["subscription"], "sub_1");
 
-    // Newer than the read: the child is not written and the tombstone stays.
+    // Read before it: the child stays deleted.
     let w = World::new(&[EntityType::Subscription, EntityType::SubscriptionItem]);
-    let later = Tombstone::Revocable { at: t(5000) };
-    put_tombstone(&w, &item, later).await;
+    w.mark(&item, t(5000), false).await;
+    let before = w.row(&item).unwrap();
     subscription_with_items(&w).await;
     let report = w.run(&mut w.worker()).await.unwrap();
-    assert_eq!((report.rows_written, report.acked), (2, 1));
-    assert!(w.row(&item).is_none());
-    assert_eq!(w.tombstone(&item).await, Some(later));
+    assert_eq!((report.rows_written, report.acked), (3, 1));
+    assert_eq!(w.row(&item).unwrap(), before);
+    assert!(w.written().contains(&(item, RowOutcome::SkippedOlder)));
+}
+
+// No tombstones: the row is the record of a delete.
+
+#[tokio::test]
+async fn a_unit_reads_and_writes_no_tombstone() {
+    let w = World::customers();
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.stripe
+        .delete(&Scope::Platform, EntityType::Customer, "cus_2", true);
+    w.notify(&cus("cus_1")).await;
+    w.notify(&cus("cus_2")).await;
+
+    let calls = w.store.faults().calls();
+    let report = w.run(&mut w.worker()).await.unwrap();
+    assert_eq!((report.read, report.rows_written, report.acked), (2, 2, 2));
+    // The unit's notification calls go to the notification store; it has no state
+    // of its own to read or write in the datastore.
+    assert_eq!(w.store.faults().calls(), calls, "no datastore call");
+    let tombstones = w
+        .store
+        .scan(&StoreKey("tomb/".into()), None, 100)
+        .await
+        .unwrap();
+    assert!(tombstones.is_empty());
+    assert_eq!(w.row(&cus("cus_1")).unwrap().deleted_at, None);
+    assert!(w.row(&cus("cus_2")).unwrap().delete_confirmed);
+}
+
+#[tokio::test]
+async fn a_notification_for_a_confirmed_delete_is_fetched_and_skipped() {
+    let w = World::customers();
+    let mut worker = w.worker();
+    // The worker confirms the delete from a stub.
+    w.stripe
+        .delete(&Scope::Platform, EntityType::Customer, "cus_1", true);
+    w.notify(&cus("cus_1")).await;
+    w.run(&mut worker).await.unwrap();
+    let before = w.row(&cus("cus_1")).unwrap();
+    assert!(before.delete_confirmed);
+
+    // A stale answer: Stripe serves the object again.
+    w.advance(S(1));
+    w.put(EntityType::Customer, json!({"id": "cus_1"}));
+    w.notify(&cus("cus_1")).await;
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(
+        w.stripe.requests(),
+        ["retrieve customer cus_1", "retrieve customer cus_1"],
+        "fetched, with no tombstone to stop it"
+    );
+    assert_eq!(
+        w.written().last(),
+        Some(&(cus("cus_1"), RowOutcome::SkippedDeleted))
+    );
+    assert_eq!(report.acked, 1);
+    assert_eq!(w.stats().await.pending, 0);
+    assert_eq!(w.row(&cus("cus_1")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_not_found_for_a_provisional_delete_is_rechecked_then_unchanged() {
+    let w = World::customers();
+    // The worker deletes cus_1 provisionally after a recheck.
+    let mut worker = bare_not_found(&w).await;
+    w.advance(S(60));
+    w.run(&mut worker).await.unwrap();
+    let before = w.row(&cus("cus_1")).unwrap();
+    assert_eq!(
+        (before.deleted_at.is_some(), before.delete_confirmed),
+        (true, false)
+    );
+    let written = w.written().len();
+
+    // Another notification; Stripe still answers "not found".
+    w.advance(S(1));
+    w.notify(&cus("cus_1")).await;
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!(
+        (report.rechecks, report.rows_written, report.acked),
+        (1, 0, 0)
+    );
+
+    w.advance(S(60));
+    let report = w.run(&mut worker).await.unwrap();
+    assert_eq!((report.rows_written, report.acked), (1, 1));
+    assert_eq!(
+        w.written()[written..],
+        [(cus("cus_1"), RowOutcome::Unchanged)]
+    );
+    let row = w.row(&cus("cus_1")).unwrap();
+    assert_eq!(
+        (row.deleted_at, row.delete_confirmed, row.changed_at),
+        (before.deleted_at, false, before.changed_at)
+    );
+    assert_eq!(row.fetched_at, w.now(), "fetched_at moves forwards");
+    assert_eq!(w.stats().await.pending, 0);
 }

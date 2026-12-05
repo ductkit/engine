@@ -51,9 +51,7 @@ pub use supervisor::{
     WORKER_IDLE,
 };
 pub use throttle::{Lane, Throttle, ThrottleStats};
-pub use worker::{
-    FIRST_GENERATION, Fetch, FetchedRow, Step, TombstoneChange, fetch_entity, plan, plan_sighting,
-};
+pub use worker::{FIRST_GENERATION, Fetch, FetchedRow, Step, fetch_entity, plan, plan_sighting};
 
 /// The bound the engine puts on each Stripe, datastore and notification call (design 7).
 /// It is above the HTTP Stripe client's default request timeout (30 s), so the

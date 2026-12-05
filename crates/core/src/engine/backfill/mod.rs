@@ -21,8 +21,8 @@ use tokio::sync::watch;
 use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
+use crate::engine::worker::FIRST_GENERATION;
 use crate::engine::worker::unit::op_stamp;
-use crate::engine::worker::{FIRST_GENERATION, TombstoneChange};
 use crate::engine::{CALL_TIMEOUT, bounded};
 use crate::error::{ErrorClass, PortError, PortErrorKind};
 use crate::ids::{AccountId, EntityKey, EntityType, FencingToken, Generation, Scope};
@@ -579,18 +579,6 @@ impl Backfiller {
             .collect())
     }
 
-    /// Drops the tombstones of `keys`, in one fenced write.
-    async fn revoke(&self, token: FencingToken, keys: &[EntityKey]) -> Result<(), PortError> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let store = Tombstones {
-            store: &*self.deps.store,
-        };
-        self.bounded("tombstone write", store.revoke(token, keys))
-            .await
-    }
-
     /// Writes `ops` (rule 8: not while the target's clock is off), under a fresh permit
     /// for `permit`'s token per target call. One outcome slot per op, `None` for an op
     /// the target refused. Each refusal is a type error, and nothing of the unit is to
@@ -627,29 +615,14 @@ impl Backfiller {
     }
 
     /// After a write the target refused in part, before returning without a save: the
-    /// tombstones of `revived` keys whose op was applied are dropped, and the observers
-    /// are told about every applied op, so no applied op is left without its tombstone
-    /// change or its event. The repeat sends the same event IDs.
+    /// observers are told about every applied op, so no applied op is left without its
+    /// event. The repeat sends the same event IDs.
     async fn finish_refused(
         &self,
-        token: FencingToken,
         ops: &[(EntityKey, RowOp)],
         outcomes: &[Option<RowOutcome>],
-        revived: &[EntityKey],
         work: &Work,
     ) -> Result<(), PortError> {
-        let applied: BTreeSet<&EntityKey> = ops
-            .iter()
-            .zip(outcomes)
-            .filter(|(_, outcome)| outcome.is_some())
-            .map(|((key, _), _)| key)
-            .collect();
-        let revived: Vec<EntityKey> = revived
-            .iter()
-            .filter(|key| applied.contains(key))
-            .cloned()
-            .collect();
-        self.revoke(token, &revived).await?;
         let events = self.written_events(ops, outcomes, work);
         self.deps.observers.deliver(events).await
     }
@@ -757,20 +730,6 @@ fn groups(ctx: &PassContext<'_>) -> BTreeMap<EntityType, Group> {
             (kind, group)
         })
         .collect()
-}
-
-/// The keys whose tombstone a planned sighting drops once it is written: the entity's
-/// (the first op's) when it revives, and each of `revived_children`.
-fn revived(
-    ops: &[(EntityKey, RowOp)],
-    change: &TombstoneChange,
-    revived_children: Vec<EntityKey>,
-) -> Vec<EntityKey> {
-    let entity = ops
-        .first()
-        .filter(|_| *change == TombstoneChange::Revoke)
-        .map(|(key, _)| key.clone());
-    entity.into_iter().chain(revived_children).collect()
 }
 
 /// Errors that fail the step rather than its type: transient ones, a rejected key and

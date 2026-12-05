@@ -607,29 +607,20 @@ async fn a_repeated_page_sends_the_same_event_ids() {
 async fn a_page_does_not_write_back_a_deleted_entity() {
     let w = World::new(&[Customer]).await;
     w.customers(3);
-    w.put_tombstone(&cus(0), Tombstone::Confirmed { at: t(0) })
-        .await;
+    leftovers::mark_row_deleted(&w, &cus(0), t(0), true).await;
     // After the page's read.
-    w.put_tombstone(&cus(1), Tombstone::Revocable { at: t(5000) })
-        .await;
-    w.put_tombstone(&cus(2), Tombstone::Revocable { at: t(10) })
-        .await;
+    leftovers::mark_row_deleted(&w, &cus(1), t(5000), false).await;
+    leftovers::mark_row_deleted(&w, &cus(2), t(10), false).await;
+    let before = [cus(0), cus(1)].map(|key| w.row(&key).unwrap());
     let mut bf = w.backfiller();
     w.run(&mut bf, 10).await;
 
-    assert!(w.row(&cus(0)).is_none());
-    assert!(w.row(&cus(1)).is_none());
-    assert!(w.row(&cus(2)).is_some());
-    assert_eq!(
-        w.tombstone(&cus(0)).await,
-        Some(Tombstone::Confirmed { at: t(0) })
-    );
-    assert_eq!(
-        w.tombstone(&cus(1)).await,
-        Some(Tombstone::Revocable { at: t(5000) })
-    );
-    assert_eq!(w.tombstone(&cus(2)).await, None);
-    assert_eq!(w.state().await.done[&Customer].rows, 1);
+    // The target decides: a confirmed delete is final, and a provisional one is
+    // restored only by a newer read.
+    assert_eq!(w.row(&cus(0)).unwrap(), before[0]);
+    assert_eq!(w.row(&cus(1)).unwrap(), before[1]);
+    assert_eq!(w.row(&cus(2)).unwrap().deleted_at, None);
+    assert_eq!(w.state().await.done[&Customer].rows, 3);
 }
 
 #[tokio::test]
@@ -1045,9 +1036,8 @@ async fn a_page_the_target_refuses_in_part_finishes_what_was_applied() {
         json!({"id": "in_1", "lines": {"data": [{"id": "il_1", "invoice": "in_1"}], "has_more": false}}),
     );
     let invoice = key(Invoice, "in_1");
-    // Removed before the pass: the page revives it.
-    w.put_tombstone(&invoice, Tombstone::Revocable { at: t(10) })
-        .await;
+    // Deleted before the pass: the page restores it.
+    leftovers::mark_row_deleted(&w, &invoice, t(10), false).await;
     w.seen.lock().unwrap().refuse = Some("invoice_line_item".into());
     let mut bf = w.backfiller();
     assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
@@ -1061,9 +1051,8 @@ async fn a_page_the_target_refuses_in_part_finishes_what_was_applied() {
         .map(|(k, e)| (*k, e.kind))
         .collect();
     assert_eq!(kinds, [(InvoiceLineItem, PortErrorKind::Invalid)]);
-    assert!(w.row(&invoice).is_some());
+    assert_eq!(w.row(&invoice).unwrap().deleted_at, None, "restored");
     assert!(w.row(&key(InvoiceLineItem, "il_1")).is_none());
-    assert_eq!(w.tombstone(&invoice).await, None, "the revive is finished");
     let work = Work::Page {
         pass: t(1000),
         unit: 0,

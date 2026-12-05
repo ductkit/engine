@@ -1,5 +1,5 @@
 //! One list page of a pass: list the type, fetch each item's children, then under the
-//! unit gate read tombstones, plan, write, revoke, tell the observers, hand over what
+//! unit gate read tombstones, plan, write, tell the observers, hand over what
 //! cannot be written, and save the cursor.
 
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use super::{
 use crate::engine::lease_keeper::Permit;
 use crate::engine::throttle::stamped;
 use crate::engine::worker::fetch::children_of;
-use crate::engine::worker::{FetchedRow, Step, plan_sighting};
+use crate::engine::worker::{FetchedRow, plan_sighting};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{EntityKey, EntityType};
 use crate::ports::observer::{Event, EventKind, Work};
@@ -150,30 +150,16 @@ impl Backfiller {
         // Step 3: the gate, until the save; then the tombstones and the plan.
         let _gate = self.deps.units.clone().lock_owned().await;
         let now = self.deps.clock.now();
-        let tombstones = self.tombstones(&items).await?;
+        // Read but no longer used: the target decides whether a row is restored or
+        // skipped. The read goes with the tombstones.
+        let _tombstones = self.tombstones(&items).await?;
         let mut ops: Vec<(EntityKey, RowOp)> = Vec::new();
-        let mut revived: Vec<EntityKey> = Vec::new();
         for item in &items {
-            let planned = plan_sighting(
-                &item.row,
-                &item.children,
-                tombstones.get(&item.row.key).copied(),
-                &tombstones,
-                settings,
-                ctx.generations,
-            );
+            let planned = plan_sighting(&item.row, &item.children, settings, ctx.generations);
             match planned {
                 // D16: a value that does not fit its column; the worker parks it.
                 Err(_) => handed.push(item.row.key.clone()),
-                Ok(Step::Write {
-                    ops: planned,
-                    tombstone,
-                    revived_children,
-                }) => {
-                    revived.extend(super::revived(&planned, &tombstone, revived_children));
-                    ops.extend(planned);
-                }
-                Ok(_) => {}
+                Ok(planned) => ops.extend(planned),
             }
         }
 
@@ -187,15 +173,11 @@ impl Backfiller {
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(permit.token, &ops, &outcomes, &revived, &work)
-                .await?;
+            self.finish_refused(&ops, &outcomes, &work).await?;
             return Ok(report);
         }
 
-        // Step 5: the tombstones of revived rows and children, in one fenced write.
-        self.revoke(permit.token, &revived).await?;
-
-        // Step 6: the observers.
+        // Step 5: the observers.
         let rows = record.rows + report.rows_written as u64;
         let observers = &self.deps.observers;
         let mut events = self.written_events(&ops, &outcomes, &work);
@@ -211,12 +193,12 @@ impl Backfiller {
         }
         observers.deliver(events).await?;
 
-        // Step 7: what could not be written goes to the worker (D16). Its children were
+        // Step 6: what could not be written goes to the worker (D16). Its children were
         // not written: their absence from this pass proves nothing.
         record.children_unseen |= !handed.is_empty();
         self.hand_over(handed, now, &mut report).await?;
 
-        // Step 8: the progress.
+        // Step 7: the progress.
         record.phase = match page.next_cursor {
             Some(next) => Phase::Listing { cursor: Some(next) },
             None => Phase::Leftovers { kind, after: None },

@@ -1,7 +1,9 @@
 //! One unit of notification work (design 9.3): read due records, fetch their entities,
-//! write the rows, record tombstones, tell required observers, and only then settle the
-//! records. The order of effects per entity is fixed: target write, tombstone change,
-//! required observers, acknowledgement (rules 6 and 7, section 7.9).
+//! write the rows, tell required observers, and only then settle the records. The
+//! order of effects per entity is fixed: target write, required observers, the
+//! confirming-refetch publish, acknowledgement (rules 6 and 7, section 7.9). The
+//! engine keeps no record of a delete of its own: the target row is that record, and
+//! the target decides inside the write whether it restores, skips or marks a row.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -12,7 +14,7 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use tokio::sync::{Semaphore, watch};
 
-use super::{Fetch, Step, TombstoneChange, fetch_entity, plan};
+use super::{Fetch, Step, fetch_entity, plan};
 use crate::engine::apply::Writer;
 use crate::engine::lease_keeper::{LeaseStatus, Permit};
 use crate::engine::observers::Observers;
@@ -28,10 +30,8 @@ use crate::ports::observer::{Event, EventKind, Work};
 use crate::ports::stripe::StripeApi;
 use crate::ports::target::{RowOp, RowOutcome, Target};
 use crate::registry::{self, Retrieve};
-use crate::rules::delete::Tombstone;
 use crate::rules::notify::PendingRecord;
 use crate::settings::Settings;
-use crate::state::tombstones::Tombstones;
 use crate::time::{Clock, Timestamp};
 
 /// Records read per unit.
@@ -115,9 +115,9 @@ pub struct Worker {
 
 /// What becomes of one record read.
 enum Fate {
-    /// To be fetched; its tombstone as read.
-    Fetch(Option<Tombstone>),
-    /// Acknowledge: unmapped, a confirmed tombstone, or nothing to write.
+    /// To be fetched.
+    Fetch,
+    /// Acknowledge, unfetched: its type is not mapped.
     Ack,
     /// Leave as it is: a problem of its type.
     Leave,
@@ -137,8 +137,6 @@ enum Fate {
     /// `failed` is set when a batch holding one of the ops failed.
     Write {
         ops: Vec<(EntityKey, RowOp)>,
-        tombstone: TombstoneChange,
-        revived_children: Vec<EntityKey>,
         outcomes: Vec<Option<RowOutcome>>,
         failed: bool,
     },
@@ -220,7 +218,7 @@ impl Worker {
             .iter()
             .map(|r| self.marked.remove(&r.key) == Some(r.seq))
             .collect();
-        let mut items = self.triage(page.records, ctx.settings).await?;
+        let mut items = triage(page.records, ctx.settings);
         for (item, marked) in items.iter_mut().zip(marked) {
             item.marked = marked;
         }
@@ -228,12 +226,11 @@ impl Worker {
             .await?;
         let has_ops = items.iter().any(|i| matches!(i.fate, Fate::Write { .. }));
         if has_ops {
-            // Step 7 (rule 8): no write while the target's clock is off.
+            // Step 6 (rule 8): no write while the target's clock is off.
             self.writer.permit(permit)?;
             report.skew = self.writer.check_skew(now, ctx.settings).await?;
         }
         self.apply(&mut items, permit, &mut report).await?;
-        self.write_tombstones(&items, permit.token).await?;
         // Observers before the confirm: a failed delivery then leaves the record's
         // sequence as read, so the repeat sends the same event IDs.
         self.tell_observers(&items).await?;
@@ -280,62 +277,7 @@ impl Worker {
         }
     }
 
-    /// Steps 2 and 3: settles what needs no fetch, and reads the tombstones of the rest.
-    async fn triage(
-        &self,
-        records: Vec<PendingRecord>,
-        settings: &Settings,
-    ) -> Result<Vec<Item>, PortError> {
-        let mut items: Vec<Item> = records
-            .into_iter()
-            .map(|record| {
-                let kind = record.key.kind;
-                let fate = if !settings.mappings.contains_key(&kind) {
-                    // Design 8: a removed type stops syncing.
-                    Fate::Ack
-                } else if matches!(registry::info(kind).retrieve, Retrieve::None) {
-                    Fate::Park {
-                        error: "fetched through its parent".into(),
-                    }
-                } else {
-                    Fate::Fetch(None)
-                };
-                Item {
-                    record,
-                    marked: false,
-                    fetched_at: None,
-                    fate,
-                }
-            })
-            .collect();
-
-        let to_fetch: Vec<usize> = (0..items.len())
-            .filter(|&i| matches!(items[i].fate, Fate::Fetch(_)))
-            .collect();
-        if to_fetch.is_empty() {
-            return Ok(items);
-        }
-        let keys: Vec<EntityKey> = to_fetch
-            .iter()
-            .map(|&i| items[i].record.key.clone())
-            .collect();
-        let tombstones = Tombstones {
-            store: &*self.deps.store,
-        };
-        let found = self
-            .bounded("tombstone read", tombstones.get(&keys))
-            .await?;
-        for (&i, tombstone) in to_fetch.iter().zip(found) {
-            items[i].fate = match tombstone {
-                // Rule 4: a confirmed delete is final, whatever a fetch would say.
-                Some(Tombstone::Confirmed { .. }) => Fate::Ack,
-                other => Fate::Fetch(other),
-            };
-        }
-        Ok(items)
-    }
-
-    /// Steps 4 to 6: fetches at most `worker_concurrency` entities at once and plans
+    /// Steps 3 to 5: fetches at most `worker_concurrency` entities at once and plans
     /// the rows of each.
     async fn fetch_and_plan(
         &self,
@@ -346,7 +288,7 @@ impl Worker {
     ) -> Result<(), PortError> {
         let settings = ctx.settings;
         let to_fetch: Vec<usize> = (0..items.len())
-            .filter(|&i| matches!(items[i].fate, Fate::Fetch(_)))
+            .filter(|&i| matches!(items[i].fate, Fate::Fetch))
             .collect();
         let permits = Semaphore::new(settings.limits.worker_concurrency.max(1) as usize);
         // A halted child type is left alone like an unmapped one, so it cannot keep
@@ -373,13 +315,9 @@ impl Worker {
             })
             .collect();
         let results = join_all(fetches).await;
-        let child_tombstones = self.child_tombstones(&results).await?;
 
         for (i, result) in to_fetch.into_iter().zip(results) {
             let item = &mut items[i];
-            let Fate::Fetch(tombstone) = item.fate else {
-                unreachable!("only records to fetch were fetched");
-            };
             let fetch = match result {
                 Ok(fetch) => fetch,
                 Err(e) => {
@@ -398,14 +336,7 @@ impl Worker {
                 Fetch::Live { row, .. } => row.fetched_at,
                 Fetch::DeletedStub { fetched_at } | Fetch::NotFound { fetched_at } => *fetched_at,
             });
-            let planned = plan(
-                &item.record,
-                tombstone,
-                &fetch,
-                settings,
-                ctx.generations,
-                &child_tombstones,
-            );
+            let planned = plan(&item.record, &fetch, settings, ctx.generations);
             item.fate = match planned {
                 Err(e) => Fate::Park {
                     error: format!(
@@ -413,58 +344,20 @@ impl Worker {
                         e.column, e.path, e.found, e.expected
                     ),
                 },
-                Ok(Step::Write {
-                    ops,
-                    tombstone,
-                    revived_children,
-                }) => Fate::Write {
+                Ok(Step::Write { ops }) => Fate::Write {
                     outcomes: vec![None; ops.len()],
                     ops,
-                    tombstone,
-                    revived_children,
                     failed: false,
                 },
                 Ok(Step::Recheck) => Fate::Recheck {
                     until: later(now, settings.schedule.delete_recheck_after),
                 },
-                Ok(Step::Skip) => Fate::Ack,
             };
         }
         Ok(())
     }
 
-    /// The tombstones of every child fetched with a live parent, in one read (rule 4:
-    /// a child written through its parent is checked like the parent).
-    async fn child_tombstones(
-        &self,
-        results: &[Result<Fetch, PortError>],
-    ) -> Result<HashMap<EntityKey, Tombstone>, PortError> {
-        let keys: Vec<EntityKey> = results
-            .iter()
-            .filter_map(|result| match result {
-                Ok(Fetch::Live { children, .. }) => Some(children),
-                _ => None,
-            })
-            .flatten()
-            .map(|child| child.key.clone())
-            .collect();
-        if keys.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let tombstones = Tombstones {
-            store: &*self.deps.store,
-        };
-        let found = self
-            .bounded("child tombstone read", tombstones.get(&keys))
-            .await?;
-        Ok(keys
-            .into_iter()
-            .zip(found)
-            .filter_map(|(key, tombstone)| Some((key, tombstone?)))
-            .collect())
-    }
-
-    /// Step 8: applies the ops of every item to write through the writer, which batches
+    /// Step 7: applies the ops of every item to write through the writer, which batches
     /// them by table under a fresh permit each. An op whose batch the target refused is
     /// a problem of its type, and its item is not complete.
     async fn apply(
@@ -505,37 +398,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Step 9: the tombstone changes of the complete entities, and the revocable
-    /// tombstones of the children they revived, in one fenced write.
-    async fn write_tombstones(&self, items: &[Item], token: FencingToken) -> Result<(), PortError> {
-        let mut changes: Vec<(EntityKey, Option<Tombstone>)> = Vec::new();
-        for item in items.iter().filter(|item| item.complete()) {
-            let Fate::Write {
-                tombstone,
-                revived_children,
-                ..
-            } = &item.fate
-            else {
-                continue;
-            };
-            match tombstone {
-                TombstoneChange::Put(t) => changes.push((item.record.key.clone(), Some(*t))),
-                TombstoneChange::Revoke => changes.push((item.record.key.clone(), None)),
-                TombstoneChange::Keep => {}
-            }
-            changes.extend(revived_children.iter().map(|key| (key.clone(), None)));
-        }
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let tombstones = Tombstones {
-            store: &*self.deps.store,
-        };
-        self.bounded("tombstone write", tombstones.set(token, &changes))
-            .await
-    }
-
-    /// Step 11 (rule 10): after a complete live write the entity is notified again,
+    /// Step 9 (rule 10): after a complete live write the entity is notified again,
     /// observed so that it comes of age `confirm_refetch_after` from now, unless the
     /// write was itself a confirm that found nothing new (`Unchanged` while marked, and
     /// no notification merged into the confirm since it was published):
@@ -589,7 +452,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Step 10: one delivery to the observers; required ones must accept it before
+    /// Step 8: one delivery to the observers; required ones must accept it before
     /// anything is acknowledged. Event IDs follow the record's sequence, so a repeat
     /// after a crash sends the same IDs.
     async fn tell_observers(&self, items: &[Item]) -> Result<(), PortError> {
@@ -646,13 +509,13 @@ impl Worker {
                     };
                     event(&record.key, "parked", kind);
                 }
-                Fate::Fetch(_) | Fate::Ack | Fate::Leave => {}
+                Fate::Fetch | Fate::Ack | Fate::Leave => {}
             }
         }
         observers.deliver(events).await
     }
 
-    /// Step 12: acknowledges, defers and parks, each with the sequence it was read at.
+    /// Step 10: acknowledges, defers and parks, each with the sequence it was read at.
     async fn settle(
         &self,
         items: &[Item],
@@ -691,7 +554,7 @@ impl Worker {
                     seq,
                     error: error.clone(),
                 }),
-                Fate::Write { .. } | Fate::Fetch(_) | Fate::Leave => {}
+                Fate::Write { .. } | Fate::Fetch | Fate::Leave => {}
             }
         }
         for item in &defers {
@@ -711,6 +574,32 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// Step 2: settles what needs no fetch; the rest is to be fetched.
+fn triage(records: Vec<PendingRecord>, settings: &Settings) -> Vec<Item> {
+    records
+        .into_iter()
+        .map(|record| {
+            let kind = record.key.kind;
+            let fate = if !settings.mappings.contains_key(&kind) {
+                // Design 8: a removed type stops syncing.
+                Fate::Ack
+            } else if matches!(registry::info(kind).retrieve, Retrieve::None) {
+                Fate::Park {
+                    error: "fetched through its parent".into(),
+                }
+            } else {
+                Fate::Fetch
+            };
+            Item {
+                record,
+                marked: false,
+                fetched_at: None,
+                fate,
+            }
+        })
+        .collect()
 }
 
 /// Resolves once `stop` is true; never if its sender is gone.

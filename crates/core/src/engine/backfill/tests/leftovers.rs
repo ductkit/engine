@@ -44,7 +44,7 @@ fn line(id: &str) -> EntityKey {
 }
 
 /// Marks `key`'s row deleted at `at`, as a `confirmed` or provisional delete would.
-async fn mark_row_deleted(w: &World, key: &EntityKey, at: Timestamp, confirmed: bool) {
+pub(super) async fn mark_row_deleted(w: &World, key: &EntityKey, at: Timestamp, confirmed: bool) {
     let op = RowOp::MarkDeleted {
         table: TableRef::from(&w.settings.mappings[&key.kind]),
         key: row_key(key),
@@ -321,10 +321,10 @@ async fn a_leftover_that_is_gone_is_handed_to_the_worker() {
     w.clock.advance(w.settings.schedule.delete_recheck_after);
     let report = work(&w, &mut worker).await;
     assert_eq!(report.acked, 1);
-    assert!(w.row(&cus(0)).unwrap().deleted_at.is_some());
+    let row = w.row(&cus(0)).unwrap();
     assert_eq!(
-        w.tombstone(&cus(0)).await,
-        Some(Tombstone::Revocable { at: w.now() })
+        (row.deleted_at, row.delete_confirmed),
+        (Some(w.now()), false)
     );
     assert!(w.row(&cus(1)).is_some());
 }
@@ -414,7 +414,6 @@ async fn a_deleted_leftover_that_is_live_again_is_revived() {
     let row = w.row(&cus(0)).unwrap();
     assert_eq!(row.deleted_at, None);
     assert!(row.fetched_at > t(SWEEP));
-    assert_eq!(w.tombstone(&cus(0)).await, None);
     assert!(w.records().await.is_empty());
 }
 
@@ -891,7 +890,7 @@ async fn a_child_leftover_unit_that_fails_leaves_every_marked_row_its_tombstone(
 }
 
 #[tokio::test]
-async fn a_revived_leftover_whose_save_fails_stays_live_without_its_tombstone() {
+async fn a_revived_leftover_whose_save_fails_stays_live() {
     let w = World::build(&[Customer], true, |_| {}).await;
     w.customers(1);
     let mut bf = w.backfiller();
@@ -905,8 +904,8 @@ async fn a_revived_leftover_whose_save_fails_stays_live_without_its_tombstone() 
         assert_eq!(w.step(&mut bf).await.unwrap().did, did);
         w.clock.advance(S(1));
     }
-    // The unit's writes: the revoke, then the save.
-    w.fail_write_after(1);
+    // The unit's one datastore write: the save.
+    w.fail_write_after(0);
     assert_eq!(
         w.step(&mut bf).await.unwrap_err().kind,
         PortErrorKind::Unavailable
@@ -917,6 +916,5 @@ async fn a_revived_leftover_whose_save_fails_stays_live_without_its_tombstone() 
     let row = w.row(&cus(0)).unwrap();
     assert_eq!(row.deleted_at, None);
     assert!(row.fetched_at > t(SWEEP));
-    assert_eq!(w.tombstone(&cus(0)).await, None);
     assert_eq!(w.state().await.done[&Customer].started_at, t(SWEEP));
 }

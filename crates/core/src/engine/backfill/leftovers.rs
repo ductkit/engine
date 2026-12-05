@@ -29,7 +29,7 @@ use super::{Backfiller, Did, Group, LEFTOVER_PAGE, PassContext, PassReport, fail
 use crate::engine::lease_keeper::Permit;
 use crate::engine::worker::fetch::fetch_entity_by_type;
 use crate::engine::worker::plan::delete_op;
-use crate::engine::worker::{Fetch, Step, plan_sighting};
+use crate::engine::worker::{Fetch, plan_sighting};
 use crate::engine::{APPLY_BATCH, join_all};
 use crate::error::{PortError, PortErrorKind};
 use crate::ids::{EntityKey, EntityType, Generation};
@@ -143,7 +143,6 @@ impl Backfiller {
 
         // Steps 5 and 6: write what is live; hand over the rest.
         let mut ops: Vec<(EntityKey, RowOp)> = Vec::new();
-        let mut revived: Vec<EntityKey> = Vec::new();
         let mut handed: Vec<EntityKey> = Vec::new();
         // Parents handed over for any reason but being gone: their children were not
         // written, so no child row of this pass can be judged a leftover.
@@ -164,31 +163,14 @@ impl Backfiller {
                     row: live,
                     children,
                 }) => {
-                    let planned = plan_sighting(
-                        &live,
-                        &children,
-                        tombstone,
-                        &tombstones,
-                        settings,
-                        ctx.generations,
-                    );
-                    match planned {
+                    // The target decides whether the row, or a child, is restored.
+                    match plan_sighting(&live, &children, settings, ctx.generations) {
                         // D16: a value that does not fit its column; the worker parks it.
                         Err(_) => {
                             handed.push(key.clone());
                             unseen = true;
                         }
-                        Ok(Step::Write {
-                            ops: planned,
-                            tombstone,
-                            revived_children,
-                        }) => {
-                            revived.extend(super::revived(&planned, &tombstone, revived_children));
-                            ops.extend(planned);
-                        }
-                        // A revocable tombstone no older than the retrieve: the worker
-                        // marked the row since.
-                        Ok(_) => {}
+                        Ok(planned) => ops.extend(planned),
                     }
                 }
                 // Not live: the worker applies rule 4 with its recheck, and it is D5's
@@ -210,16 +192,14 @@ impl Backfiller {
             }
         }
 
-        // Step 7: write, revoke, observers, handover, save. Refused ops: what the
+        // Step 7: write, observers, handover, save. Refused ops: what the
         // applied ones need is finished, nothing is saved, and the unit is repeated.
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(permit.token, &ops, &outcomes, &revived, &work(&record))
-                .await?;
+            self.finish_refused(&ops, &outcomes, &work(&record)).await?;
             return Ok(report);
         }
-        self.revoke(permit.token, &revived).await?;
         self.tell_written(&ops, &outcomes, &record).await?;
         record.children_unseen |= unseen;
         self.hand_over(handed, now, &mut report).await?;
@@ -285,8 +265,7 @@ impl Backfiller {
         let written = self.write(&ops, permit, now, settings, &mut report).await?;
         let outcomes = written.outcomes;
         if written.refused {
-            self.finish_refused(permit.token, &ops, &outcomes, &[], &work(&record))
-                .await?;
+            self.finish_refused(&ops, &outcomes, &work(&record)).await?;
             return Ok(report);
         }
         self.tell_written(&ops, &outcomes, &record).await?;
