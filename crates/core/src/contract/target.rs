@@ -16,11 +16,12 @@ use async_trait::async_trait;
 use chrono::TimeZone;
 use serde_json::{Value, json};
 
+use crate::error::PortErrorKind;
 use crate::ids::{AccountId, Generation};
 use crate::mapping::{ColumnMap, ColumnType, ColumnValue, Mapping};
 use crate::ports::target::{
-    ApplyBatch, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef, Target,
-    TargetProblem,
+    ApplyBatch, LeftoverRow, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome, TableRef,
+    Target, TargetProblem,
 };
 use crate::rules::delete::DeleteMark;
 use crate::time::Timestamp;
@@ -60,6 +61,7 @@ pub async fn run<T: Target, I: RowInspector>(target: &T, inspect: &I, mapping: &
     scan(&cx).await;
     deadline(&cx).await;
     idempotence(&cx).await;
+    remove_deleted(&cx).await;
     validate(&cx).await;
 }
 
@@ -1052,6 +1054,108 @@ async fn idempotence<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         first,
         "Idempotence: row contents, changed-at included, are identical after the second application"
     );
+}
+
+/// `remove_deleted` works on the whole table, not on the suite's own keys, so its rows
+/// are deleted before every other block's (whose `deleted_at` is `ts(100)` or later),
+/// and the block removes every deleted row it made, leaving nothing for a later run on
+/// the same table to count.
+async fn remove_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
+    let snap = json!({"a": 1});
+    let [confirmed, provisional, stub, live, stub2] =
+        ["confirmed", "provisional", "stub", "live", "stub2"].map(|s| cx.key(&format!("rm_{s}")));
+    for k in [&confirmed, &provisional, &live] {
+        cx.apply_one(cx.upsert(k, 5, 1, snap.clone())).await;
+    }
+    cx.apply(vec![
+        cx.mark_deleted(&confirmed, 10, 10, 2, true),
+        cx.mark_deleted(&provisional, 20, 20, 2, false),
+        cx.mark_deleted(&stub, 30, 30, 2, false),
+    ])
+    .await;
+    let remove = |deleted_before: i64, limit: u32, deadline: Timestamp| RemoveDeleted {
+        deadline,
+        table: cx.table.clone(),
+        deleted_before: ts(deleted_before),
+        limit,
+    };
+    let later = cx.target.now().await.unwrap() + chrono::Duration::hours(1);
+    let keys = [&confirmed, &provisional, &stub, &live];
+    let present = || async {
+        let mut present = Vec::new();
+        for k in keys {
+            present.push(cx.inspect(k).await.is_some());
+        }
+        present
+    };
+
+    let past = cx.target.now().await.unwrap() - chrono::Duration::seconds(1);
+    let err = cx
+        .target
+        .remove_deleted(&remove(25, 1000, past))
+        .await
+        .expect_err("RemoveDeleted: refused past the deadline");
+    assert_eq!(
+        err.kind,
+        PortErrorKind::Unavailable,
+        "RemoveDeleted: past the deadline is Unavailable"
+    );
+    assert_eq!(
+        present().await,
+        [true; 4],
+        "RemoveDeleted: past the deadline nothing is removed"
+    );
+
+    assert_eq!(
+        cx.target
+            .remove_deleted(&remove(25, 1000, later))
+            .await
+            .unwrap(),
+        2,
+        "RemoveDeleted: returns how many rows it removed"
+    );
+    assert_eq!(
+        present().await,
+        [false, false, true, true],
+        "RemoveDeleted: removes the rows, confirmed or provisional, deleted before the \
+         cut-off, and keeps a row deleted after it and a live row"
+    );
+    cx.check("RemoveDeleted: the removed row is gone", &provisional, None)
+        .await;
+    assert_eq!(
+        cx.target
+            .remove_deleted(&remove(25, 1000, later))
+            .await
+            .unwrap(),
+        0,
+        "RemoveDeleted: a repeat removes nothing"
+    );
+
+    // Two stubs before the next cut-off: a limit of one removes one of them.
+    cx.apply_one(cx.mark_deleted(&stub2, 32, 32, 2, true)).await;
+    assert_eq!(
+        cx.target
+            .remove_deleted(&remove(35, 1, later))
+            .await
+            .unwrap(),
+        1,
+        "RemoveDeleted: at most `limit` rows"
+    );
+    let left = [cx.inspect(&stub).await, cx.inspect(&stub2).await]
+        .iter()
+        .filter(|r| r.is_some())
+        .count();
+    assert_eq!(left, 1, "RemoveDeleted: exactly one of two rows is removed");
+    assert_eq!(
+        cx.target
+            .remove_deleted(&remove(35, 1000, later))
+            .await
+            .unwrap(),
+        1,
+        "RemoveDeleted: the next call removes the rest"
+    );
+    cx.check("RemoveDeleted: a live row stays", &live, row(LIVE, 5, 1))
+        .await;
 }
 
 /// `NotNullable` (a mapped or snapshot column that refuses nulls, which a stub needs)

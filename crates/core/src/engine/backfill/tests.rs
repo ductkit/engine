@@ -26,7 +26,8 @@ use crate::ports::stripe::{
     EventPage, EventStream, EventsRequest, ListRequest, Page, RetrieveRequest, Retrieved, StripeApi,
 };
 use crate::ports::target::{
-    ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOp, RowOutcome, TableReport, Target,
+    ApplyBatch, LeftoverPage, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome, TableReport,
+    Target,
 };
 use crate::rules::notify::PendingRecord;
 use crate::rules::pass::{PassDone, PassReason};
@@ -161,7 +162,8 @@ impl StripeApi for ListSpy {
 struct Seen {
     ops: Vec<RowOp>,
     scans: Vec<LeftoverScan>,
-    /// Apply batches for this table are refused (`Invalid`), not recorded.
+    removes: Vec<RemoveDeleted>,
+    /// Apply batches and removals for this table are refused (`Invalid`), not recorded.
     refuse: Option<String>,
 }
 
@@ -192,6 +194,17 @@ impl Target for TargetSpy {
     async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
         self.seen.lock().unwrap().scans.push(scan.clone());
         self.inner.scan_leftovers(scan).await
+    }
+
+    async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.refuse.as_ref() == Some(&batch.table.table) {
+                return Err(PortError::new(PortErrorKind::Invalid, "no such column"));
+            }
+            seen.removes.push(batch.clone());
+        }
+        self.inner.remove_deleted(batch).await
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {
@@ -1008,6 +1021,7 @@ async fn no_permit_does_nothing() {
 }
 
 mod leftovers;
+mod remove;
 mod silence;
 
 #[tokio::test]

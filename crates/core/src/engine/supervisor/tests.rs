@@ -33,7 +33,7 @@ use crate::ports::stripe::{
     Retrieved, StripeApi,
 };
 use crate::ports::target::{
-    ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOutcome, TableReport, Target,
+    ApplyBatch, LeftoverPage, LeftoverScan, RemoveDeleted, RowKey, RowOutcome, TableReport, Target,
 };
 use crate::rules::pass::{PassDone, PassReason};
 use crate::rules::testutil::t;
@@ -207,6 +207,10 @@ impl Target for GatedTarget {
 
     async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
         self.inner.scan_leftovers(scan).await
+    }
+
+    async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+        self.inner.remove_deleted(batch).await
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {

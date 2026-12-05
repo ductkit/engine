@@ -31,9 +31,9 @@ use ductkit_core::{
     AccountId, ApplyBatch, Clock, Command, DeferItem, Delivery, EntityKey, EntityType, ErrorClass,
     EventKind, EventPage, EventStream, EventsRequest, FencingToken, Generation, LeftoverPage,
     LeftoverScan, ListRequest, Mapping, NotificationSource, NotificationStats, Observer, Page,
-    ParkItem, PendingPage, PendingQuery, PipelineId, PortError, PortErrorKind, RetrieveRequest,
-    Retrieved, RowKey, RowOp, RowOutcome, Scope, SecretRef, Seq, Settings, StripeApi, TableReport,
-    Target, Timestamp,
+    ParkItem, PendingPage, PendingQuery, PipelineId, PortError, PortErrorKind, RemoveDeleted,
+    RetrieveRequest, Retrieved, RowKey, RowOp, RowOutcome, Scope, SecretRef, Seq, Settings,
+    StripeApi, TableReport, Target, Timestamp,
 };
 use ductkit_store_sqlite::{SqliteStore, StoreOptions};
 use ductkit_stripe_client::{HttpStripe, HttpStripeConfig};
@@ -539,6 +539,10 @@ impl Target for Recorder {
 
     async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
         self.inner.scan_leftovers(scan).await
+    }
+
+    async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+        self.inner.remove_deleted(batch).await
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {

@@ -38,11 +38,11 @@ pub use ports::stripe::{
     Retrieved, StripeApi,
 };
 pub use ports::target::{
-    ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef,
-    TableReport, Target, TargetProblem,
+    ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome,
+    TableRef, TableReport, Target, TargetProblem,
 };
 pub use rules::notify::PendingRecord;
-pub use settings::{SecretRef, Settings, SettingsVersion};
+pub use settings::{SecretRef, Settings, SettingsVersion, SettingsWarning};
 pub use time::{Clock, SystemClock, Timestamp};
 
 /// Returns the engine version.

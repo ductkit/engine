@@ -38,7 +38,8 @@ fn parse(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("duration `{text}` is too large"))
 }
 
-fn format(duration: &Duration) -> String {
+/// The duration as this format writes it: the largest unit that divides it exactly.
+pub(super) fn format(duration: &Duration) -> String {
     let millis = duration.as_millis() as u64;
     if millis == 0 {
         return "0s".into();

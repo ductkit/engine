@@ -239,8 +239,8 @@ mod tests {
     use crate::mapping::{Mapping, project_row};
     use crate::ports::lock::Lease;
     use crate::ports::target::{
-        ApplyBatch, LeftoverPage, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef, TableReport,
-        Target,
+        ApplyBatch, LeftoverPage, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome, TableRef,
+        TableReport, Target,
     };
     use crate::rules::testutil::t;
     use crate::settings::Settings;
@@ -272,6 +272,10 @@ mod tests {
 
         async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError> {
             self.inner.scan_leftovers(scan).await
+        }
+
+        async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+            self.inner.remove_deleted(batch).await
         }
 
         async fn now(&self) -> Result<Timestamp, PortError> {

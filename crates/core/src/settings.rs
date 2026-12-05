@@ -1,6 +1,7 @@
 //! Settings: the user's configuration for one sync pipeline.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -120,7 +121,14 @@ pub struct Schedule {
     pub confirm_refetch_after: Option<Duration>,
     #[serde(with = "duration")]
     pub delete_recheck_after: Duration,
+    /// Removes a row once it has been deleted for this long; `None` (the default) keeps
+    /// every deleted row. At least `REMOVE_DELETED_ROWS_MIN`.
+    #[serde(with = "duration::option")]
+    pub remove_deleted_rows_after: Option<Duration>,
 }
+
+/// The shortest `schedule.remove_deleted_rows_after`.
+pub const REMOVE_DELETED_ROWS_MIN: Duration = Duration::from_secs(3600);
 
 impl Default for Schedule {
     fn default() -> Self {
@@ -131,6 +139,7 @@ impl Default for Schedule {
             refetch_wait: Duration::from_secs(2),
             confirm_refetch_after: None,
             delete_recheck_after: Duration::from_secs(60),
+            remove_deleted_rows_after: None,
         }
     }
 }
@@ -224,6 +233,28 @@ pub enum SettingsProblem {
     },
 }
 
+/// Something valid in a settings document that the user should know about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsWarning {
+    /// `schedule.remove_deleted_rows_after` is set: a deleted row stays visible, marked
+    /// as deleted, until it has been deleted for `after`.
+    DeletedRowsStayVisible { after: Duration },
+}
+
+impl fmt::Display for SettingsWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsWarning::DeletedRowsStayVisible { after } => write!(
+                f,
+                "schedule.remove_deleted_rows_after is set: a deleted row is removed only \
+                 once it has been deleted for {}. Until then it stays in the table, marked \
+                 as deleted. Keep filtering on the deleted_at column in every query.",
+                duration::format(after)
+            ),
+        }
+    }
+}
+
 /// Prefixes of Stripe secret values: a reference starting with one is a pasted secret.
 const SECRET_PREFIXES: [&str; 3] = ["sk_", "rk_", "whsec_"];
 
@@ -274,6 +305,16 @@ impl Settings {
         if self.schedule.sweep_interval.is_some_and(|d| d.is_zero()) {
             out_of_range("schedule.sweep_interval", "must be greater than 0 when set");
         }
+        if self
+            .schedule
+            .remove_deleted_rows_after
+            .is_some_and(|d| d < REMOVE_DELETED_ROWS_MIN)
+        {
+            out_of_range(
+                "schedule.remove_deleted_rows_after",
+                "must be at least 1h when set",
+            );
+        }
         if self.webhooks.tolerance.is_zero() {
             out_of_range("webhooks.tolerance", "must be greater than 0");
         }
@@ -319,6 +360,15 @@ impl Settings {
             }
         }
         problems
+    }
+
+    /// What the user should know about these settings; empty when nothing.
+    pub fn warnings(&self) -> Vec<SettingsWarning> {
+        self.schedule
+            .remove_deleted_rows_after
+            .map(|after| SettingsWarning::DeletedRowsStayVisible { after })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -482,6 +532,53 @@ mod tests {
         let mut s = minimal();
         s.thresholds.max_entity_attempts = 0;
         assert!(out_of_range(&s, "thresholds.max_entity_attempts"));
+    }
+
+    #[test]
+    fn removing_deleted_rows_is_off_by_default_and_warns_when_on() {
+        let mut s = minimal();
+        assert_eq!(s.schedule.remove_deleted_rows_after, None);
+        assert!(s.warnings().is_empty());
+        s.schedule.remove_deleted_rows_after = Some(Duration::from_secs(30 * 24 * 3600));
+        assert!(s.validate().is_empty());
+        assert_eq!(
+            s.warnings(),
+            vec![SettingsWarning::DeletedRowsStayVisible {
+                after: Duration::from_secs(30 * 24 * 3600)
+            }]
+        );
+        let text = s.warnings()[0].to_string();
+        assert!(
+            text.contains("Keep filtering on the deleted_at column"),
+            "{text}"
+        );
+        assert_eq!(
+            text,
+            "schedule.remove_deleted_rows_after is set: a deleted row is removed only once \
+             it has been deleted for 30d. Until then it stays in the table, marked as \
+             deleted. Keep filtering on the deleted_at column in every query."
+        );
+    }
+
+    #[test]
+    fn a_removal_period_under_an_hour_is_out_of_range() {
+        let mut s = minimal();
+        s.schedule.remove_deleted_rows_after = Some(Duration::from_secs(3599));
+        assert!(out_of_range(&s, "schedule.remove_deleted_rows_after"));
+        s.schedule.remove_deleted_rows_after = Some(REMOVE_DELETED_ROWS_MIN);
+        assert!(s.validate().is_empty(), "an hour is enough");
+    }
+
+    #[test]
+    fn the_removal_period_parses_and_round_trips() {
+        let s: Schedule =
+            serde_json::from_value(json!({ "remove_deleted_rows_after": "90d" })).unwrap();
+        assert_eq!(
+            s.remove_deleted_rows_after,
+            Some(Duration::from_secs(90 * 86_400))
+        );
+        let back: Schedule = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 
     #[test]

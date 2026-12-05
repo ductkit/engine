@@ -4,7 +4,9 @@
 //! its reason tells a backfill from a sweep, and with it the observer events.
 //!
 //! `Backfiller::step` does one unit (start a pass, one list page, one page of leftovers,
-//! or completion) and saves progress per unit. The order of effects per unit is fixed,
+//! or completion) and saves progress per unit. When `schedule.remove_deleted_rows_after`
+//! is set, a step first removes the rows deleted longer ago than that, when due
+//! (`remove`), and does nothing else. The order of effects per unit is fixed,
 //! with no exception: target write, required observers, notifications handed to the
 //! worker, progress save (rule 6, design 7.9). A delete is kept in the target row, so a
 //! unit reads and writes no delete state of its own. Everything before the save is safe
@@ -41,7 +43,10 @@ use crate::time::{Clock, Timestamp};
 
 mod leftovers;
 mod listing;
+mod remove;
 mod silence;
+
+pub use remove::{REMOVE_DELETED_EVERY, REMOVE_DELETED_LIMIT};
 
 /// Items per list page.
 pub const LIST_PAGE_LIMIT: u32 = 100;
@@ -90,6 +95,8 @@ pub enum Did {
     Listed,
     Leftovers,
     Completed,
+    /// Removed the rows deleted longer ago than `schedule.remove_deleted_rows_after`.
+    Removed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +108,8 @@ pub struct PassReport {
     pub rows_written: usize,
     /// Entities handed to the worker as notifications.
     pub handed_over: usize,
+    /// With `Did::Removed`: rows the target removed.
+    pub rows_removed: usize,
     /// Problems confined to a type; nothing of the unit was saved.
     pub type_errors: Vec<(EntityType, PortError)>,
     /// With `Did::Idle`: when to look again at the latest.
@@ -118,6 +127,7 @@ impl PassReport {
             kind,
             rows_written: 0,
             handed_over: 0,
+            rows_removed: 0,
             type_errors: Vec::new(),
             idle_until: None,
             last_apply: None,
@@ -163,6 +173,9 @@ pub struct Backfiller {
     in_hand: Option<EntityType>,
     /// When the heartbeat history was last read (or the watch started).
     silence_checked: Option<Timestamp>,
+    /// When deleted rows are next to be removed; `None`: at once. Kept in memory only, so
+    /// each session starts with a removal due.
+    remove_due: Option<Timestamp>,
 }
 
 impl Backfiller {
@@ -174,6 +187,7 @@ impl Backfiller {
             state: PassState::default(),
             in_hand: None,
             silence_checked: None,
+            remove_due: None,
         }
     }
 
@@ -218,6 +232,9 @@ impl Backfiller {
         permit: Permit,
         ctx: &PassContext<'_>,
     ) -> Result<PassReport, PortError> {
+        if let Some(report) = self.remove_deleted(permit, ctx).await? {
+            return Ok(report);
+        }
         let now = self.deps.clock.now();
         let groups = groups(ctx);
         // A pass whose listed type was halted or unmapped is put down.

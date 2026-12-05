@@ -11,8 +11,8 @@ use crate::error::{PortError, PortErrorKind};
 use crate::ids::{AccountId, Generation};
 use crate::mapping::{ColumnValue, Mapping};
 use crate::ports::target::{
-    ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef,
-    TableReport, Target, TargetProblem,
+    ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome,
+    TableRef, TableReport, Target, TargetProblem,
 };
 use crate::rules::delete::DeleteMark;
 use crate::rules::guard::{ExistingRow, MarkDecision, UpsertDecision, decide_mark, decide_upsert};
@@ -233,6 +233,32 @@ impl Target for MemoryTarget {
             None
         };
         Ok(LeftoverPage { rows, next })
+    }
+
+    async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
+        self.faults.check().await?;
+        let mut tables = self.tables.lock().unwrap();
+        let table = tables
+            .get_mut(&batch.table.table)
+            .ok_or_else(|| no_table(&batch.table.table))?;
+        if self.clock.now() >= batch.deadline {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "a removal reached the lease deadline",
+            ));
+        }
+        let before = micros(batch.deleted_before);
+        let expired: Vec<(AccountId, String)> = table
+            .rows
+            .iter()
+            .filter(|(_, r)| r.deleted_at.is_some_and(|at| at < before))
+            .take(batch.limit as usize)
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in &expired {
+            table.rows.remove(slot);
+        }
+        Ok(expired.len() as u32)
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {

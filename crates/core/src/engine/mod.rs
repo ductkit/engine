@@ -35,7 +35,7 @@ pub use account::{AccountError, resolve_platform_account};
 pub use apply::{APPLY_BATCH, Applied, SKEW_CHECK_EVERY, Writer};
 pub use backfill::{
     BackfillDeps, Backfiller, Did, LEFTOVER_PAGE, LIST_PAGE_LIMIT, PASS_IDLE, PassContext,
-    PassReport,
+    PassReport, REMOVE_DELETED_EVERY, REMOVE_DELETED_LIMIT,
 };
 pub use health::{Health, TaskHealth, TaskName};
 pub use lease_keeper::{LeaseKeeper, LeaseStatus, Permit};
