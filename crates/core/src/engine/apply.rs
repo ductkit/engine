@@ -321,7 +321,6 @@ mod tests {
                 snapshot: object,
                 fetched_at: self.clock.now(),
                 generation: crate::engine::FIRST_GENERATION,
-                revive: false,
             }
         }
 

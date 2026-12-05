@@ -181,8 +181,9 @@ impl Backfiller {
                         Ok(Step::Write {
                             ops: planned,
                             tombstone,
+                            revived_children,
                         }) => {
-                            revived.extend(super::revived(&planned, &tombstone));
+                            revived.extend(super::revived(&planned, &tombstone, revived_children));
                             ops.extend(planned);
                         }
                         // A revocable tombstone no older than the retrieve: the worker
@@ -255,7 +256,7 @@ impl Backfiller {
                     Some(Tombstone::Confirmed { .. }) => {
                         restamp(settings, table, &row.key, &record)
                     }
-                    _ => delete_op(key, started_at, settings, generation),
+                    _ => delete_op(key, started_at, false, settings, generation),
                 };
                 (key.clone(), op)
             })

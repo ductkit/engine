@@ -630,7 +630,6 @@ impl Backfiller {
     /// tombstones of `revived` keys whose op was applied are dropped, and the observers
     /// are told about every applied op, so no applied op is left without its tombstone
     /// change or its event. The repeat sends the same event IDs.
-    #[allow(clippy::too_many_arguments)]
     async fn finish_refused(
         &self,
         token: FencingToken,
@@ -761,16 +760,17 @@ fn groups(ctx: &PassContext<'_>) -> BTreeMap<EntityType, Group> {
 }
 
 /// The keys whose tombstone a planned sighting drops once it is written: the entity's
-/// (the first op's) when it revives, and every child's written with `revive` set.
-fn revived(ops: &[(EntityKey, RowOp)], change: &TombstoneChange) -> Vec<EntityKey> {
-    ops.iter()
-        .enumerate()
-        .filter(|(i, (_, op))| match i {
-            0 => *change == TombstoneChange::Revoke,
-            _ => matches!(op, RowOp::Upsert { revive: true, .. }),
-        })
-        .map(|(_, (key, _))| key.clone())
-        .collect()
+/// (the first op's) when it revives, and each of `revived_children`.
+fn revived(
+    ops: &[(EntityKey, RowOp)],
+    change: &TombstoneChange,
+    revived_children: Vec<EntityKey>,
+) -> Vec<EntityKey> {
+    let entity = ops
+        .first()
+        .filter(|_| *change == TombstoneChange::Revoke)
+        .map(|(key, _)| key.clone());
+    entity.into_iter().chain(revived_children).collect()
 }
 
 /// Errors that fail the step rather than its type: transient ones, a rejected key and

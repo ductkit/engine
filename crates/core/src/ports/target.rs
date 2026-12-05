@@ -24,7 +24,8 @@ pub trait Target: Send + Sync {
     async fn validate(&self, mappings: &[Mapping]) -> Result<Vec<TableReport>, PortError>;
     /// Apply the ops in order; one outcome per op.
     async fn apply(&self, batch: &ApplyBatch) -> Result<Vec<RowOutcome>, PortError>;
-    /// One page of rows that an older generation or fetch left behind.
+    /// One page of rows that an older generation or fetch left behind, leaving out rows
+    /// with a confirmed delete.
     async fn scan_leftovers(&self, scan: &LeftoverScan) -> Result<LeftoverPage, PortError>;
     /// The database's clock.
     async fn now(&self) -> Result<Timestamp, PortError>;
@@ -52,6 +53,11 @@ pub enum TargetProblem {
         found: String,
     },
     KeyNotUnique,
+    /// A mapped column, or the snapshot column, refuses nulls: a delete of an entity
+    /// never written inserts a stub with them null.
+    NotNullable {
+        column: String,
+    },
 }
 
 /// The reserved columns of one table, taken from its mapping.
@@ -100,11 +106,13 @@ pub struct ApplyBatch {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RowOp {
-    /// Write a fetched object, as `rules::guard::decide_upsert` decides. Insert and
-    /// Update write every column and set changed-at from the target's clock. On an
-    /// equal snapshot (`TouchOnly`, outcome `Unchanged`)
-    /// the target still writes every mapped column from `columns`, plus `fetched_at` and
-    /// the generation, and leaves the snapshot and changed-at alone.
+    /// Write a fetched object, as `rules::guard::decide_upsert` decides from the row it
+    /// finds, in one atomic write. Insert and Update write every column, clear
+    /// `deleted_at`, set `delete_confirmed` false, and set changed-at from the target's
+    /// clock; an Update of a provisionally deleted row is how it is restored. On an
+    /// equal snapshot (`TouchOnly`, outcome `Unchanged`) the target still writes every
+    /// mapped column from `columns`, plus `fetched_at` and the generation, and leaves
+    /// the snapshot and changed-at alone. A confirmed delete gives `SkippedDeleted`.
     Upsert {
         table: TableRef,
         key: RowKey,
@@ -112,18 +120,24 @@ pub enum RowOp {
         snapshot: serde_json::Value,
         fetched_at: Timestamp,
         generation: Generation,
-        revive: bool,
     },
-    /// Mark a row deleted whatever its `fetched_at`. A live row gets `deleted_at`, the
-    /// generation and changed-at (the target's clock) and gives `Deleted`; an already
-    /// deleted row keeps `deleted_at` and changed-at and gives `Unchanged`. Either way
-    /// `fetched_at` only moves forwards.
+    /// Mark a row deleted whatever its `fetched_at`, as `rules::guard::decide_mark`
+    /// decides from the row it finds, in one atomic write. With no row a stub is
+    /// inserted: the key, `deleted_at` and `fetched_at` from the op, the generation,
+    /// `delete_confirmed` from `confirmed`, every mapped column null and the snapshot
+    /// JSON `null`. A live row gets `deleted_at` and `delete_confirmed`; a provisionally
+    /// deleted row and a confirmed mark get `delete_confirmed` set, `deleted_at` kept.
+    /// Those three give `Deleted` and set changed-at (the target's clock); any other
+    /// mark on a deleted row keeps `deleted_at`, the marker and changed-at and gives
+    /// `Unchanged`. In every case `fetched_at` only moves forwards and the generation is
+    /// set.
     MarkDeleted {
         table: TableRef,
         key: RowKey,
         deleted_at: Timestamp,
         fetched_at: Timestamp,
         generation: Generation,
+        confirmed: bool,
     },
     Restamp {
         table: TableRef,
@@ -159,6 +173,7 @@ pub struct LeftoverScan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeftoverRow {
     pub key: RowKey,
+    /// Provisionally deleted: a scan leaves out rows with a confirmed delete.
     pub deleted: bool,
 }
 

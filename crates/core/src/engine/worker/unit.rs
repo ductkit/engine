@@ -138,6 +138,7 @@ enum Fate {
     Write {
         ops: Vec<(EntityKey, RowOp)>,
         tombstone: TombstoneChange,
+        revived_children: Vec<EntityKey>,
         outcomes: Vec<Option<RowOutcome>>,
         failed: bool,
     },
@@ -412,10 +413,15 @@ impl Worker {
                         e.column, e.path, e.found, e.expected
                     ),
                 },
-                Ok(Step::Write { ops, tombstone }) => Fate::Write {
+                Ok(Step::Write {
+                    ops,
+                    tombstone,
+                    revived_children,
+                }) => Fate::Write {
                     outcomes: vec![None; ops.len()],
                     ops,
                     tombstone,
+                    revived_children,
                     failed: false,
                 },
                 Ok(Step::Recheck) => Fate::Recheck {
@@ -504,7 +510,12 @@ impl Worker {
     async fn write_tombstones(&self, items: &[Item], token: FencingToken) -> Result<(), PortError> {
         let mut changes: Vec<(EntityKey, Option<Tombstone>)> = Vec::new();
         for item in items.iter().filter(|item| item.complete()) {
-            let Fate::Write { ops, tombstone, .. } = &item.fate else {
+            let Fate::Write {
+                tombstone,
+                revived_children,
+                ..
+            } = &item.fate
+            else {
                 continue;
             };
             match tombstone {
@@ -512,12 +523,7 @@ impl Worker {
                 TombstoneChange::Revoke => changes.push((item.record.key.clone(), None)),
                 TombstoneChange::Keep => {}
             }
-            let revived_children = ops
-                .iter()
-                .skip(1)
-                .filter(|(_, op)| matches!(op, RowOp::Upsert { revive: true, .. }))
-                .map(|(key, _)| (key.clone(), None));
-            changes.extend(revived_children);
+            changes.extend(revived_children.iter().map(|key| (key.clone(), None)));
         }
         if changes.is_empty() {
             return Ok(());

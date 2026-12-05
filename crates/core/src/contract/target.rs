@@ -3,8 +3,9 @@
 //! The suite talks to the port, and reads row contents back through a `RowInspector`
 //! that each driver's tests implement out of band (the port has no row read). It also
 //! reads state through `scan_leftovers` (criteria on generation and fetch time, plus
-//! the `deleted` flag), uses its own fresh account and row IDs, and never controls the
-//! target's clock: deadlines are built from `target.now()`.
+//! the `deleted` flag of a provisional delete; rows with a confirmed delete are left
+//! out), uses its own fresh account and row IDs, and never controls the target's clock:
+//! deadlines are built from `target.now()`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +19,7 @@ use crate::ports::target::{
     ApplyBatch, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef, Target,
     TargetProblem,
 };
+use crate::rules::delete::DeleteMark;
 use crate::time::Timestamp;
 
 /// A stored row as a driver's own tests see it.
@@ -30,6 +32,7 @@ pub struct InspectedRow {
     pub changed_at: Option<Timestamp>,
     pub generation: Generation,
     pub deleted_at: Option<Timestamp>,
+    pub delete_confirmed: bool,
 }
 
 /// Reads a row straight from the database, bypassing the port. Test-only.
@@ -65,14 +68,18 @@ fn ts(s: i64) -> Timestamp {
 /// The state a row is expected to be in, as far as scans can tell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Row {
-    deleted: bool,
+    mark: Option<DeleteMark>,
     fetched_at: i64,
     generation: u32,
 }
 
-fn row(deleted: bool, fetched_at: i64, generation: u32) -> Option<Row> {
+const LIVE: Option<DeleteMark> = None;
+const PROVISIONAL: Option<DeleteMark> = Some(DeleteMark::Provisional);
+const CONFIRMED: Option<DeleteMark> = Some(DeleteMark::Confirmed);
+
+fn row(mark: Option<DeleteMark>, fetched_at: i64, generation: u32) -> Option<Row> {
     Some(Row {
-        deleted,
+        mark,
         fetched_at,
         generation,
     })
@@ -96,30 +103,54 @@ enum Changed {
 
 /// Full expected contents of a row.
 struct Want {
-    /// Seconds of the write that set the mapped columns.
-    at: i64,
+    /// Seconds of the write that set the mapped columns; `None` for a stub, whose
+    /// mapped columns are all null.
+    at: Option<i64>,
     snapshot: Value,
     fetched_at: i64,
     generation: u32,
     changed_at: Changed,
     deleted_at: Option<i64>,
+    delete_confirmed: bool,
 }
 
 impl Want {
     /// A row whose mapped columns were written at `at`, not deleted.
     fn new(at: i64, snapshot: Value, fetched_at: i64, generation: u32, changed: Changed) -> Self {
         Want {
-            at,
+            at: Some(at),
             snapshot,
             fetched_at,
             generation,
             changed_at: changed,
             deleted_at: None,
+            delete_confirmed: false,
         }
     }
 
+    /// A stub: every mapped column null, the snapshot JSON `null`, deleted at
+    /// `deleted_at`.
+    fn stub(deleted_at: i64, fetched_at: i64, generation: u32, changed: Changed) -> Self {
+        Want {
+            at: None,
+            snapshot: Value::Null,
+            fetched_at,
+            generation,
+            changed_at: changed,
+            deleted_at: Some(deleted_at),
+            delete_confirmed: false,
+        }
+    }
+
+    /// Provisionally deleted at `deleted_at`.
     fn deleted(mut self, deleted_at: i64) -> Self {
         self.deleted_at = Some(deleted_at);
+        self
+    }
+
+    /// With a confirmed delete.
+    fn confirmed(mut self) -> Self {
+        self.delete_confirmed = true;
         self
     }
 }
@@ -201,14 +232,7 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
             .unwrap()
     }
 
-    fn upsert(
-        &self,
-        key: &RowKey,
-        at: i64,
-        generation: u32,
-        snapshot: Value,
-        revive: bool,
-    ) -> RowOp {
+    fn upsert(&self, key: &RowKey, at: i64, generation: u32, snapshot: Value) -> RowOp {
         RowOp::Upsert {
             table: self.table.clone(),
             key: key.clone(),
@@ -216,7 +240,6 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
             snapshot,
             fetched_at: ts(at),
             generation: Generation(generation),
-            revive,
         }
     }
 
@@ -226,6 +249,7 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
         deleted_at: i64,
         fetched_at: i64,
         generation: u32,
+        confirmed: bool,
     ) -> RowOp {
         RowOp::MarkDeleted {
             table: self.table.clone(),
@@ -233,6 +257,7 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
             deleted_at: ts(deleted_at),
             fetched_at: ts(fetched_at),
             generation: Generation(generation),
+            confirmed,
         }
     }
 
@@ -317,13 +342,22 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
     /// Asserts a row's full contents.
     async fn content(&self, msg: &str, key: &RowKey, want: Want) {
         let mapping = self.mapping;
+        let columns = match want.at {
+            Some(at) => sample_columns(mapping, at, &want.snapshot),
+            None => mapping
+                .columns
+                .iter()
+                .map(|c| (c.column.clone(), ColumnValue::Null))
+                .collect(),
+        };
         let expected = InspectedRow {
-            columns: sample_columns(mapping, want.at, &want.snapshot),
+            columns,
             snapshot: want.snapshot,
             fetched_at: micros(ts(want.fetched_at)),
             changed_at: None,
             generation: Generation(want.generation),
             deleted_at: want.deleted_at.map(ts),
+            delete_confirmed: want.delete_confirmed,
         };
         let Some(mut found) = self.inspect(key).await else {
             panic!("{msg}: the row is present");
@@ -358,7 +392,8 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
         assert_eq!(self.inspect(key).await, before, "{msg}: row unchanged");
     }
 
-    /// Asserts a row's state using scans only.
+    /// Asserts a row's state using scans, which leave out a row with a confirmed delete;
+    /// such a row's state is read through the inspector.
     async fn check(&self, msg: &str, key: &RowKey, expect: Option<Row>) {
         let table = &self.table;
         let present = self.find(table, key, Some(u32::MAX), None).await;
@@ -371,10 +406,33 @@ impl<'a, T: Target, I: RowInspector> Cx<'a, T, I> {
             );
             return;
         };
+        if want.mark == CONFIRMED {
+            assert_eq!(
+                present, None,
+                "{msg}: a scan leaves out a row with a confirmed delete"
+            );
+            let Some(found) = self.inspect(key).await else {
+                panic!("{msg}: the row is present");
+            };
+            assert!(
+                found.deleted_at.is_some() && found.delete_confirmed,
+                "{msg}: the delete is confirmed"
+            );
+            assert_eq!(
+                (found.fetched_at, found.generation),
+                (micros(ts(want.fetched_at)), Generation(want.generation)),
+                "{msg}: fetched_at and generation"
+            );
+            return;
+        }
         let Some(found) = present else {
             panic!("{msg}: the row is present");
         };
-        assert_eq!(found.deleted, want.deleted, "{msg}: deleted flag");
+        assert_eq!(
+            found.deleted,
+            want.mark == PROVISIONAL,
+            "{msg}: deleted flag"
+        );
         let f = want.fetched_at;
         assert!(
             self.find(table, key, None, Some(f + 1)).await.is_some()
@@ -423,11 +481,9 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     use RowOutcome::*;
     let k = cx.key("up");
     let first = json!({"a": 1, "b": 2});
-    let (outcome, written) = cx
-        .apply_timed(cx.upsert(&k, 10, 1, first.clone(), false))
-        .await;
+    let (outcome, written) = cx.apply_timed(cx.upsert(&k, 10, 1, first.clone())).await;
     assert_eq!(outcome, Inserted, "Upsert: no row inserts");
-    cx.check("Upsert insert", &k, row(false, 10, 1)).await;
+    cx.check("Upsert insert", &k, row(LIVE, 10, 1)).await;
     cx.content(
         "Upsert insert sets columns, snapshot, fetched_at, generation and changed_at",
         &k,
@@ -437,14 +493,14 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     cx.untouched(
         "Upsert: a tie is older",
         &k,
-        cx.upsert(&k, 10, 2, json!({"a": 9}), false),
+        cx.upsert(&k, 10, 2, json!({"a": 9})),
         SkippedOlder,
     )
     .await;
     cx.untouched(
         "Upsert: an older fetch is skipped",
         &k,
-        cx.upsert(&k, 5, 2, json!({"a": 9}), false),
+        cx.upsert(&k, 5, 2, json!({"a": 9})),
         SkippedOlder,
     )
     .await;
@@ -458,15 +514,14 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     );
     let before = cx.changed_at(&k).await;
     assert_eq!(
-        cx.apply_one(cx.upsert(&k, 21, 2, reordered.clone(), false))
-            .await,
+        cx.apply_one(cx.upsert(&k, 21, 2, reordered.clone())).await,
         Unchanged,
         "Upsert: an equal snapshot (key order aside) is Unchanged"
     );
     cx.check(
         "Upsert touch sets fetched_at and generation",
         &k,
-        row(false, 21, 2),
+        row(LIVE, 21, 2),
     )
     .await;
     // `Want` compares snapshots as JSON values, so `reordered` matches the stored
@@ -478,11 +533,9 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     )
     .await;
     let second = json!({"a": 2});
-    let (outcome, written) = cx
-        .apply_timed(cx.upsert(&k, 30, 3, second.clone(), false))
-        .await;
+    let (outcome, written) = cx.apply_timed(cx.upsert(&k, 30, 3, second.clone())).await;
     assert_eq!(outcome, Updated, "Upsert: a different snapshot updates");
-    cx.check("Upsert update", &k, row(false, 30, 3)).await;
+    cx.check("Upsert update", &k, row(LIVE, 30, 3)).await;
     cx.content(
         "Upsert update sets every column, the snapshot and changed_at",
         &k,
@@ -490,43 +543,78 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
     )
     .await;
 
-    // Deleted rows.
-    let k = cx.key("up_deleted");
-    let snap = json!({"a": 1});
-    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone(), false))
-        .await;
+    // A confirmed delete is final.
+    let k = cx.key("up_confirmed");
     assert_eq!(
-        cx.apply_one(cx.mark_deleted(&k, 100, 40, 3)).await,
+        cx.apply_one(cx.mark_deleted(&k, 100, 40, 3, true)).await,
         Deleted,
-        "Upsert setup: mark deleted"
+        "Upsert setup: a confirmed stub"
     );
     cx.untouched(
-        "Upsert: a deleted row is skipped without revive",
+        "Upsert: a confirmed stub is skipped as deleted",
         &k,
-        cx.upsert(&k, 50, 4, json!({"a": 2}), false),
+        cx.upsert(&k, 50, 4, json!({"a": 2})),
         SkippedDeleted,
     )
     .await;
-    cx.check("Upsert skipped-deleted", &k, row(true, 40, 3))
+    cx.check("Upsert skipped-deleted", &k, row(CONFIRMED, 40, 3))
         .await;
+
+    // A provisional delete is restored by a newer sighting only (rule 3).
+    let snap = json!({"a": 1});
+    let k = cx.key("up_provisional");
+    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone())).await;
+    assert_eq!(
+        cx.apply_one(cx.mark_deleted(&k, 100, 40, 3, false)).await,
+        Deleted,
+        "Upsert setup: a provisional mark"
+    );
     cx.untouched(
-        "Upsert: revive does not beat an older fetch",
+        "Upsert: a provisional delete is not restored by a sighting as old as its evidence",
         &k,
-        cx.upsert(&k, 35, 4, json!({"a": 2}), true),
+        cx.upsert(&k, 40, 4, json!({"a": 2})),
         SkippedOlder,
     )
     .await;
-    let (outcome, written) = cx
-        .apply_timed(cx.upsert(&k, 60, 4, snap.clone(), true))
-        .await;
+    cx.untouched(
+        "Upsert: a provisional delete is not restored by an older sighting",
+        &k,
+        cx.upsert(&k, 35, 4, json!({"a": 2})),
+        SkippedOlder,
+    )
+    .await;
+    // The same snapshot as before the delete: a restore is an update all the same.
+    let (outcome, written) = cx.apply_timed(cx.upsert(&k, 60, 4, snap.clone())).await;
     assert_eq!(
         outcome, Updated,
-        "Upsert: a newer fetch with revive updates a deleted row"
+        "Upsert: a newer sighting restores a provisional delete"
     );
-    cx.check("Upsert revive clears deleted-at", &k, row(false, 60, 4))
+    cx.check("Upsert restore clears the mark", &k, row(LIVE, 60, 4))
         .await;
     cx.content(
-        "Upsert revive rewrites the row and clears deleted_at",
+        "Upsert restore rewrites the row and clears deleted_at and delete_confirmed",
+        &k,
+        Want::new(60, snap.clone(), 60, 4, Changed::In(written)),
+    )
+    .await;
+
+    // A provisional stub is restored the same way.
+    let k = cx.key("up_provisional_stub");
+    cx.apply_one(cx.mark_deleted(&k, 100, 40, 3, false)).await;
+    cx.untouched(
+        "Upsert: a provisional stub is not restored by a sighting as old as its evidence",
+        &k,
+        cx.upsert(&k, 40, 4, snap.clone()),
+        SkippedOlder,
+    )
+    .await;
+    let (outcome, written) = cx.apply_timed(cx.upsert(&k, 60, 4, snap.clone())).await;
+    assert_eq!(
+        outcome, Updated,
+        "Upsert: a newer sighting restores a provisional stub"
+    );
+    cx.content(
+        "Upsert restore of a stub writes every column",
         &k,
         Want::new(60, snap, 60, 4, Changed::In(written)),
     )
@@ -535,20 +623,37 @@ async fn upsert_follows_the_write_guard<T: Target, I: RowInspector>(cx: &Cx<'_, 
 
 async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     use RowOutcome::*;
-    let missing = cx.key("md_missing");
-    assert_eq!(
-        cx.apply_one(cx.mark_deleted(&missing, 100, 50, 1)).await,
-        NotFound,
-        "MarkDeleted: no row is NotFound"
-    );
-    cx.check("MarkDeleted inserts nothing", &missing, None)
+    // A missing row gets a stub, for a confirmed and a provisional delete alike.
+    for (name, confirmed) in [("md_stub_confirmed", true), ("md_stub_provisional", false)] {
+        let k = cx.key(name);
+        let (outcome, written) = cx
+            .apply_timed(cx.mark_deleted(&k, 100, 50, 1, confirmed))
+            .await;
+        assert_eq!(
+            outcome, Deleted,
+            "MarkDeleted: no row inserts a stub (confirmed: {confirmed})"
+        );
+        let (mark, want) = if confirmed {
+            (
+                CONFIRMED,
+                Want::stub(100, 50, 1, Changed::In(written)).confirmed(),
+            )
+        } else {
+            (PROVISIONAL, Want::stub(100, 50, 1, Changed::In(written)))
+        };
+        cx.check("MarkDeleted stub", &k, row(mark, 50, 1)).await;
+        cx.content(
+            "MarkDeleted stub: key, reserved columns, mapped columns null, snapshot null",
+            &k,
+            want,
+        )
         .await;
+    }
 
     let snap = json!({"a": 1});
     let k = cx.key("md_older");
-    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone(), false))
-        .await;
-    let (outcome, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 5, 2)).await;
+    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone())).await;
+    let (outcome, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 5, 2, false)).await;
     assert_eq!(
         outcome, Deleted,
         "MarkDeleted: applies whatever the row's fetched_at"
@@ -556,7 +661,7 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check(
         "MarkDeleted keeps the later fetched_at",
         &k,
-        row(true, 10, 2),
+        row(PROVISIONAL, 10, 2),
     )
     .await;
     cx.content(
@@ -567,12 +672,16 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     .await;
     let before = cx.changed_at(&k).await;
     assert_eq!(
-        cx.apply_one(cx.mark_deleted(&k, 110, 20, 3)).await,
+        cx.apply_one(cx.mark_deleted(&k, 110, 20, 3, false)).await,
         Unchanged,
-        "MarkDeleted: an already deleted row is Unchanged"
+        "MarkDeleted: a provisional mark on a provisionally deleted row is Unchanged"
     );
-    cx.check("MarkDeleted restamps a deleted row", &k, row(true, 20, 3))
-        .await;
+    cx.check(
+        "MarkDeleted restamps a deleted row",
+        &k,
+        row(PROVISIONAL, 20, 3),
+    )
+    .await;
     cx.content(
         "MarkDeleted on a deleted row only restamps",
         &k,
@@ -580,14 +689,14 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     )
     .await;
     assert_eq!(
-        cx.apply_one(cx.mark_deleted(&k, 120, 15, 4)).await,
+        cx.apply_one(cx.mark_deleted(&k, 120, 15, 4, false)).await,
         Unchanged,
         "MarkDeleted: an already deleted row with an older fetch is Unchanged"
     );
     cx.check(
         "MarkDeleted with an older fetch does not move fetched_at back",
         &k,
-        row(true, 20, 4),
+        row(PROVISIONAL, 20, 4),
     )
     .await;
     cx.content(
@@ -596,21 +705,70 @@ async fn mark_deleted<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         Want::new(10, snap.clone(), 20, 4, before).deleted(100),
     )
     .await;
+    // Provisional, then confirmed: the confirm moves changed-at and keeps deleted_at.
+    let (outcome, written) = cx.apply_timed(cx.mark_deleted(&k, 130, 25, 5, true)).await;
+    assert_eq!(
+        outcome, Deleted,
+        "MarkDeleted: a confirmed mark confirms a provisional delete"
+    );
+    cx.check("MarkDeleted confirms", &k, row(CONFIRMED, 25, 5))
+        .await;
+    cx.content(
+        "MarkDeleted confirm sets the marker and changed_at, keeps deleted_at",
+        &k,
+        Want::new(10, snap.clone(), 25, 5, Changed::In(written))
+            .deleted(100)
+            .confirmed(),
+    )
+    .await;
+    // Confirmed, then provisional: nothing is undone.
+    let before = cx.changed_at(&k).await;
+    assert_eq!(
+        cx.apply_one(cx.mark_deleted(&k, 140, 30, 6, false)).await,
+        Unchanged,
+        "MarkDeleted: a provisional mark on a confirmed delete is Unchanged"
+    );
+    cx.content(
+        "MarkDeleted provisional after confirmed keeps the confirmed delete",
+        &k,
+        Want::new(10, snap.clone(), 30, 6, before)
+            .deleted(100)
+            .confirmed(),
+    )
+    .await;
+    assert_eq!(
+        cx.apply_one(cx.mark_deleted(&k, 150, 10, 7, true)).await,
+        Unchanged,
+        "MarkDeleted: a confirmed mark on a confirmed delete is Unchanged"
+    );
+    cx.content(
+        "MarkDeleted with an older fetch on a confirmed delete sets the generation only",
+        &k,
+        Want::new(10, snap.clone(), 30, 7, before)
+            .deleted(100)
+            .confirmed(),
+    )
+    .await;
 
     let k = cx.key("md_newer");
-    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone(), false))
-        .await;
-    let (_, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 30, 2)).await;
+    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone())).await;
+    let (outcome, written) = cx.apply_timed(cx.mark_deleted(&k, 100, 30, 2, true)).await;
+    assert_eq!(
+        outcome, Deleted,
+        "MarkDeleted: a confirmed mark on a live row marks it"
+    );
     cx.check(
         "MarkDeleted takes the later fetched_at",
         &k,
-        row(true, 30, 2),
+        row(CONFIRMED, 30, 2),
     )
     .await;
     cx.content(
         "MarkDeleted with a later fetched_at",
         &k,
-        Want::new(10, snap, 30, 2, Changed::In(written)).deleted(100),
+        Want::new(10, snap, 30, 2, Changed::In(written))
+            .deleted(100)
+            .confirmed(),
     )
     .await;
 }
@@ -625,8 +783,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         "Restamp: no row is NotFound"
     );
     cx.check("Restamp inserts nothing", &k, None).await;
-    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone(), false))
-        .await;
+    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone())).await;
     let before = cx.changed_at(&k).await;
     assert_eq!(
         cx.apply_one(cx.restamp(&k, 20, 2)).await,
@@ -636,7 +793,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check(
         "Restamp sets fetched_at and generation",
         &k,
-        row(false, 20, 2),
+        row(LIVE, 20, 2),
     )
     .await;
     cx.content(
@@ -649,7 +806,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check(
         "Restamp moves fetched_at only forwards",
         &k,
-        row(false, 20, 3),
+        row(LIVE, 20, 3),
     )
     .await;
     cx.content(
@@ -661,9 +818,8 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
 
     // A deleted row: restamping keeps it deleted.
     let k = cx.key("rs_deleted");
-    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone(), false))
-        .await;
-    cx.apply_one(cx.mark_deleted(&k, 100, 10, 2)).await;
+    cx.apply_one(cx.upsert(&k, 10, 1, snap.clone())).await;
+    cx.apply_one(cx.mark_deleted(&k, 100, 10, 2, false)).await;
     let before = cx.changed_at(&k).await;
     assert_eq!(
         cx.apply_one(cx.restamp(&k, 20, 3)).await,
@@ -673,7 +829,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check(
         "Restamp on a deleted row sets fetched_at and generation, keeps it deleted",
         &k,
-        row(true, 20, 3),
+        row(PROVISIONAL, 20, 3),
     )
     .await;
     cx.content(
@@ -686,7 +842,7 @@ async fn restamp<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     cx.check(
         "Restamp on a deleted row moves fetched_at only forwards",
         &k,
-        row(true, 20, 4),
+        row(PROVISIONAL, 20, 4),
     )
     .await;
     cx.content(
@@ -711,12 +867,18 @@ async fn scan<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         (key(&a, "3"), 5, 10),
         (key(&b, "1"), 5, 100),
         (key(&b, "2"), 1, 10),
+        (key(&a, "4"), 1, 10),
     ];
     for (k, generation, at) in &rows {
-        cx.apply_one(cx.upsert(k, *at, *generation, json!({"s": 1}), false))
+        cx.apply_one(cx.upsert(k, *at, *generation, json!({"s": 1})))
             .await;
     }
-    cx.apply_one(cx.mark_deleted(&rows[4].0, 200, 10, 1)).await;
+    // Row 4 is provisionally deleted; row 5, which matches both criteria, has a
+    // confirmed delete and is never returned.
+    cx.apply_one(cx.mark_deleted(&rows[4].0, 200, 10, 1, false))
+        .await;
+    cx.apply_one(cx.mark_deleted(&rows[5].0, 200, 10, 1, true))
+        .await;
 
     let t = &cx.table;
     let mine = |found: Vec<LeftoverRow>| -> Vec<(RowKey, bool)> {
@@ -743,7 +905,8 @@ async fn scan<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     assert_eq!(
         mine(cx.scan_all(t, Some(3), Some(50), None, 50).await),
         want(&[0, 2, 4]),
-        "Scan: either criterion matches, in (account, id) order, with the deleted flag"
+        "Scan: either criterion matches, in (account, id) order, with the deleted flag of a \
+         provisional delete, leaving out a confirmed delete"
     );
     assert!(
         cx.scan_all(t, None, None, None, 50).await.is_empty(),
@@ -769,28 +932,28 @@ async fn deadline<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     let missing = cx.key("dl_missing");
     let out = cx
         .apply_past_deadline(vec![
-            cx.upsert(&missing, 10, 1, json!({"a": 1}), false),
-            cx.mark_deleted(&missing, 100, 10, 1),
+            cx.upsert(&missing, 10, 1, json!({"a": 1})),
+            cx.mark_deleted(&missing, 100, 10, 1, true),
+            cx.mark_deleted(&missing, 100, 10, 1, false),
             cx.restamp(&missing, 10, 1),
         ])
         .await;
     assert_eq!(
         out,
-        vec![PastDeadline; 3],
+        vec![PastDeadline; 4],
         "Deadline: every op is PastDeadline, even on a missing row"
     );
     cx.check("Deadline: nothing is inserted", &missing, None)
         .await;
 
     let k = cx.key("dl_existing");
-    cx.apply_one(cx.upsert(&k, 10, 1, json!({"a": 1}), false))
-        .await;
+    cx.apply_one(cx.upsert(&k, 10, 1, json!({"a": 1}))).await;
     let before = cx.inspect(&k).await;
     let out = cx
         .apply_past_deadline(vec![
-            cx.upsert(&k, 20, 2, json!({"a": 2}), false),
+            cx.upsert(&k, 20, 2, json!({"a": 2})),
             cx.restamp(&k, 30, 3),
-            cx.mark_deleted(&k, 100, 40, 4),
+            cx.mark_deleted(&k, 100, 40, 4, true),
         ])
         .await;
     assert_eq!(
@@ -798,7 +961,7 @@ async fn deadline<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
         vec![PastDeadline; 3],
         "Deadline: existing rows are refused too"
     );
-    cx.check("Deadline: nothing changes", &k, row(false, 10, 1))
+    cx.check("Deadline: nothing changes", &k, row(LIVE, 10, 1))
         .await;
     assert_eq!(
         cx.inspect(&k).await,
@@ -809,42 +972,57 @@ async fn deadline<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
 
 async fn idempotence<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     use RowOutcome::*;
-    let (s1, s2, s3, s4) = (
-        cx.key("id_s1"),
-        cx.key("id_s2"),
-        cx.key("id_s3"),
-        cx.key("id_s4"),
-    );
-    cx.apply_one(cx.upsert(&s2, 10, 1, json!({"a": 1}), false))
-        .await;
-    cx.apply_one(cx.upsert(&s3, 10, 1, json!({"a": 1}), false))
-        .await;
+    let [s1, s2, s3, s4, s5, s6, s7, s8] =
+        ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"].map(|s| cx.key(&format!("id_{s}")));
+    for k in [&s2, &s3, &s7, &s8] {
+        cx.apply_one(cx.upsert(k, 10, 1, json!({"a": 1}))).await;
+    }
+    for k in [&s7, &s8] {
+        cx.apply_one(cx.mark_deleted(k, 100, 15, 1, false)).await;
+    }
     let ops = vec![
-        cx.upsert(&s1, 10, 1, json!({"a": 1}), false),
-        cx.upsert(&s1, 20, 2, json!({"a": 2}), false),
-        cx.mark_deleted(&s2, 100, 20, 2),
+        cx.upsert(&s1, 10, 1, json!({"a": 1})),
+        cx.upsert(&s1, 20, 2, json!({"a": 2})),
+        // Mark a live row.
+        cx.mark_deleted(&s2, 100, 20, 2, false),
         cx.restamp(&s3, 30, 3),
-        // An upsert and then the delete of the same row, in one batch.
-        cx.upsert(&s4, 10, 1, json!({"a": 1}), false),
-        cx.mark_deleted(&s4, 100, 20, 2),
+        // An upsert and then the confirmed delete of the same row, in one batch.
+        cx.upsert(&s4, 10, 1, json!({"a": 1})),
+        cx.mark_deleted(&s4, 100, 20, 2, true),
+        // A stub, confirmed and provisional.
+        cx.mark_deleted(&s5, 100, 20, 2, true),
+        cx.mark_deleted(&s6, 100, 20, 2, false),
+        // Confirm a provisional delete.
+        cx.mark_deleted(&s7, 110, 20, 2, true),
+        // Restore a provisional delete.
+        cx.upsert(&s8, 20, 2, json!({"a": 1})),
     ];
+    let keys = [&s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8];
     let rows = || async {
-        vec![
-            cx.inspect(&s1).await,
-            cx.inspect(&s2).await,
-            cx.inspect(&s3).await,
-            cx.inspect(&s4).await,
-        ]
+        let mut rows = Vec::new();
+        for k in keys {
+            rows.push(cx.inspect(k).await);
+        }
+        rows
     };
     let check_all = || async {
-        cx.check("Idempotence s1", &s1, row(false, 20, 2)).await;
-        cx.check("Idempotence s2", &s2, row(true, 20, 2)).await;
-        cx.check("Idempotence s3", &s3, row(false, 30, 3)).await;
-        cx.check("Idempotence s4", &s4, row(true, 20, 2)).await;
+        cx.check("Idempotence s1", &s1, row(LIVE, 20, 2)).await;
+        cx.check("Idempotence s2", &s2, row(PROVISIONAL, 20, 2))
+            .await;
+        cx.check("Idempotence s3", &s3, row(LIVE, 30, 3)).await;
+        cx.check("Idempotence s4", &s4, row(CONFIRMED, 20, 2)).await;
+        cx.check("Idempotence s5", &s5, row(CONFIRMED, 20, 2)).await;
+        cx.check("Idempotence s6", &s6, row(PROVISIONAL, 20, 2))
+            .await;
+        cx.check("Idempotence s7", &s7, row(CONFIRMED, 20, 2)).await;
+        cx.check("Idempotence s8", &s8, row(LIVE, 20, 2)).await;
     };
     assert_eq!(
         cx.apply(ops.clone()).await,
-        vec![Inserted, Updated, Deleted, Unchanged, Inserted, Deleted],
+        vec![
+            Inserted, Updated, Deleted, Unchanged, Inserted, Deleted, Deleted, Deleted, Deleted,
+            Updated
+        ],
         "Idempotence setup: the first application"
     );
     check_all().await;
@@ -852,25 +1030,30 @@ async fn idempotence<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     let again = cx.apply(ops).await;
     for outcome in &again {
         assert!(
-            matches!(
-                outcome,
-                SkippedOlder | Unchanged | NotFound | SkippedDeleted
-            ),
-            "Idempotence: a repeated batch gives only SkippedOlder, Unchanged, NotFound or SkippedDeleted, got {outcome:?}"
+            matches!(outcome, SkippedOlder | Unchanged | SkippedDeleted),
+            "Idempotence: a repeated batch gives only SkippedOlder, Unchanged or SkippedDeleted, got {outcome:?}"
         );
     }
     assert_eq!(
         again[4], SkippedDeleted,
         "Idempotence: an upsert replayed onto a row the same batch deleted is SkippedDeleted"
     );
+    assert_eq!(
+        again[6..],
+        [Unchanged, Unchanged, Unchanged, SkippedOlder],
+        "Idempotence: a repeated stub, confirm or restore"
+    );
     check_all().await;
     assert_eq!(
         rows().await,
         first,
-        "Idempotence: row contents are identical after the second application"
+        "Idempotence: row contents, changed-at included, are identical after the second application"
     );
 }
 
+/// `NotNullable` (a mapped or snapshot column that refuses nulls, which a stub needs)
+/// is not checked here: the suite cannot create tables, so each driver's own tests check
+/// it on a table they create.
 async fn validate<T: Target, I: RowInspector>(cx: &Cx<'_, T, I>) {
     let reports = cx
         .target

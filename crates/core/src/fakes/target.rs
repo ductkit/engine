@@ -14,7 +14,8 @@ use crate::ports::target::{
     ApplyBatch, LeftoverPage, LeftoverRow, LeftoverScan, RowKey, RowOp, RowOutcome, TableRef,
     TableReport, Target, TargetProblem,
 };
-use crate::rules::guard::{ExistingRow, UpsertDecision, decide_upsert};
+use crate::rules::delete::DeleteMark;
+use crate::rules::guard::{ExistingRow, MarkDecision, UpsertDecision, decide_mark, decide_upsert};
 use crate::time::{Clock, Timestamp};
 
 /// One stored row.
@@ -26,6 +27,20 @@ pub struct MemoryRow {
     pub changed_at: Timestamp,
     pub generation: Generation,
     pub deleted_at: Option<Timestamp>,
+    pub delete_confirmed: bool,
+}
+
+impl MemoryRow {
+    /// The row's delete mark, `None` when live.
+    fn mark(&self) -> Option<DeleteMark> {
+        self.deleted_at.map(|_| {
+            if self.delete_confirmed {
+                DeleteMark::Confirmed
+            } else {
+                DeleteMark::Provisional
+            }
+        })
+    }
 }
 
 type Rows = BTreeMap<(AccountId, String), MemoryRow>;
@@ -34,6 +49,10 @@ type Rows = BTreeMap<(AccountId, String), MemoryRow>;
 struct Table {
     /// Column names the table was created with.
     columns: HashSet<String>,
+    /// The mapped columns, in mapping order: a stub holds each of them null.
+    mapped: Vec<String>,
+    /// Columns created refusing nulls.
+    not_null: HashSet<String>,
     rows: Rows,
 }
 
@@ -57,8 +76,16 @@ impl MemoryTarget {
 
     /// Creates the table with every column the mapping names.
     pub fn create_table(&self, mapping: &Mapping) {
+        self.create_table_not_null(mapping, &[]);
+    }
+
+    /// Creates the table with every column the mapping names, the ones in `not_null`
+    /// refusing nulls (which `validate` reports for a mapped or snapshot column).
+    pub fn create_table_not_null(&self, mapping: &Mapping, not_null: &[&str]) {
         let table = Table {
             columns: named_columns(mapping).into_iter().collect(),
+            mapped: mapping.columns.iter().map(|c| c.column.clone()).collect(),
+            not_null: not_null.iter().map(|c| c.to_string()).collect(),
             rows: Rows::new(),
         };
         self.tables
@@ -107,6 +134,7 @@ impl RowInspector for MemoryTarget {
             changed_at: table.changed_at_column.as_ref().map(|_| r.changed_at),
             generation: r.generation,
             deleted_at: r.deleted_at,
+            delete_confirmed: r.delete_confirmed,
         })
     }
 }
@@ -129,11 +157,17 @@ impl Target for MemoryTarget {
             .map(|m| {
                 let problems = match tables.get(&m.table) {
                     None => vec![TargetProblem::MissingTable],
-                    Some(table) => named_columns(m)
-                        .into_iter()
-                        .filter(|c| !table.columns.contains(c))
-                        .map(|column| TargetProblem::MissingColumn { column })
-                        .collect(),
+                    Some(table) => {
+                        let missing = named_columns(m)
+                            .into_iter()
+                            .filter(|c| !table.columns.contains(c))
+                            .map(|column| TargetProblem::MissingColumn { column });
+                        let nullable = std::iter::once(&m.snapshot_column)
+                            .chain(m.columns.iter().map(|c| &c.column))
+                            .filter(|c| table.not_null.contains(*c))
+                            .map(|c| TargetProblem::NotNullable { column: c.clone() });
+                        missing.chain(nullable).collect()
+                    }
                 };
                 TableReport {
                     table: m.table.clone(),
@@ -153,14 +187,13 @@ impl Target for MemoryTarget {
             .iter()
             .map(|op| {
                 let (table, key) = op_target(op);
-                let rows = &mut tables
+                let table = tables
                     .get_mut(&table.table)
-                    .ok_or_else(|| no_table(&table.table))?
-                    .rows;
+                    .ok_or_else(|| no_table(&table.table))?;
                 Ok(if past_deadline {
                     RowOutcome::PastDeadline
                 } else {
-                    apply_op(rows, key, op, micros(now))
+                    apply_op(table, key, op, micros(now))
                 })
             })
             .collect()
@@ -177,6 +210,7 @@ impl Target for MemoryTarget {
             .rows
             .iter()
             .filter(|(k, _)| scan.after.as_ref().is_none_or(|a| **k > slot(a)))
+            .filter(|(_, r)| r.mark() != Some(DeleteMark::Confirmed))
             .filter(|(_, r)| {
                 scan.below_generation.is_some_and(|g| r.generation < g)
                     || scan.fetched_before.is_some_and(|f| r.fetched_at < f)
@@ -220,27 +254,26 @@ fn micros(t: Timestamp) -> Timestamp {
 }
 
 /// Applies one op. `now` is the target's clock at the write, already cut to microseconds.
-fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOutcome {
+fn apply_op(table: &mut Table, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOutcome {
     let slot = slot(key);
+    let rows = &mut table.rows;
     match op {
         RowOp::Upsert {
             columns,
             snapshot,
             fetched_at,
             generation,
-            revive,
             ..
         } => {
             let fetched_at = micros(*fetched_at);
             let decision = decide_upsert(
                 rows.get(&slot).map(|r| ExistingRow {
                     fetched_at: r.fetched_at,
-                    deleted: r.deleted_at.is_some(),
+                    deleted: r.mark(),
                     snapshot: &r.snapshot,
                 }),
                 fetched_at,
                 snapshot,
-                *revive,
             );
             let fresh = || MemoryRow {
                 columns: columns.clone(),
@@ -249,6 +282,7 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOut
                 changed_at: now,
                 generation: *generation,
                 deleted_at: None,
+                delete_confirmed: false,
             };
             match decision {
                 UpsertDecision::Insert => {
@@ -274,22 +308,47 @@ fn apply_op(rows: &mut Rows, key: &RowKey, op: &RowOp, now: Timestamp) -> RowOut
             deleted_at,
             fetched_at,
             generation,
+            confirmed,
             ..
-        } => match rows.get_mut(&slot) {
-            None => RowOutcome::NotFound,
-            Some(row) => {
-                let already_deleted = row.deleted_at.is_some();
-                row.fetched_at = row.fetched_at.max(micros(*fetched_at));
-                row.generation = *generation;
-                if already_deleted {
-                    RowOutcome::Unchanged
-                } else {
-                    row.deleted_at = Some(micros(*deleted_at));
+        } => {
+            let (deleted_at, fetched_at) = (micros(*deleted_at), micros(*fetched_at));
+            let decision = decide_mark(rows.get(&slot).map(MemoryRow::mark), *confirmed);
+            if decision == MarkDecision::InsertStub {
+                let stub = MemoryRow {
+                    columns: table
+                        .mapped
+                        .iter()
+                        .map(|c| (c.clone(), ColumnValue::Null))
+                        .collect(),
+                    snapshot: serde_json::Value::Null,
+                    fetched_at,
+                    changed_at: now,
+                    generation: *generation,
+                    deleted_at: Some(deleted_at),
+                    delete_confirmed: *confirmed,
+                };
+                rows.insert(slot, stub);
+                return RowOutcome::Deleted;
+            }
+            let row = rows.get_mut(&slot).expect("decided on an existing row");
+            row.fetched_at = row.fetched_at.max(fetched_at);
+            row.generation = *generation;
+            match decision {
+                MarkDecision::Mark => {
+                    row.deleted_at = Some(deleted_at);
+                    row.delete_confirmed = *confirmed;
                     row.changed_at = now;
                     RowOutcome::Deleted
                 }
+                MarkDecision::Confirm => {
+                    row.delete_confirmed = true;
+                    row.changed_at = now;
+                    RowOutcome::Deleted
+                }
+                MarkDecision::Touch => RowOutcome::Unchanged,
+                MarkDecision::InsertStub => unreachable!("a stub is inserted above"),
             }
-        },
+        }
         RowOp::Restamp {
             fetched_at,
             generation,
@@ -358,7 +417,6 @@ mod tests {
             snapshot,
             fetched_at,
             generation: Generation(1),
-            revive: false,
         }
     }
 
@@ -368,6 +426,57 @@ mod tests {
         let mapping = customers_mapping();
         target.create_table(&mapping);
         crate::contract::target::run(&target, &target, &mapping).await;
+    }
+
+    #[tokio::test]
+    async fn a_confirm_moves_changed_at_and_keeps_deleted_at() {
+        // The contract cannot see this on a clock that stands still.
+        let clock = FakeClock::new(t(100));
+        let target = MemoryTarget::new(clock.clone());
+        target.create_table(&customers_mapping());
+        let mark = |deleted_at: i64, confirmed: bool| {
+            let batch = ApplyBatch {
+                deadline: t(10_000),
+                ops: vec![RowOp::MarkDeleted {
+                    table: TableRef::from(&customers_mapping()),
+                    key: row_key("cus_1"),
+                    deleted_at: t(deleted_at),
+                    fetched_at: t(deleted_at),
+                    generation: Generation(1),
+                    confirmed,
+                }],
+            };
+            let target = target.clone();
+            async move { target.apply(&batch).await.unwrap()[0] }
+        };
+        let row = || target.row("customers", &row_key("cus_1")).unwrap();
+
+        assert_eq!(mark(5, false).await, RowOutcome::Deleted);
+        assert_eq!((row().changed_at, row().delete_confirmed), (t(100), false));
+        clock.advance(std::time::Duration::from_secs(10));
+        assert_eq!(mark(6, true).await, RowOutcome::Deleted);
+        assert_eq!(
+            (row().changed_at, row().deleted_at, row().delete_confirmed),
+            (t(110), Some(t(5)), true)
+        );
+        clock.advance(std::time::Duration::from_secs(10));
+        assert_eq!(mark(7, true).await, RowOutcome::Unchanged);
+        assert_eq!(row().changed_at, t(110));
+    }
+
+    #[tokio::test]
+    async fn a_mapped_column_that_refuses_nulls_is_reported() {
+        let target = MemoryTarget::new(FakeClock::new(t(1_000)));
+        let mapping = customers_mapping();
+        // A reserved column other than the snapshot may refuse nulls.
+        target.create_table_not_null(&mapping, &["email", "generation"]);
+        let reports = target.validate(&[mapping]).await.unwrap();
+        assert_eq!(
+            reports[0].problems,
+            vec![TargetProblem::NotNullable {
+                column: "email".into()
+            }]
+        );
     }
 
     #[tokio::test]
@@ -441,7 +550,6 @@ mod tests {
             snapshot,
             fetched_at,
             generation: Generation(1),
-            revive: false,
         };
         let row = || target.row("customers", &row_key("cus_1")).unwrap();
         let base = t(1) + chrono::Duration::microseconds(5);
@@ -479,6 +587,7 @@ mod tests {
             deleted_at,
             fetched_at: base,
             generation: Generation(2),
+            confirmed: true,
         };
         assert_eq!(apply(delete).await, RowOutcome::Deleted);
         assert_eq!(

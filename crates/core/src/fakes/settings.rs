@@ -16,18 +16,18 @@ pub fn with_mappings(kinds: &[EntityType]) -> Settings {
             (
                 name.to_string(),
                 json!({
-                        "table": name,
-                        "api_version": "2026-11-18.endive",
-                        "columns": [{ "path": "id", "column": "stripe_id", "type": "text" }],
-                        "account_column": "account",
-                        "id_column": "id",
-                        "fetched_at_column": "fetched_at",
-                        "changed_at_column": null,
-                        "generation_column": "generation",
-                        "snapshot_column": "snapshot",
-                        "deleted_at_column": "deleted_at",
-                "delete_confirmed_column": "delete_confirmed",
-                    }),
+                    "table": name,
+                    "api_version": "2026-11-18.endive",
+                    "columns": [{ "path": "id", "column": "stripe_id", "type": "text" }],
+                    "account_column": "account",
+                    "id_column": "id",
+                    "fetched_at_column": "fetched_at",
+                    "changed_at_column": null,
+                    "generation_column": "generation",
+                    "snapshot_column": "snapshot",
+                    "deleted_at_column": "deleted_at",
+                    "delete_confirmed_column": "delete_confirmed",
+                }),
             )
         })
         .collect();

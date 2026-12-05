@@ -25,6 +25,9 @@ pub enum Step {
     Write {
         ops: Vec<(EntityKey, RowOp)>,
         tombstone: TombstoneChange,
+        /// The children written whose revocable tombstone is dropped once the write
+        /// is done.
+        revived_children: Vec<EntityKey>,
     },
     /// Write nothing; look again after `schedule.delete_recheck_after`.
     Recheck,
@@ -38,8 +41,9 @@ pub enum Step {
 /// `child_tombstones` holds the tombstones of the fetched children. A child is a live
 /// sighting under rule 4 like its parent: one with a confirmed tombstone, or a
 /// revocable one no older than its read, is left out; one whose revocable tombstone
-/// is older is written with `revive` set, and the caller drops that tombstone once
-/// the write is done.
+/// is older is written and listed in `revived_children`, and the caller drops that
+/// tombstone once the write is done. Whether a write restores a deleted row is the
+/// target's decision (rule 3), not the plan's.
 pub fn plan(
     record: &PendingRecord,
     tombstone: Option<Tombstone>,
@@ -81,6 +85,7 @@ pub fn plan(
             let op = delete_op(
                 key,
                 fetched_at,
+                decision == DeleteDecision::ConfirmDelete,
                 settings,
                 generation_of(generations, key.kind),
             );
@@ -92,6 +97,7 @@ pub fn plan(
             Ok(Step::Write {
                 ops: vec![(key.clone(), op)],
                 tombstone: TombstoneChange::Put(tombstone),
+                revived_children: Vec::new(),
             })
         }
         DeleteDecision::RecheckLater => Ok(Step::Recheck),
@@ -105,9 +111,9 @@ pub fn plan(
 ///
 /// `tombstone` is `row`'s; `child_tombstones` holds those of `children`, each of which
 /// is a sighting too: one with a confirmed tombstone, or a revocable one no older than
-/// its read, is left out; one whose revocable tombstone is older is written with
-/// `revive` set, and the caller drops that tombstone once the write is done. The
-/// entity's type, and each child's, must have a mapping.
+/// its read, is left out; one whose revocable tombstone is older is written and listed
+/// in `revived_children`, and the caller drops that tombstone once the write is done.
+/// The entity's type, and each child's, must have a mapping.
 pub fn plan_sighting(
     row: &FetchedRow,
     children: &[FetchedRow],
@@ -121,27 +127,33 @@ pub fn plan_sighting(
     };
     let mut ops = vec![upsert(
         row,
-        revive,
         settings,
         generation_of(generations, row.key.kind),
     )?];
+    let mut revived_children = Vec::new();
     for child in children {
-        let Some(revive) = sighted(child, child_tombstones.get(&child.key).copied()) else {
+        let Some(child_revive) = sighted(child, child_tombstones.get(&child.key).copied()) else {
             continue;
         };
         ops.push(upsert(
             child,
-            revive,
             settings,
             generation_of(generations, child.key.kind),
         )?);
+        if child_revive {
+            revived_children.push(child.key.clone());
+        }
     }
     let tombstone = if revive {
         TombstoneChange::Revoke
     } else {
         TombstoneChange::Keep
     };
-    Ok(Step::Write { ops, tombstone })
+    Ok(Step::Write {
+        ops,
+        tombstone,
+        revived_children,
+    })
 }
 
 /// Rule 4 for a live read of `row` with no delete event: `Some(revive)` to write it,
@@ -180,7 +192,6 @@ fn row_key(key: &EntityKey) -> RowKey {
 
 fn upsert(
     row: &FetchedRow,
-    revive: bool,
     settings: &Settings,
     generation: Generation,
 ) -> Result<(EntityKey, RowOp), ProjectError> {
@@ -192,15 +203,15 @@ fn upsert(
         snapshot: row.object.clone(),
         fetched_at: row.fetched_at,
         generation,
-        revive,
     };
     Ok((row.key.clone(), op))
 }
 
-/// The op that marks `key`'s row deleted.
+/// The op that marks `key`'s row deleted, `confirmed` or provisionally (rule 4).
 pub(crate) fn delete_op(
     key: &EntityKey,
     fetched_at: Timestamp,
+    confirmed: bool,
     settings: &Settings,
     generation: Generation,
 ) -> RowOp {
@@ -211,6 +222,7 @@ pub(crate) fn delete_op(
         deleted_at: fetched_at,
         fetched_at,
         generation,
+        confirmed,
     }
 }
 
@@ -270,20 +282,28 @@ mod tests {
 
     fn delete_step(tombstone: Tombstone) -> Step {
         let s = settings();
-        let op = delete_op(&key("cus_1"), t(10), &s, FIRST_GENERATION);
+        let confirmed = matches!(tombstone, Tombstone::Confirmed { .. });
+        let op = delete_op(&key("cus_1"), t(10), confirmed, &s, FIRST_GENERATION);
         Step::Write {
             ops: vec![(key("cus_1"), op)],
             tombstone: TombstoneChange::Put(tombstone),
+            revived_children: vec![],
         }
     }
 
     #[test]
     fn a_live_entity_is_upserted() {
         let step = run(&record(false, false), None, &live("cus_1")).unwrap();
-        let Step::Write { ops, tombstone } = step else {
+        let Step::Write {
+            ops,
+            tombstone,
+            revived_children,
+        } = step
+        else {
             panic!("write")
         };
         assert_eq!(tombstone, TombstoneChange::Keep);
+        assert!(revived_children.is_empty());
         assert_eq!(ops.len(), 1);
         let RowOp::Upsert {
             key: rk,
@@ -291,7 +311,6 @@ mod tests {
             snapshot,
             fetched_at,
             generation,
-            revive,
             ..
         } = &ops[0].1
         else {
@@ -302,7 +321,6 @@ mod tests {
         assert_eq!(*snapshot, json!({"id": "cus_1"}));
         assert_eq!(*fetched_at, t(10));
         assert_eq!(*generation, FIRST_GENERATION);
-        assert!(!revive);
     }
 
     #[test]
@@ -326,6 +344,7 @@ mod tests {
                 deleted_at,
                 fetched_at,
                 generation,
+                confirmed: true,
                 ..
             } if deleted_at == t(10) && fetched_at == t(10) && generation == FIRST_GENERATION
         ));
@@ -380,11 +399,11 @@ mod tests {
     fn a_revived_entity_drops_its_tombstone() {
         let tomb = Some(Tombstone::Revocable { at: t(5) });
         let step = run(&record(false, false), tomb, &live("cus_1")).unwrap();
-        let Step::Write { ops, tombstone } = step else {
+        let Step::Write { ops, tombstone, .. } = step else {
             panic!("write")
         };
         assert_eq!(tombstone, TombstoneChange::Revoke);
-        assert!(matches!(ops[0].1, RowOp::Upsert { revive: true, .. }));
+        assert!(matches!(ops[0].1, RowOp::Upsert { .. }));
     }
 
     #[test]
@@ -430,19 +449,22 @@ mod tests {
             ..record(false, false)
         };
         let generations = BTreeMap::from([(EntityType::SubscriptionItem, Generation(3))]);
-        let Step::Write { ops, tombstone } =
-            plan(&rec, None, &fetch, &s, &generations, &HashMap::new()).unwrap()
+        let Step::Write {
+            ops,
+            tombstone,
+            revived_children,
+        } = plan(&rec, None, &fetch, &s, &generations, &HashMap::new()).unwrap()
         else {
             panic!("write")
         };
         assert_eq!(tombstone, TombstoneChange::Keep);
+        assert!(revived_children.is_empty());
         let ids: Vec<_> = ops.iter().map(|(k, _)| k.id.as_str()).collect();
         assert_eq!(ids, ["sub_1", "si_1", "si_2"]);
         let RowOp::Upsert {
             table,
             generation,
             fetched_at,
-            revive,
             ..
         } = &ops[1].1
         else {
@@ -451,7 +473,6 @@ mod tests {
         assert_eq!(table.table, "items");
         assert_eq!(*generation, Generation(3));
         assert_eq!(*fetched_at, t(11));
-        assert!(!revive);
         let RowOp::Upsert { generation, .. } = &ops[0].1 else {
             panic!("upsert")
         };
@@ -483,19 +504,19 @@ mod tests {
 
     #[test]
     fn a_sighting_newer_than_a_revocable_tombstone_revives() {
-        let Step::Write { ops, tombstone } = sighting(Some(Tombstone::Revocable { at: t(5) }))
+        let Step::Write { ops, tombstone, .. } = sighting(Some(Tombstone::Revocable { at: t(5) }))
         else {
             panic!("write")
         };
         assert_eq!(tombstone, TombstoneChange::Revoke);
         assert_eq!(ops.len(), 1);
-        assert!(matches!(ops[0].1, RowOp::Upsert { revive: true, .. }));
+        assert!(matches!(ops[0].1, RowOp::Upsert { .. }));
 
-        let Step::Write { ops, tombstone } = sighting(None) else {
+        let Step::Write { ops, tombstone, .. } = sighting(None) else {
             panic!("write")
         };
         assert_eq!(tombstone, TombstoneChange::Keep);
-        assert!(matches!(ops[0].1, RowOp::Upsert { revive: false, .. }));
+        assert!(matches!(ops[0].1, RowOp::Upsert { .. }));
     }
 
     #[test]

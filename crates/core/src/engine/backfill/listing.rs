@@ -168,8 +168,9 @@ impl Backfiller {
                 Ok(Step::Write {
                     ops: planned,
                     tombstone,
+                    revived_children,
                 }) => {
-                    revived.extend(super::revived(&planned, &tombstone));
+                    revived.extend(super::revived(&planned, &tombstone, revived_children));
                     ops.extend(planned);
                 }
                 Ok(_) => {}

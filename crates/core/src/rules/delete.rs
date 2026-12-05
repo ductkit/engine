@@ -12,6 +12,14 @@ pub enum FetchOutcome {
     NotFound,
 }
 
+/// How a deleted row is marked in the target: by rule 4, a confirmed delete is final,
+/// and a provisional one is restored by a newer sighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMark {
+    Provisional,
+    Confirmed,
+}
+
 /// The delete marker kept for an entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tombstone {
