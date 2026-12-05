@@ -402,7 +402,7 @@ pub(super) async fn work_loop(
 /// before every step. A failed removal of deleted rows is a notice, which halts nothing;
 /// a later successful removal for the type clears it, as does a removal step once the
 /// type is no longer mapped, and a later failure of another kind replaces it. A removal
-/// step neither ends nor extends the backfiller's failure streak.
+/// step does not end the backfiller's failure streak.
 pub(super) async fn backfill_loop(
     mut runner: Runner,
     platform: AccountId,
@@ -451,8 +451,8 @@ pub(super) async fn backfill_loop(
         wait = match backfiller.step(Some(permit), &pass).await {
             Ok(Some(report)) => {
                 let now = ctx.clock.now();
-                // A removal step is optional work beside the passes: it neither ends nor
-                // extends the backfiller's failure streak.
+                // A removal step is optional work beside the passes: it does not end the
+                // backfiller's failure streak.
                 if report.did != Did::Removed {
                     ctx.health.ok(runner.task, now);
                 }

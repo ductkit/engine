@@ -1,7 +1,8 @@
 //! Removing deleted rows (`schedule.remove_deleted_rows_after`): the one way a row
 //! leaves the target. A delete only marks its row; when the setting is on, a step of
 //! the backfiller removes the rows that have been deleted for longer than the setting,
-//! before it chooses a pass, at most once per `REMOVE_DELETED_EVERY` per session.
+//! before it chooses a pass: once per `REMOVE_DELETED_EVERY` from each start of the
+//! backfill loop, or again at once after a full batch.
 
 use std::time::Duration;
 
