@@ -1921,6 +1921,37 @@ async fn a_successful_removal_clears_its_types_notice() {
 }
 
 #[tokio::test]
+async fn a_removal_clears_the_notices_of_unmapped_types_but_not_of_halted_ones() {
+    let rig = removing(&[Customer, Invoice]);
+    let unmapped = "remove_deleted/product/unavailable";
+    let halted = "remove_deleted/invoice/unavailable";
+    let mut state = PipelineState::default();
+    let now = rig.clock.now();
+    for (id, scope, kind) in [
+        (unmapped, ErrorScope::Notice, "unavailable"),
+        (halted, ErrorScope::Notice, "unavailable"),
+        (
+            "backfill/invoice/not_permitted",
+            ErrorScope::Type(Invoice),
+            "not_permitted",
+        ),
+    ] {
+        let component = id.split('/').next().unwrap();
+        state.raise(id, scope, component, kind, "down", now);
+    }
+    ready(PipelineStore { store: &rig.store }.save(FencingToken(0), &state)).unwrap();
+    let engine = rig.start();
+
+    rig.until("cleared", || !rig.has_error(unmapped)).await;
+    assert!(rig.has_error(halted), "a halted type keeps its notice");
+    assert_eq!(rig.removes.calls(), 1, "the halted type is not asked");
+    let cleared =
+        |k: &EventKind| matches!(k, EventKind::ErrorCleared { error_id } if error_id == unmapped);
+    assert_eq!(rig.count(cleared), 1);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
 async fn a_paused_pipeline_runs_no_pass() {
     let rig = Rig::new(&[Customer]);
     rig.put_customer("cus_1");

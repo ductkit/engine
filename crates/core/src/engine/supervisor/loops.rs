@@ -149,14 +149,17 @@ impl Runner {
         }
     }
 
-    /// Clears the removal notices of the types whose removal succeeded, whatever their
-    /// kind; returns once the coordinator has.
-    async fn clear_removal_notices(&self, removed_from: &[EntityType]) {
-        if removed_from.is_empty() {
-            return;
-        }
+    /// After a removal step: clears the removal notices, whatever their kind, of the
+    /// types whose removal succeeded and of the types `settings` no longer map, which
+    /// are not asked any more. A halted type keeps its notice: its cause may still be
+    /// there. Returns once the coordinator has.
+    async fn clear_removal_notices(&self, removed_from: &[EntityType], settings: &Settings) {
+        let unmapped = EntityType::all()
+            .iter()
+            .filter(|kind| !settings.mappings.contains_key(kind));
         let prefixes = removed_from
             .iter()
+            .chain(unmapped)
             .map(|kind| removal_prefix(*kind))
             .collect();
         let (done, cleared) = oneshot::channel();
@@ -374,8 +377,9 @@ pub(super) async fn work_loop(
 /// The backfiller's loop. It goes on at once after a step that did something, and after
 /// an idle one sleeps until the step's `idle_until`. A type error halts its type: the
 /// backfiller repeats the unit until the type is in the halted set, which is read again
-/// before every step. A failed removal of deleted rows is a notice, which halts nothing,
-/// and a later successful removal for the type clears it.
+/// before every step. A failed removal of deleted rows is a notice, which halts nothing;
+/// a later successful removal for the type clears it, as does a removal step once the
+/// type is no longer mapped.
 pub(super) async fn backfill_loop(
     mut runner: Runner,
     platform: AccountId,
@@ -428,8 +432,12 @@ pub(super) async fn backfill_loop(
                 runner
                     .raise_type_errors("backfill", &report.type_errors)
                     .await;
-                runner.raise_removal_errors(&report.removal_errors).await;
-                runner.clear_removal_notices(&report.removed_from).await;
+                if report.did == Did::Removed {
+                    runner.raise_removal_errors(&report.removal_errors).await;
+                    runner
+                        .clear_removal_notices(&report.removed_from, settings)
+                        .await;
+                }
                 ctx.live(|live| live.passed(now, &report, backfiller.state()));
                 match report.did {
                     Did::Idle => report.idle_until.map_or(PASS_IDLE, |until| {

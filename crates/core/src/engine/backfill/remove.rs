@@ -10,7 +10,7 @@ use chrono::TimeDelta;
 use super::{Backfiller, Did, PassContext, PassReport, later};
 use crate::engine::lease_keeper::Permit;
 use crate::engine::{CALL_TIMEOUT, bounded};
-use crate::error::PortError;
+use crate::error::{PortError, PortErrorKind};
 use crate::ids::EntityType;
 use crate::ports::target::{RemoveDeleted, TableRef};
 use crate::time::Timestamp;
@@ -27,10 +27,12 @@ impl Backfiller {
     /// next removal is due an hour on, or at once if a table gave a full batch and no
     /// call failed. `None` when no call was made.
     ///
-    /// The removal is optional, so a failing call, whatever its error, neither fails the
-    /// step nor is a type error: it is reported in `removal_errors`, the other types go
-    /// on, and the removal is tried again an hour later. The clock-skew check and a lapsed
-    /// permit still fail the step, as before any target write.
+    /// The removal is optional, so a failing call neither fails the step nor is a type
+    /// error: it is reported in `removal_errors`, the other types go on, and the removal
+    /// is tried again an hour later. A `Fenced` call is not a failure of the removal but
+    /// the loss of the lease: it fails the step, as does any fenced write, and the
+    /// removal stays due. The clock-skew check and a lapsed permit still fail the step,
+    /// as before any target write.
     pub(super) async fn remove_deleted(
         &mut self,
         permit: Permit,
@@ -79,6 +81,8 @@ impl Backfiller {
                     report.removed_from.push(kind);
                     full |= n >= REMOVE_DELETED_LIMIT;
                 }
+                // Not an error of the removal: this instance lost its lease.
+                Err(e) if e.kind == PortErrorKind::Fenced => return Err(e),
                 Err(e) => report.removal_errors.push((kind, e)),
             }
         }

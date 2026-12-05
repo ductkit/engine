@@ -194,6 +194,27 @@ async fn a_halted_type_is_left_alone_and_a_permanent_error_is_reported_not_a_typ
 }
 
 #[tokio::test]
+async fn a_fenced_call_fails_the_step() {
+    let w = world(&[Customer, Product], Some(S(30 * DAY))).await;
+    let rows = [key(Customer, "cus_1"), key(Product, "prod_1")];
+    deleted_at(&w, &rows, before(w.now(), S(31 * DAY))).await;
+    let fenced = PortError::new(PortErrorKind::Fenced, "a newer token has written");
+    w.seen.lock().unwrap().fail_remove = Some(fenced.clone());
+    let mut bf = w.backfiller();
+
+    let error = w.step(&mut bf).await.expect_err("the step fails");
+    assert_eq!(error, fenced, "the call's error, not a notice");
+    assert!(!bf.take_lease_lapsed());
+    assert!(removes(&w).is_empty(), "the other type is not asked");
+    assert!(rows.iter().all(|k| w.row(k).is_some()));
+
+    // The removal is still due: the next step, under a new holding, makes it.
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.rows_removed), (Did::Removed, 2));
+    assert!(report.removal_errors.is_empty());
+}
+
+#[tokio::test]
 async fn a_failing_call_is_tried_again_an_hour_later_and_passes_go_on_meanwhile() {
     // The customer type has never had a pass; the product's is done.
     let w = World::build(&[Customer, Product], true, |s| {

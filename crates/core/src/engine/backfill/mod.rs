@@ -114,7 +114,7 @@ pub struct PassReport {
     pub removed_from: Vec<EntityType>,
     /// With `Did::Removed`: the types whose removal call failed, with the error. Neither
     /// a type error nor a failed step: the removal is optional, and is tried again an
-    /// hour later.
+    /// hour later. A `Fenced` call is not here: it fails the step.
     pub removal_errors: Vec<(EntityType, PortError)>,
     /// Problems confined to a type; nothing of the unit was saved.
     pub type_errors: Vec<(EntityType, PortError)>,
@@ -216,8 +216,8 @@ impl Backfiller {
     /// Stripe call fails transiently, a list does not advance (`Unavailable`), the
     /// target's clock is off (`Unavailable`), a target call fails transiently, a write
     /// reaches the lease deadline (`Unavailable`), the lease no longer gives the token
-    /// a permit (`Unavailable`, with `take_lease_lapsed` true), a store refuses the
-    /// token (`Fenced`), or a datastore, notification or required observer call fails.
+    /// a permit (`Unavailable`, with `take_lease_lapsed` true), a store or a removal of
+    /// deleted rows refuses the token (`Fenced`), or a datastore, notification or required observer call fails.
     /// The next step loads the pass state again and repeats the unit.
     pub async fn step(
         &mut self,

@@ -204,7 +204,8 @@ pub struct LeftoverRow {
     pub deleted: bool,
 }
 
-/// A page of leftovers in (account, id) order. `next` is the key to pass as `after` when more remain.
+/// A page of leftovers in (account, id) order. `next` is the key to pass as `after` when
+/// more remain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeftoverPage {
     pub rows: Vec<LeftoverRow>,

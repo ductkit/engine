@@ -265,8 +265,8 @@ impl fmt::Display for SettingsWarning {
                 f,
                 "schedule.remove_deleted_rows_after ({}) is shorter than \
                  schedule.sweep_interval ({}): a row marked deleted by mistake can be \
-                 removed before the next sweep has checked it again. Set the period longer \
-                 than the sweep interval.",
+                 removed before the next sweep has checked it again. Set the period to at \
+                 least the sweep interval.",
                 duration::format(after),
                 duration::format(sweep_interval)
             ),
@@ -608,7 +608,7 @@ mod tests {
             s.warnings()[1].to_string(),
             "schedule.remove_deleted_rows_after (1h) is shorter than schedule.sweep_interval \
              (1d): a row marked deleted by mistake can be removed before the next sweep has \
-             checked it again. Set the period longer than the sweep interval."
+             checked it again. Set the period to at least the sweep interval."
         );
 
         // Not when the period is at least the interval, nor without sweeps.
