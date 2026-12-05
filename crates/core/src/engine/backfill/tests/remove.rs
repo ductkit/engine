@@ -1,6 +1,8 @@
 use chrono::TimeDelta;
 
 use super::*;
+use crate::ids::PipelineId;
+use crate::ports::lock::Lease;
 use crate::ports::target::TableRef;
 
 const HOUR: u64 = 3600;
@@ -107,6 +109,7 @@ async fn expired_rows_are_removed_once_an_hour() {
     assert!(report.type_errors.is_empty());
     assert!(w.row(&old).is_none(), "deleted 31 days ago: removed");
     assert!(w.row(&recent).is_some(), "deleted 29 days ago: kept");
+    assert!(bf.state().is_none(), "the pass state is not loaded yet");
     // One call per mapped type, in `EntityType` order, under the step's permit.
     let cut_off = before(w.now(), S(30 * DAY));
     assert_eq!(
@@ -276,4 +279,79 @@ async fn a_failing_call_is_tried_again_an_hour_later_and_passes_go_on_meanwhile(
     assert_eq!(report.removed_from, [Customer, Product]);
     assert!(w.row(&old).is_none(), "tried again an hour later");
     assert!(products.iter().all(|k| w.row(k).is_none()));
+}
+
+/// A lease held under `token` from `at` until `deadline`, as the keeper publishes it.
+fn held(token: u64, at: Timestamp, deadline: Timestamp) -> LeaseStatus {
+    LeaseStatus::Held {
+        lease: Lease {
+            pipeline: PipelineId("p".into()),
+            holder: "a".into(),
+            token: FencingToken(token),
+            acquired_at: at,
+            expires_at: deadline + S(5),
+            previous_released_cleanly: true,
+        },
+        writable_from: at,
+        deadline,
+    }
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_fails_the_step_before_any_removal_call() {
+    let w = world(&[Customer, Product], Some(S(30 * DAY))).await;
+    let rows = [key(Customer, "cus_1"), key(Product, "prod_1")];
+    deleted_at(&w, &rows, before(w.now(), S(31 * DAY))).await;
+    // The lease has moved on to another token: no permit for the step's.
+    let (lease, rx) = watch::channel(held(2, w.now(), w.now() + S(25)));
+    let mut bf = w.backfiller_with_lease(rx);
+
+    let error = w.step(&mut bf).await.expect_err("the step fails");
+    assert_eq!(error.kind, PortErrorKind::Unavailable);
+    assert!(bf.take_lease_lapsed(), "the lease lapsed; no store refused");
+    assert!(removes(&w).is_empty(), "no removal call without a permit");
+    assert!(rows.iter().all(|k| w.row(k).is_some()));
+
+    // The removal is still due: once the lease gives the token a permit again, the
+    // next step makes it, under that permit's deadline.
+    let deadline = w.now() + S(25);
+    lease.send_replace(held(1, w.now(), deadline));
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.rows_removed), (Did::Removed, 2));
+    assert!(!bf.take_lease_lapsed());
+    let seen = w.seen.lock().unwrap();
+    assert_eq!(seen.removes.len(), 2);
+    assert!(seen.removes.iter().all(|r| r.deadline == deadline));
+}
+
+#[tokio::test]
+async fn a_target_clock_past_half_the_margin_fails_the_step_before_any_removal_call() {
+    let w = world(&[Customer], Some(S(30 * DAY))).await;
+    assert_eq!(w.settings.lease.margin, S(5));
+    let old = key(Customer, "cus_old");
+    deleted_at(&w, std::slice::from_ref(&old), before(w.now(), S(31 * DAY))).await;
+    w.seen.lock().unwrap().clock_ahead = S(3);
+    let mut bf = w.backfiller();
+
+    let error = w.step(&mut bf).await.expect_err("the step fails");
+    assert_eq!(error.kind, PortErrorKind::Unavailable);
+    assert!(
+        error
+            .message
+            .starts_with("target clock differs from the engine's by"),
+        "{error}"
+    );
+    assert!(!bf.take_lease_lapsed());
+    assert!(
+        removes(&w).is_empty(),
+        "no removal call while the clock is off"
+    );
+    assert!(w.row(&old).is_some());
+
+    // Two seconds is within half the margin: the removal, still due, is made.
+    w.seen.lock().unwrap().clock_ahead = S(2);
+    let report = w.step(&mut bf).await.unwrap();
+    assert_eq!((report.did, report.rows_removed), (Did::Removed, 1));
+    assert_eq!(report.skew, Some(TimeDelta::seconds(2)));
+    assert!(w.row(&old).is_none());
 }

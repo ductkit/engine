@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::engine::FIRST_GENERATION;
+use crate::engine::backfill::REMOVE_DELETED_LIMIT;
 use crate::engine::status::StatusHandle;
 use crate::engine::status::TypeStatus;
 use crate::engine::testutil::finish;
@@ -33,7 +34,8 @@ use crate::ports::stripe::{
     Retrieved, StripeApi,
 };
 use crate::ports::target::{
-    ApplyBatch, LeftoverPage, LeftoverScan, RemoveDeleted, RowKey, RowOutcome, TableReport, Target,
+    ApplyBatch, LeftoverPage, LeftoverScan, RemoveDeleted, RowKey, RowOp, RowOutcome, TableRef,
+    TableReport, Target,
 };
 use crate::rules::pass::{PassDone, PassReason};
 use crate::rules::testutil::t;
@@ -194,6 +196,9 @@ struct GatedTarget {
     inner: MemoryTarget,
     validate: Faults,
     removes: Faults,
+    /// When the removal call with this number (counted by `removes`) has returned,
+    /// `removes` is held; zero: never.
+    hold_removes_after: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -213,7 +218,11 @@ impl Target for GatedTarget {
 
     async fn remove_deleted(&self, batch: &RemoveDeleted) -> Result<u32, PortError> {
         self.removes.check().await?;
-        self.inner.remove_deleted(batch).await
+        let removed = self.inner.remove_deleted(batch).await;
+        if self.removes.calls() == self.hold_removes_after.load(Ordering::SeqCst) {
+            self.removes.hold();
+        }
+        removed
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {
@@ -298,6 +307,9 @@ struct Rig {
     validate: Faults,
     /// Checked before each `target.remove_deleted`.
     removes: Faults,
+    /// `removes` is held once the removal call with this number has returned; zero:
+    /// never.
+    hold_removes_after: Arc<AtomicU64>,
     /// Checked before each datastore write of the pipeline state.
     state_writes: Faults,
     /// Checked before every datastore write, the fence's included.
@@ -339,6 +351,7 @@ impl Rig {
             event_ids: AtomicU64::new(0),
             validate: Faults::default(),
             removes: Faults::default(),
+            hold_removes_after: Arc::default(),
             state_writes: Faults::default(),
             writes: Faults::default(),
             mappings_down: Arc::default(),
@@ -440,6 +453,7 @@ impl Rig {
                 inner: self.target.clone(),
                 validate: self.validate.clone(),
                 removes: self.removes.clone(),
+                hold_removes_after: self.hold_removes_after.clone(),
             }),
             config: Arc::new(self.config.clone()),
             control: None,
@@ -1921,6 +1935,45 @@ async fn a_successful_removal_clears_its_types_notice() {
 }
 
 #[tokio::test]
+async fn a_removal_failing_with_another_kind_replaces_its_types_notice() {
+    let rig = removing(&[Customer]);
+    let timeout = PortError::new(PortErrorKind::Timeout, "removal timed out");
+    let refused = PortError::new(PortErrorKind::NotPermitted, "may not remove rows");
+    rig.removes.fail_next(1, timeout);
+    rig.removes.fail_next(2, refused);
+    let engine = rig.start();
+    let (timed_out, not_permitted) = (
+        "remove_deleted/customer/timeout",
+        "remove_deleted/customer/not_permitted",
+    );
+    rig.until("the first notice", || rig.has_error(timed_out))
+        .await;
+
+    // An hour later the call fails with another kind: its notice replaces the first.
+    rig.until_within("the second notice", S(3700), || {
+        rig.has_error(not_permitted)
+    })
+    .await;
+    assert!(!rig.has_error(timed_out), "{:?}", rig.state().errors);
+    let first = rig.state().errors[not_permitted].clone();
+    assert_eq!(first.count, 1);
+
+    // Failing again with the same kind counts up the same record.
+    rig.until_within("raised again", S(3700), || {
+        rig.state().errors[not_permitted].count == 2
+    })
+    .await;
+    let again = rig.state().errors[not_permitted].clone();
+    assert_eq!(again.first_seen, first.first_seen);
+    assert!(again.last_seen > first.last_seen);
+    assert_eq!(rig.state().errors.len(), 1, "{:?}", rig.state().errors);
+    let cleared = |id: &'static str| move |k: &EventKind| matches!(k, EventKind::ErrorCleared { error_id } if error_id == id);
+    assert_eq!(rig.count(cleared(timed_out)), 1);
+    assert_eq!(rig.count(cleared(not_permitted)), 0);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
 async fn a_removal_clears_the_notices_of_unmapped_types_but_not_of_halted_ones() {
     let rig = removing(&[Customer, Invoice]);
     let unmapped = "remove_deleted/product/unavailable";
@@ -1948,6 +2001,98 @@ async fn a_removal_clears_the_notices_of_unmapped_types_but_not_of_halted_ones()
     let cleared =
         |k: &EventKind| matches!(k, EventKind::ErrorCleared { error_id } if error_id == unmapped);
     assert_eq!(rig.count(cleared), 1);
+    engine.shutdown(&rig).await;
+}
+
+#[tokio::test]
+async fn a_removal_step_does_not_end_the_backfillers_failure_streak() {
+    // A first pass is due, and every list page fails; the removal runs each hour.
+    let rig = Rig::with(&[Customer], |s| {
+        s.thresholds.halt_failing_task_after = S(2 * 3600);
+        s.schedule.remove_deleted_rows_after = Some(S(3600));
+    });
+    let stripe = rig.rigged(None);
+    stripe.lists.fail_next(10_000, unavailable("stripe down"));
+    let engine = rig.start_on(stripe.clone(), "a");
+    rig.until("the first failure", || stripe.lists.calls() > 0)
+        .await;
+    let first = rig.clock.now();
+
+    rig.until_within("the halt", S(2 * 3600 + 600), || rig.halted())
+        .await;
+    assert!(rig.has_error("backfiller/unavailable"), "{:?}", rig.state());
+    assert!(rig.removes.calls() >= 2, "a removal ran during the streak");
+    let halted_after = (rig.clock.now() - first).to_std().unwrap();
+    assert!(halted_after >= S(2 * 3600), "{halted_after:?}");
+    engine.shutdown(&rig).await;
+}
+
+/// Stores `n` customer rows in the target, marked deleted (confirmed) at `at`.
+fn deleted_customers(rig: &Rig, n: usize, at: Timestamp) {
+    let ops = (0..n)
+        .map(|i| RowOp::MarkDeleted {
+            table: TableRef::from(&rig.settings.mappings[&Customer]),
+            key: RowKey {
+                account: platform(),
+                id: format!("cus_{i:04}"),
+            },
+            deleted_at: at,
+            fetched_at: at,
+            generation: FIRST_GENERATION,
+            confirmed: true,
+        })
+        .collect();
+    let batch = ApplyBatch {
+        deadline: t(1_000_000_000),
+        ops,
+    };
+    ready(rig.target.apply(&batch)).unwrap();
+}
+
+#[tokio::test]
+async fn a_restarted_backfiller_keeps_the_last_pass_in_status_while_it_removes() {
+    // Sweeps on; the last pass left child rows unsettled.
+    let rig = Rig::with(&[Customer], |s| {
+        s.schedule.remove_deleted_rows_after = Some(S(3600));
+    });
+    let done = PassDone {
+        generation: FIRST_GENERATION,
+        reason: PassReason::Generation,
+        started_at: rig.clock.now(),
+        completed_at: rig.clock.now(),
+        rows: 0,
+        leftovers: 0,
+        children_unseen: true,
+    };
+    let op = StoreOp::Put {
+        key: keys::pass_done(&Scope::Platform, Customer),
+        value: serde_json::to_vec(&done).unwrap(),
+    };
+    ready(rig.store.write(FencingToken(0), &[op])).unwrap();
+    let engine = rig.start();
+    rig.until("the last pass", || last_pass(&engine, Customer).is_some())
+        .await;
+    assert!(!engine.status.snapshot().convergence_guaranteed);
+
+    // While paused, more than a batch of rows becomes due for removal.
+    let pause = Command::Pause {
+        reason: "maintenance".into(),
+    };
+    assert_eq!(engine.control.send(pause).await, Ok(()));
+    let at = rig.clock.now() - TimeDelta::hours(2);
+    deleted_customers(&rig, REMOVE_DELETED_LIMIT as usize + 1, at);
+    // The first removal after the resume, a full batch, returns; the next one waits.
+    let first = rig.removes.calls() + 1;
+    rig.hold_removes_after.store(first, Ordering::SeqCst);
+    assert_eq!(engine.control.send(Command::Resume).await, Ok(()));
+    rig.until("the second removal", || rig.removes.calls() == first + 1)
+        .await;
+
+    // The restarted backfiller has not loaded the pass state: status keeps the last one.
+    let shown = last_pass(&engine, Customer);
+    assert_eq!(shown, Some(done), "{:?}", engine.status.snapshot().types);
+    assert!(!engine.status.snapshot().convergence_guaranteed);
+    rig.removes.release();
     engine.shutdown(&rig).await;
 }
 

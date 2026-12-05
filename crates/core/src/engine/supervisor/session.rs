@@ -772,13 +772,18 @@ impl Coordinator {
                 let _ = done.send(());
                 end
             }
-            Message::ClearNotices { prefixes, done } => {
+            Message::ClearNotices {
+                prefixes,
+                keep,
+                done,
+            } => {
                 let clears: Vec<String> = records
                     .state
                     .iter()
                     .flat_map(|state| state.errors.values())
                     .filter(|record| record.scope == ErrorScope::Notice)
                     .filter(|record| prefixes.iter().any(|p| record.id.starts_with(p.as_str())))
+                    .filter(|record| !keep.contains(&record.id))
                     .map(|record| record.id.clone())
                     .collect();
                 let end = self.apply_changes(records, Vec::new(), clears).await;

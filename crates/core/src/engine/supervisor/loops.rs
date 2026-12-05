@@ -135,12 +135,12 @@ impl Runner {
 
     /// Raises each failed removal of deleted rows as a notice,
     /// `remove_deleted/{type}/{kind}`, which halts nothing; returns once the coordinator
-    /// has.
+    /// has. A record already raised under the ID counts up, keeping its first-seen time.
     async fn raise_removal_errors(&self, errors: &[(EntityType, PortError)]) {
         for (kind, error) in errors {
             let error_kind = kind_name(error.kind);
             self.raise(Raise {
-                id: format!("{}{error_kind}", removal_prefix(*kind)),
+                id: removal_id(*kind, error),
                 scope: ErrorScope::Notice,
                 kind: error_kind.into(),
                 message: error.to_string(),
@@ -149,24 +149,40 @@ impl Runner {
         }
     }
 
-    /// After a removal step: clears the removal notices, whatever their kind, of the
-    /// types whose removal succeeded and of the types `settings` no longer map, which
-    /// are not asked any more. A halted type keeps its notice: its cause may still be
-    /// there. Returns once the coordinator has.
-    async fn clear_removal_notices(&self, removed_from: &[EntityType], settings: &Settings) {
+    /// After a removal step, once its notices are raised: clears the removal notices,
+    /// whatever their kind, of the types whose removal succeeded and of the types
+    /// `settings` no longer map, which are not asked any more; and of each type whose
+    /// removal failed, every notice but the one of the current error's kind, so a type
+    /// shows only how its removal fails now. A halted type keeps its notice: its cause
+    /// may still be there. Returns once the coordinator has.
+    async fn clear_removal_notices(
+        &self,
+        removed_from: &[EntityType],
+        failed: &[(EntityType, PortError)],
+        settings: &Settings,
+    ) {
         let unmapped = EntityType::all()
             .iter()
             .filter(|kind| !settings.mappings.contains_key(kind));
         let prefixes = removed_from
             .iter()
             .chain(unmapped)
+            .chain(failed.iter().map(|(kind, _)| kind))
             .map(|kind| removal_prefix(*kind))
+            .collect();
+        let keep = failed
+            .iter()
+            .map(|(kind, error)| removal_id(*kind, error))
             .collect();
         let (done, cleared) = oneshot::channel();
         if self
             .ctx
             .messages
-            .send(Message::ClearNotices { prefixes, done })
+            .send(Message::ClearNotices {
+                prefixes,
+                keep,
+                done,
+            })
             .is_ok()
         {
             let _ = cleared.await;
@@ -215,6 +231,12 @@ impl Runner {
 /// The start of the ID of every removal notice of `kind`: `remove_deleted/{type}/`.
 fn removal_prefix(kind: EntityType) -> String {
     format!("remove_deleted/{}/", kind.as_str())
+}
+
+/// The ID of the removal notice of `kind` failing with `error`:
+/// `remove_deleted/{type}/{kind}`.
+fn removal_id(kind: EntityType, error: &PortError) -> String {
+    format!("{}{}", removal_prefix(kind), kind_name(error.kind))
 }
 
 /// Resolves once `stop` is true (or its sender is gone).
@@ -379,7 +401,8 @@ pub(super) async fn work_loop(
 /// backfiller repeats the unit until the type is in the halted set, which is read again
 /// before every step. A failed removal of deleted rows is a notice, which halts nothing;
 /// a later successful removal for the type clears it, as does a removal step once the
-/// type is no longer mapped.
+/// type is no longer mapped, and a later failure of another kind replaces it. A removal
+/// step neither ends nor extends the backfiller's failure streak.
 pub(super) async fn backfill_loop(
     mut runner: Runner,
     platform: AccountId,
@@ -428,14 +451,22 @@ pub(super) async fn backfill_loop(
         wait = match backfiller.step(Some(permit), &pass).await {
             Ok(Some(report)) => {
                 let now = ctx.clock.now();
-                ctx.health.ok(runner.task, now);
+                // A removal step is optional work beside the passes: it neither ends nor
+                // extends the backfiller's failure streak.
+                if report.did != Did::Removed {
+                    ctx.health.ok(runner.task, now);
+                }
                 runner
                     .raise_type_errors("backfill", &report.type_errors)
                     .await;
                 if report.did == Did::Removed {
                     runner.raise_removal_errors(&report.removal_errors).await;
                     runner
-                        .clear_removal_notices(&report.removed_from, settings)
+                        .clear_removal_notices(
+                            &report.removed_from,
+                            &report.removal_errors,
+                            settings,
+                        )
                         .await;
                 }
                 ctx.live(|live| live.passed(now, &report, backfiller.state()));

@@ -178,11 +178,14 @@ pub struct Backfiller {
     /// lease no longer gave its token a permit.
     writer: Writer,
     state: PassState,
+    /// Whether this backfiller has loaded `state`; until then it is empty, not the
+    /// stored state.
+    loaded: bool,
     in_hand: Option<EntityType>,
     /// When the heartbeat history was last read (or the watch started).
     silence_checked: Option<Timestamp>,
     /// When deleted rows are next to be removed; `None`: at once. Kept in memory only, so
-    /// each session starts with a removal due.
+    /// each new backfiller (each start of the backfill loop) starts with a removal due.
     remove_due: Option<Timestamp>,
 }
 
@@ -193,6 +196,7 @@ impl Backfiller {
             deps,
             writer,
             state: PassState::default(),
+            loaded: false,
             in_hand: None,
             silence_checked: None,
             remove_due: None,
@@ -205,9 +209,10 @@ impl Backfiller {
         self.writer.take_lease_lapsed()
     }
 
-    /// The pass and done records as last loaded or written, for status.
-    pub fn state(&self) -> &PassState {
-        &self.state
+    /// The pass and done records as last loaded or written, for status; `None` until
+    /// the backfiller has loaded them (a removal step comes before the first load).
+    pub fn state(&self) -> Option<&PassState> {
+        self.loaded.then_some(&self.state)
     }
 
     /// One unit. `None` permit: does nothing and returns `Ok(None)`.
@@ -301,6 +306,7 @@ impl Backfiller {
             .bounded("pass state read", self.passes().load(&SCOPE))
             .await?;
         self.state = state;
+        self.loaded = true;
         let unmapped: Vec<EntityType> = self
             .state
             .passes

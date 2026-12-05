@@ -141,10 +141,18 @@ impl Live {
     }
 
     /// Takes in a backfill step's report made at `now`, as `worked` does, and the pass
-    /// state the backfiller holds after it.
-    pub(crate) fn passed(&mut self, now: Timestamp, report: &PassReport, passes: &PassState) {
+    /// state the backfiller holds after it. `None` (a backfiller that has not loaded
+    /// the pass state yet) keeps the pass state last published.
+    pub(crate) fn passed(
+        &mut self,
+        now: Timestamp,
+        report: &PassReport,
+        passes: Option<&PassState>,
+    ) {
         self.wrote(now, report.rows_written, report.last_apply, report.skew);
-        self.passes = passes.clone();
+        if let Some(passes) = passes {
+            self.passes = passes.clone();
+        }
     }
 
     fn wrote(

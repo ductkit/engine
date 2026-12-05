@@ -12,8 +12,9 @@
 //! its recheck (stage 4b D7). A provisionally deleted row is settled here instead
 //! (stage 4b D6): a deleted stub confirms its delete, "not found" restamps it, and a
 //! failed retrieve leaves it as it is. A child type's leftovers each get one provisional
-//! mark dated at the pass's start, without a retrieve (D5; stage 4b D8): their parent was
-//! listed or retrieved in this pass with its whole child list.
+//! mark dated at the time of its page, with the pass's start as its fetch time, without a
+//! retrieve (D5; stage 4b D8): their parent was listed or retrieved in this pass with its
+//! whole child list.
 //!
 //! Every unit keeps the usual order of effects (rule 6). A page of leftovers is found by
 //! a scan that its own target write changes: a written, restamped or marked row is no

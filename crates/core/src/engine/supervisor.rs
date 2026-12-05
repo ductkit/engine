@@ -321,10 +321,11 @@ enum Message {
         raise: Raise,
         done: oneshot::Sender<()>,
     },
-    /// Clear every `Notice` record whose ID starts with one of `prefixes`. `done` is
-    /// answered as for `Raise`.
+    /// Clear every `Notice` record whose ID starts with one of `prefixes`, except those
+    /// whose ID is in `keep`. `done` is answered as for `Raise`.
     ClearNotices {
         prefixes: Vec<String>,
+        keep: Vec<String>,
         done: oneshot::Sender<()>,
     },
     /// A control command other than `Shutdown`, which the control loop answers itself.

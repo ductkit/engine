@@ -167,6 +167,8 @@ struct Seen {
     refuse: Option<String>,
     /// The next removal fails with this error, once, and is not recorded.
     fail_remove: Option<PortError>,
+    /// How far the target's clock is ahead of the engine's.
+    clock_ahead: Duration,
 }
 
 /// A `Target` over a shared `MemoryTarget` that records the ops and scans it is given.
@@ -213,7 +215,8 @@ impl Target for TargetSpy {
     }
 
     async fn now(&self) -> Result<Timestamp, PortError> {
-        self.inner.now().await
+        let ahead = self.seen.lock().unwrap().clock_ahead;
+        Ok(self.inner.now().await? + ahead)
     }
 }
 
@@ -283,8 +286,20 @@ impl World {
     }
 
     fn backfiller_on(&self, stripe: Arc<dyn StripeApi>) -> Backfiller {
-        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        Backfiller::new(self.deps(stripe))
+    }
+
+    /// A backfiller that takes a fresh permit from `lease` before each target call.
+    fn backfiller_with_lease(&self, lease: watch::Receiver<LeaseStatus>) -> Backfiller {
         Backfiller::new(BackfillDeps {
+            lease: Some(lease),
+            ..self.deps(Arc::new(self.stripe.clone()))
+        })
+    }
+
+    fn deps(&self, stripe: Arc<dyn StripeApi>) -> BackfillDeps {
+        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        BackfillDeps {
             stripe,
             sink: Arc::new(self.notes.clone()),
             source: Arc::new(self.notes.clone()),
@@ -306,7 +321,7 @@ impl World {
             platform: platform(),
             lease: None,
             units: self.units.clone(),
-        })
+        }
     }
 
     fn ctx(&self) -> PassContext<'_> {
@@ -472,8 +487,8 @@ async fn a_first_pass_writes_every_listed_row() {
         (done.rows, done.reason, done.generation, done.started_at),
         (250, PassReason::Generation, Generation(1), t(1000))
     );
-    assert_eq!(bf.state().done, state.done);
-    assert!(bf.state().passes.is_empty());
+    assert_eq!(bf.state().unwrap().done, state.done);
+    assert!(bf.state().unwrap().passes.is_empty());
 
     let kinds: Vec<EventKind> = w.events().into_iter().map(|e| e.kind).collect();
     assert_eq!(
@@ -701,7 +716,7 @@ async fn a_refused_cursor_restarts_the_listing_once() {
         errors.iter().map(|(k, e)| (*k, e.kind)).collect();
     assert_eq!(kinds, [(Customer, PortErrorKind::Invalid)]);
     assert!(w.state().await.passes.is_empty(), "no pass record is left");
-    assert!(bf.state().passes.is_empty());
+    assert!(bf.state().unwrap().passes.is_empty());
 
     w.clock.advance(S(1));
     let spy = ListSpy::new(&w.stripe, Some(0));
@@ -1012,7 +1027,7 @@ async fn the_pass_of_a_type_no_longer_mapped_is_deleted() {
     let mut bf = w.backfiller();
     assert_eq!(w.step(&mut bf).await.unwrap().did, Did::Started);
     assert!(!w.state().await.passes.contains_key(&Product));
-    assert!(!bf.state().passes.contains_key(&Product));
+    assert!(!bf.state().unwrap().passes.contains_key(&Product));
 }
 
 #[tokio::test]
