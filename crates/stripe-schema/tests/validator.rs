@@ -86,23 +86,6 @@ fn validate_response_resolves_templates() {
 }
 
 #[test]
-fn upcoming_invoice_allowance_is_explicit() {
-    use ductkit_stripe_schema::validator::{Allowance, validate_schema_allowing};
-    let body = json!({"object": "invoice", "created": 1, "livemode": false});
-    let plain = validate_schema(ApiVersion::Endive, "invoice", &body).unwrap_err();
-    assert!(plain.iter().any(|e| e.path == "id"), "{plain:?}");
-    let allowed = validate_schema_allowing(
-        ApiVersion::Endive,
-        "invoice",
-        &body,
-        Allowance::UpcomingInvoice,
-    );
-    if let Err(errs) = allowed {
-        assert!(errs.iter().all(|e| e.path != "id"), "{errs:?}");
-    }
-}
-
-#[test]
 fn schema_fields_and_query_params() {
     use ductkit_stripe_schema::spec::{query_params, schema_fields};
     let fields = schema_fields(ApiVersion::Endive, "customer");
@@ -111,4 +94,89 @@ fn schema_fields_and_query_params() {
     let clock = fields.iter().find(|f| f.name == "test_clock").unwrap();
     assert!(clock.nullable && clock.expandable);
     assert!(query_params(ApiVersion::Endive, "/v1/customers").contains(&"limit".to_string()));
+}
+
+/// An invoice with only its required fields, and no `id`.
+fn invoice_without_id() -> Value {
+    let mut body = json!({
+        "object": "invoice", "livemode": false, "created": 1,
+        "amount_due": 0, "amount_overpaid": 0, "amount_paid": 0, "amount_paid_off_stripe": 0,
+        "amount_remaining": 0, "amount_shipping": 0, "attempt_count": 0, "attempted": false,
+        "auto_advance": false, "automatic_tax": {"enabled": false},
+        "collection_method": "charge_automatically", "currency": "usd", "customer": "cus_1",
+        "default_tax_rates": [], "discounts": [], "issuer": {"type": "self"},
+        "lines": {"object": "list", "data": [], "has_more": false, "url": "/v1/invoices/x/lines"},
+        "payment_settings": {}, "period_end": 1, "period_start": 1,
+        "post_payment_credit_notes_amount": 0, "pre_payment_credit_notes_amount": 0,
+        "starting_balance": 0, "status_transitions": {}, "subtotal": 0, "total": 0
+    });
+    body["id"] = json!("in_1");
+    body
+}
+
+#[test]
+fn upcoming_invoice_allowance_is_scoped() {
+    use ductkit_stripe_schema::validator::{Allowance, validate_schema_allowing};
+    let mut inv = invoice_without_id();
+    validate_schema(ApiVersion::Endive, "invoice", &inv).unwrap();
+    inv.as_object_mut().unwrap().remove("id");
+    let up = Allowance::UpcomingInvoice;
+    // Allowed: the invoice without an id passes outright.
+    validate_schema_allowing(ApiVersion::Endive, "invoice", &inv, up).unwrap();
+    // Not allowed without the allowance.
+    let errs = validate_schema(ApiVersion::Endive, "invoice", &inv).unwrap_err();
+    assert_eq!((errs.len(), errs[0].path.as_str()), (1, "id"), "{errs:?}");
+    // Inert for another schema: a customer without an id still fails.
+    let mut c = customer();
+    c.as_object_mut().unwrap().remove("id");
+    let errs = validate_schema_allowing(ApiVersion::Endive, "customer", &c, up).unwrap_err();
+    assert_eq!((errs.len(), errs[0].path.as_str()), (1, "id"), "{errs:?}");
+    // Other violations of an invoice are still reported.
+    inv["total"] = json!("x");
+    let errs = validate_schema_allowing(ApiVersion::Endive, "invoice", &inv, up).unwrap_err();
+    assert_eq!(
+        (errs.len(), errs[0].path.as_str()),
+        (1, "total"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn expandable_field_takes_id_or_object_only() {
+    let mut c = customer();
+    c["test_clock"] = json!("clock_1");
+    validate_schema(ApiVersion::Endive, "customer", &c).unwrap();
+    c["test_clock"] = json!({
+        "id": "clock_1", "object": "test_helpers.test_clock", "created": 1, "livemode": false,
+        "deletes_after": 2, "frozen_time": 1, "status": "ready", "status_details": {}
+    });
+    validate_schema(ApiVersion::Endive, "customer", &c).unwrap();
+    c["test_clock"] = json!(5);
+    let errs = validate_schema(ApiVersion::Endive, "customer", &c).unwrap_err();
+    assert!(errs.iter().all(|e| e.path == "test_clock"), "{errs:?}");
+    // An expanded object is still checked against the referenced schema.
+    c["test_clock"] = json!({"id": "clock_1", "bogus": 1});
+    let errs = validate_schema(ApiVersion::Endive, "customer", &c).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.path == "test_clock.bogus"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn list_total_count_is_allowed_on_lists_only() {
+    let mut list = json!({"object": "list", "data": [], "has_more": false, "url": "/v1/customers"});
+    validate_response(ApiVersion::Endive, "/v1/customers", &list).unwrap();
+    list["total_count"] = json!(3);
+    validate_response(ApiVersion::Endive, "/v1/customers", &list).unwrap();
+    list["total_count"] = json!("3");
+    let errs = validate_response(ApiVersion::Endive, "/v1/customers", &list).unwrap_err();
+    assert_eq!(
+        (errs.len(), errs[0].path.as_str()),
+        (1, "total_count"),
+        "{errs:?}"
+    );
+    let mut c = customer();
+    c["total_count"] = json!(3);
+    one_violation(&c, "total_count");
 }

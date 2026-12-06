@@ -159,14 +159,22 @@ impl Checker<'_> {
             .iter()
             .find_map(|k| n.get(*k).and_then(Value::as_array));
         if let Some(alts) = alternatives {
-            // The first alternative that accepts; otherwise the one with the fewest violations.
+            // The first alternative that accepts; otherwise the one with the fewest violations, wrong-kind ones last.
             let mut best: Option<Vec<Violation>> = None;
             for alt in alts {
                 let found = self.node(alt, v, path);
                 if found.is_empty() {
                     return found;
                 }
-                if best.as_ref().is_none_or(|b| found.len() < b.len()) {
+                // An alternative of the wrong kind (a string for an object) says nothing about
+                // the value's contents, so it ranks behind any alternative of the right kind.
+                let rank = |f: &[Violation]| {
+                    (
+                        f.len() == 1 && f[0].path == path && f[0].message.ends_with("belongs"),
+                        f.len(),
+                    )
+                };
+                if best.as_ref().is_none_or(|b| rank(&found) < rank(b)) {
                     best = Some(found);
                 }
             }
