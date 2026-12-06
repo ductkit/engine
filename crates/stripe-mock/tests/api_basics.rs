@@ -369,7 +369,7 @@ async fn malformed_input_is_a_400_not_a_500() {
         // Listed by the spec but not implemented: refused, never ignored.
         "shippable=true".to_string(),
         // Not an expandable path of a product.
-        "expand[]=data.default_price".to_string(),
+        "expand[]=data.nope".to_string(),
         "starting_after=prod_a&ending_before=prod_b".to_string(),
     ] {
         let r = get(&m, &format!("/v1/products?{query}")).await;

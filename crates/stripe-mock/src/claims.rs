@@ -37,6 +37,13 @@ pub fn claims() -> Vec<Claim> {
             Tag::Assumed("seen on Stripe for POST bodies; not calibrated for list queries"),
         ),
         claim(
+            "rest.expand",
+            "expanding a field the mock never sets is accepted as a no-op; nested paths under it are not checked",
+            Tag::Assumed(
+                "expanding a field the mock never sets is accepted as a no-op; nested paths under it are not checked",
+            ),
+        ),
+        claim(
             "rest.list",
             "newest first by creation; ties in creation order",
             Tag::Calibrated("H.1"),

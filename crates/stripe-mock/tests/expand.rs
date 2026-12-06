@@ -41,7 +41,13 @@ fn product_with_price(m: &MockStripe) -> (String, String) {
 
 #[tokio::test]
 async fn price_product_expands_on_retrieve_and_list() {
-    let m = mock(config()).await;
+    for version in ApiVersion::ALL {
+        price_product_expands_at(version).await;
+    }
+}
+
+async fn price_product_expands_at(version: ApiVersion) {
+    let m = mock(Config::new(7, version)).await;
     let (product, price) = product_with_price(&m);
 
     // Without `expand` the product is its ID.
@@ -54,6 +60,8 @@ async fn price_product_expands_on_retrieve_and_list() {
         "expand%5B%5D=product",
         "expand[0]=product",
         "expand%5B0%5D=product",
+        // Duplicates behave like one path.
+        "expand[]=product&expand[]=product",
     ] {
         let r = get(&m, &format!("/v1/prices/{price}?{query}")).await;
         assert_eq!(r.status(), 200, "{query}");
@@ -69,6 +77,10 @@ async fn price_product_expands_on_retrieve_and_list() {
     assert_eq!(item["id"], price.as_str());
     assert_eq!(item["product"]["object"], "product");
     assert_eq!(item["product"]["name"], "Gadget");
+    let list = json(get(&m, "/v1/prices?expand[0]=data.product").await).await;
+    assert_eq!(list["data"][0]["product"]["name"], "Gadget");
+    let list = json(get(&m, "/v1/prices?expand[]=data.product&expand[]=data.product").await).await;
+    assert_eq!(list["data"][0]["product"]["name"], "Gadget");
     let plain = json(get(&m, "/v1/prices").await).await;
     assert_eq!(plain["data"][0]["product"], product.as_str());
     assert_eq!(m.validation_failures(), Vec::<String>::new());
@@ -102,6 +114,16 @@ async fn unknown_expand_path_is_400() {
         // A list path must start with `data.`.
         ("/v1/prices".to_string(), "expand[]=product", "expand"),
         ("/v1/prices".to_string(), "expand[]=data.nope", "expand"),
+        // An empty path, and a non-numeric index.
+        (format!("/v1/prices/{price}"), "expand[]=", "expand"),
+        (format!("/v1/prices/{price}"), "expand[x]=product", "expand"),
+        ("/v1/prices".to_string(), "expand[x]=data.product", "expand"),
+        // `data.` belongs to lists only.
+        (
+            format!("/v1/prices/{price}"),
+            "expand[]=data.product",
+            "expand",
+        ),
         // A bare `expand` is not the array form.
         (format!("/v1/prices/{price}"), "expand=product", "expand"),
     ] {
@@ -116,10 +138,13 @@ async fn unknown_expand_path_is_400() {
     // The message names the path.
     let body = json(get(&m, &format!("/v1/prices/{price}?expand[]=nope")).await).await;
     assert!(body["error"]["message"].as_str().unwrap().contains("nope"));
+    let body = json(get(&m, "/v1/prices?expand[]=product").await).await;
+    assert!(body["error"]["message"].as_str().unwrap().contains("data."));
     // Any other retrieve parameter is still unknown.
     let r = get(&m, &format!("/v1/prices/{price}?foo=1")).await;
     assert_eq!(r.status(), 400);
     assert_eq!(json(r).await["error"]["code"], "parameter_unknown");
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -139,4 +164,35 @@ async fn five_levels_is_400() {
     );
     let r = get(&m, "/v1/prices?expand[]=data.a.b.c.d.e").await;
     assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn expanding_a_field_the_mock_never_sets_is_a_no_op() {
+    let m = mock(config()).await;
+    let (product, _) = product_with_price(&m);
+    let customer = m
+        .run(
+            &m.platform(),
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+        )
+        .unwrap()
+        .created[0]
+        .id
+        .clone();
+    let list = json(get(&m, "/v1/products?expand[]=data.default_price").await).await;
+    assert_eq!(list["data"][0]["id"], product.as_str());
+    assert!(list["data"][0]["default_price"].is_null());
+    let r = get(&m, &format!("/v1/customers/{customer}?expand[]=test_clock")).await;
+    assert_eq!(r.status(), 200);
+    assert!(json(r).await["test_clock"].is_null());
+    for path in [
+        format!("/v1/customers/{customer}?expand[]=default_source&expand[]=test_clock.x.y"),
+        format!("/v1/products/{product}?expand[]=tax_code&expand[]=default_price"),
+    ] {
+        assert_eq!(get(&m, &path).await.status(), 200, "{path}");
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
 }

@@ -3,7 +3,9 @@
 use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Product;
-use crate::registry::{DeleteStyle, ListEndpoint, Model, Object, ObjectType, TypeDescriptor};
+use crate::registry::{
+    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+};
 use crate::types::parse_bool;
 
 pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
@@ -24,7 +26,18 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     default_visible: |_| true,
     has_created: true,
     embedded: &[],
-    expand: &[],
+    expand: &[
+        // The mock has no default-price link and does not model tax codes: both fields are
+        // always null.
+        ExpandPath {
+            path: "default_price",
+            target: None,
+        },
+        ExpandPath {
+            path: "tax_code",
+            target: None,
+        },
+    ],
     // A retrieve after the delete answers 404 (calibration T.2).
     delete: DeleteStyle::NotFound,
     events: &["product.created", "product.updated", "product.deleted"],

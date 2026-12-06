@@ -66,7 +66,9 @@ impl ExpandTree {
                     .ok_or_else(unknown)?;
                 i += len;
                 node = node.children.entry(step.path.to_owned()).or_default();
-                ty = step.target;
+                // A field the mock never sets: nothing further to check or expand.
+                let Some(target) = step.target else { break };
+                ty = target;
             }
         }
         Ok(tree)
@@ -172,7 +174,10 @@ mod tests {
     fn synthetic(ty: ObjectType) -> &'static [ExpandPath] {
         use ObjectType::*;
         const fn p(path: &'static str, target: ObjectType) -> ExpandPath {
-            ExpandPath { path, target }
+            ExpandPath {
+                path,
+                target: Some(target),
+            }
         }
         static CUSTOMER: [ExpandPath; 3] = [p("a", Product), p("a.b", Price), p("x", Customer)];
         static PRODUCT: [ExpandPath; 1] = [p("c", Subscription)];
@@ -202,6 +207,39 @@ mod tests {
             out.extend(flatten(child).into_iter().map(|p| format!("{key}/{p}")));
         }
         out
+    }
+
+    #[test]
+    fn a_none_target_is_accepted_with_any_nested_path() {
+        use ObjectType::*;
+        static OWNER: [ExpandPath; 1] = [ExpandPath {
+            path: "gone",
+            target: None,
+        }];
+        let of =
+            |ty: ObjectType| -> &'static [ExpandPath] { if ty == Customer { &OWNER } else { &[] } };
+        let parse = |paths: &[&str], list: bool| {
+            let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
+            ExpandTree::parse_with(of, Customer, &paths, list)
+        };
+        // One segment.
+        let tree = parse(&["gone"], false).unwrap();
+        assert_eq!(tree.child("gone"), Some(&ExpandTree::default()));
+        // Nested segments are not checked.
+        let tree = parse(&["gone.anything.at_all"], false).unwrap();
+        assert_eq!(flatten(&tree), ["gone"]);
+        let tree = parse(&["data.gone.x"], true).unwrap();
+        assert_eq!(flatten(&tree), ["gone"]);
+        // The depth limit still applies.
+        assert_eq!(
+            parse(&["gone.a.b.c.d"], false),
+            Err(ExpandError::TooDeep("gone.a.b.c.d".to_owned()))
+        );
+        // Other names stay unknown.
+        assert_eq!(
+            parse(&["other"], false),
+            Err(ExpandError::Unknown("other".to_owned()))
+        );
     }
 
     #[test]

@@ -113,7 +113,10 @@ pub struct Embedded {
 
 pub struct ExpandPath {
     pub path: &'static str,
-    pub target: ObjectType,
+    /// The type the path expands to. `None`: Stripe can expand the field but the mock never
+    /// sets it (it always renders null), so the path is accepted as a no-op, with any
+    /// nested path under it unchecked.
+    pub target: Option<ObjectType>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

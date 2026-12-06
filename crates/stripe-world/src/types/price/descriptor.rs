@@ -28,7 +28,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     embedded: &[],
     expand: &[ExpandPath {
         path: "product",
-        target: ObjectType::Product,
+        target: Some(ObjectType::Product),
     }],
     delete: DeleteStyle::Never,
     events: &["price.created", "price.updated"],

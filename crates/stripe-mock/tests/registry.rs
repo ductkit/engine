@@ -58,30 +58,11 @@ fn every_filter_is_in_the_spec() {
 }
 
 /// Expandable fields of a registered type the mock does not expand, each with the reason.
+/// Fields the mock never sets are not excused here: they are declared in the descriptor's
+/// `expand` with no target.
 /// A reason must hold for real Stripe or for what the mock models; entries are not added
 /// to make a test pass.
-const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[
-    (
-        ObjectType::Customer,
-        "default_source",
-        "the mock does not model sources (cards and bank accounts of the legacy Sources API), so the field is never set",
-    ),
-    (
-        ObjectType::Customer,
-        "test_clock",
-        "the mock does not model test clocks (it has its own simulated clock), so the field is never set",
-    ),
-    (
-        ObjectType::Product,
-        "default_price",
-        "the product model has no link to a default price, so the field is always null",
-    ),
-    (
-        ObjectType::Product,
-        "tax_code",
-        "the mock does not model tax codes (Stripe Tax), so a product never has one",
-    ),
-];
+const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[];
 
 #[test]
 fn every_expandable_field_expands_or_is_excused() {

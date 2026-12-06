@@ -3,7 +3,9 @@
 use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Customer;
-use crate::registry::{DeleteStyle, ListEndpoint, Model, Object, ObjectType, TypeDescriptor};
+use crate::registry::{
+    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+};
 
 pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     ty: ObjectType::Customer,
@@ -23,7 +25,17 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     default_visible: |_| true,
     has_created: true,
     embedded: &[],
-    expand: &[],
+    expand: &[
+        // The mock does not model sources or test clocks: both fields are always null.
+        ExpandPath {
+            path: "default_source",
+            target: None,
+        },
+        ExpandPath {
+            path: "test_clock",
+            target: None,
+        },
+    ],
     delete: DeleteStyle::Stub,
     events: &["customer.created", "customer.updated", "customer.deleted"],
     scope_object: false,
