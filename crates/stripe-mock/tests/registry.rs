@@ -139,7 +139,7 @@ const FLOWS_PENDING: &[(&str, u32)] = &[
     ("invoice.voided", 18),
     ("invoice.marked_uncollectible", 18),
     ("invoice.deleted", 18),
-    ("invoice.upcoming", 18),
+    ("invoice.upcoming", 19),
     ("invoiceitem.created", 19),
     ("invoiceitem.deleted", 19),
 ];
@@ -288,4 +288,17 @@ async fn every_thin_related_object_url_resolves() {
         }
     }
     assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+/// A thin event's `related_object.url` is its object's retrieve path or, for a type with
+/// none, its parent's (`events::related_url`): every type must have one of the two.
+#[test]
+fn every_type_has_a_retrieve_path_or_a_parent() {
+    for d in REGISTRY {
+        assert!(
+            d.retrieve.is_some() || d.parent.is_some(),
+            "{} has neither a retrieve path nor a parent",
+            d.object
+        );
+    }
 }

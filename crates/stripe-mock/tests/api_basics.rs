@@ -694,3 +694,39 @@ async fn billing_objects_that_do_not_exist_are_404() {
     assert_eq!(r.status(), 400);
     assert_valid(&m);
 }
+
+/// A child list naming a parent that does not exist is 404 on the parent (calibration T.8):
+/// a required parent parameter names the parameter; a sub-list path names the parent's
+/// object.
+#[tokio::test]
+async fn child_lists_naming_an_unknown_parent_are_404() {
+    let m = mock(config()).await;
+    for (path, object, id, param) in [
+        (
+            "/v1/subscription_items?subscription=sub_unknown",
+            "subscription",
+            "sub_unknown",
+            "subscription",
+        ),
+        (
+            "/v1/invoices/in_unknown/lines",
+            "invoice",
+            "in_unknown",
+            "invoice",
+        ),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["type"], "invalid_request_error", "{path}");
+        assert_eq!(error["code"], "resource_missing", "{path}");
+        assert_eq!(
+            error["message"],
+            format!("No such {object}: '{id}'"),
+            "{path}"
+        );
+        assert_eq!(error["param"], param, "{path}");
+    }
+    assert_valid(&m);
+}

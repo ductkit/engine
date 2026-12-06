@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::Served;
-use crate::api::list::{ListParams, decode, page, page_of};
+use crate::api::list::{ListParams, ParentScope, decode, page, page_of};
 use crate::handle::Shared;
 
 /// `GET <retrieve path>`: the object; a deleted one as its stub (`DeleteStyle::Stub`) or
@@ -84,7 +84,7 @@ pub(crate) fn list(
 
 /// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live children of the
 /// parent `parent_id` in the sub-list's order, as a list. A parent the view does not see
-/// live is 404 `resource_missing` on the parent's object and `id`.
+/// live is 404 `resource_missing` with `param` the parent's object (calibration T.8).
 pub(crate) fn sublist(
     shared: &Shared,
     d: &'static TypeDescriptor,
@@ -110,23 +110,28 @@ pub(crate) fn sublist(
         let sim = shared.lock();
         let world = &sim.world;
         let view = world.view(world.platform().clone(), served.version, world.truth_len());
-        match view.find(sub.parent, parent_id) {
-            Some(Found::Live(_)) => {
-                let children = view.children(sub.parent, parent_id, d.ty);
-                page_of(world, &view, d, &params, children, sub.child_order).map(
-                    |(objs, has_more)| {
-                        let data: Vec<Value> =
-                            objs.iter().map(|o| render(&view, o, &tree)).collect();
-                        json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
-                    },
-                )
-            }
-            Some(Found::Deleted(_)) | None => Err(ApiError::resource_missing(
-                descriptor(sub.parent).object,
-                parent_id,
-                "id",
-            )),
-        }
+        let scope = ParentScope {
+            ty: sub.parent,
+            id: parent_id,
+            // Stripe names the parent's object (calibration T.8).
+            param: descriptor(sub.parent).object,
+        };
+        scope.check(&view).and_then(|()| {
+            let children = view.children(sub.parent, parent_id, d.ty);
+            page_of(
+                world,
+                &view,
+                d,
+                &params,
+                children,
+                sub.child_order,
+                Some(scope),
+            )
+            .map(|(objs, has_more)| {
+                let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
+                json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
+            })
+        })
     };
     respond(body)
 }

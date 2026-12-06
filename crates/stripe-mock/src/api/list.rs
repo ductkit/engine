@@ -13,8 +13,13 @@
 //!   leave lists, archived ones stay (H.2).
 //! - A list that serves an embedded list (`/v1/subscription_items?subscription=`) is in that
 //!   list's order; a sub-list (`/v1/invoices/{id}/lines`) is in its declared order.
+//! - A child list (a sub-list, or a list requiring its parent's parameter) of a parent that
+//!   does not exist is 404 `resource_missing` on the parent, `param` the parameter or, for a
+//!   sub-list, the parent's object (T.8). Its cursor must name a child of the same parent.
 
-use ductkit_stripe_world::{Found, Obj, Order, TypeDescriptor, View, World};
+use ductkit_stripe_world::{
+    Found, Obj, ObjectType, Order, TypeDescriptor, View, World, descriptor,
+};
 
 use crate::api::error::ApiError;
 
@@ -198,19 +203,59 @@ fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
     Ok(value.to_string())
 }
 
+/// The one parent a child list is confined to: a sub-list's path parent, or a list's
+/// required parent parameter (`/v1/subscription_items?subscription=`).
+#[derive(Clone, Copy)]
+pub(crate) struct ParentScope<'a> {
+    pub(crate) ty: ObjectType,
+    pub(crate) id: &'a str,
+    /// What an error names: the parameter, or for a sub-list the parent's object.
+    pub(crate) param: &'a str,
+}
+
+impl ParentScope<'_> {
+    /// 404 `resource_missing` on the parent unless `view` sees it live (calibration T.8).
+    pub(crate) fn check(&self, view: &View) -> Result<(), ApiError> {
+        match view.find(self.ty, self.id) {
+            Some(Found::Live(_)) => Ok(()),
+            Some(Found::Deleted(_)) | None => Err(ApiError::resource_missing(
+                descriptor(self.ty).object,
+                self.id,
+                self.param,
+            )),
+        }
+    }
+}
+
 /// One page of the list of `d`'s type as `view` sees it, in the list's order, and
-/// `has_more`.
+/// `has_more`. A list that requires its parent's parameter is confined to that parent.
 pub(crate) fn page<'w>(
     world: &'w World,
     view: &View<'w>,
     d: &TypeDescriptor,
     p: &ListParams,
 ) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
-    page_of(world, view, d, p, view.all(d.ty), d.list_order())
+    let scope = match (&d.parent, &d.list) {
+        (Some(parent), Some(list)) if list.required.contains(&parent.field) => p
+            .filters
+            .iter()
+            .find(|(k, _)| k == parent.field)
+            .map(|(_, id)| ParentScope {
+                ty: parent.ty,
+                id,
+                param: parent.field,
+            }),
+        _ => None,
+    };
+    if let Some(scope) = &scope {
+        scope.check(view)?;
+    }
+    page_of(world, view, d, p, view.all(d.ty), d.list_order(), scope)
 }
 
 /// One page of `objs` (all live objects of `d`'s type that the list may show, in creation
-/// order), listed in `order`, and `has_more`.
+/// order), listed in `order`, and `has_more`. Within a `scope`, a cursor naming a child of
+/// another parent is refused as one naming nothing.
 pub(crate) fn page_of<'w>(
     world: &'w World,
     view: &View<'w>,
@@ -218,6 +263,7 @@ pub(crate) fn page_of<'w>(
     p: &ListParams,
     objs: Vec<Obj<'w>>,
     order: Order,
+    scope: Option<ParentScope>,
 ) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
     // `cut` takes the list in descending key order: oldest first is descending negated.
     let key = |o: &Obj| {
@@ -235,6 +281,12 @@ pub(crate) fn page_of<'w>(
                 .find(d.ty, id)
                 .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
             let (Found::Live(obj) | Found::Deleted(obj)) = found;
+            if let Some(scope) = &scope {
+                let parent = world.parent_of(&obj.key());
+                if !parent.is_some_and(|k| k.ty == scope.ty && k.id == scope.id) {
+                    return Err(ApiError::resource_missing(d.object, id, param));
+                }
+            }
             Some((c, key(&obj)))
         }
     };

@@ -108,8 +108,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "subscriptions hide canceled ones unless status is given; invoices hide none",
+            "subscriptions hide canceled ones unless status=all; invoices hide none",
             Tag::Calibrated("H.3"),
+        ),
+        claim(
+            "rest.list",
+            "status=canceled and status=ended on subscriptions show canceled ones",
+            Tag::Assumed("H.3 recorded status=all only"),
         ),
         claim(
             "rest.list",
@@ -123,8 +128,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "an embedded list holds the first 10 children with has_more, the url of their list and total_count",
+            "invoice.lines holds the first 10 lines with has_more, the url of the sub-list and total_count",
             Tag::Calibrated("H.10"),
+        ),
+        claim(
+            "rest.list",
+            "subscription.items holds the first 10 items with has_more, the url of their list and total_count",
+            Tag::Assumed("H.10 recorded invoice.lines only"),
         ),
         claim(
             "rest.list",
@@ -133,8 +143,15 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "/v1/subscription_items requires subscription and takes no created",
+            "/v1/subscription_items requires subscription",
             Tag::Calibrated("H.9"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/subscription_items takes no created",
+            Tag::Assumed(
+                "the vendored OpenAPI specs list no created parameter on GET /v1/subscription_items; not run",
+            ),
         ),
         claim(
             "rest.list",
@@ -148,8 +165,23 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a sub-list of a parent that does not exist is 404 resource_missing on the parent",
-            Tag::Assumed("not calibrated; follows a retrieve of the parent (T.6)"),
+            "a required parent parameter naming nothing is 404 resource_missing, No such <parent>, param the parameter",
+            Tag::Calibrated("T.8"),
+        ),
+        claim(
+            "rest.list",
+            "a sub-list path naming no parent is 404 resource_missing, No such <parent>, param the parent's object",
+            Tag::Calibrated("T.8"),
+        ),
+        claim(
+            "rest.list",
+            "a child list's cursor naming a child of another parent is 404 resource_missing, param the cursor",
+            Tag::Assumed("not run; treated as a cursor naming nothing (E.3)"),
+        ),
+        claim(
+            "rest.list",
+            "a child list whose parent was deleted is 404 like one naming nothing",
+            Tag::Assumed("T.8 tried IDs that never existed"),
         ),
         claim(
             "rest.list",
