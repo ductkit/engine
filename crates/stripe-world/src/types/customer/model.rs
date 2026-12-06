@@ -15,6 +15,8 @@ pub struct Customer {
     pub metadata: BTreeMap<String, String>,
     pub address: Option<Address>,
     pub currency: Option<String>,
+    /// The prefix of the customer's invoice numbers, unique per customer.
+    pub invoice_prefix: String,
     pub delinquent: bool,
     /// In the minor unit of `currency`.
     pub balance: i64,

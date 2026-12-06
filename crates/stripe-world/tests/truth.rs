@@ -28,6 +28,7 @@ fn customer(id: &str) -> Customer {
         metadata: BTreeMap::new(),
         address: None,
         currency: None,
+        invoice_prefix: "A1B2C3D4".into(),
         delinquent: false,
         balance: 0,
     }

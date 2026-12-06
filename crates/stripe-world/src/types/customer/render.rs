@@ -5,7 +5,6 @@ use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::generated::{acacia, dahlia, endive};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::model::{Address, Customer};
 use crate::render::ExpandTree;
@@ -44,7 +43,7 @@ fn acacia(c: &Customer) -> acacia::Customer {
         email: Some(c.email.clone()),
         id: c.id.clone(),
         invoice_credit_balance: None,
-        invoice_prefix: Some(Some(invoice_prefix(&c.id))),
+        invoice_prefix: Some(Some(c.invoice_prefix.clone())),
         invoice_settings: Some(invoice_settings()),
         livemode: false,
         metadata: Some(c.metadata.clone()),
@@ -82,7 +81,7 @@ fn dahlia(c: &Customer) -> dahlia::Customer {
         id: c.id.clone(),
         individual_name: None,
         invoice_credit_balance: None,
-        invoice_prefix: Some(Some(invoice_prefix(&c.id))),
+        invoice_prefix: Some(Some(c.invoice_prefix.clone())),
         invoice_settings: Some(invoice_settings()),
         livemode: false,
         metadata: Some(c.metadata.clone()),
@@ -118,7 +117,7 @@ fn endive(c: &Customer) -> endive::Customer {
         id: c.id.clone(),
         individual_name: None,
         invoice_credit_balance: None,
-        invoice_prefix: Some(Some(invoice_prefix(&c.id))),
+        invoice_prefix: Some(Some(c.invoice_prefix.clone())),
         invoice_settings: Some(invoice_settings()),
         livemode: false,
         metadata: Some(c.metadata.clone()),
@@ -166,11 +165,4 @@ fn invoice_settings() -> acacia::InvoiceSettingCustomerSetting {
         footer: Some(None),
         rendering_options: Some(None),
     }
-}
-
-/// Stripe gives each customer its own invoice prefix; the model does not store one, so it is
-/// derived from the ID: eight upper-case hex digits, stable for the customer.
-fn invoice_prefix(id: &str) -> String {
-    let digest = Sha256::digest(id.as_bytes());
-    digest[..4].iter().map(|b| format!("{b:02X}")).collect()
 }

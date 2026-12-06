@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ductkit_stripe_schema::ApiVersion;
 use serde_json::Value;
 
-use crate::registry::{DeleteStyle, Object, ObjectType, descriptor};
+use crate::registry::{DeleteStyle, ExpandPath, Object, ObjectType, descriptor};
 use crate::types::customer;
 use crate::view::{Obj, View};
 
@@ -32,6 +32,17 @@ impl ExpandTree {
     /// a list response and must start with `data.`. Depth counts the dot-separated segments
     /// after any `data.`.
     pub fn parse(ty: ObjectType, paths: &[String], list: bool) -> Result<ExpandTree, ExpandError> {
+        ExpandTree::parse_with(|ty| descriptor(ty).expand, ty, paths, list)
+    }
+
+    /// `parse`, with each type's expand paths read from `expand_of`. Where two of a type's
+    /// paths match (`a` and `a.b`), the longer one is taken.
+    fn parse_with(
+        expand_of: impl Fn(ObjectType) -> &'static [ExpandPath],
+        ty: ObjectType,
+        paths: &[String],
+        list: bool,
+    ) -> Result<ExpandTree, ExpandError> {
         let mut tree = ExpandTree::default();
         for path in paths {
             let unknown = || ExpandError::Unknown(path.clone());
@@ -46,12 +57,14 @@ impl ExpandTree {
             }
             let (mut node, mut ty, mut i) = (&mut tree, ty, 0);
             while i < segments.len() {
-                let step = descriptor(ty)
-                    .expand
+                let (step, len) = expand_of(ty)
                     .iter()
-                    .find(|e| segments[i..].starts_with(&e.path.split('.').collect::<Vec<_>>()))
+                    .map(|e| (e, e.path.split('.').collect::<Vec<_>>()))
+                    .filter(|(_, p)| segments[i..].starts_with(p))
+                    .map(|(e, p)| (e, p.len()))
+                    .max_by_key(|&(_, len)| len)
                     .ok_or_else(unknown)?;
-                i += step.path.split('.').count();
+                i += len;
                 node = node.children.entry(step.path.to_owned()).or_default();
                 ty = step.target;
             }
@@ -144,5 +157,112 @@ mod tests {
             parse(&["a.b.c.d"], false),
             Err(ExpandError::Unknown("a.b.c.d".to_owned()))
         );
+    }
+
+    /// Synthetic expand tables, with object types standing in for made-up types: a customer
+    /// has `a` (to a product), `a.b` (to a price) and `x` (to itself); then
+    /// product `c` → subscription `d` → invoice `e` → charge `f` → refund.
+    fn synthetic(ty: ObjectType) -> &'static [ExpandPath] {
+        use ObjectType::*;
+        const fn p(path: &'static str, target: ObjectType) -> ExpandPath {
+            ExpandPath { path, target }
+        }
+        static CUSTOMER: [ExpandPath; 3] = [p("a", Product), p("a.b", Price), p("x", Customer)];
+        static PRODUCT: [ExpandPath; 1] = [p("c", Subscription)];
+        static SUBSCRIPTION: [ExpandPath; 1] = [p("d", Invoice)];
+        static INVOICE: [ExpandPath; 1] = [p("e", Charge)];
+        static CHARGE: [ExpandPath; 1] = [p("f", Refund)];
+        match ty {
+            Customer => &CUSTOMER,
+            Product => &PRODUCT,
+            Subscription => &SUBSCRIPTION,
+            Invoice => &INVOICE,
+            Charge => &CHARGE,
+            _ => &[],
+        }
+    }
+
+    fn parse_synthetic(paths: &[&str], list: bool) -> Result<ExpandTree, ExpandError> {
+        let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
+        ExpandTree::parse_with(synthetic, ObjectType::Customer, &paths, list)
+    }
+
+    /// The tree's paths, each as its nodes' keys joined by `/`, depth first.
+    fn flatten(tree: &ExpandTree) -> Vec<String> {
+        let mut out = Vec::new();
+        for (key, child) in &tree.children {
+            out.push(key.clone());
+            out.extend(flatten(child).into_iter().map(|p| format!("{key}/{p}")));
+        }
+        out
+    }
+
+    #[test]
+    fn a_single_segment_path_parses() {
+        let tree = parse_synthetic(&["x"], false).unwrap();
+        assert_eq!(flatten(&tree), ["x"]);
+        assert_eq!(tree.child("x"), Some(&ExpandTree::default()));
+        assert_eq!(tree.child("a"), None);
+    }
+
+    #[test]
+    fn a_multi_segment_descriptor_path_is_one_node() {
+        // `a.b` is one descriptor path; it wins over its prefix `a`.
+        let tree = parse_synthetic(&["a.b"], false).unwrap();
+        assert_eq!(flatten(&tree), ["a.b"]);
+        assert!(tree.child("a.b").is_some());
+        assert!(tree.child("a").is_none());
+    }
+
+    #[test]
+    fn paths_follow_the_target_type() {
+        let tree = parse_synthetic(&["a.c"], false).unwrap();
+        assert_eq!(flatten(&tree), ["a", "a/c"]);
+        let a = tree.child("a").unwrap();
+        assert_eq!(a.child("c"), Some(&ExpandTree::default()));
+        assert_eq!(a.child("b"), None);
+        // `c` belongs to the product, not the customer.
+        assert_eq!(
+            parse_synthetic(&["c"], false),
+            Err(ExpandError::Unknown("c".to_owned()))
+        );
+        // `x` targets the customer itself, so it nests.
+        let tree = parse_synthetic(&["x.x.a"], false).unwrap();
+        assert_eq!(flatten(&tree), ["x", "x/x", "x/x/a"]);
+    }
+
+    #[test]
+    fn paths_sharing_a_prefix_merge() {
+        let tree = parse_synthetic(&["a.c.d", "a", "a.c", "x", "a.b"], false).unwrap();
+        assert_eq!(flatten(&tree), ["a", "a/c", "a/c/d", "a.b", "x"]);
+    }
+
+    #[test]
+    fn list_paths_need_the_data_prefix() {
+        let tree = parse_synthetic(&["data.a.c", "data.x"], true).unwrap();
+        assert_eq!(flatten(&tree), ["a", "a/c", "x"]);
+        assert_eq!(
+            parse_synthetic(&["a"], true),
+            Err(ExpandError::Unknown("a".to_owned()))
+        );
+        // Outside a list, `data` is an ordinary (here unknown) segment.
+        assert_eq!(
+            parse_synthetic(&["data.a"], false),
+            Err(ExpandError::Unknown("data.a".to_owned()))
+        );
+    }
+
+    #[test]
+    fn four_levels_parse_and_five_are_too_deep() {
+        let tree = parse_synthetic(&["a.c.d.e"], false).unwrap();
+        assert_eq!(flatten(&tree), ["a", "a/c", "a/c/d", "a/c/d/e"]);
+        let tree = parse_synthetic(&["data.a.c.d.e"], true).unwrap();
+        assert_eq!(flatten(&tree).len(), 4);
+        for (path, list) in [("a.c.d.e.f", false), ("data.a.c.d.e.f", true)] {
+            assert_eq!(
+                parse_synthetic(&[path], list),
+                Err(ExpandError::TooDeep(path.to_owned()))
+            );
+        }
     }
 }

@@ -35,6 +35,7 @@ fn plain(id: &str) -> Customer {
         metadata: BTreeMap::new(),
         address: None,
         currency: None,
+        invoice_prefix: "A1B2C3D4".into(),
         delinquent: false,
         balance: 0,
     }
@@ -171,6 +172,7 @@ fn customer_validates_at_every_version() {
             let body = render_live(&view, id);
             assert_eq!(body["id"], id);
             assert_eq!(body["object"], "customer");
+            assert_eq!(body["invoice_prefix"], "A1B2C3D4");
             if let Err(violations) = validate_schema(v, "customer", &body) {
                 panic!("{id} at {}: {violations:#?}", v.as_str());
             }
