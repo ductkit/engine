@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::id::AccountId;
 use crate::time::SimTime;
@@ -50,7 +50,9 @@ pub struct Rates {
     pub checkout: f64,
     /// The chance that a payment fails.
     pub payment_failure_probability: f64,
-    /// The delays of a failed invoice payment's retries (dunning).
+    /// The delays of a failed invoice payment's retries (dunning). In config files, a list
+    /// of duration strings such as `"3d"`.
+    #[serde(deserialize_with = "durations")]
     pub retry_schedule: Vec<Duration>,
 }
 
@@ -88,6 +90,8 @@ impl Default for Rates {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
+    /// In config files, a duration string such as `"90d"`.
+    #[serde(deserialize_with = "duration")]
     pub duration: Duration,
     pub scale: f64,
 }
@@ -99,6 +103,44 @@ impl Default for HistoryConfig {
             scale: 1.0,
         }
     }
+}
+
+/// A duration written as a whole number and a unit: `ms`, `s`, `m`, `h` or `d`, such as
+/// `"250ms"`, `"90s"` or `"3d"`. `None` for anything else, or when it overflows.
+pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    if split == 0 {
+        return None;
+    }
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    let ms_per_unit: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    n.checked_mul(ms_per_unit).map(Duration::from_millis)
+}
+
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_duration(&s).ok_or_else(|| bad_duration(&s))
+}
+
+fn durations<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Duration>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|s| parse_duration(s).ok_or_else(|| bad_duration(s)))
+        .collect()
+}
+
+fn bad_duration<E: serde::de::Error>(s: &str) -> E {
+    E::custom(format!(
+        "invalid duration `{s}`; expected a whole number and a unit, such as \"250ms\", \"90s\", \"10m\", \"2h\" or \"3d\""
+    ))
 }
 
 #[cfg(test)]
@@ -121,5 +163,42 @@ mod tests {
         let history: HistoryConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(history, HistoryConfig::default());
         assert_eq!(history.scale, 1.0);
+    }
+
+    #[test]
+    fn durations_parse_with_units() {
+        assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("3d"), Some(Duration::from_secs(3 * 86_400)));
+        assert_eq!(parse_duration("0s"), Some(Duration::ZERO));
+        assert_eq!(parse_duration("0ms"), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn bad_durations_are_refused() {
+        for s in ["", "3", "d", "3x", "-3d", "3 d", "1.5h", "3D", "s3", "3dd"] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+        // Overflows u64 milliseconds, and u64 itself.
+        assert_eq!(parse_duration("18446744073709551615d"), None);
+        assert_eq!(parse_duration("99999999999999999999ms"), None);
+    }
+
+    #[test]
+    fn config_durations_are_strings() {
+        let rates: Rates = serde_json::from_str(r#"{"retry_schedule": ["1d", "36h"]}"#).unwrap();
+        assert_eq!(
+            rates.retry_schedule,
+            [Duration::from_secs(86_400), Duration::from_secs(36 * 3600)]
+        );
+        assert!(serde_json::from_str::<Rates>(r#"{"retry_schedule": ["soon"]}"#).is_err());
+        let history: HistoryConfig = serde_json::from_str(r#"{"duration": "90s"}"#).unwrap();
+        assert_eq!(history.duration, Duration::from_secs(90));
+        assert!(
+            serde_json::from_str::<HistoryConfig>(r#"{"duration": {"secs": 1, "nanos": 0}}"#)
+                .is_err()
+        );
     }
 }

@@ -1,0 +1,507 @@
+//! The request gate, retrieve and list, driven by the world's type registry.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{get, get_with, json, mock, page_all, send};
+use ductkit_stripe_mock::{ApiVersion, ClockMode, Config, Flow, MockError, MockStripe, Rates};
+use ductkit_stripe_schema::validator::validate_response;
+use serde_json::Value;
+
+fn config() -> Config {
+    Config::new(7, ApiVersion::Endive)
+}
+
+/// Creates a customer in the platform scope; returns its ID.
+fn create_customer(m: &MockStripe, email: Option<&str>) -> String {
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::CreateCustomer {
+                email: email.map(str::to_string),
+                name: None,
+            },
+        )
+        .expect("customer created");
+    run.created[0].id.clone()
+}
+
+fn create_product(m: &MockStripe, name: &str) -> String {
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::CreateProduct {
+                name: name.to_string(),
+            },
+        )
+        .expect("product created");
+    run.created[0].id.clone()
+}
+
+/// Asserts the body is a Stripe error envelope; returns its `error` object.
+fn error_of(body: &Value) -> &Value {
+    let error = &body["error"];
+    assert!(error["type"].is_string(), "no error.type in {body}");
+    assert!(error["message"].is_string(), "no error.message in {body}");
+    error
+}
+
+fn ids(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn assert_valid(m: &MockStripe) {
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn unknown_key_is_401() {
+    let m = mock(config()).await;
+    let r = get_with(
+        &m,
+        "/v1/customers",
+        &[("Authorization", "Bearer sk_test_wrong")],
+    )
+    .await;
+    assert_eq!(r.status(), 401);
+    let body = json(r).await;
+    assert_eq!(error_of(&body)["type"], "invalid_request_error");
+    let r = get_with(&m, "/v1/customers", &[("Authorization", "Basic abc")]).await;
+    assert_eq!(r.status(), 401);
+    error_of(&json(r).await);
+}
+
+#[tokio::test]
+async fn post_is_refused_as_read_only() {
+    let m = mock(config()).await;
+    for method in [reqwest::Method::POST, reqwest::Method::DELETE] {
+        let r = send(&m, method.clone(), "/v1/customers", &[]).await;
+        assert_eq!(r.status(), 400, "{method}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["type"], "invalid_request_error");
+        assert!(
+            error["message"].as_str().unwrap().contains("read-only"),
+            "{body}"
+        );
+    }
+    // The method is checked before the key.
+    let r = send(
+        &m,
+        reqwest::Method::POST,
+        "/v1/customers",
+        &[("Authorization", "Bearer sk_test_wrong")],
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn unsupported_version_is_400_and_lists_supported() {
+    let m = mock(config()).await;
+    let r = get_with(&m, "/v1/customers", &[("Stripe-Version", "2020-08-27")]).await;
+    assert_eq!(r.status(), 400);
+    let body = json(r).await;
+    let message = error_of(&body)["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("Invalid Stripe API version: 2020-08-27"),
+        "{message}"
+    );
+    for v in ApiVersion::ALL {
+        assert!(
+            message.contains(v.as_str()),
+            "{message} lacks {}",
+            v.as_str()
+        );
+    }
+    // The key is checked before the version.
+    let r = get_with(
+        &m,
+        "/v1/customers",
+        &[
+            ("Stripe-Version", "2020-08-27"),
+            ("Authorization", "Bearer sk_test_wrong"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn request_without_version_uses_the_config_default() {
+    let m = mock(Config::new(7, ApiVersion::Acacia)).await;
+    let id = create_customer(&m, Some("a@example.com"));
+    let path = format!("/v1/customers/{id}");
+    let body = json(get(&m, &path).await).await;
+    assert_eq!(body["id"], id.as_str());
+    validate_response(ApiVersion::Acacia, &path, &body).expect("the acacia shape");
+    // A header picks another version.
+    let r = get_with(
+        &m,
+        &path,
+        &[("Stripe-Version", ApiVersion::Endive.as_str())],
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    validate_response(ApiVersion::Endive, &path, &json(r).await).expect("the endive shape");
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn retrieve_and_list_customers() {
+    let m = mock(config()).await;
+    let created: Vec<String> = (0..25).map(|_| create_customer(&m, None)).collect();
+    let listed = page_all(&m, "/v1/customers?limit=10").await;
+    let mut newest_first = created.clone();
+    newest_first.reverse();
+    assert_eq!(ids(&listed), newest_first);
+
+    let first = json(get(&m, "/v1/customers").await).await;
+    assert_eq!(first["object"], "list");
+    assert_eq!(first["url"], "/v1/customers");
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["data"].as_array().unwrap().len(), 10, "default limit");
+
+    let one = json(get(&m, &format!("/v1/customers/{}", created[3])).await).await;
+    assert_eq!(one["id"], created[3].as_str());
+    assert_eq!(one["object"], "customer");
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn ending_before_returns_the_page_before_the_cursor() {
+    let m = mock(config()).await;
+    let created: Vec<String> = (0..6).map(|_| create_customer(&m, None)).collect();
+    // Newest first: 5 4 3 2 1 0. The page before 1, two at a time, is 3 2.
+    let page = json(
+        get(
+            &m,
+            &format!("/v1/customers?limit=2&ending_before={}", created[1]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        ids(page["data"].as_array().unwrap()),
+        [created[3].clone(), created[2].clone()]
+    );
+    assert_eq!(page["has_more"], true);
+    let page = json(
+        get(
+            &m,
+            &format!("/v1/customers?limit=10&ending_before={}", created[1]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 4);
+    assert_eq!(page["has_more"], false);
+    // The cursor itself is never listed.
+    let page = json(get(&m, &format!("/v1/customers?starting_after={}", created[1])).await).await;
+    assert_eq!(ids(page["data"].as_array().unwrap()), [created[0].clone()]);
+    assert_eq!(page["has_more"], false);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn filters_and_created_ranges() {
+    let m = mock(config()).await;
+    let a = create_customer(&m, Some("a@example.com"));
+    m.step(Duration::from_secs(10)).await.unwrap();
+    let b = create_customer(&m, Some("b@example.com"));
+    let page = json(get(&m, "/v1/customers?email=b@example.com").await).await;
+    assert_eq!(
+        ids(page["data"].as_array().unwrap()),
+        std::slice::from_ref(&b)
+    );
+
+    let b_created = json(get(&m, &format!("/v1/customers/{b}")).await).await["created"]
+        .as_i64()
+        .unwrap();
+    let cases = [
+        (format!("created[gte]={b_created}"), vec![b.clone()]),
+        (format!("created[gt]={b_created}"), vec![]),
+        (format!("created[lt]={b_created}"), vec![a.clone()]),
+        (
+            format!("created[lte]={b_created}"),
+            vec![b.clone(), a.clone()],
+        ),
+    ];
+    for (query, want) in cases {
+        let page = json(get(&m, &format!("/v1/customers?{query}")).await).await;
+        assert_eq!(ids(page["data"].as_array().unwrap()), want, "{query}");
+    }
+
+    let p1 = create_product(&m, "One");
+    let p2 = create_product(&m, "Two");
+    m.run(&m.platform(), Flow::ArchiveProduct { id: p1.clone() })
+        .unwrap();
+    let active = json(get(&m, "/v1/products?active=true").await).await;
+    assert_eq!(
+        ids(active["data"].as_array().unwrap()),
+        std::slice::from_ref(&p2)
+    );
+    // Archived products stay listed (calibration H.2).
+    let all = json(get(&m, "/v1/products").await).await;
+    assert_eq!(ids(all["data"].as_array().unwrap()), [p2, p1]);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn deleted_customer_retrieves_as_stub_and_leaves_the_list() {
+    let m = mock(config()).await;
+    let keep = create_customer(&m, None);
+    let gone = create_customer(&m, None);
+    m.run(&m.platform(), Flow::DeleteCustomer { id: gone.clone() })
+        .unwrap();
+    let path = format!("/v1/customers/{gone}");
+    let r = get(&m, &path).await;
+    assert_eq!(r.status(), 200);
+    let stub = json(r).await;
+    assert_eq!(stub["id"], gone.as_str());
+    assert_eq!(stub["deleted"], true);
+    validate_response(ApiVersion::Endive, &path, &stub).expect("a deleted_customer");
+    let listed = page_all(&m, "/v1/customers").await;
+    assert_eq!(ids(&listed), [keep]);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn deleted_product_is_404_resource_missing() {
+    let m = mock(config()).await;
+    let id = create_product(&m, "Gone");
+    m.run(&m.platform(), Flow::DeleteProduct { id: id.clone() })
+        .unwrap();
+    let r = get(&m, &format!("/v1/products/{id}")).await;
+    assert_eq!(r.status(), 404);
+    let body = json(r).await;
+    let error = error_of(&body);
+    assert_eq!(error["type"], "invalid_request_error");
+    assert_eq!(error["code"], "resource_missing");
+    assert_eq!(error["message"], format!("No such product: '{id}'"));
+    assert!(page_all(&m, "/v1/products").await.is_empty());
+
+    let r = get(&m, "/v1/customers/cus_nothing").await;
+    assert_eq!(r.status(), 404);
+    let body = json(r).await;
+    assert_eq!(body["error"]["message"], "No such customer: 'cus_nothing'");
+    assert_eq!(body["error"]["code"], "resource_missing");
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn cursor_naming_a_deleted_customer_still_pages() {
+    let m = mock(config()).await;
+    let created: Vec<String> = (0..5).map(|_| create_customer(&m, None)).collect();
+    m.run(
+        &m.platform(),
+        Flow::DeleteCustomer {
+            id: created[2].clone(),
+        },
+    )
+    .unwrap();
+    let after = json(get(&m, &format!("/v1/customers?starting_after={}", created[2])).await).await;
+    assert_eq!(
+        ids(after["data"].as_array().unwrap()),
+        [created[1].clone(), created[0].clone()]
+    );
+    let before = json(get(&m, &format!("/v1/customers?ending_before={}", created[2])).await).await;
+    assert_eq!(
+        ids(before["data"].as_array().unwrap()),
+        [created[4].clone(), created[3].clone()]
+    );
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn unknown_cursor_is_404() {
+    let m = mock(config()).await;
+    create_customer(&m, None);
+    let product = create_product(&m, "Not a customer");
+    for (param, id) in [
+        ("starting_after", "cus_nothing"),
+        ("ending_before", "cus_nothing"),
+        ("starting_after", product.as_str()),
+    ] {
+        let r = get(&m, &format!("/v1/customers?{param}={id}")).await;
+        assert_eq!(r.status(), 404, "{param}={id}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["code"], "resource_missing");
+        assert_eq!(error["param"], param);
+    }
+}
+
+#[tokio::test]
+async fn limit_is_clamped() {
+    let m = mock(config()).await;
+    for _ in 0..150 {
+        create_customer(&m, None);
+    }
+    let page = json(get(&m, "/v1/customers?limit=0").await).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["has_more"], true);
+    let page = json(get(&m, "/v1/customers?limit=-4").await).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    let page = json(get(&m, "/v1/customers?limit=101").await).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 100);
+    assert_eq!(page["has_more"], true);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn malformed_input_is_a_400_not_a_500() {
+    let m = mock(config()).await;
+    create_product(&m, "Some product");
+    let long = "x".repeat(300);
+    for query in [
+        "limit=abc".to_string(),
+        "created[gt]=x".to_string(),
+        "nope=1".to_string(),
+        format!("starting_after={long}"),
+        "active=maybe".to_string(),
+        // Listed by the spec but not implemented: refused, never ignored.
+        "shippable=true".to_string(),
+        // Not handled yet (a later task adds it).
+        "expand[]=data.default_price".to_string(),
+        "starting_after=prod_a&ending_before=prod_b".to_string(),
+    ] {
+        let r = get(&m, &format!("/v1/products?{query}")).await;
+        assert_eq!(r.status(), 400, "{query}");
+        error_of(&json(r).await);
+    }
+    let r = get(&m, "/v1/products?nope=1").await;
+    let body = json(r).await;
+    assert_eq!(body["error"]["code"], "parameter_unknown");
+    assert_eq!(body["error"]["param"], "nope");
+    // A retrieve takes no parameters yet.
+    let r = get(&m, "/v1/customers/cus_x?expand[]=default_source").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(json(r).await["error"]["code"], "parameter_unknown");
+}
+
+#[tokio::test]
+async fn unknown_paths_are_404() {
+    let m = mock(config()).await;
+    for path in ["/v1/nothing_here", "/v1/charges", "/"] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        error_of(&json(r).await);
+    }
+}
+
+#[tokio::test]
+async fn every_response_has_a_request_id() {
+    let m = mock(config()).await;
+    let id = create_customer(&m, None);
+    let mut seen = std::collections::BTreeSet::new();
+    let responses = [
+        get(&m, "/v1/customers").await,
+        get(&m, &format!("/v1/customers/{id}")).await,
+        get(&m, "/v1/customers/cus_missing").await,
+        get(&m, "/v1/customers?nope=1").await,
+        get(&m, "/v1/nothing_here").await,
+        get_with(&m, "/v1/customers", &[("Authorization", "Bearer nope")]).await,
+        get_with(&m, "/v1/customers", &[("Stripe-Version", "nope")]).await,
+        send(&m, reqwest::Method::POST, "/v1/customers", &[]).await,
+    ];
+    for r in responses {
+        let rid = r
+            .headers()
+            .get("Request-Id")
+            .unwrap_or_else(|| panic!("no Request-Id on {}", r.url()))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let suffix = rid.strip_prefix("req_").expect("req_ prefix");
+        assert_eq!(suffix.len(), 14, "{rid}");
+        assert!(suffix.bytes().all(|b| b.is_ascii_alphanumeric()), "{rid}");
+        assert!(seen.insert(rid.clone()), "{rid} repeated");
+    }
+}
+
+#[tokio::test]
+async fn request_ids_do_not_change_the_world() {
+    let quiet = mock(config()).await;
+    let busy = mock(config()).await;
+    for _ in 0..5 {
+        get(&busy, "/v1/customers").await;
+    }
+    let a = create_customer(&quiet, None);
+    let b = create_customer(&busy, None);
+    assert_eq!(a, b);
+}
+
+#[tokio::test]
+async fn clock_misuse_is_an_error() {
+    let m = mock(config()).await;
+    let now = m.now();
+    let err = m
+        .advance_to(now.minus(Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MockError::Clock(_)), "{err:?}");
+    m.step(Duration::ZERO).await.unwrap();
+    assert_eq!(m.now(), now);
+    m.step(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(m.now(), now.plus(Duration::from_secs(5)));
+    m.advance_to(now.plus(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    assert_eq!(m.now(), now.plus(Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn a_flow_error_is_reported() {
+    let m = mock(config()).await;
+    let err = m
+        .run(
+            &m.platform(),
+            Flow::DeleteCustomer {
+                id: "cus_nothing".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, MockError::Flow(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn wall_clock_follows_real_time() {
+    let mut c = config();
+    c.clock.mode = ClockMode::Wall;
+    c.clock.speed = 1000.0;
+    let m = mock(c).await;
+    let start = m.now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let later = m.now();
+    // At least 20 ms of real time at 1000x: 20 simulated seconds.
+    assert!(
+        later >= start.plus(Duration::from_secs(20)),
+        "{start:?} -> {later:?}"
+    );
+    // A step jumps ahead, and time keeps following real time from there.
+    let before = m.now();
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    assert!(m.now() >= before.plus(Duration::from_secs(3600)));
+    let err = m.advance_to(before).await.unwrap_err();
+    assert!(matches!(err, MockError::Clock(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn generated_customers_are_listed() {
+    let mut c = config();
+    c.rates.create_customer = 60.0;
+    let m = mock(c).await;
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    let listed = page_all(&m, "/v1/customers?limit=100").await;
+    assert!(!listed.is_empty());
+    m.update_rates(Rates::default());
+    let n = listed.len();
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    assert_eq!(page_all(&m, "/v1/customers?limit=100").await.len(), n);
+    assert_valid(&m);
+}

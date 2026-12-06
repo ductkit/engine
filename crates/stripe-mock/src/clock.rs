@@ -1,0 +1,66 @@
+//! The two clocks (spec 11.1). In virtual mode simulated time moves only through `step` and
+//! `advance_to`. In wall mode it follows real elapsed time multiplied by `speed`, caught up
+//! lazily before each request and each handle call; `step` and `advance_to` jump it ahead,
+//! and it follows real time again from there.
+//!
+//! The only place in the crate that reads the real clock for world time.
+
+use std::time::{Duration, Instant};
+
+use ductkit_stripe_world::{ClockError, SimTime, World};
+
+use crate::config::{ClockConfig, ClockMode};
+
+pub(crate) struct Clock {
+    /// Wall mode: a real instant, the simulated time it maps to, and the speed. `None` in
+    /// virtual mode.
+    wall: Option<Wall>,
+}
+
+struct Wall {
+    real: Instant,
+    sim: SimTime,
+    speed: f64,
+}
+
+impl Clock {
+    /// A clock whose simulated time is `now` at this instant.
+    pub(crate) fn new(config: &ClockConfig, now: SimTime) -> Clock {
+        let wall = match config.mode {
+            ClockMode::Virtual => None,
+            ClockMode::Wall => Some(Wall {
+                real: Instant::now(),
+                sim: now,
+                speed: config.speed,
+            }),
+        };
+        Clock { wall }
+    }
+
+    /// Wall mode: moves the world to the simulated time real time has reached. Nothing in
+    /// virtual mode.
+    pub(crate) fn catch_up(&self, world: &mut World) {
+        let Some(wall) = &self.wall else { return };
+        let elapsed = wall.real.elapsed().as_secs_f64() * wall.speed;
+        let target = wall
+            .sim
+            .plus(Duration::try_from_secs_f64(elapsed).unwrap_or(Duration::MAX));
+        if target > world.now() {
+            world
+                .advance_to(target)
+                .expect("the target is not in the past");
+        }
+    }
+
+    /// Moves the world to `t`, after catching up. In wall mode, real time maps to `t` from
+    /// this instant on.
+    pub(crate) fn advance_to(&mut self, world: &mut World, t: SimTime) -> Result<(), ClockError> {
+        self.catch_up(world);
+        world.advance_to(t)?;
+        if let Some(wall) = &mut self.wall {
+            wall.real = Instant::now();
+            wall.sim = t;
+        }
+        Ok(())
+    }
+}

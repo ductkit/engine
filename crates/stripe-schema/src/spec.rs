@@ -101,6 +101,12 @@ pub fn has_path(v: ApiVersion, template: &str) -> bool {
     spec(v).paths().is_some_and(|p| p.contains_key(template))
 }
 
+/// The path template of the spec of `v` that the concrete request path `path` matches, e.g.
+/// `/v1/customers/{customer}` for `/v1/customers/cus_1`; `None` if the spec has none.
+pub fn resolve_path(v: ApiVersion, path: &str) -> Option<&'static str> {
+    spec(v).resolve_path(path)
+}
+
 /// The query parameters of the GET operation of `template`.
 pub fn query_params(v: ApiVersion, template: &str) -> Vec<String> {
     let Some(item) = spec(v).paths().and_then(|p| p.get(template)) else {

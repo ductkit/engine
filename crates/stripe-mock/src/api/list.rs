@@ -1,0 +1,300 @@
+//! List parameters and paging (spec 9.2, Lists).
+//!
+//! - Newest first by creation ordinal (calibration H.1).
+//! - `limit` defaults to 10 and is clamped to 1..=100 (H.1; the clamp is assumed).
+//! - `starting_after` / `ending_before` name any object of the type, deleted ones included
+//!   (H.4); one naming nothing is 404 `resource_missing` (E.3). The cursor object itself is
+//!   never listed; `ending_before` gives the page just before the cursor, newest first.
+//! - `created[gt|gte|lt|lte]` only on types with `created`; the descriptor's filters; any
+//!   other parameter is 400 `parameter_unknown`. Only live, default-visible objects that
+//!   pass every filter are listed: deleted ones leave lists, archived ones stay (H.2).
+
+use ductkit_stripe_world::{Obj, TypeDescriptor, View, World};
+
+use crate::api::error::ApiError;
+
+/// The longest cursor accepted.
+const MAX_CURSOR: usize = 255;
+const DEFAULT_LIMIT: i64 = 10;
+
+/// A cursor: which parameter, and the ID it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Cursor {
+    StartingAfter(String),
+    EndingBefore(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Created {
+    gt: Option<i64>,
+    gte: Option<i64>,
+    lt: Option<i64>,
+    lte: Option<i64>,
+}
+
+impl Created {
+    fn matches(&self, t: i64) -> bool {
+        self.gt.is_none_or(|v| t > v)
+            && self.gte.is_none_or(|v| t >= v)
+            && self.lt.is_none_or(|v| t < v)
+            && self.lte.is_none_or(|v| t <= v)
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Created::default()
+    }
+}
+
+/// The parsed parameters of one list request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListParams {
+    pub(crate) limit: usize,
+    pub(crate) cursor: Option<Cursor>,
+    pub(crate) created: Created,
+    /// The descriptor's filters, in request order.
+    pub(crate) filters: Vec<(String, String)>,
+}
+
+/// The pairs of a raw query string, decoded.
+pub(crate) fn decode(query: Option<&str>) -> Vec<(String, String)> {
+    form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
+}
+
+impl ListParams {
+    /// Parses the query of a list of `d`'s type.
+    pub(crate) fn parse(
+        d: &TypeDescriptor,
+        pairs: &[(String, String)],
+    ) -> Result<ListParams, ApiError> {
+        let mut limit = DEFAULT_LIMIT;
+        let (mut after, mut before) = (None, None);
+        let mut created = Created::default();
+        let mut filters = Vec::new();
+        for (key, value) in pairs {
+            let integer = || {
+                value
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::invalid_integer(key, value))
+            };
+            match key.as_str() {
+                "limit" => limit = integer()?,
+                "starting_after" => after = Some(cursor(key, value)?),
+                "ending_before" => before = Some(cursor(key, value)?),
+                "created[gt]" if d.has_created => created.gt = Some(integer()?),
+                "created[gte]" if d.has_created => created.gte = Some(integer()?),
+                "created[lt]" if d.has_created => created.lt = Some(integer()?),
+                "created[lte]" if d.has_created => created.lte = Some(integer()?),
+                k if d.filters.contains(&k) => filters.push((key.clone(), value.clone())),
+                // Unknown, or listed by the spec but not implemented: never ignored.
+                _ => return Err(ApiError::parameter_unknown(key)),
+            }
+        }
+        if let Some(list) = &d.list {
+            for required in list.required {
+                if !filters.iter().any(|(k, _)| k == required) {
+                    return Err(ApiError::parameter_missing(required));
+                }
+            }
+        }
+        let cursor = match (after, before) {
+            (Some(_), Some(_)) => {
+                return Err(ApiError::invalid_value(
+                    "ending_before",
+                    "You may only specify one of these parameters: starting_after, ending_before."
+                        .to_string(),
+                ));
+            }
+            (Some(id), None) => Some(Cursor::StartingAfter(id)),
+            (None, Some(id)) => Some(Cursor::EndingBefore(id)),
+            (None, None) => None,
+        };
+        Ok(ListParams {
+            limit: limit.clamp(1, 100) as usize,
+            cursor,
+            created,
+            filters,
+        })
+    }
+}
+
+fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
+    if value.len() > MAX_CURSOR {
+        return Err(ApiError::invalid_value(
+            param,
+            format!("Invalid {param}: must be at most {MAX_CURSOR} characters long."),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// One page of the list of `d`'s type as `view` sees it, newest first, and `has_more`.
+pub(crate) fn page<'w>(
+    world: &'w World,
+    view: &View<'w>,
+    d: &TypeDescriptor,
+    p: &ListParams,
+) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
+    let bound = match &p.cursor {
+        None => None,
+        Some(c) => {
+            let (param, id) = match c {
+                Cursor::StartingAfter(id) => ("starting_after", id),
+                Cursor::EndingBefore(id) => ("ending_before", id),
+            };
+            let found = view
+                .find(d.ty, id)
+                .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
+            let obj = match found {
+                ductkit_stripe_world::Found::Live(o) | ductkit_stripe_world::Found::Deleted(o) => o,
+            };
+            Some(obj.created_ordinal())
+        }
+    };
+    let mut listed = Vec::new();
+    for obj in view.all(d.ty) {
+        if !obj.default_visible() {
+            continue;
+        }
+        let mut pass = true;
+        for (param, value) in &p.filters {
+            match obj.passes(param, value) {
+                Some(ok) => pass &= ok,
+                None => {
+                    return Err(ApiError::invalid_value(
+                        param,
+                        format!("Invalid value for {param}: '{value}'"),
+                    ));
+                }
+            }
+        }
+        if pass && !p.created.is_empty() && !p.created.matches(created_at(world, &obj)) {
+            pass = false;
+        }
+        if pass {
+            listed.push(obj);
+        }
+    }
+    // `all` is in creation order; lists are newest first.
+    listed.reverse();
+    let page = match (&p.cursor, bound) {
+        (Some(Cursor::StartingAfter(_)), Some(c)) => {
+            listed.retain(|o| o.created_ordinal() < c);
+            take_front(listed, p.limit)
+        }
+        (Some(Cursor::EndingBefore(_)), Some(c)) => {
+            listed.retain(|o| o.created_ordinal() > c);
+            let has_more = listed.len() > p.limit;
+            let from = listed.len().saturating_sub(p.limit);
+            (listed.split_off(from), has_more)
+        }
+        _ => take_front(listed, p.limit),
+    };
+    Ok(page)
+}
+
+fn take_front(mut listed: Vec<Obj<'_>>, limit: usize) -> (Vec<Obj<'_>>, bool) {
+    let has_more = listed.len() > limit;
+    listed.truncate(limit);
+    (listed, has_more)
+}
+
+/// The object's `created`: the time of its creation entry, in Unix seconds.
+fn created_at(world: &World, obj: &Obj) -> i64 {
+    let seq = obj.created_ordinal();
+    world.entries(seq - 1..seq)[0].at.unix_seconds()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(q: &str) -> Vec<(String, String)> {
+        decode(Some(q))
+    }
+
+    fn customer() -> &'static TypeDescriptor {
+        ductkit_stripe_world::descriptor(ductkit_stripe_world::ObjectType::Customer)
+    }
+
+    #[test]
+    fn defaults_and_clamping() {
+        let p = ListParams::parse(customer(), &[]).unwrap();
+        assert_eq!(p.limit, 10);
+        assert_eq!(p.cursor, None);
+        for (q, want) in [
+            ("limit=0", 1),
+            ("limit=-3", 1),
+            ("limit=100", 100),
+            ("limit=1000", 100),
+        ] {
+            assert_eq!(
+                ListParams::parse(customer(), &pairs(q)).unwrap().limit,
+                want,
+                "{q}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_parameters_are_refused() {
+        for (q, code) in [
+            ("limit=x", Some("parameter_invalid_integer")),
+            ("created[gt]=soon", Some("parameter_invalid_integer")),
+            ("created[eq]=1", Some("parameter_unknown")),
+            ("expand[]=data.x", Some("parameter_unknown")),
+            ("test_clock=clock_1", Some("parameter_unknown")),
+            ("starting_after=a&ending_before=b", None),
+        ] {
+            let e = ListParams::parse(customer(), &pairs(q)).unwrap_err();
+            assert_eq!(e.status, 400, "{q}");
+            assert_eq!(e.code, code, "{q}");
+        }
+        let long = format!("starting_after={}", "c".repeat(256));
+        assert!(ListParams::parse(customer(), &pairs(&long)).is_err());
+        let ok = format!("starting_after={}", "c".repeat(255));
+        assert!(ListParams::parse(customer(), &pairs(&ok)).is_ok());
+    }
+
+    #[test]
+    fn created_bounds() {
+        let p = ListParams::parse(customer(), &pairs("created[gt]=5&created[lte]=7")).unwrap();
+        assert!(!p.created.matches(5));
+        assert!(p.created.matches(6) && p.created.matches(7));
+        assert!(!p.created.matches(8));
+    }
+
+    #[test]
+    fn created_needs_a_type_with_created() {
+        use ductkit_stripe_schema::ApiVersion;
+        use ductkit_stripe_world::{DeleteStyle, ListEndpoint, ObjectType};
+        static NO_CREATED: TypeDescriptor = TypeDescriptor {
+            ty: ObjectType::Customer,
+            object: "thing",
+            prefix: "thing_",
+            parent: None,
+            since: ApiVersion::Acacia,
+            retrieve: None,
+            list: Some(ListEndpoint {
+                path: "/v1/things",
+                required: &["owner"],
+            }),
+            sublists: &[],
+            filters: &["owner"],
+            filter: |_, _, _| Some(true),
+            default_visible: |_| true,
+            has_created: false,
+            embedded: &[],
+            expand: &[],
+            delete: DeleteStyle::Never,
+            events: &[],
+            scope_object: false,
+        };
+        let e = ListParams::parse(&NO_CREATED, &pairs("owner=a&created[gt]=1")).unwrap_err();
+        assert_eq!(e.code, Some("parameter_unknown"));
+        let e = ListParams::parse(&NO_CREATED, &pairs("limit=3")).unwrap_err();
+        assert_eq!(e.code, Some("parameter_missing"));
+        assert!(ListParams::parse(&NO_CREATED, &pairs("owner=a")).is_ok());
+    }
+}

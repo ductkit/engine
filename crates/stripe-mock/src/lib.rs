@@ -1,0 +1,81 @@
+//! A mock of the Stripe API for tests: configuration, the handle a test holds, and a
+//! read-only HTTP server that serves the simulated world of `ductkit-stripe-world`.
+
+mod api;
+pub mod claims;
+mod clock;
+mod config;
+mod handle;
+
+use std::fmt;
+
+pub use config::{ApiConfig, ClockConfig, ClockMode, Config, PayloadsConfig};
+pub use ductkit_stripe_schema::ApiVersion;
+pub use ductkit_stripe_world::{
+    AccountId, Claim, ClockError, Flow, FlowError, FlowRun, HistoryConfig, Rates, SimTime, Tag,
+};
+pub use handle::MockStripe;
+
+/// Errors of the mock's Rust API.
+#[derive(Debug)]
+pub enum MockError {
+    /// The configuration is invalid; `key` is the TOML key path, such as `clock.speed`.
+    Config {
+        key: String,
+        message: String,
+    },
+    /// The flow did not run.
+    Flow(FlowError),
+    /// The clock did not move.
+    Clock(ClockError),
+    /// The world is not settled; `resume` needs a settled world.
+    NotSettled,
+    /// The world is settled; the operation needs it running.
+    Settled,
+    Io(std::io::Error),
+}
+
+impl fmt::Display for MockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MockError::Config { key, message } if key.is_empty() => {
+                write!(f, "invalid config: {message}")
+            }
+            MockError::Config { key, message } => write!(f, "invalid config: {key}: {message}"),
+            MockError::Flow(e) => write!(f, "flow error: {e}"),
+            MockError::Clock(e) => write!(f, "clock error: {e}"),
+            MockError::NotSettled => f.write_str("the mock is not settled"),
+            MockError::Settled => f.write_str("the mock is settled"),
+            MockError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MockError::Flow(e) => Some(e),
+            MockError::Clock(e) => Some(e),
+            MockError::Io(e) => Some(e),
+            MockError::Config { .. } | MockError::NotSettled | MockError::Settled => None,
+        }
+    }
+}
+
+impl From<FlowError> for MockError {
+    fn from(e: FlowError) -> MockError {
+        MockError::Flow(e)
+    }
+}
+
+impl From<ClockError> for MockError {
+    fn from(e: ClockError) -> MockError {
+        MockError::Clock(e)
+    }
+}
+
+impl From<std::io::Error> for MockError {
+    fn from(e: std::io::Error) -> MockError {
+        MockError::Io(e)
+    }
+}

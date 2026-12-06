@@ -96,6 +96,26 @@ fn schema_fields_and_query_params() {
     assert!(query_params(ApiVersion::Endive, "/v1/customers").contains(&"limit".to_string()));
 }
 
+#[test]
+fn resolve_path_finds_the_template() {
+    use ductkit_stripe_schema::spec::resolve_path;
+    let v = ApiVersion::Endive;
+    assert_eq!(resolve_path(v, "/v1/customers"), Some("/v1/customers"));
+    assert_eq!(
+        resolve_path(v, "/v1/customers/cus_1"),
+        Some("/v1/customers/{customer}")
+    );
+    assert_eq!(
+        resolve_path(v, "/v1/customers/search"),
+        Some("/v1/customers/search")
+    );
+    assert_eq!(resolve_path(v, "/v1/nothing_here"), None);
+    assert_eq!(
+        resolve_path(ApiVersion::Acacia, "/v1/invoice_payments"),
+        None
+    );
+}
+
 /// An invoice with only its required fields, and no `id`.
 fn invoice_without_id() -> Value {
     let mut body = json!({
