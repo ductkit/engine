@@ -119,14 +119,16 @@ impl World {
     }
 
     /// Runs one flow step in `scope`: every write goes through the `Step`, and the step's
-    /// rules are checked when `f` returns.
+    /// rules are checked when `f` returns. `request_id` is the step's request, for a step a
+    /// request caused; its events carry it.
     pub(crate) fn step<R>(
         &mut self,
         scope: &AccountId,
         cause: Cause,
+        request_id: Option<&str>,
         f: impl FnOnce(&mut Step<'_>) -> R,
     ) -> R {
-        let mut step = Step::new(self, scope.clone(), cause);
+        let mut step = Step::new(self, scope.clone(), cause, request_id);
         let r = f(&mut step);
         step.finish();
         r

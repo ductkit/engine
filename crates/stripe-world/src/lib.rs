@@ -68,7 +68,7 @@ pub mod testing {
             step: 0,
             origin: Origin::Request,
         };
-        world.step(&scope, cause, f)
+        world.step(&scope, cause, None, f)
     }
 
     /// Queues `flow` as a task of `class` due `after` from now, from a `with_step` step

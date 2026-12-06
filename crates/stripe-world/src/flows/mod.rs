@@ -10,7 +10,7 @@ use std::fmt;
 use crate::events::EventRecord;
 use crate::id::{AccountId, new_id};
 use crate::registry::{Model, ObjectKey, ObjectType, descriptor};
-use crate::rng::SimRng;
+use crate::rng::{RngStreams, SimRng};
 use crate::tags::Tag;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind, Origin};
@@ -211,6 +211,10 @@ impl World {
             }
             Some(c) => (c.flow, c.run, c.step, Some(Origin::Time)),
         };
+        // A new run is one request; a queued task continuing a run is caused by time.
+        let request_id = continues
+            .is_none()
+            .then(|| request_id(self.config.seed, scope, run));
         let first_seq = self.truth.len();
         let first_event = self.events.len();
         let mut cx = Run {
@@ -221,6 +225,7 @@ impl World {
             run,
             first_step,
             origin,
+            request_id,
         };
         let result = match flow {
             Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
@@ -275,6 +280,15 @@ pub(crate) struct Run<'w> {
     first_step: u32,
     /// Overrides the declared origin: a queued task's steps are caused by time.
     origin: Option<Origin>,
+    /// The run's request, which its request-caused steps' events carry; `None` for a task.
+    request_id: Option<String>,
+}
+
+/// The request ID of run `run` in `scope`: `req_` and 14 alphanumerics from a stream keyed
+/// by the run, so it is fixed when the run starts and draws from no other stream.
+fn request_id(seed: u64, scope: &AccountId, run: u64) -> String {
+    let name = format!("{}/requests/{run}", scope.as_str());
+    new_id(&mut RngStreams::new(seed).stream(&name), "req_", 14)
 }
 
 impl Run<'_> {
@@ -330,7 +344,9 @@ impl Run<'_> {
         };
         let first_event = self.world.events.len();
         let first_seq = self.world.truth.len();
-        let r = self.world.step(&self.scope, cause, f);
+        let r = self
+            .world
+            .step(&self.scope, cause, self.request_id.as_deref(), f);
         order_step_events(self.world, first_event, first_seq, self.decl, n);
         r
     }
@@ -489,6 +505,7 @@ mod tests {
             run: 1,
             first_step: 0,
             origin: None,
+            request_id: None,
         }
     }
 
@@ -562,6 +579,45 @@ mod tests {
                 .iter()
                 .all(|e| e.cause.origin == Origin::Time)
         );
+    }
+
+    #[test]
+    fn a_run_s_request_caused_events_carry_its_request_id() {
+        let mut w = world();
+        let scope = w.platform().clone();
+        let create = Flow::CreateCustomer {
+            email: None,
+            name: None,
+        };
+        let id = w.run(&scope, create.clone()).unwrap().created[0].id.clone();
+        w.run(
+            &scope,
+            Flow::UpdateCustomer {
+                id,
+                change: CustomerChange {
+                    name: Some(Some("N".into())),
+                    ..CustomerChange::default()
+                },
+            },
+        )
+        .unwrap();
+        // A task continuing run 1 is caused by time: no request.
+        let continues = Continues {
+            flow: "create_customer",
+            run: 1,
+            step: 1,
+        };
+        w.run_as(&scope, create, Some(continues)).unwrap();
+        let ids: Vec<Option<String>> = w.events().iter().map(|e| e.request_id.clone()).collect();
+        let (first, second) = (ids[0].clone().unwrap(), ids[1].clone().unwrap());
+        for id in [&first, &second] {
+            assert!(id.starts_with("req_") && id.len() == 18, "{id}");
+        }
+        assert_ne!(first, second);
+        assert_eq!(ids[2], None);
+        assert_eq!(w.events()[2].origin, Origin::Time);
+        // Fixed by the seed, the scope and the run.
+        assert_eq!(first, request_id(7, &scope, 1));
     }
 
     #[test]

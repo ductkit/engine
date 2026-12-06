@@ -47,6 +47,8 @@ pub struct EventRecord {
     /// The last truth `seq` of the emitting step: the payload shows the object as of it.
     pub seq: u64,
     pub origin: Origin,
+    /// The request that caused the event: `req_` and 14 alphanumerics, one per flow run,
+    /// drawn when the run starts. `None` for an event time caused.
     pub request_id: Option<String>,
     /// Whether the event has a thin twin.
     pub thin: bool,

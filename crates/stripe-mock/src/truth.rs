@@ -98,8 +98,8 @@ fn render_state(world: &World, v: ApiVersion, key: &ObjectKey, as_of: u64) -> Op
     })
 }
 
-/// `entry` at `v`, its state rendered as of truth `seq` `as_of`; `None` for a type the
-/// version does not have.
+/// `entry` at `v`, its state rendered as of truth `seq` `as_of` (at least `entry.seq`);
+/// `None` for a type the version does not have.
 fn truth_entry(world: &World, v: ApiVersion, entry: &Entry, as_of: u64) -> Option<TruthEntry> {
     if !has_type(entry.key.ty, v) {
         return None;
@@ -117,7 +117,8 @@ fn truth_entry(world: &World, v: ApiVersion, entry: &Entry, as_of: u64) -> Optio
         key: entry.key.clone(),
         version: entry.version,
         kind: entry.kind,
-        state: render_state(world, v, &entry.key, as_of)?,
+        state: render_state(world, v, &entry.key, as_of)
+            .expect("an entry's object exists as of its own seq and every later one"),
         events,
         cause: entry.cause,
     })

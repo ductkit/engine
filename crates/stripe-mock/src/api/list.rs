@@ -33,14 +33,14 @@ pub(crate) struct Created {
 }
 
 impl Created {
-    fn matches(&self, t: i64) -> bool {
+    pub(crate) fn matches(&self, t: i64) -> bool {
         self.gt.is_none_or(|v| t > v)
             && self.gte.is_none_or(|v| t >= v)
             && self.lt.is_none_or(|v| t < v)
             && self.lte.is_none_or(|v| t <= v)
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         *self == Created::default()
     }
 }
@@ -62,30 +62,85 @@ pub(crate) fn decode(query: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The parameters every list takes: `limit`, the cursors, and `created` on a list whose
+/// items have it.
+#[derive(Default)]
+pub(crate) struct Paging {
+    limit: Option<i64>,
+    after: Option<String>,
+    before: Option<String>,
+    created: Created,
+}
+
+impl Paging {
+    /// Takes `key` = `value` if it is a paging parameter (`created[..]` only `with_created`):
+    /// `Ok(true)` if taken, `Ok(false)` if `key` is no paging parameter.
+    pub(crate) fn take(
+        &mut self,
+        key: &str,
+        value: &str,
+        with_created: bool,
+    ) -> Result<bool, ApiError> {
+        let integer = || {
+            value
+                .parse::<i64>()
+                .map_err(|_| ApiError::invalid_integer(key, value))
+        };
+        match key {
+            "limit" => self.limit = Some(integer()?),
+            "starting_after" => self.after = Some(cursor(key, value)?),
+            "ending_before" => self.before = Some(cursor(key, value)?),
+            "created[gt]" if with_created => self.created.gt = Some(integer()?),
+            "created[gte]" if with_created => self.created.gte = Some(integer()?),
+            "created[lt]" if with_created => self.created.lt = Some(integer()?),
+            "created[lte]" if with_created => self.created.lte = Some(integer()?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The clamped limit, the one cursor and the `created` bounds.
+    pub(crate) fn finish(self) -> Result<(usize, Option<Cursor>, Created), ApiError> {
+        let cursor = match (self.after, self.before) {
+            (Some(_), Some(_)) => {
+                return Err(ApiError::invalid_value(
+                    "ending_before",
+                    "You may only specify one of these parameters: starting_after, ending_before."
+                        .to_string(),
+                ));
+            }
+            (Some(id), None) => Some(Cursor::StartingAfter(id)),
+            (None, Some(id)) => Some(Cursor::EndingBefore(id)),
+            (None, None) => None,
+        };
+        let limit = self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 100) as usize;
+        Ok((limit, cursor, self.created))
+    }
+}
+
+impl Cursor {
+    /// The parameter and the ID it names.
+    pub(crate) fn param_and_id(&self) -> (&'static str, &str) {
+        match self {
+            Cursor::StartingAfter(id) => ("starting_after", id),
+            Cursor::EndingBefore(id) => ("ending_before", id),
+        }
+    }
+}
+
 impl ListParams {
     /// Parses the query of a list of `d`'s type.
     pub(crate) fn parse(
         d: &TypeDescriptor,
         pairs: &[(String, String)],
     ) -> Result<ListParams, ApiError> {
-        let mut limit = DEFAULT_LIMIT;
-        let (mut after, mut before) = (None, None);
-        let mut created = Created::default();
+        let mut paging = Paging::default();
         let mut filters = Vec::new();
         for (key, value) in pairs {
-            let integer = || {
-                value
-                    .parse::<i64>()
-                    .map_err(|_| ApiError::invalid_integer(key, value))
-            };
+            if paging.take(key, value, d.has_created)? {
+                continue;
+            }
             match key.as_str() {
-                "limit" => limit = integer()?,
-                "starting_after" => after = Some(cursor(key, value)?),
-                "ending_before" => before = Some(cursor(key, value)?),
-                "created[gt]" if d.has_created => created.gt = Some(integer()?),
-                "created[gte]" if d.has_created => created.gte = Some(integer()?),
-                "created[lt]" if d.has_created => created.lt = Some(integer()?),
-                "created[lte]" if d.has_created => created.lte = Some(integer()?),
                 k if d.filters.contains(&k) => {
                     // Judged before any object is read, so an empty list refuses it too.
                     if !(d.filter_value)(key, value) {
@@ -104,20 +159,9 @@ impl ListParams {
                 }
             }
         }
-        let cursor = match (after, before) {
-            (Some(_), Some(_)) => {
-                return Err(ApiError::invalid_value(
-                    "ending_before",
-                    "You may only specify one of these parameters: starting_after, ending_before."
-                        .to_string(),
-                ));
-            }
-            (Some(id), None) => Some(Cursor::StartingAfter(id)),
-            (None, Some(id)) => Some(Cursor::EndingBefore(id)),
-            (None, None) => None,
-        };
+        let (limit, cursor, created) = paging.finish()?;
         Ok(ListParams {
-            limit: limit.clamp(1, 100) as usize,
+            limit,
             cursor,
             created,
             filters,
@@ -149,17 +193,14 @@ pub(crate) fn page<'w>(
     let bound = match &p.cursor {
         None => None,
         Some(c) => {
-            let (param, id) = match c {
-                Cursor::StartingAfter(id) => ("starting_after", id),
-                Cursor::EndingBefore(id) => ("ending_before", id),
-            };
+            let (param, id) = c.param_and_id();
             let found = view
                 .find(d.ty, id)
                 .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
             let obj = match found {
                 ductkit_stripe_world::Found::Live(o) | ductkit_stripe_world::Found::Deleted(o) => o,
             };
-            Some(obj.created_ordinal())
+            Some((c, obj.created_ordinal()))
         }
     };
     let mut listed = Vec::new();
@@ -184,23 +225,34 @@ pub(crate) fn page<'w>(
     }
     // `all` is in creation order; lists are newest first.
     listed.reverse();
-    let page = match (&p.cursor, bound) {
-        (Some(Cursor::StartingAfter(_)), Some(c)) => {
-            listed.retain(|o| o.created_ordinal() < c);
-            take_front(listed, p.limit)
-        }
-        (Some(Cursor::EndingBefore(_)), Some(c)) => {
-            listed.retain(|o| o.created_ordinal() > c);
-            let has_more = listed.len() > p.limit;
-            let from = listed.len().saturating_sub(p.limit);
-            (listed.split_off(from), has_more)
-        }
-        _ => take_front(listed, p.limit),
-    };
-    Ok(page)
+    Ok(cut(listed, |o| o.created_ordinal(), bound, p.limit))
 }
 
-fn take_front(mut listed: Vec<Obj<'_>>, limit: usize) -> (Vec<Obj<'_>>, bool) {
+/// One page of `listed`, which is newest first (`key` descending), and `has_more`: after the
+/// cursor's item, whose key is `bound`, or before it; or from the front without a cursor.
+/// The cursor's item itself is never on the page.
+pub(crate) fn cut<T, K: Ord>(
+    mut listed: Vec<T>,
+    key: impl Fn(&T) -> K,
+    bound: Option<(&Cursor, K)>,
+    limit: usize,
+) -> (Vec<T>, bool) {
+    match bound {
+        Some((Cursor::EndingBefore(_), c)) => {
+            listed.retain(|o| key(o) > c);
+            let has_more = listed.len() > limit;
+            let from = listed.len().saturating_sub(limit);
+            (listed.split_off(from), has_more)
+        }
+        Some((Cursor::StartingAfter(_), c)) => {
+            listed.retain(|o| key(o) < c);
+            take_front(listed, limit)
+        }
+        None => take_front(listed, limit),
+    }
+}
+
+fn take_front<T>(mut listed: Vec<T>, limit: usize) -> (Vec<T>, bool) {
     let has_more = listed.len() > limit;
     listed.truncate(limit);
     (listed, has_more)

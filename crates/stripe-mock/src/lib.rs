@@ -1,11 +1,12 @@
 //! A mock of the Stripe API for tests: configuration, the handle a test holds, and a
 //! read-only HTTP server that serves the simulated world of `ductkit-stripe-world`, and truth
-//! reads of that world rendered per API version.
+//! reads of that world rendered per API version, and its events rendered when served.
 
 mod api;
 pub mod claims;
 mod clock;
 mod config;
+mod events;
 mod handle;
 mod truth;
 
@@ -17,6 +18,7 @@ pub use ductkit_stripe_world::{
     AccountId, Cause, ChangeKind, Claim, ClockError, Flow, FlowError, FlowRun, HistoryConfig,
     ObjectKey, ObjectType, Origin, Rates, SimTime, Tag,
 };
+pub use events::EventInfo;
 pub use handle::MockStripe;
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};
 

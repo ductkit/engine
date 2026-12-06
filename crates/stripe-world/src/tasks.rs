@@ -321,7 +321,7 @@ mod tests {
             step: 1,
             origin: Origin::Time,
         };
-        w.step(&scope, cause, |s| {
+        w.step(&scope, cause, None, |s| {
             s.queue(
                 Duration::from_secs(1),
                 TaskClass::Scheduled,

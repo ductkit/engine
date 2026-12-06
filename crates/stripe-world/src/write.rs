@@ -13,7 +13,7 @@ use crate::id::{AccountId, new_id};
 use crate::registry::{Model, Object, ObjectKey, ObjectType, descriptor};
 use crate::tasks::TaskClass;
 use crate::time::SimTime;
-use crate::truth::{Announced, Cause, ChangeKind};
+use crate::truth::{Announced, Cause, ChangeKind, Origin};
 use crate::world::World;
 
 /// How a write is announced. There is no default.
@@ -71,6 +71,8 @@ pub struct Step<'w> {
     world: &'w mut World,
     scope: AccountId,
     cause: Cause,
+    /// The request the step's events carry; `None` for a step time caused.
+    request_id: Option<String>,
     first_event: usize,
     /// Objects written with events in this step.
     announced: Vec<ObjectKey>,
@@ -81,12 +83,22 @@ pub struct Step<'w> {
 }
 
 impl<'w> Step<'w> {
-    pub(crate) fn new(world: &'w mut World, scope: AccountId, cause: Cause) -> Step<'w> {
+    pub(crate) fn new(
+        world: &'w mut World,
+        scope: AccountId,
+        cause: Cause,
+        request_id: Option<&str>,
+    ) -> Step<'w> {
         let first_event = world.events.len();
+        let request_id = match cause.origin {
+            Origin::Request => request_id.map(str::to_owned),
+            Origin::Time => None,
+        };
         Step {
             world,
             scope,
             cause,
+            request_id,
             first_event,
             announced: Vec::new(),
             by_parent: Vec::new(),
@@ -334,7 +346,7 @@ impl<'w> Step<'w> {
             write_seq,
             seq: 0,
             origin: self.cause.origin,
-            request_id: None,
+            request_id: self.request_id.clone(),
             thin: has_thin_twin(ty),
         });
         ordinal

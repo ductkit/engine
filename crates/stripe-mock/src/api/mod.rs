@@ -2,6 +2,7 @@
 //! registry; every request passes the gate first.
 
 mod error;
+mod events_v1;
 mod expand;
 mod gate;
 mod list;
@@ -21,9 +22,31 @@ use crate::api::error::ApiError;
 use crate::api::gate::Served;
 use crate::handle::Shared;
 
-/// The server's routes: a retrieve and a list per registered type that has them.
+/// The server's routes: a retrieve and a list per registered type that has them, and the
+/// events.
 pub(crate) fn router(shared: Arc<Shared>) -> Router {
-    let mut router: Router<Arc<Shared>> = Router::new();
+    let mut router: Router<Arc<Shared>> = Router::new()
+        .route(
+            "/v1/events",
+            get(
+                |State(s): State<Arc<Shared>>, RawQuery(q): RawQuery| async move {
+                    events_v1::list(&s, q.as_deref())
+                },
+            ),
+        )
+        .route(
+            "/v1/events/{id}",
+            get(
+                |State(s): State<Arc<Shared>>,
+                 id: Result<Path<String>, PathRejection>,
+                 RawQuery(q): RawQuery| async move {
+                    match id {
+                        Ok(Path(id)) => events_v1::retrieve(&s, &id, q.as_deref()),
+                        Err(_) => ApiError::invalid_path().into_response(),
+                    }
+                },
+            ),
+        );
     for &d in REGISTRY {
         if let Some(path) = d.retrieve {
             router = router.route(

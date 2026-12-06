@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 use crate::clock::Clock;
+use crate::events::EventInfo;
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{Config, MockError};
 
@@ -244,6 +245,12 @@ impl MockStripe {
         filter: SubscribeFilter,
     ) -> impl Stream<Item = SubscriptionItem> + use<> {
         truth::subscribe(&self.shared, v, filter)
+    }
+
+    /// Every event of the timeline, in timeline order, whatever its type or visibility: what
+    /// a test compares the events a consumer saw with.
+    pub fn event_timeline(&self) -> Vec<EventInfo> {
+        crate::events::timeline(&self.shared.lock().world)
     }
 
     /// The payload validation failures so far: always empty without the

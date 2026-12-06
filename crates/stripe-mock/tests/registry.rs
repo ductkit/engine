@@ -1,8 +1,10 @@
 //! The type registry checked against the vendored OpenAPI specs (spec 13.3).
 
 use ductkit_stripe_schema::ApiVersion;
-use ductkit_stripe_schema::spec::{has_path, query_params, resolve_path, schema_fields};
-use ductkit_stripe_world::{ObjectType, REGISTRY, TypeDescriptor};
+use ductkit_stripe_schema::spec::{
+    event_types, has_path, query_params, resolve_path, schema_fields,
+};
+use ductkit_stripe_world::{ObjectType, REGISTRY, TypeDescriptor, flow_decls};
 
 /// The versions that have `d`'s type.
 fn versions(d: &TypeDescriptor) -> impl Iterator<Item = ApiVersion> {
@@ -109,5 +111,31 @@ fn not_expandable_has_no_stale_entry() {
             "{}.{field} is not expandable in any version's schema",
             d.object
         );
+    }
+}
+
+#[test]
+fn every_declared_event_is_in_the_enum_and_emitted() {
+    let decls = flow_decls();
+    for d in REGISTRY {
+        for name in d.events {
+            for v in versions(d) {
+                assert!(
+                    event_types(v).iter().any(|t| t == name),
+                    "{} declares {name}, which the event enum of {} lacks",
+                    d.object,
+                    v.as_str()
+                );
+            }
+            let emitted = decls
+                .iter()
+                .flat_map(|f| f.steps)
+                .any(|s| s.events.iter().any(|e| e.name() == *name));
+            assert!(
+                emitted,
+                "{} declares {name}, but no flow emits it",
+                d.object
+            );
+        }
     }
 }

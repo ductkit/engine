@@ -21,6 +21,14 @@ use ductkit_stripe_schema::spec::resolve_path;
 use crate::api::error::ApiError;
 use crate::handle::Shared;
 
+/// Set on a response by a handler that renders at a version other than the request's
+/// (`/v1/events`): its payload is validated at that version.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RenderedAt(
+    // Read only by payload validation.
+    #[cfg_attr(not(feature = "validate-payloads"), allow(dead_code))] pub(crate) ApiVersion,
+);
+
 /// What the gate resolved for a request, for its handler.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Served {
@@ -82,7 +90,9 @@ fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
 }
 
 /// With `validate-payloads`: checks a 2xx JSON body against the response schema of `path`
-/// at `version`. A violation is recorded and the request panics.
+/// at `version` (or the version the handler marked it `RenderedAt`), and each served
+/// event's `data.object`, which the event schema leaves open, against its own object's
+/// schema. A violation is recorded and the request panics.
 #[cfg(feature = "validate-payloads")]
 async fn validate(
     shared: &Shared,
@@ -93,6 +103,10 @@ async fn validate(
     if !response.status().is_success() {
         return response;
     }
+    let version = response
+        .extensions()
+        .get::<RenderedAt>()
+        .map_or(version, |r| r.0);
     let (parts, body) = response.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
@@ -100,6 +114,7 @@ async fn validate(
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Err(violations) =
             ductkit_stripe_schema::validator::validate_response(version, path, &value)
+                .and_then(|()| event_objects(version, path, &value))
     {
         let failure = format!(
             "GET {path} at {}: {violations:?}\n{value:#}",
@@ -113,6 +128,46 @@ async fn validate(
         panic!("the mock served a payload its spec refuses: {failure}");
     }
     Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// Checks the `data.object` of each event of an events response against the schema its
+/// `object` names.
+#[cfg(feature = "validate-payloads")]
+fn event_objects(
+    version: ApiVersion,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(), Vec<ductkit_stripe_schema::Violation>> {
+    use ductkit_stripe_schema::Violation;
+    let events: Vec<&serde_json::Value> = match path {
+        "/v1/events" => body["data"].as_array().into_iter().flatten().collect(),
+        p if p.starts_with("/v1/events/") => vec![body],
+        _ => return Ok(()),
+    };
+    let mut violations = Vec::new();
+    for (i, event) in events.into_iter().enumerate() {
+        let object = &event["data"]["object"];
+        let at = format!("[{i}].data.object");
+        let Some(schema) = object["object"].as_str() else {
+            violations.push(Violation {
+                path: at,
+                message: "an event's data.object has no `object`".to_string(),
+            });
+            continue;
+        };
+        if let Err(vs) = ductkit_stripe_schema::validator::validate_schema(version, schema, object)
+        {
+            violations.extend(vs.into_iter().map(|v| Violation {
+                path: format!("{at}.{}", v.path),
+                message: v.message,
+            }));
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
 }
 
 #[cfg(not(feature = "validate-payloads"))]
@@ -139,6 +194,24 @@ mod tests {
         let failures = shared.failures.lock().unwrap().clone();
         assert_eq!(failures.len(), 1);
         assert!(failures[0].contains("/v1/customers/cus_1"), "{failures:?}");
+        // An event's `data.object` is checked against its own schema.
+        let event = serde_json::json!({
+            "id": "evt_1", "object": "event", "api_version": ApiVersion::Endive.as_str(),
+            "created": 1, "livemode": false, "pending_webhooks": 0, "type": "customer.created",
+            "request": {"id": null, "idempotency_key": null},
+            "data": {"object": {"object": "customer", "id": "cus_1"}},
+        });
+        let bad = axum::Json(event).into_response();
+        let task = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                validate(&shared, ApiVersion::Endive, "/v1/events/evt_1", bad).await
+            })
+        };
+        assert!(task.await.unwrap_err().is_panic());
+        let failures = shared.failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 2);
+        assert!(failures[1].contains("data.object"), "{failures:?}");
         // An error response is not checked.
         let error = ApiError::parameter_unknown("x").into_response();
         let r = validate(&shared, ApiVersion::Endive, "/v1/customers", error).await;

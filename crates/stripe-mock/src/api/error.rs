@@ -115,6 +115,12 @@ impl ApiError {
             .with_param(param)
     }
 
+    pub(crate) fn invalid_boolean(param: &str, value: &str) -> ApiError {
+        ApiError::invalid_request(StatusCode::BAD_REQUEST, format!("Invalid boolean: {value}"))
+            .with_code("parameter_invalid_boolean")
+            .with_param(param)
+    }
+
     /// Any other bad value of `param`.
     pub(crate) fn invalid_value(param: &str, message: String) -> ApiError {
         ApiError::invalid_request(StatusCode::BAD_REQUEST, message).with_param(param)
