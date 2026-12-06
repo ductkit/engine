@@ -10,18 +10,22 @@
 //!   at the versions whose event schema has `context`.
 //!
 //! Thin events (spec 9.4): the twin of each snapshot event whose type has one
-//! (`EventRecord::thin`), rendered from `generated::v2` with no object data:
+//! (`EventRecord::thin`), built from `generated::v2` with no object data:
 //!
 //! - `id`: the record's `thin_id` (`evt_test_`, 55 characters, E.8); `type`: `v1.` and the
 //!   snapshot type (D.7); `created`: the snapshot's time in RFC 3339 with milliseconds (D.8);
 //! - `context`: the platform's account ID for the platform's events (D.9);
 //! - `related_object {id, type, url}`: the subject, its descriptor's `object` and its
 //!   retrieve path (D.8);
-//! - `reason`: for a request-caused event, `{type: request, request: {id, idempotency_key}}`
-//!   (D.8); none for a time-caused one;
-//! - the full event (`GET /v2/core/events/{id}`) adds `snapshot_event` (D.9). D.9 saw
-//!   `changes` and `data` as `null`; the schema allows neither as `null`, so both are left
-//!   out.
+//! - `reason`: for a request-caused event, `{request: {id, idempotency_key: ""}, type:
+//!   request}` (D.8, T.7: the mock's requests send no idempotency key).
+//!
+//! As the API serves it (both endpoints, T.7), the shape depends on the request's version,
+//! in this key order: `id`, `object`, `changes: null` (from dahlia), `context`, `created`,
+//! `data: null`, `reason` (`null` for a time-caused event), `related_object`,
+//! `snapshot_event` (from endive), `type`, `livemode`. The nulls are a reviewed allowance of
+//! the validator. A delivered notification carries what D.8 read: `id`, `object`, `type`,
+//! `created`, `livemode`, `context`, `related_object`, and `reason` for a request-caused one.
 
 use std::collections::BTreeSet;
 
@@ -213,10 +217,45 @@ pub(crate) fn previous_attributes(old: &Value, new: &Value) -> Value {
     Value::Object(out)
 }
 
-/// The thin twin of `rec`, as listed (`full = false`: the notification) or retrieved
-/// (`full = true`: with `snapshot_event`). `delivery`: rendered for a webhook delivery, whose
-/// `context` differs for a connected account (F.1); the platform's is the same.
-pub(crate) fn render_thin(world: &World, rec: &EventRecord, full: bool, delivery: bool) -> Value {
+/// The keys of a thin event as the API serves it, in Stripe's order, each with the first
+/// version that has it (T.7).
+const API_KEYS: &[(&str, ApiVersion)] = &[
+    ("id", ApiVersion::Acacia),
+    ("object", ApiVersion::Acacia),
+    ("changes", ApiVersion::Dahlia),
+    ("context", ApiVersion::Acacia),
+    ("created", ApiVersion::Acacia),
+    ("data", ApiVersion::Acacia),
+    ("reason", ApiVersion::Acacia),
+    ("related_object", ApiVersion::Acacia),
+    ("snapshot_event", ApiVersion::Endive),
+    ("type", ApiVersion::Acacia),
+    ("livemode", ApiVersion::Acacia),
+];
+
+/// The keys of a delivered notification (D.8); `reason` only for a request-caused event.
+const NOTIFICATION_KEYS: &[&str] = &[
+    "id",
+    "object",
+    "type",
+    "created",
+    "livemode",
+    "context",
+    "related_object",
+    "reason",
+];
+
+/// The thin twin of `rec`. `full`: as the API serves it at `version` (list and retrieve
+/// alike, T.7); otherwise the notification a webhook delivery carries (D.8), whatever
+/// `version`. `delivery`: rendered for a webhook delivery, whose `context` differs for a
+/// connected account (F.1); the platform's is the same.
+pub(crate) fn render_thin(
+    world: &World,
+    rec: &EventRecord,
+    full: bool,
+    delivery: bool,
+    version: ApiVersion,
+) -> Value {
     let id = rec
         .thin_id
         .clone()
@@ -242,13 +281,14 @@ pub(crate) fn render_thin(world: &World, rec: &EventRecord, full: bool, delivery
                     .request_id
                     .clone()
                     .unwrap_or_else(|| panic!("a request-caused {} event has a request", rec.ty)),
-                // The schema requires a string; the mock takes no idempotency keys.
+                // A string, never null: `""` when the request sent none (T.7).
                 idempotency_key: String::new(),
             }),
             type_: V2CoreEventReasonType::Request,
         }),
         Origin::Time => None,
     };
+    // The newest shape; each rendering takes its keys from it.
     let event = V2CoreEvent {
         changes: None,
         context: Some(thin_context(world, &rec.scope, delivery)),
@@ -263,10 +303,28 @@ pub(crate) fn render_thin(world: &World, rec: &EventRecord, full: bool, delivery
             type_: d.object.to_string(),
             url,
         }),
-        snapshot_event: full.then(|| rec.id.clone()),
+        snapshot_event: Some(rec.id.clone()),
         type_: format!("v1.{}", rec.ty),
     };
-    serde_json::to_value(event).expect("a generated type serializes")
+    let Value::Object(mut newest) =
+        serde_json::to_value(event).expect("a generated type serializes")
+    else {
+        unreachable!("a generated struct serializes to an object")
+    };
+    let out: Map<String, Value> = if full {
+        // A key the generated type left out as `None` is `null` (T.7).
+        API_KEYS
+            .iter()
+            .filter(|(_, since)| *since <= version)
+            .map(|(k, _)| (k.to_string(), newest.remove(*k).unwrap_or(Value::Null)))
+            .collect()
+    } else {
+        NOTIFICATION_KEYS
+            .iter()
+            .filter_map(|k| Some((k.to_string(), newest.remove(*k)?)))
+            .collect()
+    };
+    Value::Object(out)
 }
 
 /// A thin event's `context`: the platform's account ID for the platform's events (D.9), in
@@ -385,10 +443,24 @@ mod tests {
     }
 
     #[test]
+    fn notification_keys_are_d8s() {
+        let (shared, rec) = one_event();
+        let sim = shared.lock();
+        let thin = render_thin(&sim.world, &rec, false, false, ApiVersion::Acacia);
+        let keys: Vec<&str> = thin
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, NOTIFICATION_KEYS);
+    }
+
+    #[test]
     fn time_caused_event_has_no_reason() {
         let (shared, rec) = one_event();
         let sim = shared.lock();
-        let request = render_thin(&sim.world, &rec, false, false);
+        let request = render_thin(&sim.world, &rec, false, false, ApiVersion::Endive);
         assert_eq!(request["reason"]["type"], "request");
         assert_eq!(
             request["reason"]["request"]["id"],
@@ -400,17 +472,24 @@ mod tests {
             request_id: None,
             ..rec
         };
-        for full in [false, true] {
-            let thin = render_thin(&sim.world, &timed, full, false);
-            assert!(thin.get("reason").is_none(), "{thin}");
-            assert_eq!(thin.get("snapshot_event").is_some(), full, "{thin}");
-            let v = ductkit_stripe_schema::spec::newest_with("v2.core.event").unwrap();
-            ductkit_stripe_schema::validator::validate_schema(v, "v2.core.event", &thin).unwrap();
+        let newest = ductkit_stripe_schema::spec::newest_with("v2.core.event").unwrap();
+        // The notification leaves `reason` out (D.8 read it on request-caused events only)...
+        let thin = render_thin(&sim.world, &timed, false, false, ApiVersion::Endive);
+        assert!(thin.get("reason").is_none(), "{thin}");
+        assert!(thin.get("snapshot_event").is_none(), "{thin}");
+        ductkit_stripe_schema::validator::validate_schema(newest, "v2.core.event", &thin).unwrap();
+        // ...and the API serves it as `null` (T.7), at every version.
+        for v in ApiVersion::ALL {
+            let thin = render_thin(&sim.world, &timed, true, false, v);
+            assert_eq!(thin["reason"], Value::Null, "{thin}");
+            assert!(thin.as_object().unwrap().contains_key("reason"), "{thin}");
+            ductkit_stripe_schema::validator::validate_schema(newest, "v2.core.event", &thin)
+                .unwrap();
         }
         // A delivery renders the platform's event the same way.
         assert_eq!(
-            render_thin(&sim.world, &timed, false, true),
-            render_thin(&sim.world, &timed, false, false)
+            render_thin(&sim.world, &timed, false, true, ApiVersion::Endive),
+            render_thin(&sim.world, &timed, false, false, ApiVersion::Endive)
         );
     }
 
@@ -428,7 +507,7 @@ mod tests {
             thin_id: None,
             ..rec
         };
-        render_thin(&sim.world, &upcoming, false, false);
+        render_thin(&sim.world, &upcoming, false, false, ApiVersion::Endive);
     }
 
     #[test]

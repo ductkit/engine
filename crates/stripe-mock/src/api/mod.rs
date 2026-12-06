@@ -51,8 +51,10 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route(
             "/v2/core/events",
             get(
-                |State(s): State<Arc<Shared>>, RawQuery(q): RawQuery| async move {
-                    events_v2::list(&s, q.as_deref())
+                |State(s): State<Arc<Shared>>,
+                 Extension(served): Extension<Served>,
+                 RawQuery(q): RawQuery| async move {
+                    events_v2::list(&s, served.version, q.as_deref())
                 },
             ),
         )
@@ -60,10 +62,11 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             "/v2/core/events/{id}",
             get(
                 |State(s): State<Arc<Shared>>,
+                 Extension(served): Extension<Served>,
                  id: Result<Path<String>, PathRejection>,
                  RawQuery(q): RawQuery| async move {
                     match id {
-                        Ok(Path(id)) => events_v2::retrieve(&s, &id, q.as_deref()),
+                        Ok(Path(id)) => events_v2::retrieve(&s, served.version, &id, q.as_deref()),
                         Err(_) => ApiError::invalid_path().into_response(),
                     }
                 },

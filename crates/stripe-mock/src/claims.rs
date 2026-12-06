@@ -226,42 +226,67 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.request",
-            "on /v2/ errors are {error: {code, message}} with no type; an unknown ID is 404              not_found",
+            "on /v2/ errors are {error: {code, message}} with no type",
             Tag::Calibrated("G.5"),
         ),
         claim(
             "rest.request",
-            "a /v2/ error without a code of its own takes one by status (bad_request,              unauthorized, not_found); a v1 code (parameter_unknown, ...) is kept",
-            Tag::Assumed("the v2.error schema requires a code; Stripe's v2 codes are unchecked"),
+            "/v2/ errors: an unknown ID is 404 not_found, No such event: '<id>'; a bad limit or page token is 400 invalid_fields with message Some fields in the request were invalid: '<field>: <message>' and invalid_fields [{field, message}]; limit=0 says Value must be greater than 0, a bad page token Invalid value for page token parameter.",
+            Tag::Calibrated("T.7"),
         ),
         claim(
             "rest.request",
-            "/v2/ paths at 2025-02-24.acacia are 404: its spec has no /v2/ paths",
-            Tag::Assumed("read from the acacia spec; not observed on Stripe"),
+            "/v2/ errors carry no request_log_url",
+            Tag::Assumed("Stripe's carry one (T.7); the mock has no request log"),
+        ),
+        claim(
+            "rest.request",
+            "on /v2/ a limit above 100, a non-integer limit, a bad created time, an empty types value and more than 20 types are each 400 invalid_fields naming the field, with messages of the mock's own",
+            Tag::Assumed("T.7 read only limit=0 and a bad page token"),
+        ),
+        claim(
+            "rest.request",
+            "a /v2/ error without a code of its own takes one by status (bad_request, unauthorized, not_found); a v1 code (parameter_unknown, ...) is kept",
+            Tag::Assumed("the v2.error schema requires a code; Stripe's v2 codes are unchecked"),
         ),
         claim(
             "events.thin",
-            "every snapshot event type has a thin twin v1.<type> with the same created, but              the snapshot-only ones",
+            "GET /v2/core/events and GET /v2/core/events/{id} are served at every Stripe-Version, 2025-02-24.acacia included, though the acacia spec has no /v2/ paths",
+            Tag::Calibrated("T.7"),
+        ),
+        claim(
+            "events.thin",
+            "every snapshot event type has a thin twin v1.<type> with the same created, but the snapshot-only ones",
             Tag::Calibrated("D.7"),
         ),
         claim(
             "events.thin",
-            "a thin event has id, object v2.core.event, type, created in ISO 8601 with              milliseconds, livemode false, context, related_object {id, type, url} with url the              object's retrieve path, reason for a request-caused event, and no object data",
+            "thin-only event types such as v1.product.deactivated are not modelled",
+            Tag::Assumed("thin-only event types such as v1.product.deactivated are not modelled"),
+        ),
+        claim(
+            "events.thin",
+            "a delivered thin notification has id, object v2.core.event, type, created, livemode, context, related_object {id, type, url} with url the object's retrieve path, reason for a request-caused event, and no object data",
             Tag::Calibrated("D.8"),
         ),
         claim(
             "events.thin",
-            "a time-caused thin event has no reason",
+            "a delivered notification of a time-caused event has no reason",
             Tag::Assumed("D.8 read reason on request-caused events only"),
         ),
         claim(
             "events.thin",
-            "reason.request.idempotency_key is the empty string",
-            Tag::Assumed("the schema requires a string and the mock takes no idempotency keys"),
+            "as the API serves it, a thin event's shape follows the request's version, the same for list items and the retrieve: at every version id, object, context, created (RFC 3339 with milliseconds), data: null, reason, related_object, type, livemode; changes: null from dahlia; snapshot_event from endive; in that key order",
+            Tag::Calibrated("T.7"),
         ),
         claim(
             "events.thin",
-            "GET /v2/core/events/{id} adds snapshot_event, the snapshot twin's ID; changes and              data, null on Stripe, are left out as the schema allows neither as null",
+            "reason is null for a time-caused event and {request: {id, idempotency_key}, type: request} for a request-caused one; idempotency_key is \"\" as the mock's requests send none",
+            Tag::Calibrated("T.7"),
+        ),
+        claim(
+            "events.thin",
+            "snapshot_event is the snapshot twin's ID; changes and data are null",
             Tag::Calibrated("D.9"),
         ),
         claim(
@@ -275,13 +300,13 @@ pub fn claims() -> Vec<Claim> {
             Tag::Calibrated("E.8"),
         ),
         claim(
-            "events.thin",
-            "thin events are the same whatever Stripe-Version names",
-            Tag::Assumed("v2.core.event payloads are unversioned; not observed"),
+            "events.thin_list",
+            "the same thin events are listed whatever Stripe-Version names",
+            Tag::Assumed("T.7 read the shape per version, not which events are listed"),
         ),
         claim(
             "events.thin_list",
-            "GET /v2/core/events lists every thin event with no filter needed; types and              object_id filter; it pages by next_page_url",
+            "GET /v2/core/events lists every thin event with no filter needed; types and object_id filter; it pages by next_page_url",
             Tag::Calibrated("E.6"),
         ),
         claim(
@@ -291,28 +316,23 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin_list",
-            "the listed items are the notification, without snapshot_event",
-            Tag::Assumed("spec 9.4 gives snapshot_event to the retrieve only; unchecked"),
-        ),
-        claim(
-            "events.thin_list",
             "at most 20 types",
             Tag::Documented("https://docs.stripe.com/api/v2/core/events/list"),
         ),
         claim(
             "events.thin_list",
-            "types takes exact names, created takes RFC 3339 times, limit defaults to 10 and a              limit outside 1 to 100 is 400",
+            "types takes exact names, created takes RFC 3339 times, limit defaults to 10",
             Tag::Assumed("F.3 shows exact names for destinations only; the rest is unchecked"),
         ),
         claim(
             "events.thin_list",
-            "next_page_url and previous_page_url are paths with an opaque page token that              carries the filters; page with another parameter is 400; a token that does not              decode or names no listed event is 400 invalid_page_token",
-            Tag::Assumed("E.6 did not record the URL's form or the token's errors"),
+            "next_page_url is a path /v2/core/events?page=page_<token>&limit=<n>; previous_page_url is null on the first page",
+            Tag::Calibrated("T.7"),
         ),
         claim(
             "events.thin_list",
-            "an unknown thin event ID is 404 not_found, No such event",
-            Tag::Assumed("G.5 saw not_found; the message is unchecked"),
+            "the page URLs carry the request's filters after the limit; the token names the cursor event, and one that does not decode or names no listed event is 400",
+            Tag::Assumed("T.7 read a page URL of an unfiltered list only"),
         ),
     ]
     .into_iter()

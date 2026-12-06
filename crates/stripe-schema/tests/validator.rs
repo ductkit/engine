@@ -200,3 +200,25 @@ fn list_total_count_is_allowed_on_lists_only() {
     c["total_count"] = json!(3);
     one_violation(&c, "total_count");
 }
+
+#[test]
+fn v2_event_nulls_are_allowed_on_v2_events_only() {
+    let mut ev = json!({
+        "id": "evt_test_1", "object": "v2.core.event", "changes": null,
+        "created": "2026-01-01T00:00:00.000Z", "data": null, "reason": null,
+        "type": "v1.customer.created", "livemode": false,
+    });
+    validate_schema(ApiVersion::Endive, "v2.core.event", &ev).unwrap();
+    // Only those three keys may be null.
+    ev["context"] = Value::Null;
+    let errs = validate_schema(ApiVersion::Endive, "v2.core.event", &ev).unwrap_err();
+    assert_eq!(
+        (errs.len(), errs[0].path.as_str()),
+        (1, "context"),
+        "{errs:?}"
+    );
+    // Not on other objects.
+    let mut c = customer();
+    c["data"] = Value::Null;
+    one_violation(&c, "data");
+}

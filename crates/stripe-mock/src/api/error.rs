@@ -1,6 +1,7 @@
 //! Error bodies in Stripe's envelope: `{"error": {"type", "code"?, "message", "param"?}}` on
-//! `/v1/`; on `/v2/`, `{"error": {"code", "message"}}`, with no `type` (G.5) and no `param`
-//! (the `v2.error` schema has none). The gate re-renders every error of a `/v2/` path.
+//! `/v1/`; on `/v2/`, `{"error": {"code", "message"}}`, with no `type` (G.5) and no `param`,
+//! and for a bad field value `invalid_fields: [{field, message}]` with code `invalid_fields`
+//! (T.7). The gate re-renders every error of a `/v2/` path.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -17,6 +18,9 @@ pub(crate) struct ApiError {
     pub(crate) code: Option<&'static str>,
     pub(crate) message: String,
     pub(crate) param: Option<String>,
+    /// A `/v2/` field error's field and its own message (`invalid_fields`, T.7). Boxed to keep
+    /// the error small: every handler returns it in a `Result`.
+    pub(crate) invalid_field: Option<Box<(String, String)>>,
 }
 
 impl ApiError {
@@ -27,6 +31,7 @@ impl ApiError {
             code: None,
             message,
             param: None,
+            invalid_field: None,
         }
     }
 
@@ -133,11 +138,22 @@ impl ApiError {
         ApiError::invalid_request(StatusCode::NOT_FOUND, message).with_code("not_found")
     }
 
-    /// A `/v2/` list `page` token that does not decode or names no listed item.
+    /// A bad value of the `/v2/` parameter `field`, `message` saying what is wrong with it
+    /// (T.7).
+    pub(crate) fn invalid_field(field: &str, message: &str) -> ApiError {
+        let mut e = ApiError::invalid_request(
+            StatusCode::BAD_REQUEST,
+            format!("Some fields in the request were invalid: '{field}: {message}'"),
+        )
+        .with_code("invalid_fields")
+        .with_param(field);
+        e.invalid_field = Some(Box::new((field.to_string(), message.to_string())));
+        e
+    }
+
+    /// A `/v2/` list `page` token that does not decode or names no listed item (T.7).
     pub(crate) fn invalid_page_token() -> ApiError {
-        ApiError::invalid_request(StatusCode::BAD_REQUEST, "Invalid page token.".to_string())
-            .with_code("invalid_page_token")
-            .with_param("page")
+        ApiError::invalid_field("page", "Invalid value for page token parameter.")
     }
 
     /// The `/v1/` body.
@@ -164,7 +180,11 @@ impl ApiError {
             StatusCode::NOT_FOUND => "not_found",
             _ => "internal_server_error",
         });
-        json!({ "error": { "code": code, "message": self.message } })
+        let mut error = json!({ "code": code, "message": self.message });
+        if let Some((field, message)) = self.invalid_field.as_deref() {
+            error["invalid_fields"] = json!([{ "field": field, "message": message }]);
+        }
+        json!({ "error": error })
     }
 
     /// The response with the `/v2/` body.

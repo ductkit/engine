@@ -31,12 +31,19 @@ enum Rule {
     ListTotalCount,
     /// An `invoice` has no `id`, but only when the caller asks for it.
     InvoiceWithoutId(Allowance),
+    /// A `v2.core.event` carries `changes`, `data` and `reason` as `null`, which its schema
+    /// does not allow (calibration D.9, T.7).
+    V2EventNulls,
 }
 
 const ALLOWANCES: &[Rule] = &[
     Rule::ListTotalCount,
     Rule::InvoiceWithoutId(Allowance::UpcomingInvoice),
+    Rule::V2EventNulls,
 ];
+
+/// The `v2.core.event` fields Stripe sends as `null`.
+const V2_EVENT_NULLS: &[&str] = &["changes", "data", "reason"];
 
 /// Checks `body` against the schema named `schema` (a key of `components.schemas`).
 pub fn validate_schema(v: ApiVersion, schema: &str, body: &Value) -> Result<(), Vec<Violation>> {
@@ -231,8 +238,16 @@ impl Checker<'_> {
             };
         };
         let is_list = m.get("object").and_then(Value::as_str) == Some("list");
+        let is_v2_event = m.get("object").and_then(Value::as_str) == Some("v2.core.event");
         let mut out = Vec::new();
         for (key, value) in m {
+            if is_v2_event
+                && value.is_null()
+                && V2_EVENT_NULLS.contains(&key.as_str())
+                && ALLOWANCES.iter().any(|r| matches!(r, Rule::V2EventNulls))
+            {
+                continue;
+            }
             let Some(schema) = properties.get(key) else {
                 if is_list
                     && key == "total_count"

@@ -2,25 +2,26 @@
 //!
 //! - Every request runs in the platform's scope for now; `Stripe-Context` selects a connected
 //!   account once Connect arrives (Task 21).
-//! - Thin events are unversioned: the same events, rendered the same way, whatever version
-//!   the request names, validated against `v2.core.event` at the newest version that has it.
-//!   The gate still refuses a version whose spec has no `/v2/` paths (acacia).
+//! - Served at every version (T.7); the items' shape follows the request's version (see
+//!   `events.rs`), list and retrieve alike. The same events are listed at every version.
+//!   Bodies are validated against `v2.core.event` at the newest version that has it.
 //! - Listed: the platform's events with a thin twin, newest first by `created` in
 //!   milliseconds, ties by timeline ordinal, later first (E.6).
 //! - Filters: `types` (exact names, repeated, at most 20), `object_id`,
-//!   `created[gt|gte|lt|lte]` (RFC 3339), `limit` (1 to 100, default 10; outside the range
-//!   400). Items are the notification; a retrieve adds `snapshot_event` (D.9).
-//! - Paging by `next_page_url` / `previous_page_url` (E.6): paths `/v2/core/events?page=<hex>`
-//!   whose opaque token carries the filters, the limit and the cursor. A token that does not
-//!   decode, or names no listed event, is 400 `invalid_page_token`; `page` with any other
-//!   parameter is 400.
+//!   `created[gt|gte|lt|lte]` (RFC 3339), `limit` (1 to 100, default 10).
+//! - Paging by `next_page_url` / `previous_page_url` (E.6), paths of the observed form
+//!   `/v2/core/events?page=page_<token>&limit=<n>` followed by the request's filters (T.7).
+//!   The opaque token names the cursor; one that does not decode or names no listed event is
+//!   400.
+//! - A bad parameter value is 400 `invalid_fields` naming the field (T.7).
 
 use std::cmp::Reverse;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
+use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::newest_with;
-use ductkit_stripe_world::{EventRecord, World};
+use ductkit_stripe_world::{EventRecord, SimTime, World};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,6 +36,10 @@ const PATH: &str = "/v2/core/events";
 const MAX_TYPES: usize = 20;
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 100;
+/// What every page token starts with (T.7).
+const TOKEN_PREFIX: &str = "page_";
+/// The names of the `created` bounds, in the order `Query::created` holds them.
+const CREATED: [&str; 4] = ["created[gt]", "created[gte]", "created[lt]", "created[lte]"];
 
 /// Which side of the cursor a page lies on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -45,31 +50,43 @@ enum Dir {
     Before,
 }
 
-/// A list request: its filters, limit and cursor. The page token is this, as hex-encoded
-/// JSON. Every field is required, so a token missing one does not decode.
+/// What a page token holds: a thin event ID and the side of it the page lies on. The token
+/// is `page_` and this as hex-encoded JSON.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PageCursor {
+    dir: Dir,
+    id: String,
+}
+
+impl PageCursor {
+    fn token(&self) -> String {
+        let json = serde_json::to_vec(self).expect("a cursor serializes");
+        format!("{TOKEN_PREFIX}{}", hex::encode(json))
+    }
+
+    fn from_token(token: &str) -> Result<PageCursor, ApiError> {
+        token
+            .strip_prefix(TOKEN_PREFIX)
+            .and_then(|hex| hex::decode(hex).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(ApiError::invalid_page_token)
+    }
+}
+
+/// A list request: its filters, limit and cursor.
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Query {
     limit: usize,
     types: Vec<String>,
     object_id: Option<String>,
     /// `created` bounds in milliseconds: `gt`, `gte`, `lt`, `lte`.
     created: [Option<i64>; 4],
-    /// The cursor: a thin event ID and the side the page lies on.
-    cursor: Option<(Dir, String)>,
+    cursor: Option<PageCursor>,
 }
 
 impl Query {
     fn parse(pairs: &[(String, String)]) -> Result<Query, ApiError> {
-        if let Some((_, token)) = pairs.iter().find(|(k, _)| k == "page") {
-            if pairs.len() > 1 {
-                return Err(ApiError::invalid_value(
-                    "page",
-                    "page cannot be combined with other parameters.".to_string(),
-                ));
-            }
-            return Query::from_token(token);
-        }
         let mut q = Query {
             limit: DEFAULT_LIMIT,
             types: Vec::new(),
@@ -79,60 +96,31 @@ impl Query {
         };
         for (key, value) in pairs {
             match key.as_str() {
-                "limit" => {
-                    let n: i64 = value
-                        .parse()
-                        .map_err(|_| ApiError::invalid_integer(key, value))?;
-                    q.limit = usize::try_from(n).unwrap_or(0);
-                }
+                "limit" => q.limit = limit(value)?,
+                "page" => q.cursor = Some(PageCursor::from_token(value)?),
                 "object_id" => q.object_id = Some(value.clone()),
-                "created[gt]" => q.created[0] = Some(timestamp(key, value)?),
-                "created[gte]" => q.created[1] = Some(timestamp(key, value)?),
-                "created[lt]" => q.created[2] = Some(timestamp(key, value)?),
-                "created[lte]" => q.created[3] = Some(timestamp(key, value)?),
+                k if CREATED.contains(&k) => {
+                    let i = CREATED
+                        .iter()
+                        .position(|c| *c == k)
+                        .expect("a created bound");
+                    q.created[i] = Some(timestamp(key, value)?);
+                }
                 k if is_types_key(k) => {
                     if value.is_empty() {
-                        return Err(ApiError::invalid_value(
-                            "types",
-                            "Invalid types: an event type must not be empty.".to_string(),
-                        ));
+                        return Err(ApiError::invalid_field("types", "Value must not be empty"));
                     }
                     q.types.push(value.clone());
                 }
                 _ => return Err(ApiError::parameter_unknown(key)),
             }
         }
-        q.check()?;
-        Ok(q)
-    }
-
-    /// The limit and the number of types are in range; a decoded token is checked too.
-    fn check(&self) -> Result<(), ApiError> {
-        if !(1..=MAX_LIMIT).contains(&self.limit) {
-            return Err(ApiError::invalid_value(
-                "limit",
-                format!("Invalid limit: must be between 1 and {MAX_LIMIT}."),
-            ));
-        }
-        if self.types.len() > MAX_TYPES {
-            return Err(ApiError::invalid_value(
+        if q.types.len() > MAX_TYPES {
+            return Err(ApiError::invalid_field(
                 "types",
-                format!("You may pass at most {MAX_TYPES} types."),
+                &format!("At most {MAX_TYPES} types may be given"),
             ));
         }
-        Ok(())
-    }
-
-    fn token(&self) -> String {
-        hex::encode(serde_json::to_vec(self).expect("a query serializes"))
-    }
-
-    fn from_token(token: &str) -> Result<Query, ApiError> {
-        let q: Query = hex::decode(token)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(ApiError::invalid_page_token)?;
-        q.check().map_err(|_| ApiError::invalid_page_token())?;
         Ok(q)
     }
 
@@ -150,14 +138,54 @@ impl Query {
             && lte.is_none_or(|v| t <= v)
     }
 
-    /// The URL of the page on `dir`'s side of the thin event `id`, with this query.
+    /// The URL of the page on `dir`'s side of the thin event `id`: the token, the limit, and
+    /// the filters needed to continue.
     fn page_url(&self, dir: Dir, id: &str) -> String {
-        let q = Query {
-            cursor: Some((dir, id.to_string())),
-            ..self.clone()
+        let token = PageCursor {
+            dir,
+            id: id.to_string(),
+        }
+        .token();
+        let mut url = format!("{PATH}?page={token}&limit={}", self.limit);
+        let mut push = |key: &str, value: &str| {
+            url.push('&');
+            url.push_str(key);
+            url.push('=');
+            url.extend(form_urlencoded::byte_serialize(value.as_bytes()));
         };
-        format!("{PATH}?page={}", q.token())
+        for ty in &self.types {
+            push("types", ty);
+        }
+        if let Some(id) = &self.object_id {
+            push("object_id", id);
+        }
+        for (name, bound) in CREATED.iter().zip(self.created) {
+            if let Some(ms) = bound {
+                push(name, &SimTime(ms).rfc3339_millis());
+            }
+        }
+        url
     }
+}
+
+/// `limit`: an integer from 1 to 100.
+fn limit(value: &str) -> Result<usize, ApiError> {
+    let n: i64 = value
+        .parse()
+        .map_err(|_| ApiError::invalid_field("limit", "Value must be an integer"))?;
+    if n < 1 {
+        return Err(ApiError::invalid_field(
+            "limit",
+            "Value must be greater than 0",
+        ));
+    }
+    if n > MAX_LIMIT as i64 {
+        return Err(ApiError::invalid_field(
+            "limit",
+            &format!("Value must be at most {MAX_LIMIT}"),
+        ));
+    }
+    Ok(n as usize)
 }
 
 /// `types`, `types[]` or `types[<index>]`.
@@ -173,12 +201,7 @@ fn is_types_key(key: &str) -> bool {
 fn timestamp(param: &str, value: &str) -> Result<i64, ApiError> {
     chrono::DateTime::parse_from_rfc3339(value)
         .map(|t| t.timestamp_millis())
-        .map_err(|_| {
-            ApiError::invalid_value(
-                param,
-                format!("Invalid {param}: '{value}' is not an RFC 3339 timestamp."),
-            )
-        })
+        .map_err(|_| ApiError::invalid_field(param, "Value must be an RFC 3339 timestamp"))
 }
 
 fn thin_type(rec: &EventRecord) -> String {
@@ -210,7 +233,7 @@ fn listed(world: &World) -> impl Iterator<Item = &EventRecord> {
 }
 
 /// `GET /v2/core/events`.
-pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
+pub(crate) fn list(shared: &Shared, version: ApiVersion, query: Option<&str>) -> Response {
     let q = match Query::parse(&decode(query)) {
         Ok(q) => q,
         Err(e) => return e.into_response(),
@@ -222,8 +245,8 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
         events.sort_by_key(|r| Reverse(order_key(r)));
         let window = match &q.cursor {
             None => Ok((0, q.limit.min(events.len()))),
-            Some((dir, id)) => listed(world)
-                .find(|r| r.thin_id.as_deref() == Some(id))
+            Some(PageCursor { dir, id }) => listed(world)
+                .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
                 .map(|c| {
                     let bound = order_key(c);
                     match dir {
@@ -250,7 +273,7 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
                 .flatten();
             let data: Vec<Value> = page
                 .iter()
-                .map(|r| render_thin(world, r, false, false))
+                .map(|r| render_thin(world, r, true, false, version))
                 .collect();
             json!({ "data": data, "next_page_url": next, "previous_page_url": previous })
         })
@@ -259,7 +282,12 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
 }
 
 /// `GET /v2/core/events/{id}`.
-pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Response {
+pub(crate) fn retrieve(
+    shared: &Shared,
+    version: ApiVersion,
+    id: &str,
+    query: Option<&str>,
+) -> Response {
     if let Some((key, _)) = decode(query).first() {
         return ApiError::parameter_unknown(key).into_response();
     }
@@ -268,7 +296,7 @@ pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Respon
         let world = &sim.world;
         listed(world)
             .find(|r| r.thin_id.as_deref() == Some(id))
-            .map(|r| render_thin(world, r, true, false))
+            .map(|r| render_thin(world, r, true, false, version))
             .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))
     };
     respond(body)
@@ -297,27 +325,46 @@ mod tests {
     }
 
     #[test]
-    fn a_token_round_trips_and_a_tampered_one_is_refused() {
+    fn a_page_url_round_trips_and_a_tampered_token_is_refused() {
         let q = Query::parse(&pairs(
-            "limit=3&types=v1.customer.created&object_id=cus_1&created[gte]=2026-01-01T00:00:00.000Z",
+            "limit=3&types=v1.customer.created&object_id=cus_1&created[gte]=2026-01-01T00:00:00Z",
         ))
         .unwrap();
         assert_eq!(q.created[1], Some(1_767_225_600_000));
         let url = q.page_url(Dir::After, "evt_test_1");
-        let token = url.strip_prefix("/v2/core/events?page=").unwrap();
-        let back = Query::parse(&pairs(&format!("page={token}"))).unwrap();
-        assert_eq!(back.cursor, Some((Dir::After, "evt_test_1".to_string())));
-        assert_eq!(back.types, q.types);
+        assert!(url.starts_with("/v2/core/events?page=page_"), "{url}");
+        let query = url.strip_prefix("/v2/core/events?").unwrap();
+        let back = Query::parse(&pairs(query)).unwrap();
+        assert_eq!(
+            back.cursor,
+            Some(PageCursor {
+                dir: Dir::After,
+                id: "evt_test_1".to_string()
+            })
+        );
+        assert_eq!(
+            Query {
+                cursor: None,
+                ..back
+            },
+            q
+        );
         for bad in [
-            "",
-            "zz",
-            "7b7d",
-            &hex::encode(br#"{"limit":0,"types":[],"object_id":null,"created":[null,null,null,null],"cursor":null}"#),
-            &hex::encode(br#"{"limit":5,"types":[],"object_id":null,"created":[null,null,null,null],"cursor":["Sideways","x"]}"#),
+            "".to_string(),
+            "page_".to_string(),
+            "page_zz".to_string(),
+            hex::encode(br#"{"dir":"After","id":"x"}"#),
+            format!("page_{}", hex::encode(br#"{"dir":"Sideways","id":"x"}"#)),
+            format!("page_{}", hex::encode(br#"{"dir":"After"}"#)),
+            format!(
+                "page_{}",
+                hex::encode(br#"{"dir":"After","id":"x","more":1}"#)
+            ),
         ] {
             let e = Query::parse(&pairs(&format!("page={bad}"))).unwrap_err();
             assert_eq!(e.status, 400, "{bad}");
-            assert_eq!(e.code, Some("invalid_page_token"), "{bad}");
+            assert_eq!(e.code, Some("invalid_fields"), "{bad}");
+            assert_eq!(e.param.as_deref(), Some("page"), "{bad}");
         }
     }
 

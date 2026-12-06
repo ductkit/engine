@@ -6,8 +6,9 @@
 //! 3. `Stripe-Version`: an unsupported one is 400; none means the config's version;
 //! 4. scope: the platform (connected-account scopes arrive later; their headers are
 //!    ignored until then);
-//! 5. the path exists in the spec of the served version, else 404 (the acacia spec has no
-//!    `/v2/` paths, so `/v2/` at acacia is 404);
+//! 5. the path exists in the spec of the served version, else 404; a `/v2/` path in the
+//!    newest version's spec, as Stripe serves `/v2/` at every version (T.7) though the
+//!    acacia spec lists no `/v2/` path;
 //! 6. the handler.
 //!
 //! Every error of a `/v2/` path, from the gate, the fallback or a handler, leaves in the v2
@@ -93,7 +94,12 @@ fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
     };
     // Scope: the platform. `Stripe-Account` and `Stripe-Context` are not read yet.
     let path = req.uri().path();
-    if resolve_path(version, path).is_none() {
+    let spec_version = if path.starts_with("/v2/") {
+        ApiVersion::ALL[ApiVersion::ALL.len() - 1]
+    } else {
+        version
+    };
+    if resolve_path(spec_version, path).is_none() {
         return Err(ApiError::unrecognized_url(req.method().as_str(), path));
     }
     Ok(Served { version })

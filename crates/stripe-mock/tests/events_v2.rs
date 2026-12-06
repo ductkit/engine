@@ -157,59 +157,108 @@ async fn thin_id_is_55_characters() {
     assert_eq!(again.event_timeline(), timeline);
 }
 
+/// The keys of a thin event as the API serves it at `v`, in order (T.7).
+fn api_keys(v: ApiVersion) -> Vec<&'static str> {
+    let mut keys = vec!["id", "object"];
+    if v >= ApiVersion::Dahlia {
+        keys.push("changes");
+    }
+    keys.extend(["context", "created", "data", "reason", "related_object"]);
+    if v >= ApiVersion::Endive {
+        keys.push("snapshot_event");
+    }
+    keys.extend(["type", "livemode"]);
+    keys
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    v.as_object().unwrap().keys().map(String::as_str).collect()
+}
+
 #[tokio::test]
 async fn notification_has_no_object_data() {
     let m = mock(config()).await;
     let cus = create_customer(&m);
     let info = m.event_timeline()[0].clone();
+    let thin_id = info.thin_id.clone().unwrap();
     let platform = m.platform();
-    let page = json(get(&m, "/v2/core/events").await).await;
-    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
-    assert_eq!(
-        keys(&page),
-        BTreeSet::from(["data", "next_page_url", "previous_page_url"].map(String::from))
-    );
-    assert_eq!(page["next_page_url"], Value::Null);
-    assert_eq!(page["previous_page_url"], Value::Null);
-    let ev = &page["data"][0];
-    let notification = [
-        "id",
-        "object",
-        "type",
-        "created",
-        "livemode",
-        "context",
-        "related_object",
-        "reason",
-    ];
-    assert_eq!(keys(ev), BTreeSet::from(notification.map(String::from)));
-    assert_eq!(ev["object"], "v2.core.event");
-    assert_eq!(ev["livemode"], false);
-    assert_eq!(ev["context"], platform.as_str());
-    assert_eq!(
-        ev["related_object"],
-        json!({"id": cus, "type": "customer", "url": format!("/v1/customers/{cus}")})
-    );
-    // The request that caused it is the snapshot event's.
     let snapshot = json(get(&m, &format!("/v1/events/{}", info.id)).await).await;
-    assert_eq!(ev["reason"]["type"], "request");
-    assert_eq!(ev["reason"]["request"]["id"], snapshot["request"]["id"]);
-    // The retrieve adds `snapshot_event` and nothing else: no `changes`, no `data`.
-    let full = json(
-        get(
-            &m,
-            &format!("/v2/core/events/{}", ev["id"].as_str().unwrap()),
-        )
-        .await,
-    )
-    .await;
-    let mut want: BTreeSet<String> = notification.map(String::from).into();
-    want.insert("snapshot_event".into());
-    assert_eq!(keys(&full), want);
-    let mut stripped = full.clone();
-    stripped.as_object_mut().unwrap().remove("snapshot_event");
-    assert_eq!(&stripped, ev);
+    for v in ApiVersion::ALL {
+        let headers = [("Stripe-Version", v.as_str())];
+        let page = json(get_with(&m, "/v2/core/events", &headers).await).await;
+        assert_eq!(
+            keys(&page),
+            ["data", "next_page_url", "previous_page_url"],
+            "{}",
+            v.as_str()
+        );
+        assert_eq!(page["next_page_url"], Value::Null);
+        assert_eq!(page["previous_page_url"], Value::Null);
+        let ev = &page["data"][0];
+        // The list item and the retrieve body have the same shape at a version.
+        let one = json(get_with(&m, &format!("/v2/core/events/{thin_id}"), &headers).await).await;
+        assert_eq!(&one, ev, "{}", v.as_str());
+        assert_eq!(keys(ev), api_keys(v), "{}", v.as_str());
+        assert_eq!(ev["id"], thin_id.as_str());
+        assert_eq!(ev["object"], "v2.core.event");
+        assert_eq!(ev["livemode"], false);
+        assert_eq!(ev["context"], platform.as_str());
+        // No object data: `data` is null, and so is `changes` where present.
+        assert_eq!(ev["data"], Value::Null);
+        assert_eq!(
+            ev.get("changes").cloned().unwrap_or(Value::Null),
+            Value::Null
+        );
+        assert_eq!(
+            ev["related_object"],
+            json!({"id": cus, "type": "customer", "url": format!("/v1/customers/{cus}")})
+        );
+        // The request that caused it is the snapshot event's; it sent no idempotency key.
+        assert_eq!(
+            ev["reason"],
+            json!({"request": {"id": snapshot["request"]["id"], "idempotency_key": ""}, "type": "request"})
+        );
+        if v >= ApiVersion::Endive {
+            assert_eq!(ev["snapshot_event"], info.id.as_str());
+        }
+    }
     assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn both_endpoints_answer_at_every_version() {
+    for default in ApiVersion::ALL {
+        let m = mock(Config::new(7, default)).await;
+        create_customer(&m);
+        let thin = m.event_timeline()[0].thin_id.clone().unwrap();
+        for v in ApiVersion::ALL.map(Some).into_iter().chain([None]) {
+            let headers: Vec<(&str, &str)> =
+                v.iter().map(|v| ("Stripe-Version", v.as_str())).collect();
+            for path in [
+                "/v2/core/events".to_string(),
+                format!("/v2/core/events/{thin}"),
+            ] {
+                let r = get_with(&m, &path, &headers).await;
+                assert_eq!(
+                    r.status(),
+                    200,
+                    "{path} at {v:?}, default {}",
+                    default.as_str()
+                );
+                let body = json(r).await;
+                let ev = if path == "/v2/core/events" {
+                    body["data"][0].clone()
+                } else {
+                    body
+                };
+                assert_eq!(keys(&ev), api_keys(v.unwrap_or(default)), "{path} at {v:?}");
+            }
+        }
+        // An unsupported version is still refused.
+        let r = get_with(&m, "/v2/core/events", &[("Stripe-Version", "2020-01-01")]).await;
+        assert_eq!(r.status(), 400);
+        assert_eq!(m.validation_failures(), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]
@@ -235,7 +284,12 @@ async fn pages_by_next_page_url_until_null_and_sees_each_event_once() {
     assert_eq!(first["previous_page_url"], Value::Null);
     assert_eq!(ids(&first), want[..7]);
     let next = first["next_page_url"].as_str().expect("a next page");
-    assert!(next.starts_with("/v2/core/events?page="), "{next}");
+    // The observed form: `/v2/core/events?page=page_<token>&limit=<n>` (T.7).
+    let token = next
+        .strip_prefix("/v2/core/events?page=page_")
+        .and_then(|rest| rest.strip_suffix("&limit=7"))
+        .unwrap_or_else(|| panic!("{next}"));
+    assert!(token.bytes().all(|b| b.is_ascii_alphanumeric()), "{next}");
     let second = json(get(&m, next).await).await;
     assert_eq!(ids(&second), want[7..14]);
     let previous = second["previous_page_url"]
@@ -247,8 +301,11 @@ async fn pages_by_next_page_url_until_null_and_sees_each_event_once() {
     let again = json(get(&m, "/v2/core/events?limit=7").await).await;
     assert_eq!(again, first);
 
-    // The page token carries the filters.
+    // The page URLs carry the filters.
     let ty = "v1.customer.created";
+    let first = json(get(&m, &format!("/v2/core/events?limit=2&types={ty}")).await).await;
+    let next = first["next_page_url"].as_str().expect("a next page");
+    assert!(next.ends_with(&format!("&limit=2&types={ty}")), "{next}");
     let filtered = page_all(&m, &format!("/v2/core/events?limit=2&types={ty}")).await;
     let want_filtered: Vec<&String> = want
         .iter()
@@ -300,54 +357,67 @@ async fn pages_by_next_page_url_until_null_and_sees_each_event_once() {
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
+/// The v2 `invalid_fields` body for one field (T.7).
+fn invalid_field(field: &str, message: &str) -> Value {
+    json!({"error": {
+        "code": "invalid_fields",
+        "message": format!("Some fields in the request were invalid: '{field}: {message}'"),
+        "invalid_fields": [{"field": field, "message": message}],
+    }})
+}
+
 #[tokio::test]
 async fn limit_out_of_range_is_400() {
     let m = mock(config()).await;
     create_customer(&m);
-    for q in [
-        "limit=0",
-        "limit=101",
-        "limit=-1",
-        "limit=x",
-        "created[gt]=yesterday",
-        "page=zz",
-        "page=7b7d",
-        "page=",
-        "types[]=",
-        "unknown=1",
+    let page_token = "Invalid value for page token parameter.";
+    let many_types: String = (0..21)
+        .map(|i| format!("types={i}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    for (q, field, message) in [
+        ("limit=0", "limit", "Value must be greater than 0"),
+        ("limit=-1", "limit", "Value must be greater than 0"),
+        ("limit=101", "limit", "Value must be at most 100"),
+        ("limit=x", "limit", "Value must be an integer"),
+        (
+            "created[gt]=yesterday",
+            "created[gt]",
+            "Value must be an RFC 3339 timestamp",
+        ),
+        ("types[]=", "types", "Value must not be empty"),
+        (
+            many_types.as_str(),
+            "types",
+            "At most 20 types may be given",
+        ),
+        ("page=", "page", page_token),
+        ("page=zz", "page", page_token),
+        ("page=7b7d", "page", page_token),
+        ("page=page_zz", "page", page_token),
+        ("page=page_7b7d", "page", page_token),
     ] {
         let r = get(&m, &format!("/v2/core/events?{q}")).await;
         assert_eq!(r.status(), 400, "{q}");
-        let body = json(r).await;
-        let error = body["error"].as_object().expect("an error");
-        // v2 errors carry a code and a message, and no type (G.5).
-        assert!(error["code"].is_string(), "{q}: {body}");
-        assert!(error["message"].is_string(), "{q}: {body}");
-        assert!(!error.contains_key("type"), "{q}: {body}");
+        assert_eq!(json(r).await, invalid_field(field, message), "{q}");
     }
     for q in ["limit=1", "limit=100"] {
         let r = get(&m, &format!("/v2/core/events?{q}")).await;
         assert_eq!(r.status(), 200, "{q}");
     }
-    // A page token cannot be combined with other parameters.
-    create_customer(&m);
-    let page = json(get(&m, "/v2/core/events?limit=1").await).await;
-    let next = page["next_page_url"].as_str().expect("a next page");
-    let r = get(&m, &format!("{next}&limit=5")).await;
+    // An unknown parameter keeps its own code; v2 errors have no `type` (G.5).
+    let r = get(&m, "/v2/core/events?unknown=1").await;
     assert_eq!(r.status(), 400);
-    // At most 20 types.
-    let many: String = (0..21)
-        .map(|i| format!("types={i}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let r = get(&m, &format!("/v2/core/events?{many}")).await;
-    assert_eq!(r.status(), 400);
-    // An unknown ID is 404 `not_found`, with no type.
+    let body = json(r).await;
+    assert_eq!(body["error"]["code"], "parameter_unknown");
+    assert!(body["error"].get("type").is_none(), "{body}");
+    // An unknown ID is 404 `not_found` (T.7).
     let r = get(&m, "/v2/core/events/evt_test_nothing").await;
     assert_eq!(r.status(), 404);
-    let body = json(r).await;
-    assert_eq!(body["error"]["code"], "not_found");
-    assert!(body["error"].get("type").is_none(), "{body}");
+    assert_eq!(
+        json(r).await,
+        json!({"error": {"code": "not_found", "message": "No such event: 'evt_test_nothing'"}})
+    );
     // A snapshot event's ID is no thin event's.
     let snapshot = m.event_timeline()[0].id.clone();
     let r = get(&m, &format!("/v2/core/events/{snapshot}")).await;
@@ -389,47 +459,6 @@ async fn object_id_filters() {
     assert_eq!(got.len(), 3);
     let got = page_all(&m, "/v2/core/events?types=v1.customer.*").await;
     assert!(got.is_empty());
-    assert_eq!(m.validation_failures(), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn thin_events_are_served_whatever_v2_version_and_not_at_acacia() {
-    let m = mock(Config::new(7, ApiVersion::Dahlia)).await;
-    create_customer(&m);
-    let mut bodies = Vec::new();
-    for v in [None, Some(ApiVersion::Dahlia), Some(ApiVersion::Endive)] {
-        let headers: Vec<(&str, &str)> = v.iter().map(|v| ("Stripe-Version", v.as_str())).collect();
-        let r = get_with(&m, "/v2/core/events", &headers).await;
-        assert_eq!(r.status(), 200, "{v:?}");
-        bodies.push(json(r).await);
-    }
-    assert!(bodies.windows(2).all(|w| w[0] == w[1]));
-    assert_eq!(bodies[0]["data"].as_array().unwrap().len(), 1);
-    // The acacia spec has no `/v2/` paths: 404 in the v2 envelope.
-    let thin = m.event_timeline()[0].thin_id.clone().unwrap();
-    for path in [
-        "/v2/core/events".to_string(),
-        format!("/v2/core/events/{thin}"),
-    ] {
-        let r = get_with(
-            &m,
-            &path,
-            &[("Stripe-Version", ApiVersion::Acacia.as_str())],
-        )
-        .await;
-        assert_eq!(r.status(), 404, "{path}");
-        let body = json(r).await;
-        assert_eq!(body["error"]["code"], "not_found", "{body}");
-        assert!(body["error"].get("type").is_none(), "{body}");
-    }
-    // An account pinned at acacia has none either.
-    let m = mock(Config::new(7, ApiVersion::Acacia)).await;
-    create_customer(&m);
-    let r = get(&m, "/v2/core/events").await;
-    assert_eq!(r.status(), 404);
-    // `/v1/` errors keep their envelope.
-    let r = get(&m, "/v1/events/evt_nothing").await;
-    assert_eq!(json(r).await["error"]["type"], "invalid_request_error");
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
