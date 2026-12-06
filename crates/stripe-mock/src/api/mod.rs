@@ -2,6 +2,7 @@
 //! registry; every request passes the gate first.
 
 mod error;
+mod expand;
 mod gate;
 mod list;
 mod resources;

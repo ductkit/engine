@@ -368,7 +368,7 @@ async fn malformed_input_is_a_400_not_a_500() {
         "active=maybe".to_string(),
         // Listed by the spec but not implemented: refused, never ignored.
         "shippable=true".to_string(),
-        // Not handled yet (a later task adds it).
+        // Not an expandable path of a product.
         "expand[]=data.default_price".to_string(),
         "starting_after=prod_a&ending_before=prod_b".to_string(),
     ] {
@@ -380,8 +380,8 @@ async fn malformed_input_is_a_400_not_a_500() {
     let body = json(r).await;
     assert_eq!(body["error"]["code"], "parameter_unknown");
     assert_eq!(body["error"]["param"], "nope");
-    // A retrieve takes no parameters yet.
-    let r = get(&m, "/v1/customers/cus_x?expand[]=default_source").await;
+    // A retrieve takes `expand[]` and nothing else.
+    let r = get(&m, "/v1/customers/cus_x?nope=1").await;
     assert_eq!(r.status(), 400);
     assert_eq!(json(r).await["error"]["code"], "parameter_unknown");
 }

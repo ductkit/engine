@@ -249,7 +249,6 @@ mod tests {
             ("limit=x", Some("parameter_invalid_integer")),
             ("created[gt]=soon", Some("parameter_invalid_integer")),
             ("created[eq]=1", Some("parameter_unknown")),
-            ("expand[]=data.x", Some("parameter_unknown")),
             ("test_clock=clock_1", Some("parameter_unknown")),
             ("starting_after=a&ending_before=b", None),
             ("email=", None),

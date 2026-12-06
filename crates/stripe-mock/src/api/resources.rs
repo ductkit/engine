@@ -2,12 +2,11 @@
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use ductkit_stripe_world::{
-    DeleteStyle, ExpandTree, Found, TypeDescriptor, render, render_deleted,
-};
+use ductkit_stripe_world::{DeleteStyle, Found, TypeDescriptor, render, render_deleted};
 use serde_json::{Value, json};
 
 use crate::api::error::ApiError;
+use crate::api::expand;
 use crate::api::gate::Served;
 use crate::api::list::{ListParams, decode, page};
 use crate::handle::Shared;
@@ -21,17 +20,25 @@ pub(crate) fn retrieve(
     id: &str,
     query: Option<&str>,
 ) -> Response {
-    // No retrieve parameter is implemented yet (`expand[]` arrives with expansion).
-    if let Some((key, _)) = decode(query).into_iter().next() {
-        return ApiError::parameter_unknown(&key).into_response();
+    let (paths, rest) = match expand::split(decode(query)) {
+        Ok(split) => split,
+        Err(e) => return e.into_response(),
+    };
+    // `expand[]` is the only retrieve parameter.
+    if let Some((key, _)) = rest.first() {
+        return ApiError::parameter_unknown(key).into_response();
     }
+    let tree = match expand::tree(d.ty, &paths, false) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let world = &sim.world;
         let view = world.view(world.platform().clone(), served.version, world.truth_len());
         let missing = || ApiError::resource_missing(d.object, id, "id");
         match view.find(d.ty, id) {
-            Some(Found::Live(obj)) => Ok(render(&view, &obj, &ExpandTree::default())),
+            Some(Found::Live(obj)) => Ok(render(&view, &obj, &tree)),
             Some(Found::Deleted(obj)) if d.delete == DeleteStyle::Stub => {
                 render_deleted(&view, &obj).ok_or_else(missing)
             }
@@ -49,7 +56,15 @@ pub(crate) fn list(
     path: &str,
     query: Option<&str>,
 ) -> Response {
-    let params = match ListParams::parse(d, &decode(query)) {
+    let (paths, rest) = match expand::split(decode(query)) {
+        Ok(split) => split,
+        Err(e) => return e.into_response(),
+    };
+    let tree = match expand::tree(d.ty, &paths, true) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let params = match ListParams::parse(d, &rest) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -58,10 +73,7 @@ pub(crate) fn list(
         let world = &sim.world;
         let view = world.view(world.platform().clone(), served.version, world.truth_len());
         page(world, &view, d, &params).map(|(objs, has_more)| {
-            let data: Vec<Value> = objs
-                .iter()
-                .map(|o| render(&view, o, &ExpandTree::default()))
-                .collect();
+            let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
             json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
         })
     };
