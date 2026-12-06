@@ -227,7 +227,7 @@ All types are registered in one list. Nothing else in the three crates names a t
 
 - `openapi/<version>.json`: the vendored spec of each version, with its source commit and SHA-256 in a README; a test pins them.
 - `src/generated/<version>/`: types generated from each spec, committed, never edited by hand.
-- The generator emits each schema on its allowlist and everything it references without expansion, in full. Type mapping follows v1 (structs in spec order; required-nullable fields as always-serialized `Option`; optional fields omitted when `None`; string enums as Rust enums; expandable references as `Expandable<T>`; unknown fields denied on deserialize).
+- The generator emits each schema on its allowlist and everything it references without expansion, in full. Type mapping follows v1 (structs in spec order; required-nullable fields as always-serialized `Option`; optional fields omitted when `None`; string enums as Rust enums; expandable references as `Expandable<serde_json::Value>`, an ID or an already rendered object; unknown fields denied on deserialize). An expandable field is not typed by its target, because a shape shared between versions cannot name a target type that differs between them. The expanded object is produced by the target type's own renderer, which is typed, and the validator checks the result.
 - **Shape sharing.** When two versions have the same schema for a type, including everything it references, the generator emits one type and both versions use it. A renderer is written per distinct shape, not per version.
 - The validator (section 13.1) lives here and reads the spec files, not the generated types.
 

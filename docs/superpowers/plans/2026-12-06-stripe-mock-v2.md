@@ -185,7 +185,7 @@ In the root `Cargo.toml`: remove the `ductkit-stripe-mock` path dependency and `
 
 - [ ] **Step 2: Run** `cargo test -p ductkit-stripe-codegen`. Expected: fail, `generate` not defined.
 
-- [ ] **Step 3: Implement `generate`.** Port v1's mapping (spec 7.2). Sharing: a shape's identity is the hash of its schema with every non-expanded `$ref` replaced by the referenced schema's own identity; expandable references contribute only the target's name. A shape file is named after the oldest module that has it.
+- [ ] **Step 3: Implement `generate`.** Port v1's mapping (spec 7.2). Sharing: a shape's identity is the hash of its schema with every non-expanded `$ref` replaced by the referenced schema's own identity; expandable references contribute only the target's name, and an expandable field is emitted as `Expandable<serde_json::Value>` (spec 7.2). A shape file is named after the oldest module that has it.
 
 - [ ] **Step 4: Run** `cargo test -p ductkit-stripe-codegen`. Expected: pass.
 
