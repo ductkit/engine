@@ -5,9 +5,13 @@
 //! the `testing` cargo feature; that feature is off by default and enabled only by this
 //! crate's own dev-dependency on itself. Without it, only this crate can write.
 
+use std::time::Duration;
+
 use crate::events::{EventRecord, Subject, has_thin_twin};
+use crate::flows::{Continues, Flow};
 use crate::id::AccountId;
 use crate::registry::{Model, Object, ObjectKey, ObjectType, descriptor};
+use crate::tasks::TaskClass;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind};
 use crate::world::World;
@@ -203,6 +207,23 @@ impl<'w> Step<'w> {
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn emit(&mut self, event: &'static str, subject: Subject) {
         self.push_event(event, subject, None);
+    }
+
+    /// Queues `flow` to run `after` from now in this step's scope, as the next step of this
+    /// step's run, caused by time (spec 8.5). In debug and test builds, panics inside a
+    /// `FillIn` task: a fill-in queues nothing.
+    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
+    // will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) fn queue(&mut self, after: Duration, class: TaskClass, flow: Flow) {
+        let continues = Continues {
+            flow: self.cause.flow,
+            run: self.cause.run,
+            step: self.cause.step,
+        };
+        let at = self.world.now.plus(after);
+        self.world
+            .queue_task(at, &self.scope, class, flow, continues);
     }
 
     /// Whether silent writes stay silent in this run.

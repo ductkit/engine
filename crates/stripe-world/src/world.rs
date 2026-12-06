@@ -5,8 +5,10 @@ use std::ops::Range;
 
 use crate::config::WorldConfig;
 use crate::events::EventRecord;
+use crate::generator::Generator;
 use crate::id::AccountId;
 use crate::rng::{RngStreams, SimRng};
+use crate::tasks::{TaskClass, TaskQueue};
 use crate::time::SimTime;
 use crate::truth::{Cause, Entry, Truth};
 use crate::write::Step;
@@ -14,24 +16,59 @@ use crate::write::Step;
 pub struct World {
     pub(crate) config: WorldConfig,
     pub(crate) now: SimTime,
+    /// The clock's first time: `start`, or `start - history.duration`.
+    pub(crate) began: SimTime,
     pub(crate) truth: Truth,
     pub(crate) events: Vec<EventRecord>,
     /// The number of the last flow run.
     pub(crate) runs: u64,
+    /// The world's accounts in tie order: the platform first. Connected accounts, when
+    /// they arrive, follow in connection order.
+    pub(crate) scopes: Vec<AccountId>,
+    pub(crate) tasks: TaskQueue,
+    pub(crate) generator: Generator,
+    /// Off: the generator stops and scheduled tasks freeze (spec 8.5, 11.2).
+    pub(crate) activity: bool,
+    /// The class of the task running now, if one is.
+    pub(crate) in_task: Option<TaskClass>,
     /// The named random streams drawn from so far.
-    rngs: BTreeMap<&'static str, SimRng>,
+    pub(crate) rngs: BTreeMap<String, SimRng>,
 }
 
 impl World {
+    /// A world at `config.start`. With `history`, the generator first runs from
+    /// `start - history.duration` up to `start` at every rate times `history.scale`.
     pub fn new(config: WorldConfig) -> World {
-        World {
-            now: config.start,
+        let start = config.start;
+        let history = config.history.clone().filter(|h| !h.duration.is_zero());
+        let began = history.as_ref().map_or(start, |h| start.minus(h.duration));
+        let scopes = vec![config.platform_account.clone()];
+        let mut world = World {
+            now: began,
+            began,
+            generator: Generator::new(config.rates.clone(), &scopes),
             config,
             truth: Truth::default(),
             events: Vec::new(),
             runs: 0,
+            scopes,
+            tasks: TaskQueue::default(),
+            activity: true,
+            in_task: None,
             rngs: BTreeMap::new(),
+        };
+        match history {
+            Some(h) => {
+                world.generator.set_scale(h.scale);
+                world.retune();
+                world.run_due(start.minus(std::time::Duration::from_millis(1)));
+                world.now = start;
+                world.generator.set_scale(1.0);
+                world.retune();
+            }
+            None => world.retune(),
         }
+        world
     }
 
     /// The simulated clock.
@@ -58,11 +95,16 @@ impl World {
     }
 
     /// The random stream called `name`, continuing where its last draw left off.
-    pub(crate) fn rng(&mut self, name: &'static str) -> &mut SimRng {
-        let seed = self.config.seed;
-        self.rngs
-            .entry(name)
-            .or_insert_with(|| RngStreams::new(seed).stream(name))
+    pub(crate) fn rng(&mut self, name: &str) -> &mut SimRng {
+        stream(&mut self.rngs, self.config.seed, name)
+    }
+
+    /// The scope's place in tie order.
+    pub(crate) fn scope_rank(&self, scope: &AccountId) -> usize {
+        self.scopes
+            .iter()
+            .position(|s| s == scope)
+            .unwrap_or_else(|| panic!("{scope:?} is not an account of the world"))
     }
 
     /// Runs one flow step in `scope`: every write goes through the `Step`, and the step's
@@ -78,4 +120,17 @@ impl World {
         step.finish();
         r
     }
+}
+
+/// The random stream called `name` among `rngs`, created from `seed` on first use. A free
+/// function so that a caller can draw while it reads other parts of the world.
+pub(crate) fn stream<'a>(
+    rngs: &'a mut BTreeMap<String, SimRng>,
+    seed: u64,
+    name: &str,
+) -> &'a mut SimRng {
+    if !rngs.contains_key(name) {
+        rngs.insert(name.to_owned(), RngStreams::new(seed).stream(name));
+    }
+    rngs.get_mut(name).expect("the stream was just created")
 }

@@ -1,0 +1,303 @@
+//! The one task queue and the clock that runs it (spec 8.5, 11).
+//!
+//! All follow-on work is a timed task in one queue; the generator's next draw per flow sits
+//! beside it. `advance_to` runs both in time order, one at a time, in a loop.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::fmt;
+
+use crate::flows::{Continues, Flow};
+use crate::id::AccountId;
+use crate::time::SimTime;
+use crate::world::World;
+
+/// How a queued task behaves while the world's activity is off (spec 8.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TaskClass {
+    /// Completes a step already announced, changes only objects of that step and queues
+    /// nothing. Runs while activity is off.
+    FillIn,
+    /// Starts new activity. Frozen while activity is off.
+    Scheduled,
+}
+
+/// Why the clock did not move.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClockError {
+    InThePast { now: SimTime, target: SimTime },
+}
+
+impl fmt::Display for ClockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClockError::InThePast { now, target } => write!(
+                f,
+                "cannot move the clock into the past: it is {}, the target is {}",
+                now.rfc3339_millis(),
+                target.rfc3339_millis()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClockError {}
+
+/// A place in time order. At one instant, scopes go in their order (the platform, then
+/// connected accounts in connection order); within a scope, queued tasks go in queue order,
+/// then generator draws in the order of the generator's table.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct Slot {
+    pub(crate) at: SimTime,
+    /// The scope's place in `World::scopes`.
+    pub(crate) scope: usize,
+    pub(crate) kind: SlotKind,
+    /// A task's place in queue order, or a draw's flow in the generator's table.
+    pub(crate) n: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum SlotKind {
+    Task,
+    Draw,
+}
+
+/// A queued flow: it runs in `scope` at `slot.at`, continuing the cause it names.
+struct Task {
+    slot: Slot,
+    scope: AccountId,
+    flow: Flow,
+    continues: Continues,
+}
+
+impl PartialEq for Task {
+    fn eq(&self, other: &Task) -> bool {
+        self.slot == other.slot
+    }
+}
+
+impl Eq for Task {}
+
+impl PartialOrd for Task {
+    fn partial_cmp(&self, other: &Task) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Task {
+    fn cmp(&self, other: &Task) -> Ordering {
+        self.slot.cmp(&other.slot)
+    }
+}
+
+/// The one queue, kept as one heap per class so that the scheduled tasks can freeze while
+/// fill-ins run. Both share the queue order.
+#[derive(Default)]
+pub(crate) struct TaskQueue {
+    fill_in: BinaryHeap<Reverse<Task>>,
+    scheduled: BinaryHeap<Reverse<Task>>,
+    /// The number of tasks queued so far.
+    queued: u64,
+}
+
+impl TaskQueue {
+    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
+    // will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    fn push(
+        &mut self,
+        at: SimTime,
+        scope: (usize, AccountId),
+        class: TaskClass,
+        flow: Flow,
+        continues: Continues,
+    ) {
+        self.queued += 1;
+        let task = Task {
+            slot: Slot {
+                at,
+                scope: scope.0,
+                kind: SlotKind::Task,
+                n: self.queued,
+            },
+            scope: scope.1,
+            flow,
+            continues,
+        };
+        self.heap(class).push(Reverse(task));
+    }
+
+    fn heap(&mut self, class: TaskClass) -> &mut BinaryHeap<Reverse<Task>> {
+        match class {
+            TaskClass::FillIn => &mut self.fill_in,
+            TaskClass::Scheduled => &mut self.scheduled,
+        }
+    }
+
+    fn head(&self, class: TaskClass) -> Option<Slot> {
+        let heap = match class {
+            TaskClass::FillIn => &self.fill_in,
+            TaskClass::Scheduled => &self.scheduled,
+        };
+        heap.peek().map(|Reverse(t)| t.slot)
+    }
+}
+
+/// What runs next.
+#[derive(Clone, Copy)]
+enum Next {
+    Task(TaskClass),
+    Draw,
+}
+
+impl World {
+    /// Queues `flow` in `scope` at `at` (see `Step::queue`).
+    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
+    // will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) fn queue_task(
+        &mut self,
+        at: SimTime,
+        scope: &AccountId,
+        class: TaskClass,
+        flow: Flow,
+        continues: Continues,
+    ) {
+        if cfg!(debug_assertions) && self.in_task == Some(TaskClass::FillIn) {
+            panic!("a FillIn task queued {flow:?}: fill-in tasks must queue nothing (spec 8.5)");
+        }
+        let rank = self.scope_rank(scope);
+        self.tasks
+            .push(at, (rank, scope.clone()), class, flow, continues);
+    }
+
+    /// Moves the clock to `t`, running every runnable task and generator draw due by then in
+    /// time order, each at its due time.
+    pub fn advance_to(&mut self, t: SimTime) -> Result<(), ClockError> {
+        if t < self.now {
+            return Err(ClockError::InThePast {
+                now: self.now,
+                target: t,
+            });
+        }
+        self.run_due(t);
+        self.now = t;
+        Ok(())
+    }
+
+    /// The due time of the earliest runnable task or generator draw: while activity is off,
+    /// only fill-in tasks are runnable.
+    pub fn next_due(&self) -> Option<SimTime> {
+        self.next().map(|(slot, _)| slot.at)
+    }
+
+    /// Off: the generator stops and scheduled tasks freeze; fill-in tasks still run. On:
+    /// the generator draws again from now, and scheduled tasks that fell due meanwhile run
+    /// at once, at the current time, in due order.
+    pub fn set_activity(&mut self, on: bool) {
+        if on == self.activity {
+            return;
+        }
+        self.activity = on;
+        if on {
+            self.arm_generator();
+            self.run_due(self.now);
+        } else {
+            self.disarm_generator();
+        }
+    }
+
+    pub fn activity(&self) -> bool {
+        self.activity
+    }
+
+    /// The `at` of the newest truth entry; the clock's first time if there is none.
+    pub fn last_change_at(&self) -> SimTime {
+        self.truth.last().map_or(self.began, |e| e.at)
+    }
+
+    /// Runs every runnable task and draw due at or before `t`, one at a time in time
+    /// order, each at its due time or at the current time if that is later. Work they queue
+    /// joins the queue; this is a loop, never recursion.
+    pub(crate) fn run_due(&mut self, t: SimTime) {
+        while let Some((slot, next)) = self.next()
+            && slot.at <= t
+        {
+            self.now = self.now.max(slot.at);
+            match next {
+                Next::Task(class) => self.run_task(class),
+                Next::Draw => self.run_draw(),
+            }
+        }
+    }
+
+    /// The earliest runnable slot and what it holds.
+    fn next(&self) -> Option<(Slot, Next)> {
+        let active = |slot: Option<Slot>| slot.filter(|_| self.activity);
+        [
+            (
+                self.tasks.head(TaskClass::FillIn),
+                Next::Task(TaskClass::FillIn),
+            ),
+            (
+                active(self.tasks.head(TaskClass::Scheduled)),
+                Next::Task(TaskClass::Scheduled),
+            ),
+            (active(self.generator.head()), Next::Draw),
+        ]
+        .into_iter()
+        .filter_map(|(slot, next)| Some((slot?, next)))
+        .min_by_key(|&(slot, _)| slot)
+    }
+
+    /// Runs the head task of `class` as a later step of the run it continues. A task whose
+    /// flow fails (its object changed meanwhile) fails before writing and is dropped.
+    fn run_task(&mut self, class: TaskClass) {
+        let Reverse(task) = self.tasks.heap(class).pop().expect("a task is due");
+        self.in_task = Some(class);
+        let _ = self.run_as(&task.scope, task.flow, Some(task.continues));
+        self.in_task = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::{Rates, WorldConfig};
+    use crate::truth::{Cause, Origin};
+
+    fn world() -> World {
+        World::new(WorldConfig {
+            seed: 7,
+            start: SimTime(1_767_225_600_000),
+            silent_changes: true,
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            nested_list_page_size: 10,
+            rates: Rates::default(),
+            history: None,
+        })
+    }
+
+    #[test]
+    #[should_panic(expected = "fill-in tasks must queue nothing")]
+    fn a_fill_in_task_that_queues_panics() {
+        let mut w = world();
+        let scope = w.platform().clone();
+        w.in_task = Some(TaskClass::FillIn);
+        let cause = Cause {
+            flow: "test",
+            run: 0,
+            step: 1,
+            origin: Origin::Time,
+        };
+        w.step(&scope, cause, |s| {
+            s.queue(
+                Duration::from_secs(1),
+                TaskClass::Scheduled,
+                Flow::CreateProduct { name: "x".into() },
+            )
+        });
+    }
+}

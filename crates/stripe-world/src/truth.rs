@@ -1,6 +1,6 @@
 //! The truth log: one append-only entry per write (spec 8.1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::id::AccountId;
@@ -57,11 +57,39 @@ pub struct Entry {
 }
 
 /// The log, with each object's history of `(seq, version, kind)` in `seq` order, so the
-/// state of an object as of a `seq` is a binary search away.
+/// state of an object as of a `seq` is a binary search away, and the IDs of the live objects
+/// per scope and type, so the generator picks one without scanning the world.
 #[derive(Default)]
 pub(crate) struct Truth {
     entries: Vec<Entry>,
     history: BTreeMap<ObjectKey, Vec<(u64, u64, ChangeKind)>>,
+    live: BTreeMap<AccountId, BTreeMap<ObjectType, LiveIds>>,
+}
+
+/// The IDs of the live objects of one scope and type. The order is that of creation, except
+/// that a deletion moves the last ID into the deleted one's place; it depends only on the
+/// sequence of writes, so picks from it replay.
+#[derive(Default)]
+struct LiveIds {
+    ids: Vec<String>,
+    index: HashMap<String, usize>,
+}
+
+impl LiveIds {
+    fn insert(&mut self, id: &str) {
+        self.index.insert(id.to_owned(), self.ids.len());
+        self.ids.push(id.to_owned());
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some(i) = self.index.remove(id) else {
+            return;
+        };
+        self.ids.swap_remove(i);
+        if let Some(moved) = self.ids.get(i) {
+            self.index.insert(moved.clone(), i);
+        }
+    }
 }
 
 impl Truth {
@@ -124,6 +152,19 @@ impl Truth {
             .take_while(move |k| k.scope == *scope && k.ty == ty)
     }
 
+    /// The newest entry.
+    pub(crate) fn last(&self) -> Option<&Entry> {
+        self.entries.last()
+    }
+
+    /// The IDs of the live objects of type `ty` in `scope`, in the order `LiveIds` describes.
+    pub(crate) fn live_ids(&self, scope: &AccountId, ty: ObjectType) -> &[String] {
+        self.live
+            .get(scope)
+            .and_then(|types| types.get(&ty))
+            .map_or(&[], |live| &live.ids)
+    }
+
     /// Appends a write and returns its `seq`. The version follows the object's last one.
     pub(crate) fn append(
         &mut self,
@@ -135,6 +176,18 @@ impl Truth {
         cause: Cause,
     ) -> u64 {
         let seq = self.len() + 1;
+        if kind != ChangeKind::Updated {
+            let live = self
+                .live
+                .entry(key.scope.clone())
+                .or_default()
+                .entry(key.ty)
+                .or_default();
+            match kind {
+                ChangeKind::Created => live.insert(&key.id),
+                _ => live.remove(&key.id),
+            }
+        }
         let history = self.history.entry(key.clone()).or_default();
         let version = history.last().map_or(1, |&(_, v, _)| v + 1);
         history.push((seq, version, kind));

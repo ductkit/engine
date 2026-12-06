@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use ductkit_stripe_world::testing::{Announce, Customer, Evidence, WhenOff, state, with_step};
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, ObjectType, REGISTRY, SimTime, Subject, World, WorldConfig,
-    descriptor,
+    AccountId, Announced, ChangeKind, ObjectType, REGISTRY, Rates, SimTime, Subject, World,
+    WorldConfig, descriptor,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -15,6 +15,8 @@ fn world(silent_changes: bool) -> World {
         silent_changes,
         platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
         nested_list_page_size: 10,
+        rates: Rates::default(),
+        history: None,
     })
 }
 

@@ -1,0 +1,246 @@
+use std::time::{Duration, Instant};
+
+use ductkit_stripe_world::{
+    AccountId, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig,
+};
+
+const START: SimTime = SimTime(1_767_225_600_000);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+fn config(seed: u64, rates: Rates) -> WorldConfig {
+    WorldConfig {
+        seed,
+        start: START,
+        silent_changes: true,
+        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        nested_list_page_size: 10,
+        rates,
+        history: None,
+    }
+}
+
+fn busy_rates() -> Rates {
+    Rates {
+        create_customer: 30.0,
+        update_customer: 10.0,
+        create_product: 5.0,
+        ..Rates::default()
+    }
+}
+
+type Signature = Vec<(u64, SimTime, ObjectKey, u64, ChangeKind)>;
+
+fn signature(w: &World) -> Signature {
+    w.entries(0..w.truth_len())
+        .iter()
+        .map(|e| (e.seq, e.at, e.key.clone(), e.version, e.kind))
+        .collect()
+}
+
+fn advanced(config: WorldConfig, by: Duration) -> World {
+    let mut w = World::new(config);
+    let target = w.now().plus(by);
+    w.advance_to(target).unwrap();
+    w
+}
+
+#[test]
+fn same_config_and_seed_give_the_same_truth_log() {
+    let a = advanced(config(7, busy_rates()), DAY);
+    let b = advanced(config(7, busy_rates()), DAY);
+    let sa = signature(&a);
+    assert!(sa.len() > 500, "{} entries", sa.len());
+    assert!(sa.iter().any(|(.., k)| *k == ChangeKind::Updated));
+    assert!(
+        sa.iter()
+            .any(|(_, _, key, ..)| key.ty == ObjectType::Product)
+    );
+    assert_eq!(sa, signature(&b));
+    let c = advanced(config(8, busy_rates()), DAY);
+    assert_ne!(sa, signature(&c));
+}
+
+#[test]
+fn every_entry_is_at_the_time_its_step_ran() {
+    let w = advanced(config(7, busy_rates()), DAY);
+    let entries = w.entries(0..w.truth_len());
+    assert!(entries.windows(2).all(|p| p[0].at <= p[1].at));
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.at > START && e.at <= START.plus(DAY))
+    );
+    assert!(entries.last().unwrap().at < START.plus(DAY));
+    assert_eq!(w.last_change_at(), entries.last().unwrap().at);
+    assert_eq!(w.now(), START.plus(DAY));
+}
+
+#[test]
+fn changing_one_rate_keeps_other_flows_draws() {
+    let customers = |rates: Rates| {
+        let w = advanced(config(7, rates), DAY);
+        w.entries(0..w.truth_len())
+            .iter()
+            .filter(|e| e.key.ty == ObjectType::Customer && e.kind == ChangeKind::Created)
+            .map(|e| e.at)
+            .collect::<Vec<_>>()
+    };
+    let with = customers(busy_rates());
+    let without = customers(Rates {
+        create_product: 0.0,
+        ..busy_rates()
+    });
+    assert!(with.len() > 100);
+    assert_eq!(with, without);
+}
+
+#[test]
+fn set_rates_takes_effect_from_now() {
+    let mut w = World::new(config(7, Rates::default()));
+    w.advance_to(START.plus(DAY)).unwrap();
+    assert_eq!(w.truth_len(), 0);
+    w.set_rates(Rates {
+        create_customer: 10.0,
+        ..Rates::default()
+    });
+    assert!(w.next_due().is_some_and(|t| t > START.plus(DAY)));
+    w.advance_to(START.plus(2 * DAY)).unwrap();
+    assert!(w.truth_len() > 100);
+    w.set_rates(Rates::default());
+    assert_eq!(w.next_due(), None);
+}
+
+#[test]
+fn every_generated_flow_runs() {
+    let rates = Rates {
+        create_customer: 10.0,
+        update_customer: 5.0,
+        delete_customer: 2.0,
+        create_product: 5.0,
+        update_product: 3.0,
+        archive_product: 1.0,
+        delete_product: 2.0,
+        create_price: 5.0,
+        update_price: 3.0,
+        archive_price: 1.0,
+        // Flows not built yet are accepted and ignored.
+        start_subscription: 4.0,
+        checkout: 4.0,
+        ..Rates::default()
+    };
+    let w = advanced(config(7, rates), 2 * DAY);
+    let entries = w.entries(0..w.truth_len());
+    for flow in [
+        "create_customer",
+        "update_customer",
+        "delete_customer",
+        "create_product",
+        "update_product",
+        "archive_product",
+        "delete_product",
+        "create_price",
+        "update_price",
+        "archive_price",
+    ] {
+        assert!(
+            entries.iter().any(|e| e.cause.flow == flow),
+            "{flow} never wrote"
+        );
+    }
+}
+
+#[test]
+fn history_entries_precede_start() {
+    let rates = Rates {
+        create_customer: 5.0,
+        update_customer: 2.0,
+        ..Rates::default()
+    };
+    let w = World::new(WorldConfig {
+        history: Some(HistoryConfig {
+            duration: 2 * DAY,
+            scale: 1.0,
+        }),
+        ..config(7, rates)
+    });
+    assert_eq!(w.now(), START);
+    let entries = w.entries(0..w.truth_len());
+    assert!(entries.len() > 100, "{} entries", entries.len());
+    let earliest = SimTime(START.0 - (2 * DAY).as_millis() as i64);
+    assert!(entries.iter().all(|e| e.at >= earliest && e.at < START));
+}
+
+#[test]
+fn history_scale_multiplies_every_rate() {
+    let rates = Rates {
+        create_customer: 5.0,
+        ..Rates::default()
+    };
+    let history = |scale| {
+        World::new(WorldConfig {
+            history: Some(HistoryConfig {
+                duration: 4 * DAY,
+                scale,
+            }),
+            ..config(7, rates.clone())
+        })
+        .truth_len()
+    };
+    let (normal, scaled) = (history(1.0), history(0.1));
+    assert!(normal > 300 && scaled < normal / 4, "{normal} vs {scaled}");
+}
+
+#[test]
+fn empty_world_stays_empty() {
+    let mut w = World::new(config(7, Rates::default()));
+    assert_eq!(w.next_due(), None);
+    w.advance_to(START.plus(30 * DAY)).unwrap();
+    assert_eq!(w.truth_len(), 0);
+    assert_eq!(w.next_due(), None);
+    assert_eq!(w.now(), START.plus(30 * DAY));
+}
+
+#[test]
+fn a_400_day_step_completes() {
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let rates = Rates {
+                create_customer: 20.0,
+                update_customer: 20.0,
+                ..Rates::default()
+            };
+            let mut w = World::new(config(7, rates));
+            let began = Instant::now();
+            w.advance_to(START.plus(400 * DAY)).unwrap();
+            (w.truth_len(), began.elapsed())
+        })
+        .unwrap();
+    let (len, took) = handle.join().expect("the 400-day step returns");
+    println!("400 days: {len} entries in {took:?}");
+    assert!(len > 300_000, "{len} entries");
+}
+
+#[test]
+fn pagination_write_is_refused_while_activity_is_off() {
+    let mut w = World::new(config(7, Rates::default()));
+    let scope = w.platform().clone();
+    w.set_activity(false);
+    assert_eq!(w.pagination_write(&scope, ObjectType::Customer), None);
+    assert_eq!(w.truth_len(), 0);
+
+    w.set_activity(true);
+    // No customer yet: one is created.
+    let run = w
+        .pagination_write(&scope, ObjectType::Customer)
+        .expect("a write while active");
+    assert_eq!(run.flow, "create_customer");
+    // Now one exists: it is updated, and the update changes something.
+    let run = w
+        .pagination_write(&scope, ObjectType::Customer)
+        .expect("a write while active");
+    assert_eq!(run.flow, "update_customer");
+    let last = w.entries(w.truth_len() - 1..w.truth_len())[0].clone();
+    assert_eq!(last.kind, ChangeKind::Updated);
+    assert_eq!(w.events().last().unwrap().ty, "customer.updated");
+}

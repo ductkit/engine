@@ -5,6 +5,8 @@
 mod catalog;
 mod customers;
 
+use std::fmt;
+
 use crate::events::EventRecord;
 use crate::id::{AccountId, new_id};
 use crate::registry::{Model, ObjectKey, ObjectType, descriptor};
@@ -155,24 +157,72 @@ pub enum FlowError {
     UnknownScope(AccountId),
 }
 
+impl fmt::Display for FlowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FlowError::NoSuchObject(k) => {
+                write!(f, "no {:?} {} in {}", k.ty, k.id, k.scope.as_str())
+            }
+            FlowError::Deleted(k) => {
+                write!(f, "{:?} {} in {} is deleted", k.ty, k.id, k.scope.as_str())
+            }
+            FlowError::Refused(reason) => write!(f, "refused: {reason}"),
+            FlowError::UnknownScope(scope) => {
+                write!(f, "{} is not an account of the world", scope.as_str())
+            }
+        }
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+/// The step a queued flow continues: its writes carry this flow name and run number, and
+/// its first step is `step + 1` (spec 8.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Continues {
+    pub(crate) flow: &'static str,
+    pub(crate) run: u64,
+    pub(crate) step: u32,
+}
+
 impl World {
     /// Runs `flow` in `scope` under the next run number.
     pub fn run(&mut self, scope: &AccountId, flow: Flow) -> Result<FlowRun, FlowError> {
+        self.run_as(scope, flow, None)
+    }
+
+    /// Runs `flow` in `scope`: under the next run number, or, for a queued task, as the
+    /// later steps of the run it continues, caused by time.
+    pub(crate) fn run_as(
+        &mut self,
+        scope: &AccountId,
+        flow: Flow,
+        continues: Option<Continues>,
+    ) -> Result<FlowRun, FlowError> {
         // Until Connect accounts exist, the platform is the world's only account.
         if *scope != self.config.platform_account {
             return Err(FlowError::UnknownScope(scope.clone()));
         }
         let decl = flow.decl();
-        self.runs += 1;
-        let run = self.runs;
+        let (cause_flow, run, first_step, origin) = match continues {
+            None => {
+                self.runs += 1;
+                (decl.name, self.runs, 0, None)
+            }
+            Some(c) => (c.flow, c.run, c.step, Some(Origin::Time)),
+        };
         let first_seq = self.truth.len();
+        let first_event = self.events.len();
         let mut cx = Run {
             world: self,
             scope: scope.clone(),
             decl,
+            cause_flow,
             run,
+            first_step,
+            origin,
         };
-        match flow {
+        let result = match flow {
             Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
             Flow::UpdateCustomer { id, change } => customers::update(&mut cx, &id, change),
             Flow::DeleteCustomer { id } => customers::delete(&mut cx, &id),
@@ -188,7 +238,15 @@ impl World {
             } => catalog::create_price(&mut cx, product, unit_amount, currency, recurring),
             Flow::UpdatePrice { id, nickname } => catalog::update_price(&mut cx, &id, nickname),
             Flow::ArchivePrice { id } => catalog::archive_price(&mut cx, &id),
-        }?;
+        };
+        if let Err(e) = result {
+            debug_assert!(
+                self.truth.len() == first_seq && self.events.len() == first_event,
+                "{} failed with {e:?} after it wrote: a flow fails before its first write",
+                decl.name
+            );
+            return Err(e);
+        }
         let created = self
             .truth
             .entries(first_seq..self.truth.len())
@@ -208,8 +266,15 @@ impl World {
 pub(crate) struct Run<'w> {
     world: &'w mut World,
     scope: AccountId,
+    /// The running flow's declaration, whose steps its events are sorted by.
     decl: &'static FlowDecl,
+    /// The flow name the writes' cause carries: `decl.name`, or the flow a task continues.
+    cause_flow: &'static str,
     run: u64,
+    /// The cause's step number before the flow's step 1: 0, or the step a task continues.
+    first_step: u32,
+    /// Overrides the declared origin: a queued task's steps are caused by time.
+    origin: Option<Origin>,
 }
 
 impl Run<'_> {
@@ -255,10 +320,10 @@ impl Run<'_> {
     pub(crate) fn step<R>(&mut self, n: u32, f: impl FnOnce(&mut Step<'_>) -> R) -> R {
         let decl = &self.decl.steps[n as usize - 1];
         let cause = Cause {
-            flow: self.decl.name,
+            flow: self.cause_flow,
             run: self.run,
-            step: n,
-            origin: decl.origin,
+            step: self.first_step + n,
+            origin: self.origin.unwrap_or(decl.origin),
         };
         let first_event = self.world.events.len();
         let first_seq = self.world.truth.len();
@@ -273,8 +338,10 @@ impl Run<'_> {
 /// references to them. In debug and test builds, panics if the events do not fit the
 /// declaration: `One` exactly once, `Opt` zero or once, `Each` zero or more.
 ///
-/// Each event fills the first declared slot with its name that still has room, so a name
-/// declared twice (a second `invoice.updated`) fills its slots in emission order.
+/// Each event fills the first declared `One` slot with its name that is still empty, else
+/// the first `Opt` or `Each` slot with its name that still has room. So a name declared
+/// twice (a second `invoice.updated`) fills its slots in emission order, and with
+/// `[Opt(x), One(x)]` a single `x` fills the `One`.
 fn order_step_events(
     world: &mut World,
     first_event: usize,
@@ -286,10 +353,14 @@ fn order_step_events(
     let mut filled = vec![0usize; declared.len()];
     let mut slots = Vec::new();
     for e in &world.events[first_event..] {
-        let slot = declared
-            .iter()
-            .zip(&filled)
-            .position(|(ev, &k)| ev.name() == e.ty && (matches!(ev, Ev::Each(_)) || k == 0));
+        let room = |ev: &Ev, k: usize| ev.name() == e.ty && (matches!(ev, Ev::Each(_)) || k == 0);
+        let first = |one: bool| {
+            declared
+                .iter()
+                .zip(&filled)
+                .position(|(ev, &k)| matches!(ev, Ev::One(_)) == one && room(ev, k))
+        };
+        let slot = first(true).or_else(|| first(false));
         match slot {
             Some(i) => {
                 filled[i] += 1;
@@ -353,7 +424,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::config::WorldConfig;
+    use crate::config::{Rates, WorldConfig};
     use crate::types::customer::Customer;
     use crate::write::Announce;
 
@@ -386,7 +457,23 @@ mod tests {
             silent_changes: true,
             platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
             nested_list_page_size: 10,
+            rates: Rates::default(),
+            history: None,
         })
+    }
+
+    /// A direct run of `decl` with run number 1.
+    fn run_of<'w>(w: &'w mut World, decl: &'static FlowDecl) -> Run<'w> {
+        let scope = w.platform().clone();
+        Run {
+            world: w,
+            scope,
+            decl,
+            cause_flow: decl.name,
+            run: 1,
+            first_step: 0,
+            origin: None,
+        }
     }
 
     fn customer(id: &str) -> Customer {
@@ -410,13 +497,7 @@ mod tests {
 
     /// Runs `SYNTHETIC` step 1 (creating `cus_a` and `cus_b`), then step 2 with `f`.
     fn run_synthetic(w: &mut World, f: impl FnOnce(&mut Step<'_>)) {
-        let scope = w.platform().clone();
-        let mut run = Run {
-            world: w,
-            scope,
-            decl: &SYNTHETIC,
-            run: 1,
-        };
+        let mut run = run_of(w, &SYNTHETIC);
         run.step(1, |s| {
             s.create("cus_a".into(), customer("cus_a"), CREATED);
             s.create("cus_b".into(), customer("cus_b"), CREATED);
@@ -490,16 +571,37 @@ mod tests {
     #[should_panic(expected = "does not allow")]
     fn an_undeclared_event_panics() {
         let mut w = world();
-        let scope = w.platform().clone();
-        let mut run = Run {
-            world: &mut w,
-            scope,
-            decl: &SYNTHETIC,
-            run: 1,
-        };
+        let mut run = run_of(&mut w, &SYNTHETIC);
         run.step(1, |s| {
             s.create("cus_a".into(), customer("cus_a"), CREATED);
             s.update::<Customer>("cus_a", |c| c.balance = 1, UPDATED);
         });
+    }
+
+    static OPT_THEN_ONE: FlowDecl = FlowDecl {
+        name: "opt_then_one",
+        steps: &[StepDecl {
+            name: "create",
+            origin: Origin::Request,
+            events: &[Ev::Opt("customer.created"), Ev::One("customer.created")],
+            tag: FROM_V1,
+        }],
+    };
+
+    #[test]
+    fn a_name_declared_twice_fills_its_one_slot_first() {
+        let mut w = world();
+        let mut run = run_of(&mut w, &OPT_THEN_ONE);
+        run.step(1, |s| s.create("cus_a".into(), customer("cus_a"), CREATED));
+        assert_eq!(w.events().len(), 1);
+
+        // Two fill both slots.
+        let mut w = world();
+        let mut run = run_of(&mut w, &OPT_THEN_ONE);
+        run.step(1, |s| {
+            s.create("cus_a".into(), customer("cus_a"), CREATED);
+            s.create("cus_b".into(), customer("cus_b"), CREATED);
+        });
+        assert_eq!(w.events().len(), 2);
     }
 }

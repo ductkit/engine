@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use ductkit_stripe_world::{
-    AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, ObjectType, Recurring,
-    SimTime, World, WorldConfig, claims, flow_decls,
+    AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, ObjectType, Rates,
+    Recurring, SimTime, World, WorldConfig, claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -14,6 +14,8 @@ fn world() -> World {
         silent_changes: true,
         platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
         nested_list_page_size: 10,
+        rates: Rates::default(),
+        history: None,
     })
 }
 
@@ -103,28 +105,38 @@ const CASES: &[Case] = &[
 ];
 
 /// Whether `names` fit `declared`: `One` exactly once, `Opt` zero or once, `Each` zero or
-/// more, in declaration order.
+/// more, in declaration order. `Opt` and `Each` take only what the later slots can spare,
+/// so `[Opt(x), One(x)]` fits a single `x`.
 fn fits(declared: &[Ev], names: &[&str]) -> bool {
-    let mut rest = names;
-    for ev in declared {
-        match *ev {
-            Ev::One(n) => match rest.split_first() {
-                Some((&first, tail)) if first == n => rest = tail,
-                _ => return false,
-            },
-            Ev::Opt(n) => {
-                if rest.first() == Some(&n) {
-                    rest = &rest[1..];
+    let Some((ev, later)) = declared.split_first() else {
+        return names.is_empty();
+    };
+    match *ev {
+        Ev::One(n) => names.first() == Some(&n) && fits(later, &names[1..]),
+        Ev::Opt(n) => fits(later, names) || (names.first() == Some(&n) && fits(later, &names[1..])),
+        Ev::Each(n) => {
+            let mut taken = 0;
+            loop {
+                if fits(later, &names[taken..]) {
+                    return true;
                 }
-            }
-            Ev::Each(n) => {
-                while rest.first() == Some(&n) {
-                    rest = &rest[1..];
+                if names.get(taken) != Some(&n) {
+                    return false;
                 }
+                taken += 1;
             }
         }
     }
-    rest.is_empty()
+}
+
+#[test]
+fn fits_lets_a_one_take_a_name_an_earlier_opt_also_declares() {
+    let x = "customer.updated";
+    assert!(fits(&[Ev::Opt(x), Ev::One(x)], &[x]));
+    assert!(fits(&[Ev::Opt(x), Ev::One(x)], &[x, x]));
+    assert!(!fits(&[Ev::Opt(x), Ev::One(x)], &[x, x, x]));
+    assert!(!fits(&[Ev::Opt(x), Ev::One(x)], &[]));
+    assert!(fits(&[Ev::Each(x), Ev::One(x)], &[x, x, x]));
 }
 
 #[test]
@@ -160,7 +172,10 @@ fn every_flow_emits_what_it_declares() {
             let entry = &w.entries(seq - 1..seq)[0];
             assert_eq!(entry.cause.flow, *name);
             assert_eq!(entry.cause.run, run.run);
-            assert_eq!(entry.cause.origin, decl.steps[0].origin);
+            assert_eq!(
+                entry.cause.origin,
+                decl.steps[entry.cause.step as usize - 1].origin
+            );
             by_step.entry(entry.cause.step).or_default().push(e.ty);
         }
         assert!(

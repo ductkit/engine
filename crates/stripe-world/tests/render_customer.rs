@@ -5,7 +5,7 @@ use ductkit_stripe_schema::spec::schema_fields;
 use ductkit_stripe_schema::validator::validate_schema;
 use ductkit_stripe_world::testing::{Address, Announce, Customer, with_step};
 use ductkit_stripe_world::{
-    AccountId, ExpandTree, Found, ObjectType, Presence, SimTime, View, World, WorldConfig,
+    AccountId, ExpandTree, Found, ObjectType, Presence, Rates, SimTime, View, World, WorldConfig,
     field_presence, render, render_deleted,
 };
 use serde_json::{Value, json};
@@ -22,6 +22,8 @@ fn world() -> World {
         silent_changes: true,
         platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
         nested_list_page_size: 10,
+        rates: Rates::default(),
+        history: None,
     })
 }
 

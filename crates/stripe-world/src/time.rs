@@ -20,6 +20,12 @@ impl SimTime {
         SimTime(self.0.saturating_add(ms))
     }
 
+    /// This time minus `d`, saturating instead of overflowing.
+    pub fn minus(self, d: Duration) -> SimTime {
+        let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        SimTime(self.0.saturating_sub(ms))
+    }
+
     /// RFC 3339 in UTC with millisecond precision, e.g. `2026-01-01T00:00:00.123Z`.
     pub fn rfc3339_millis(self) -> String {
         DateTime::from_timestamp_millis(self.0)
@@ -46,6 +52,11 @@ mod tests {
         assert_eq!(SimTime(-1).unix_seconds(), -1);
         assert_eq!(SimTime(1999).unix_seconds(), 1);
         assert_eq!(SimTime(10).plus(Duration::from_millis(5)), SimTime(15));
+        assert_eq!(SimTime(10).minus(Duration::from_millis(15)), SimTime(-5));
+        assert_eq!(
+            SimTime(i64::MIN).minus(Duration::from_secs(1)),
+            SimTime(i64::MIN)
+        );
         assert_eq!(
             SimTime(i64::MAX).plus(Duration::from_secs(1)),
             SimTime(i64::MAX)

@@ -6,11 +6,13 @@ mod config;
 mod dist;
 mod events;
 mod flows;
+mod generator;
 mod id;
 mod registry;
 mod render;
 mod rng;
 mod tags;
+mod tasks;
 mod time;
 mod truth;
 mod types;
@@ -18,7 +20,7 @@ mod view;
 mod world;
 mod write;
 
-pub use config::WorldConfig;
+pub use config::{HistoryConfig, Rates, WorldConfig};
 pub use dist::Distribution;
 pub use events::{EventRecord, Subject};
 pub use flows::{CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, StepDecl, flow_decls};
@@ -30,6 +32,7 @@ pub use registry::{
 pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
 pub use rng::{RngStreams, SimRng};
 pub use tags::{Claim, Tag, claims};
+pub use tasks::{ClockError, TaskClass};
 pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
 pub use types::price::{Interval, Recurring};
@@ -45,7 +48,11 @@ pub use write::{Evidence, WhenOff};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing {
+    use std::time::Duration;
+
+    use crate::flows::Flow;
     use crate::registry::Model;
+    use crate::tasks::TaskClass;
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
@@ -62,6 +69,12 @@ pub mod testing {
             origin: Origin::Request,
         };
         world.step(&scope, cause, f)
+    }
+
+    /// Queues `flow` as a task of `class` due `after` from now, from a `with_step` step
+    /// (cause `test`, run 0, step 0): the task runs as step 1 of that run.
+    pub fn queue(world: &mut World, after: Duration, class: TaskClass, flow: Flow) {
+        with_step(world, |s| s.queue(after, class, flow));
     }
 
     /// The entry's state, if it is a `T`.

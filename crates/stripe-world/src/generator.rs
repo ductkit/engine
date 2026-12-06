@@ -1,0 +1,408 @@
+//! The rate-driven generator (spec 8.5): per scope and flow, arrivals form a Poisson process
+//! at the flow's hourly rate, drawn from the stream `"{scope}/generate/{flow}"` alone, so
+//! changing one rate leaves every other flow's draws as they were.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::time::Duration;
+
+use crate::config::Rates;
+use crate::flows::{CustomerChange, Flow, FlowError, FlowRun};
+use crate::id::AccountId;
+use crate::registry::ObjectType;
+use crate::rng::SimRng;
+use crate::tasks::{Slot, SlotKind};
+use crate::time::SimTime;
+use crate::truth::Truth;
+use crate::types::price::{Interval, Recurring};
+use crate::world::{World, stream};
+
+/// One flow the generator draws: its name (the last part of its stream's name), its rate,
+/// and how a draw picks its parameters (`None`: the draw does nothing).
+struct Generated {
+    name: &'static str,
+    rate: fn(&Rates) -> f64,
+    pick: fn(&mut Pick<'_>) -> Option<Flow>,
+}
+
+/// Every flow the generator draws, in tie order. The rates of flows not built yet are
+/// accepted and ignored until the task that builds the flow adds its line here:
+/// `start_subscription`, `cancel_subscription`, `update_subscription`, `one_off_invoice`,
+/// `update_invoice`, `create_invoice_item`, `delete_invoice_item`, `one_off_payment`,
+/// `refund`, `detach_payment_method`, `checkout`.
+static GENERATED: &[Generated] = &[
+    Generated {
+        name: "create_customer",
+        rate: |r| r.create_customer,
+        pick: create_customer,
+    },
+    Generated {
+        name: "update_customer",
+        rate: |r| r.update_customer,
+        pick: update_customer,
+    },
+    Generated {
+        name: "delete_customer",
+        rate: |r| r.delete_customer,
+        pick: |p| {
+            let id = p.live(ObjectType::Customer)?;
+            Some(Flow::DeleteCustomer { id })
+        },
+    },
+    Generated {
+        name: "create_product",
+        rate: |r| r.create_product,
+        pick: create_product,
+    },
+    Generated {
+        name: "update_product",
+        rate: |r| r.update_product,
+        pick: update_product,
+    },
+    Generated {
+        name: "archive_product",
+        rate: |r| r.archive_product,
+        pick: |p| {
+            let id = p.live(ObjectType::Product)?;
+            Some(Flow::ArchiveProduct { id })
+        },
+    },
+    Generated {
+        name: "delete_product",
+        rate: |r| r.delete_product,
+        pick: |p| {
+            let id = p.live(ObjectType::Product)?;
+            Some(Flow::DeleteProduct { id })
+        },
+    },
+    Generated {
+        name: "create_price",
+        rate: |r| r.create_price,
+        pick: create_price,
+    },
+    Generated {
+        name: "update_price",
+        rate: |r| r.update_price,
+        pick: update_price,
+    },
+    Generated {
+        name: "archive_price",
+        rate: |r| r.archive_price,
+        pick: |p| {
+            let id = p.live(ObjectType::Price)?;
+            Some(Flow::ArchivePrice { id })
+        },
+    },
+];
+
+/// The generator's state: the configured rates, the current multiplier (history's `scale`,
+/// otherwise 1), and per scope and flow the rate in force and the pending draw.
+pub(crate) struct Generator {
+    rates: Rates,
+    scale: f64,
+    /// `lanes[scope][flow]`, scopes in `World::scopes` order, flows in `GENERATED` order.
+    lanes: Vec<Vec<Lane>>,
+    /// The pending draws; exactly the lanes whose `due` is set.
+    pending: BinaryHeap<Reverse<Slot>>,
+    /// Counts generated values, so that an update always changes something.
+    serial: u64,
+}
+
+struct Lane {
+    /// Draws per simulated hour; 0 draws nothing.
+    rate: f64,
+    stream: String,
+    due: Option<SimTime>,
+}
+
+impl Generator {
+    /// A generator with every lane at rate 0; `World::retune` applies `rates`.
+    pub(crate) fn new(rates: Rates, scopes: &[AccountId]) -> Generator {
+        Generator {
+            rates,
+            scale: 1.0,
+            lanes: scopes.iter().map(Generator::lanes).collect(),
+            pending: BinaryHeap::new(),
+            serial: 0,
+        }
+    }
+
+    fn lanes(scope: &AccountId) -> Vec<Lane> {
+        GENERATED
+            .iter()
+            .map(|g| Lane {
+                rate: 0.0,
+                stream: format!("{}/generate/{}", scope.as_str(), g.name),
+                due: None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn head(&self) -> Option<Slot> {
+        self.pending.peek().map(|Reverse(slot)| *slot)
+    }
+
+    pub(crate) fn set_scale(&mut self, scale: f64) {
+        self.scale = scale;
+    }
+}
+
+impl World {
+    /// Replaces the generator's rates from the current time on. A flow whose rate did not
+    /// change keeps its pending draw.
+    pub fn set_rates(&mut self, rates: Rates) {
+        self.generator.rates = rates;
+        self.retune();
+    }
+
+    /// Runs one flow that touches `ty` in `scope`, as a pagination write fault asks
+    /// (spec 10, 11.2): for a customer, an update of a random live one (a creation if there
+    /// is none); for a product or a price, an update of a random live one. `None` while
+    /// activity is off, or when there is nothing to update; later tasks add their types.
+    pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
+        if !self.activity {
+            return None;
+        }
+        let name = format!("{}/pagination_write", scope.as_str());
+        let mut pick = Pick {
+            rng: stream(&mut self.rngs, self.config.seed, &name),
+            truth: &self.truth,
+            scope,
+            serial: &mut self.generator.serial,
+        };
+        let flow = match ty {
+            ObjectType::Customer => {
+                update_customer(&mut pick).or_else(|| create_customer(&mut pick))
+            }
+            ObjectType::Product => update_product(&mut pick),
+            ObjectType::Price => update_price(&mut pick),
+            _ => None,
+        }?;
+        self.run(scope, flow).ok()
+    }
+
+    /// Applies the rates times the scale to every lane. A lane whose rate changed drops its
+    /// pending draw and, while activity is on, draws its next arrival from now.
+    pub(crate) fn retune(&mut self) {
+        for scope in 0..self.generator.lanes.len() {
+            for (flow, g) in GENERATED.iter().enumerate() {
+                let rate = (g.rate)(&self.generator.rates) * self.generator.scale;
+                let lane = &mut self.generator.lanes[scope][flow];
+                if lane.rate == rate {
+                    continue;
+                }
+                lane.rate = rate;
+                if lane.due.take().is_some() {
+                    self.generator
+                        .pending
+                        .retain(|Reverse(s)| (s.scope, s.n) != (scope, flow as u64));
+                }
+                if self.activity {
+                    self.arm(scope, flow);
+                }
+            }
+        }
+    }
+
+    /// Draws the next arrival of every lane without one.
+    pub(crate) fn arm_generator(&mut self) {
+        for scope in 0..self.generator.lanes.len() {
+            for flow in 0..GENERATED.len() {
+                if self.generator.lanes[scope][flow].due.is_none() {
+                    self.arm(scope, flow);
+                }
+            }
+        }
+    }
+
+    /// Drops every pending draw.
+    pub(crate) fn disarm_generator(&mut self) {
+        self.generator.pending.clear();
+        for lane in self.generator.lanes.iter_mut().flatten() {
+            lane.due = None;
+        }
+    }
+
+    /// Draws the lane's next arrival after now: an exponential gap with mean `1 h / rate`.
+    /// A lane at rate 0 has no pending draw.
+    fn arm(&mut self, scope: usize, flow: usize) {
+        let lane = &self.generator.lanes[scope][flow];
+        let rate = lane.rate;
+        if !(rate.is_finite() && rate > 0.0) {
+            return;
+        }
+        let rng = stream(&mut self.rngs, self.config.seed, &lane.stream);
+        let hours = -(1.0 - rng.uniform()).ln() / rate;
+        let ms = (hours * 3_600_000.0).round().clamp(1.0, 1e15) as u64;
+        let at = self.now.plus(Duration::from_millis(ms));
+        self.generator.lanes[scope][flow].due = Some(at);
+        self.generator.pending.push(Reverse(Slot {
+            at,
+            scope,
+            kind: SlotKind::Draw,
+            n: flow as u64,
+        }));
+    }
+
+    /// Runs the earliest pending draw at the current time, then draws the lane's next.
+    pub(crate) fn run_draw(&mut self) {
+        let Reverse(slot) = self.generator.pending.pop().expect("a draw is due");
+        let (scope_rank, flow) = (slot.scope, slot.n as usize);
+        self.generator.lanes[scope_rank][flow].due = None;
+        let scope = self.scopes[scope_rank].clone();
+        let g = &GENERATED[flow];
+        let mut pick = Pick {
+            rng: stream(
+                &mut self.rngs,
+                self.config.seed,
+                &self.generator.lanes[scope_rank][flow].stream,
+            ),
+            truth: &self.truth,
+            scope: &scope,
+            serial: &mut self.generator.serial,
+        };
+        if let Some(chosen) = (g.pick)(&mut pick) {
+            match self.run(&scope, chosen) {
+                Ok(_) | Err(FlowError::Refused(_)) => {}
+                Err(e) => panic!("the generator's {} draw failed: {e}", g.name),
+            }
+        }
+        self.arm(scope_rank, flow);
+    }
+}
+
+/// What a draw picks its parameters from: its stream and the live objects of its scope.
+struct Pick<'a> {
+    rng: &'a mut SimRng,
+    truth: &'a Truth,
+    scope: &'a AccountId,
+    serial: &'a mut u64,
+}
+
+impl Pick<'_> {
+    /// A random live object of type `ty`, if there is one.
+    fn live(&mut self, ty: ObjectType) -> Option<String> {
+        let ids = self.truth.live_ids(self.scope, ty);
+        (!ids.is_empty()).then(|| self.rng.pick(ids).clone())
+    }
+
+    /// A number no earlier generated value has.
+    fn serial(&mut self) -> u64 {
+        *self.serial += 1;
+        *self.serial
+    }
+
+    /// A person's name, unique to this world.
+    fn person(&mut self) -> (String, String) {
+        const FIRST: &[&str] = &[
+            "Ada", "Ben", "Chloe", "Dev", "Elena", "Femi", "Grace", "Hugo", "Ines", "Jun",
+        ];
+        const LAST: &[&str] = &[
+            "Okafor", "Silva", "Novak", "Tanaka", "Moreau", "Kowalski", "Haddad", "Larsen",
+        ];
+        let first = *self.rng.pick(FIRST);
+        let last = *self.rng.pick(LAST);
+        let n = self.serial();
+        (
+            format!("{first} {last} {n}"),
+            format!(
+                "{}.{}{n}@example.com",
+                first.to_lowercase(),
+                last.to_lowercase()
+            ),
+        )
+    }
+
+    /// A product name, unique to this world.
+    fn product_name(&mut self) -> String {
+        const ADJ: &[&str] = &["Basic", "Pro", "Team", "Enterprise", "Starter", "Plus"];
+        const NOUN: &[&str] = &["plan", "seat", "add-on", "bundle", "license"];
+        let adj = *self.rng.pick(ADJ);
+        let noun = *self.rng.pick(NOUN);
+        format!("{adj} {noun} {}", self.serial())
+    }
+}
+
+fn create_customer(p: &mut Pick<'_>) -> Option<Flow> {
+    let (name, email) = p.person();
+    Some(Flow::CreateCustomer {
+        email: Some(email),
+        name: Some(name),
+    })
+}
+
+/// A new name, which no customer has yet, so the update always changes something.
+fn update_customer(p: &mut Pick<'_>) -> Option<Flow> {
+    let id = p.live(ObjectType::Customer)?;
+    let (name, _) = p.person();
+    Some(Flow::UpdateCustomer {
+        id,
+        change: CustomerChange {
+            name: Some(Some(name)),
+            ..CustomerChange::default()
+        },
+    })
+}
+
+fn create_product(p: &mut Pick<'_>) -> Option<Flow> {
+    Some(Flow::CreateProduct {
+        name: p.product_name(),
+    })
+}
+
+fn update_product(p: &mut Pick<'_>) -> Option<Flow> {
+    let id = p.live(ObjectType::Product)?;
+    Some(Flow::UpdateProduct {
+        id,
+        name: p.product_name(),
+    })
+}
+
+fn create_price(p: &mut Pick<'_>) -> Option<Flow> {
+    const AMOUNTS: &[i64] = &[500, 999, 1999, 4900, 9900];
+    const CURRENCIES: &[&str] = &["usd", "eur", "gbp"];
+    let product = p.live(ObjectType::Product)?;
+    let unit_amount = *p.rng.pick(AMOUNTS);
+    let currency = (*p.rng.pick(CURRENCIES)).to_owned();
+    let recurring = match p.rng.range(0..=2) {
+        0 => None,
+        1 => Some(Interval::Month),
+        _ => Some(Interval::Year),
+    }
+    .map(|interval| Recurring {
+        interval,
+        interval_count: 1,
+    });
+    Some(Flow::CreatePrice {
+        product,
+        unit_amount,
+        currency,
+        recurring,
+    })
+}
+
+fn update_price(p: &mut Pick<'_>) -> Option<Flow> {
+    let id = p.live(ObjectType::Price)?;
+    Some(Flow::UpdatePrice {
+        id,
+        nickname: format!("Price {}", p.serial()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::flows::flow_decls;
+
+    #[test]
+    fn every_generated_flow_is_a_declared_flow() {
+        let declared: Vec<&str> = flow_decls().iter().map(|d| d.name).collect();
+        let names: BTreeSet<&str> = GENERATED.iter().map(|g| g.name).collect();
+        assert_eq!(names.len(), GENERATED.len(), "a flow is listed twice");
+        for name in names {
+            assert!(declared.contains(&name), "{name} is not a declared flow");
+        }
+    }
+}
