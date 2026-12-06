@@ -1,15 +1,17 @@
 //! The simulated Stripe world: time, randomness and IDs, the type registry, the truth log
-//! and the one write interface.
+//! and the one write interface; views of the world and rendering into Stripe JSON.
 
 mod config;
 mod dist;
 mod events;
 mod id;
 mod registry;
+mod render;
 mod rng;
 mod time;
 mod truth;
 mod types;
+mod view;
 mod world;
 mod write;
 
@@ -21,9 +23,11 @@ pub use registry::{
     DeleteStyle, Embedded, ExpandPath, ListEndpoint, ObjectKey, ObjectType, Order, Parent,
     REGISTRY, SubList, TypeDescriptor, descriptor,
 };
+pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
 pub use rng::{RngStreams, SimRng};
 pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
+pub use view::{Found, Obj, View};
 pub use world::World;
 pub use write::{Evidence, WhenOff};
 
@@ -39,7 +43,7 @@ pub mod testing {
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
-    pub use crate::types::customer::Customer;
+    pub use crate::types::customer::{Address, Customer};
     pub use crate::write::{Announce, Evidence, Step, WhenOff};
 
     /// Runs `f` as one step in the platform's scope.

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::registry::{Object, ObjectKey};
+use crate::id::AccountId;
+use crate::registry::{Object, ObjectKey, ObjectType};
 use crate::time::SimTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +90,32 @@ impl Truth {
         self.latest(key)
             .filter(|e| e.kind != ChangeKind::Deleted)
             .map(|e| &e.state)
+    }
+
+    /// The object's last entry with a `seq` up to `seq`, deleted or not, and the `seq` of its
+    /// creation; `None` if the object did not exist yet.
+    pub(crate) fn as_of(&self, key: &ObjectKey, seq: u64) -> Option<(&Entry, u64)> {
+        let history = self.history.get(key)?;
+        let n = history.partition_point(|&(s, _, _)| s <= seq);
+        let &(at, _, _) = history.get(n.checked_sub(1)?)?;
+        Some((self.entry(at), history[0].0))
+    }
+
+    /// The keys of every object of type `ty` in `scope` ever written, in key order.
+    pub(crate) fn keys<'a>(
+        &'a self,
+        scope: &'a AccountId,
+        ty: ObjectType,
+    ) -> impl Iterator<Item = &'a ObjectKey> {
+        let start = ObjectKey {
+            scope: scope.clone(),
+            ty,
+            id: String::new(),
+        };
+        self.history
+            .range(start..)
+            .map(|(k, _)| k)
+            .take_while(move |k| k.scope == *scope && k.ty == ty)
     }
 
     /// Appends a write and returns its `seq`. The version follows the object's last one.
