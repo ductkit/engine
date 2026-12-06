@@ -108,6 +108,51 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
+            "subscriptions hide canceled ones unless status is given; invoices hide none",
+            Tag::Calibrated("H.3"),
+        ),
+        claim(
+            "rest.list",
+            "subscriptions show incomplete_expired ones by default",
+            Tag::Assumed("H.3 saw canceled hidden; no incomplete_expired subscription was listed"),
+        ),
+        claim(
+            "rest.list",
+            "status=ended lists canceled and incomplete_expired subscriptions; status=all lists every one",
+            Tag::Documented("https://docs.stripe.com/api/subscriptions/list"),
+        ),
+        claim(
+            "rest.list",
+            "an embedded list holds the first 10 children with has_more, the url of their list and total_count",
+            Tag::Calibrated("H.10"),
+        ),
+        claim(
+            "rest.list",
+            "invoice lines are newest first, embedded and in /v1/invoices/{id}/lines",
+            Tag::Calibrated("H.11"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/subscription_items requires subscription and takes no created",
+            Tag::Calibrated("H.9"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/subscription_items lists in creation order, as the embedded items",
+            Tag::Assumed("H.10 recorded the embedded order only"),
+        ),
+        claim(
+            "rest.list",
+            "the invoice items list's created filter reads date",
+            Tag::Assumed("invoice items have no created; H.7 tried created on other lists"),
+        ),
+        claim(
+            "rest.list",
+            "a sub-list of a parent that does not exist is 404 resource_missing on the parent",
+            Tag::Assumed("not calibrated; follows a retrieve of the parent (T.6)"),
+        ),
+        claim(
+            "rest.list",
             "a cursor longer than 255 bytes is 400",
             Tag::Assumed("Stripe IDs are at most 255 characters"),
         ),

@@ -590,3 +590,107 @@ async fn generated_customers_are_listed() {
     assert_eq!(page_all(&m, "/v1/customers?limit=100").await.len(), n);
     assert_valid(&m);
 }
+
+/// The billing types' lists before any billing flow exists: their parameters are judged on
+/// empty lists. The behaviour with objects is tested in the world crate
+/// (`tests/render_billing.rs`) until the billing flows can make them here.
+#[tokio::test]
+async fn subscription_items_list_requires_subscription() {
+    let m = mock(config()).await;
+    let r = get(&m, "/v1/subscription_items").await;
+    assert_eq!(r.status(), 400);
+    let body = json(r).await;
+    let error = error_of(&body);
+    assert_eq!(error["code"], "parameter_missing");
+    assert_eq!(error["param"], "subscription");
+    // The list has no `created`, although its items have one.
+    let r = get(
+        &m,
+        "/v1/subscription_items?subscription=sub_1&created[gt]=1",
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(json(r).await["error"]["code"], "parameter_unknown");
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn billing_lists_judge_status_and_pending_on_empty_lists() {
+    let m = mock(config()).await;
+    for path in [
+        "/v1/subscriptions?status=bogus",
+        "/v1/subscriptions?status=",
+        "/v1/invoices?status=deleted",
+        "/v1/invoiceitems?pending=maybe",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["type"], "invalid_request_error", "{path}");
+    }
+    for path in [
+        "/v1/subscriptions",
+        "/v1/subscriptions?status=all",
+        "/v1/subscriptions?status=ended",
+        "/v1/subscriptions?status=canceled",
+        "/v1/subscriptions?status=incomplete_expired",
+        "/v1/subscriptions?price=price_1&customer=cus_1",
+        "/v1/subscriptions?created[gt]=1",
+        "/v1/invoices?status=paid&customer=cus_1&subscription=sub_1",
+        "/v1/invoices?created[lte]=1",
+        "/v1/invoiceitems?pending=true&invoice=in_1&customer=cus_1",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        let body = json(r).await;
+        assert_eq!(body["data"], Value::Array(Vec::new()), "{path}");
+        assert_eq!(body["has_more"], false, "{path}");
+    }
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn invoiceitems_list_takes_created() {
+    let m = mock(config()).await;
+    for path in [
+        "/v1/invoiceitems?created[gt]=1",
+        "/v1/invoiceitems?created[gte]=1&created[lt]=2000000000",
+        "/v1/invoiceitems?created=1",
+    ] {
+        assert_eq!(get(&m, path).await.status(), 200, "{path}");
+    }
+    for path in [
+        "/v1/invoiceitems?created[gt]=soon",
+        "/v1/invoiceitems?created[eq]=1",
+    ] {
+        assert_eq!(get(&m, path).await.status(), 400, "{path}");
+    }
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn billing_objects_that_do_not_exist_are_404() {
+    let m = mock(config()).await;
+    for (path, object) in [
+        ("/v1/subscriptions/sub_none", "subscription"),
+        ("/v1/subscription_items/si_none", "subscription_item"),
+        ("/v1/invoices/in_none", "invoice"),
+        ("/v1/invoices/in_none/lines", "invoice"),
+        ("/v1/invoiceitems/ii_none", "invoiceitem"),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["code"], "resource_missing", "{path}");
+        let id = path.split('/').nth(3).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            format!("No such {object}: '{id}'"),
+            "{path}"
+        );
+    }
+    // A sub-list takes paging parameters and nothing else.
+    let r = get(&m, "/v1/invoices/in_none/lines?created[gt]=1").await;
+    assert_eq!(r.status(), 400);
+    assert_valid(&m);
+}

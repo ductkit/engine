@@ -280,3 +280,24 @@ fn pagination_write_is_refused_while_activity_is_off() {
     assert_eq!(last.kind, ChangeKind::Updated);
     assert_eq!(w.events().last().unwrap().ty, "customer.updated");
 }
+
+#[test]
+fn pagination_write_on_a_billing_type_runs_nothing_until_its_flows_exist() {
+    let mut w = World::new(config(7, busy_rates()));
+    let scope = w.platform().clone();
+    w.advance_to(START.plus(DAY)).unwrap();
+    let before = w.truth_len();
+    assert!(before > 0);
+    // `update_subscription`, `update_invoice` and `create_invoice_item` arrive with the
+    // billing flows (Tasks 18-19); the children have no pagination write of their own.
+    for ty in [
+        ObjectType::Subscription,
+        ObjectType::SubscriptionItem,
+        ObjectType::Invoice,
+        ObjectType::InvoiceLineItem,
+        ObjectType::InvoiceItem,
+    ] {
+        assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
+    }
+    assert_eq!(w.truth_len(), before);
+}

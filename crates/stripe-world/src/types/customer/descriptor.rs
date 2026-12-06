@@ -6,6 +6,7 @@ use super::model::Customer;
 use crate::registry::{
     DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
 };
+use crate::view::View;
 
 pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     ty: ObjectType::Customer,
@@ -17,12 +18,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     list: Some(ListEndpoint {
         path: "/v1/customers",
         required: &[],
+        created: true,
     }),
     sublists: &[],
     filters: &["email"],
     filter,
     filter_value,
     default_visible: |_| true,
+    default_unless: &[],
     has_created: true,
     embedded: &[],
     expand: &[
@@ -49,7 +52,7 @@ fn filter_value(param: &str, value: &str) -> bool {
     }
 }
 
-fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
+fn filter(_view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
     let c = Customer::of(o).expect("customer filter applied to another type");
     if !filter_value(param, value) {
         return None;

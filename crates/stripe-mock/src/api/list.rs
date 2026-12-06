@@ -5,11 +5,16 @@
 //! - `starting_after` / `ending_before` name any object of the type, deleted ones included
 //!   (H.4); one naming nothing is 404 `resource_missing` (E.3). The cursor object itself is
 //!   never listed; `ending_before` gives the page just before the cursor, newest first.
-//! - `created[gt|gte|lt|lte]` only on types with `created`; the descriptor's filters; any
-//!   other parameter is 400 `parameter_unknown`. Only live, default-visible objects that
-//!   pass every filter are listed: deleted ones leave lists, archived ones stay (H.2).
+//! - `created[gt|gte|lt|lte]` on lists whose descriptor says so (`ListEndpoint::created`),
+//!   or through a descriptor filter named `created` that reads another field (invoice items'
+//!   `date`); the descriptor's filters; any other parameter is 400 `parameter_unknown`. Only
+//!   live objects that pass every filter are listed, default-visible ones unless a filter of
+//!   the descriptor's `default_unless` is given (subscriptions' `status`, H.3): deleted ones
+//!   leave lists, archived ones stay (H.2).
+//! - A list that serves an embedded list (`/v1/subscription_items?subscription=`) is in that
+//!   list's order; a sub-list (`/v1/invoices/{id}/lines`) is in its declared order.
 
-use ductkit_stripe_world::{Obj, TypeDescriptor, View, World};
+use ductkit_stripe_world::{Found, Obj, Order, TypeDescriptor, View, World};
 
 use crate::api::error::ApiError;
 
@@ -136,12 +141,13 @@ impl ListParams {
     ) -> Result<ListParams, ApiError> {
         let mut paging = Paging::default();
         let mut filters = Vec::new();
+        let created = d.list.as_ref().is_some_and(|l| l.created);
         for (key, value) in pairs {
-            if paging.take(key, value, d.has_created)? {
+            if paging.take(key, value, created)? {
                 continue;
             }
             match key.as_str() {
-                k if d.filters.contains(&k) => {
+                k if d.filters.contains(&filter_name(k)) => {
                     // Judged before any object is read, so an empty list refuses it too.
                     if !(d.filter_value)(key, value) {
                         return Err(bad_filter_value(key, value));
@@ -169,6 +175,15 @@ impl ListParams {
     }
 }
 
+/// The descriptor filter a query key names: `created[gt]` names the filter `created`.
+fn filter_name(key: &str) -> &str {
+    if key.starts_with("created[") {
+        "created"
+    } else {
+        key
+    }
+}
+
 fn bad_filter_value(param: &str, value: &str) -> ApiError {
     ApiError::invalid_value(param, format!("Invalid value for {param}: '{value}'"))
 }
@@ -183,13 +198,35 @@ fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
     Ok(value.to_string())
 }
 
-/// One page of the list of `d`'s type as `view` sees it, newest first, and `has_more`.
+/// One page of the list of `d`'s type as `view` sees it, in the list's order, and
+/// `has_more`.
 pub(crate) fn page<'w>(
     world: &'w World,
     view: &View<'w>,
     d: &TypeDescriptor,
     p: &ListParams,
 ) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
+    page_of(world, view, d, p, view.all(d.ty), d.list_order())
+}
+
+/// One page of `objs` (all live objects of `d`'s type that the list may show, in creation
+/// order), listed in `order`, and `has_more`.
+pub(crate) fn page_of<'w>(
+    world: &'w World,
+    view: &View<'w>,
+    d: &TypeDescriptor,
+    p: &ListParams,
+    objs: Vec<Obj<'w>>,
+    order: Order,
+) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
+    // `cut` takes the list in descending key order: oldest first is descending negated.
+    let key = |o: &Obj| {
+        let ordinal = i128::from(o.created_ordinal());
+        match order {
+            Order::NewestFirst => ordinal,
+            Order::CreationAsc => -ordinal,
+        }
+    };
     let bound = match &p.cursor {
         None => None,
         Some(c) => {
@@ -197,20 +234,22 @@ pub(crate) fn page<'w>(
             let found = view
                 .find(d.ty, id)
                 .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
-            let obj = match found {
-                ductkit_stripe_world::Found::Live(o) | ductkit_stripe_world::Found::Deleted(o) => o,
-            };
-            Some((c, obj.created_ordinal()))
+            let (Found::Live(obj) | Found::Deleted(obj)) = found;
+            Some((c, key(&obj)))
         }
     };
+    let defaults = !p
+        .filters
+        .iter()
+        .any(|(k, _)| d.default_unless.contains(&k.as_str()));
     let mut listed = Vec::new();
-    for obj in view.all(d.ty) {
-        if !obj.default_visible() {
+    for obj in objs {
+        if defaults && !obj.default_visible() {
             continue;
         }
         let mut pass = true;
         for (param, value) in &p.filters {
-            match obj.passes(param, value) {
+            match obj.passes(view, param, value) {
                 Some(ok) => pass &= ok,
                 // `filter_value` accepted it at parse time; the two share their parsing.
                 None => return Err(bad_filter_value(param, value)),
@@ -223,12 +262,15 @@ pub(crate) fn page<'w>(
             listed.push(obj);
         }
     }
-    // `all` is in creation order; lists are newest first.
-    listed.reverse();
-    Ok(cut(listed, |o| o.created_ordinal(), bound, p.limit))
+    // `objs` is in creation order.
+    if order == Order::NewestFirst {
+        listed.reverse();
+    }
+    Ok(cut(listed, key, bound, p.limit))
 }
 
-/// One page of `listed`, which is newest first (`key` descending), and `has_more`: after the
+/// One page of `listed`, which is in `key` descending order (newest first, or oldest first
+/// with a negated key), and `has_more`: after the
 /// cursor's item, whose key is `bound`, or before it; or from the front without a cursor.
 /// The cursor's item itself is never on the page.
 pub(crate) fn cut<T, K: Ord>(
@@ -337,13 +379,15 @@ mod tests {
             list: Some(ListEndpoint {
                 path: "/v1/things",
                 required: &["owner"],
+                created: false,
             }),
             sublists: &[],
             filters: &["owner"],
-            filter: |_, _, _| Some(true),
+            filter: |_, _, _, _| Some(true),
             filter_value: |_, _| true,
             default_visible: |_| true,
-            has_created: false,
+            default_unless: &[],
+            has_created: true,
             embedded: &[],
             expand: &[],
             delete: DeleteStyle::Never,

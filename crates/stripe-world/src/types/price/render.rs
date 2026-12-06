@@ -23,6 +23,17 @@ pub(crate) fn render(view: &View, p: &Price, expand: &ExpandTree) -> Value {
     }
 }
 
+/// The price as an acacia object embeds it (a subscription item, a line, an invoice item):
+/// whole, its product an ID.
+pub(crate) fn acacia_embedded(p: &Price) -> acacia::Price {
+    acacia(p, Expandable::Id(p.product.clone()))
+}
+
+/// The price as a dahlia or endive subscription item embeds it: whole, its product an ID.
+pub(crate) fn dahlia_endive_embedded(p: &Price) -> dahlia::Price {
+    dahlia_endive(p, Expandable::Id(p.product.clone()))
+}
+
 fn to_value(shape: impl Serialize) -> Value {
     serde_json::to_value(shape).expect("a generated shape serializes")
 }

@@ -1,0 +1,65 @@
+//! The invoice line item's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+
+use super::model::InvoiceLineItem;
+use crate::registry::{
+    DeleteStyle, ExpandPath, Model, Object, ObjectType, Order, Parent, SubList, TypeDescriptor,
+};
+use crate::view::View;
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::InvoiceLineItem,
+    object: "line_item",
+    prefix: "il_",
+    parent: Some(Parent {
+        ty: ObjectType::Invoice,
+        link: |o| &line(o).invoice,
+        field: "invoice",
+    }),
+    since: ApiVersion::Acacia,
+    // Served only in its invoice and the invoice's sub-list.
+    retrieve: None,
+    list: None,
+    sublists: &[SubList {
+        path: "/v1/invoices/{id}/lines",
+        parent: ObjectType::Invoice,
+        // Newest first (calibration H.11).
+        child_order: Order::NewestFirst,
+    }],
+    filters: &[],
+    filter,
+    filter_value: |_, _| false,
+    default_visible: |_| true,
+    default_unless: &[],
+    has_created: false,
+    embedded: &[],
+    expand: &[
+        // Acacia only, as are `invoice_item` and `subscription_item`.
+        ExpandPath {
+            path: "subscription",
+            target: Some(ObjectType::Subscription),
+        },
+        ExpandPath {
+            path: "invoice_item",
+            target: Some(ObjectType::InvoiceItem),
+        },
+        ExpandPath {
+            path: "subscription_item",
+            target: Some(ObjectType::SubscriptionItem),
+        },
+    ],
+    // It goes with its draft or its invoice item; there is nothing to retrieve.
+    delete: DeleteStyle::NotFound,
+    // None of its own: its invoice's events announce it (calibration B.9).
+    events: &[],
+    scope_object: false,
+};
+
+fn line(o: &Object) -> &InvoiceLineItem {
+    InvoiceLineItem::of(o).expect("line item descriptor applied to another type")
+}
+
+fn filter(_view: &View, _o: &Object, param: &str, _value: &str) -> Option<bool> {
+    panic!("line item has no list filter {param:?}")
+}

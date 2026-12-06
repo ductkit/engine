@@ -159,7 +159,7 @@ fn all_lists_live_objects_in_creation_order() {
             .is_empty()
     );
     let all = v.all(ObjectType::Customer);
-    assert_eq!(all[0].passes("email", "x@example.com"), Some(false));
+    assert_eq!(all[0].passes(&v, "email", "x@example.com"), Some(false));
     assert!(all[0].default_visible());
 }
 

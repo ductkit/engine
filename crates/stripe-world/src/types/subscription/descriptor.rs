@@ -1,0 +1,155 @@
+//! The subscription's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+
+use super::model::{SubStatus, Subscription};
+use crate::registry::{
+    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Model, Object, ObjectType, Order,
+    TypeDescriptor,
+};
+use crate::types::subscription_item::SubscriptionItem;
+use crate::view::View;
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::Subscription,
+    object: "subscription",
+    prefix: "sub_",
+    parent: None,
+    since: ApiVersion::Acacia,
+    retrieve: Some("/v1/subscriptions/{id}"),
+    list: Some(ListEndpoint {
+        path: "/v1/subscriptions",
+        required: &[],
+        created: true,
+    }),
+    sublists: &[],
+    filters: &["customer", "price", "status"],
+    filter,
+    filter_value,
+    // The list hides canceled subscriptions unless `status` says otherwise (calibration
+    // H.3). That it shows `incomplete_expired` ones is assumed (spec 9.2).
+    default_visible: |o| sub(o).status != SubStatus::Canceled,
+    default_unless: &["status"],
+    has_created: true,
+    embedded: &[Embedded {
+        field: "items",
+        child: ObjectType::SubscriptionItem,
+        // Assumed (spec 9.2); H.11 checked only invoice lines.
+        order: Order::CreationAsc,
+        includable: false,
+    }],
+    expand: &[
+        ExpandPath {
+            path: "customer",
+            target: Some(ObjectType::Customer),
+        },
+        ExpandPath {
+            path: "latest_invoice",
+            target: Some(ObjectType::Invoice),
+        },
+        // No payment method exists until Task 16, which sets the field and the target
+        // `Some(ObjectType::PaymentMethod)`; until then it is always null.
+        ExpandPath {
+            path: "default_payment_method",
+            target: None,
+        },
+        // The mock does not model Connect applications, sources, setup intents, schedules or
+        // test clocks, and never sets `on_behalf_of`: always null.
+        ExpandPath {
+            path: "application",
+            target: None,
+        },
+        ExpandPath {
+            path: "default_source",
+            target: None,
+        },
+        ExpandPath {
+            path: "on_behalf_of",
+            target: None,
+        },
+        ExpandPath {
+            path: "pending_setup_intent",
+            target: None,
+        },
+        ExpandPath {
+            path: "schedule",
+            target: None,
+        },
+        ExpandPath {
+            path: "test_clock",
+            target: None,
+        },
+    ],
+    // A subscription ends in a status and stays retrievable (calibration I.6).
+    delete: DeleteStyle::Never,
+    events: &[
+        "customer.subscription.created",
+        "customer.subscription.updated",
+        "customer.subscription.deleted",
+    ],
+    scope_object: false,
+};
+
+fn sub(o: &Object) -> &Subscription {
+    Subscription::of(o).expect("subscription descriptor applied to another type")
+}
+
+/// The `status` filter's values (the spec's list); `all` and `ended` are not statuses.
+const STATUSES: &[&str] = &[
+    "active",
+    "all",
+    "canceled",
+    "ended",
+    "incomplete",
+    "incomplete_expired",
+    "past_due",
+    "paused",
+    "trialing",
+    "unpaid",
+];
+
+fn status_name(s: SubStatus) -> &'static str {
+    match s {
+        SubStatus::Incomplete => "incomplete",
+        SubStatus::IncompleteExpired => "incomplete_expired",
+        SubStatus::Active => "active",
+        SubStatus::PastDue => "past_due",
+        SubStatus::Canceled => "canceled",
+    }
+}
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        "status" => STATUSES.contains(&value),
+        // IDs: free text.
+        "customer" | "price" => !value.is_empty(),
+        _ => false,
+    }
+}
+
+fn filter(view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
+    let s = sub(o);
+    if !filter_value(param, value) {
+        return None;
+    }
+    Some(match param {
+        "customer" => s.customer == value,
+        // Any of its live items bills the price.
+        "price" => view
+            .children(
+                ObjectType::Subscription,
+                &s.id,
+                ObjectType::SubscriptionItem,
+            )
+            .iter()
+            .filter_map(|i| SubscriptionItem::of(i.state()))
+            .any(|i| i.price == value),
+        // `status=ended` is assumed to list both final statuses (spec 9.2).
+        "status" => match value {
+            "all" => true,
+            "ended" => s.status.ended(),
+            v => status_name(s.status) == v,
+        },
+        _ => panic!("subscription has no list filter {param:?}"),
+    })
+}

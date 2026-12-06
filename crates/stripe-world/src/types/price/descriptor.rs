@@ -7,6 +7,7 @@ use crate::registry::{
     DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
 };
 use crate::types::parse_bool;
+use crate::view::View;
 
 pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     ty: ObjectType::Price,
@@ -18,12 +19,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     list: Some(ListEndpoint {
         path: "/v1/prices",
         required: &[],
+        created: true,
     }),
     sublists: &[],
     filters: &["active", "product", "type", "currency"],
     filter,
     filter_value,
     default_visible: |_| true,
+    default_unless: &[],
     has_created: true,
     embedded: &[],
     expand: &[ExpandPath {
@@ -54,7 +57,7 @@ fn filter_value(param: &str, value: &str) -> bool {
     }
 }
 
-fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
+fn filter(_view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
     let p = Price::of(o).expect("price filter applied to another type");
     if !filter_value(param, value) {
         return None;

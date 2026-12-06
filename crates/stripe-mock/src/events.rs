@@ -111,6 +111,22 @@ fn carries_previous_attributes(ty: &str) -> bool {
     ty.ends_with(".updated") || ty == "charge.refunded"
 }
 
+/// The URL of the object a thin event relates to: its retrieve path, or for a child with
+/// none (the invoice line item) its parent's, followed up the parents (Assumed: no type
+/// without a retrieve path has events yet, so no thin event has shown one).
+fn related_url(world: &World, key: &ObjectKey) -> String {
+    let mut key = key.clone();
+    loop {
+        let d = descriptor(key.ty);
+        if let Some(path) = d.retrieve {
+            return path.replace("{id}", &key.id);
+        }
+        key = world.parent_of(&key).unwrap_or_else(|| {
+            panic!("{} {} has no retrieve path and no parent", d.object, key.id)
+        });
+    }
+}
+
 /// The snapshot event as served at `version`.
 pub(crate) fn render_snapshot(
     world: &World,
@@ -268,12 +284,7 @@ pub(crate) fn render_thin(
         }
     };
     let d = descriptor(key.ty);
-    let url = match d.retrieve {
-        Some(path) => path.replace("{id}", &key.id),
-        // A child with no retrieve path uses its parent's: the first such type is the invoice
-        // line item (Task 15).
-        None => unimplemented!("{} has no retrieve path", d.object),
-    };
+    let url = related_url(world, key);
     let reason = match rec.origin {
         Origin::Request => Some(V2CoreEventReason {
             request: Some(V2CoreEventReasonRequest {

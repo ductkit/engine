@@ -4,11 +4,16 @@
 use std::collections::BTreeMap;
 
 use ductkit_stripe_schema::ApiVersion;
+use ductkit_stripe_schema::support::{Expandable, List};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::registry::{DeleteStyle, ExpandPath, Object, ObjectType, descriptor};
-use crate::types::{customer, price, product};
-use crate::view::{Obj, View};
+use crate::types::{
+    customer, invoice, invoice_item, invoice_line_item, price, product, subscription,
+    subscription_item,
+};
+use crate::view::{Found, Obj, View};
 
 /// Stripe expands at most this many levels.
 const MAX_DEPTH: usize = 4;
@@ -86,6 +91,11 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
         Object::Customer(c) => customer::render::render(view, c, expand),
         Object::Product(p) => product::render::render(view, p, expand),
         Object::Price(p) => price::render::render(view, p, expand),
+        Object::Subscription(s) => subscription::render::render(view, s, expand),
+        Object::SubscriptionItem(i) => subscription_item::render::render(view, i, expand),
+        Object::Invoice(i) => invoice::render::render(view, i, expand),
+        Object::InvoiceLineItem(l) => invoice_line_item::render::render(view, l, expand),
+        Object::InvoiceItem(i) => invoice_item::render::render(view, i, expand),
     }
 }
 
@@ -96,10 +106,86 @@ pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
     }
     Some(match obj.state() {
         Object::Customer(c) => customer::render::render_deleted(view, c),
-        Object::Product(_) | Object::Price(_) => {
-            unreachable!("products answer 404 once deleted; prices are never deleted")
+        Object::Product(_)
+        | Object::Price(_)
+        | Object::Subscription(_)
+        | Object::SubscriptionItem(_)
+        | Object::Invoice(_)
+        | Object::InvoiceLineItem(_)
+        | Object::InvoiceItem(_) => {
+            unreachable!("only customers delete to a stub")
         }
     })
+}
+
+/// A generated shape as JSON.
+pub(crate) fn to_value(shape: impl Serialize) -> Value {
+    serde_json::to_value(shape).expect("a generated shape serializes")
+}
+
+/// A link to the object `id` of type `ty` in the field whose expand path is `field`: the ID,
+/// or, when the request expands `field`, the object rendered by its own renderer with the
+/// paths below `field`. A deleted object expands to its stub where its type has one and
+/// otherwise stays an ID, as does one the view does not see.
+pub(crate) fn link(
+    view: &View,
+    expand: &ExpandTree,
+    field: &str,
+    ty: ObjectType,
+    id: &str,
+) -> Expandable<Value> {
+    let id_only = || Expandable::Id(id.to_owned());
+    let Some(sub) = expand.child(field) else {
+        return id_only();
+    };
+    match view.find(ty, id) {
+        Some(Found::Live(obj)) => Expandable::Object(Box::new(render(view, &obj, sub))),
+        Some(Found::Deleted(obj)) => render_deleted(view, &obj)
+            .map_or_else(id_only, |stub| Expandable::Object(Box::new(stub))),
+        None => id_only(),
+    }
+}
+
+/// The embedded list `field` of the `parent` object `parent_id` (spec 9.2): the first page
+/// of its live children in the list's order, each rendered by `child`, with `has_more`, the
+/// URL of the list that serves them all, and their `total_count` (calibration H.10; the
+/// validator's reviewed allowance covers the count).
+pub(crate) fn embedded_list<T>(
+    view: &View,
+    parent: ObjectType,
+    parent_id: &str,
+    field: &str,
+    child: impl Fn(&Object) -> T,
+) -> List<T> {
+    let d = descriptor(parent);
+    let e = d
+        .embedded
+        .iter()
+        .find(|e| e.field == field)
+        .unwrap_or_else(|| panic!("{} embeds no list {field}", d.object));
+    let children = view.children_in(parent, parent_id, e.child, e.order);
+    let total = children.len();
+    List {
+        data: children
+            .iter()
+            .take(view.page_size())
+            .map(|o| child(o.state()))
+            .collect(),
+        has_more: total > view.page_size(),
+        url: d.embedded_url(e.child, parent_id),
+        total_count: Some(total as u64),
+    }
+}
+
+/// The object `id` of type `T` as the view sees it, deleted or not. Panics if the view does
+/// not see it: a renderer reads it only through a link the flows keep valid.
+pub(crate) fn linked<'w, T: crate::registry::Model>(view: &View<'w>, id: &str) -> &'w T {
+    match view.find(T::TYPE, id) {
+        Some(Found::Live(obj) | Found::Deleted(obj)) => {
+            T::of(obj.state()).expect("a key holds its own type")
+        }
+        None => panic!("{:?} {id} is linked but does not exist", T::TYPE),
+    }
 }
 
 /// Whether the default rendering (nothing expanded or included) carries a field.
@@ -118,6 +204,11 @@ pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'stati
         ObjectType::Customer => customer::fields::field_presence(version),
         ObjectType::Product => product::fields::field_presence(version),
         ObjectType::Price => price::fields::field_presence(version),
+        ObjectType::Subscription => subscription::fields::field_presence(version),
+        ObjectType::SubscriptionItem => subscription_item::fields::field_presence(version),
+        ObjectType::Invoice => invoice::fields::field_presence(version),
+        ObjectType::InvoiceLineItem => invoice_line_item::fields::field_presence(version),
+        ObjectType::InvoiceItem => invoice_item::fields::field_presence(version),
         _ => panic!("object type {ty:?} has no renderer yet"),
     }
 }

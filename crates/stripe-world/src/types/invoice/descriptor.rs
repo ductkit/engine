@@ -1,0 +1,137 @@
+//! The invoice's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+
+use super::model::{InvStatus, Invoice};
+use crate::registry::{
+    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Model, Object, ObjectType, Order,
+    TypeDescriptor,
+};
+use crate::view::View;
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::Invoice,
+    object: "invoice",
+    prefix: "in_",
+    parent: None,
+    since: ApiVersion::Acacia,
+    retrieve: Some("/v1/invoices/{id}"),
+    list: Some(ListEndpoint {
+        path: "/v1/invoices",
+        required: &[],
+        created: true,
+    }),
+    sublists: &[],
+    filters: &["customer", "subscription", "status"],
+    filter,
+    filter_value,
+    // Invoices are not hidden by status (calibration H.3).
+    default_visible: |_| true,
+    default_unless: &[],
+    has_created: true,
+    embedded: &[Embedded {
+        field: "lines",
+        child: ObjectType::InvoiceLineItem,
+        // Newest first, embedded and in the sub-list (calibration H.11).
+        order: Order::NewestFirst,
+        includable: false,
+    }],
+    expand: &[
+        ExpandPath {
+            path: "customer",
+            target: Some(ObjectType::Customer),
+        },
+        // Acacia only; the newer versions name the subscription under `parent`.
+        ExpandPath {
+            path: "subscription",
+            target: Some(ObjectType::Subscription),
+        },
+        // No payment objects exist until Task 16, which sets these fields and the targets
+        // `Some(ObjectType::PaymentMethod)`, `Some(ObjectType::PaymentIntent)` and
+        // `Some(ObjectType::Charge)`; until then they are always null. `payment_intent` and
+        // `charge` are acacia's (spec 7.3).
+        ExpandPath {
+            path: "default_payment_method",
+            target: None,
+        },
+        ExpandPath {
+            path: "payment_intent",
+            target: None,
+        },
+        ExpandPath {
+            path: "charge",
+            target: None,
+        },
+        // The mock does not model Connect applications, sources, revisions, quotes or test
+        // clocks, and never sets `on_behalf_of`: always null.
+        ExpandPath {
+            path: "application",
+            target: None,
+        },
+        ExpandPath {
+            path: "default_source",
+            target: None,
+        },
+        ExpandPath {
+            path: "latest_revision",
+            target: None,
+        },
+        ExpandPath {
+            path: "on_behalf_of",
+            target: None,
+        },
+        ExpandPath {
+            path: "quote",
+            target: None,
+        },
+        ExpandPath {
+            path: "test_clock",
+            target: None,
+        },
+    ],
+    // A deleted draft answers 404 (calibration I.2); other invoices are never deleted.
+    delete: DeleteStyle::NotFound,
+    events: &[
+        "invoice.created",
+        "invoice.updated",
+        "invoice.finalized",
+        "invoice.paid",
+        "invoice.payment_succeeded",
+        "invoice.payment_failed",
+        "invoice.voided",
+        "invoice.marked_uncollectible",
+        "invoice.deleted",
+        "invoice.upcoming",
+    ],
+    scope_object: false,
+};
+
+const STATUSES: &[InvStatus] = &[
+    InvStatus::Draft,
+    InvStatus::Open,
+    InvStatus::Paid,
+    InvStatus::Void,
+    InvStatus::Uncollectible,
+];
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        "status" => STATUSES.iter().any(|s| s.as_str() == value),
+        // IDs: free text.
+        "customer" | "subscription" => !value.is_empty(),
+        _ => false,
+    }
+}
+
+fn filter(_view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
+    let i = Invoice::of(o).expect("invoice filter applied to another type");
+    if !filter_value(param, value) {
+        return None;
+    }
+    match param {
+        "customer" => Some(i.customer == value),
+        "subscription" => Some(i.subscription.as_deref() == Some(value)),
+        "status" => Some(i.status.as_str() == value),
+        _ => panic!("invoice has no list filter {param:?}"),
+    }
+}

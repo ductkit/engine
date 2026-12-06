@@ -148,6 +148,31 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                 ),
             );
         }
+        for sub in d.sublists {
+            router = router.route(
+                sub.path,
+                get(
+                    move |State(s): State<Arc<Shared>>,
+                          Extension(served): Extension<Served>,
+                          id: Result<Path<String>, PathRejection>,
+                          uri: axum::http::Uri,
+                          RawQuery(q): RawQuery| async move {
+                        match id {
+                            Ok(Path(id)) => resources::sublist(
+                                &s,
+                                d,
+                                sub,
+                                served,
+                                &id,
+                                uri.path(),
+                                q.as_deref(),
+                            ),
+                            Err(_) => ApiError::invalid_path().into_response(),
+                        }
+                    },
+                ),
+            );
+        }
     }
     router
         .fallback(unrecognized)

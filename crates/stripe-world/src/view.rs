@@ -4,7 +4,7 @@
 use ductkit_stripe_schema::ApiVersion;
 
 use crate::id::AccountId;
-use crate::registry::{Object, ObjectKey, ObjectType, descriptor};
+use crate::registry::{Object, ObjectKey, ObjectType, Order, descriptor};
 use crate::truth::{ChangeKind, Entry};
 use crate::world::World;
 
@@ -84,6 +84,21 @@ impl<'w> View<'w> {
         objs
     }
 
+    /// The live `child` objects of the `parent` object `parent_id`, in `order`.
+    pub fn children_in(
+        &self,
+        parent: ObjectType,
+        parent_id: &str,
+        child: ObjectType,
+        order: Order,
+    ) -> Vec<Obj<'w>> {
+        let mut objs = self.children(parent, parent_id, child);
+        if order == Order::NewestFirst {
+            objs.reverse();
+        }
+        objs
+    }
+
     /// The page size of embedded and nested lists.
     pub fn page_size(&self) -> usize {
         self.world.config.nested_list_page_size
@@ -110,9 +125,10 @@ impl<'w> Obj<'w> {
         self.entry.version
     }
 
-    /// Whether the object matches list filter `param` = `value`; `None`: bad value.
-    pub fn passes(&self, param: &str, value: &str) -> Option<bool> {
-        (descriptor(self.entry.key.ty).filter)(self.state(), param, value)
+    /// Whether the object matches list filter `param` = `value`, linked objects read
+    /// through `view`; `None`: bad value.
+    pub fn passes(&self, view: &View, param: &str, value: &str) -> Option<bool> {
+        (descriptor(self.entry.key.ty).filter)(view, self.state(), param, value)
     }
 
     /// Whether the object is listed when no filter says otherwise.
@@ -123,5 +139,19 @@ impl<'w> Obj<'w> {
     /// The internal state at the view's `seq`.
     pub(crate) fn state(&self) -> &'w Object {
         &self.entry.state
+    }
+}
+
+impl World {
+    /// The parent of a child object, read from its latest state, deleted or not; `None` for
+    /// an object that was never written or whose type has no parent.
+    pub fn parent_of(&self, key: &ObjectKey) -> Option<ObjectKey> {
+        let parent = descriptor(key.ty).parent.as_ref()?;
+        let state = &self.truth.latest(key)?.state;
+        Some(ObjectKey {
+            scope: key.scope.clone(),
+            ty: parent.ty,
+            id: (parent.link)(state).to_owned(),
+        })
     }
 }

@@ -2,13 +2,15 @@
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use ductkit_stripe_world::{DeleteStyle, Found, TypeDescriptor, render, render_deleted};
+use ductkit_stripe_world::{
+    DeleteStyle, Found, SubList, TypeDescriptor, descriptor, render, render_deleted,
+};
 use serde_json::{Value, json};
 
 use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::Served;
-use crate::api::list::{ListParams, decode, page};
+use crate::api::list::{ListParams, decode, page, page_of};
 use crate::handle::Shared;
 
 /// `GET <retrieve path>`: the object; a deleted one as its stub (`DeleteStyle::Stub`) or
@@ -76,6 +78,55 @@ pub(crate) fn list(
             let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
             json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
         })
+    };
+    respond(body)
+}
+
+/// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live children of the
+/// parent `parent_id` in the sub-list's order, as a list. A parent the view does not see
+/// live is 404 `resource_missing` on the parent's object and `id`.
+pub(crate) fn sublist(
+    shared: &Shared,
+    d: &'static TypeDescriptor,
+    sub: &'static SubList,
+    served: Served,
+    parent_id: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Response {
+    let (paths, rest) = match expand::split(decode(query)) {
+        Ok(split) => split,
+        Err(e) => return e.into_response(),
+    };
+    let tree = match expand::tree(d.ty, &paths, true) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let params = match ListParams::parse(d, &rest) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let body: Result<Value, ApiError> = {
+        let sim = shared.lock();
+        let world = &sim.world;
+        let view = world.view(world.platform().clone(), served.version, world.truth_len());
+        match view.find(sub.parent, parent_id) {
+            Some(Found::Live(_)) => {
+                let children = view.children(sub.parent, parent_id, d.ty);
+                page_of(world, &view, d, &params, children, sub.child_order).map(
+                    |(objs, has_more)| {
+                        let data: Vec<Value> =
+                            objs.iter().map(|o| render(&view, o, &tree)).collect();
+                        json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
+                    },
+                )
+            }
+            Some(Found::Deleted(_)) | None => Err(ApiError::resource_missing(
+                descriptor(sub.parent).object,
+                parent_id,
+                "id",
+            )),
+        }
     };
     respond(body)
 }

@@ -32,7 +32,8 @@ fn every_endpoint_is_in_the_spec_or_declared_absent() {
             let templates = d
                 .retrieve
                 .into_iter()
-                .chain(d.list.as_ref().map(|l| l.path));
+                .chain(d.list.as_ref().map(|l| l.path))
+                .chain(d.sublists.iter().map(|s| s.path));
             for template in templates {
                 let found = spec_template(v, template);
                 assert!(
@@ -122,9 +123,40 @@ fn not_expandable_has_no_stale_entry() {
     }
 }
 
+/// Declared snapshot events whose flows do not exist yet, each with the task that brings
+/// the flow and removes the entry. The test fails once a listed event is emitted, so the
+/// list only shrinks.
+const FLOWS_PENDING: &[(&str, u32)] = &[
+    ("customer.subscription.created", 18),
+    ("customer.subscription.updated", 18),
+    ("customer.subscription.deleted", 18),
+    ("invoice.created", 18),
+    ("invoice.updated", 18),
+    ("invoice.finalized", 18),
+    ("invoice.paid", 18),
+    ("invoice.payment_succeeded", 18),
+    ("invoice.payment_failed", 18),
+    ("invoice.voided", 18),
+    ("invoice.marked_uncollectible", 18),
+    ("invoice.deleted", 18),
+    ("invoice.upcoming", 18),
+    ("invoiceitem.created", 19),
+    ("invoiceitem.deleted", 19),
+];
+
 #[test]
 fn every_declared_event_is_in_the_enum_and_emitted() {
     let decls = flow_decls();
+    let declared: Vec<&str> = REGISTRY
+        .iter()
+        .flat_map(|d| d.events.iter().copied())
+        .collect();
+    for (name, task) in FLOWS_PENDING {
+        assert!(
+            declared.contains(name),
+            "FLOWS_PENDING lists {name} (Task {task}), which no type declares"
+        );
+    }
     for d in REGISTRY {
         for name in d.events {
             for v in versions(d) {
@@ -139,11 +171,52 @@ fn every_declared_event_is_in_the_enum_and_emitted() {
                 .iter()
                 .flat_map(|f| f.steps)
                 .any(|s| s.events.iter().any(|e| e.name() == *name));
-            assert!(
-                emitted,
-                "{} declares {name}, but no flow emits it",
-                d.object
+            match FLOWS_PENDING.iter().find(|(n, _)| n == name) {
+                Some((_, task)) => assert!(
+                    !emitted,
+                    "{name} is emitted now: remove it from FLOWS_PENDING (Task {task})"
+                ),
+                None => assert!(
+                    emitted,
+                    "{} declares {name}, but no flow emits it",
+                    d.object
+                ),
+            }
+        }
+    }
+}
+
+/// A list takes `created` bounds exactly where the version's spec lists `created` for its
+/// path: on the objects' `created` (`list.created`), or through a filter that reads another
+/// field (invoice items' `date`).
+#[test]
+fn every_list_takes_created_exactly_where_the_spec_has_it() {
+    for d in REGISTRY {
+        let Some(list) = &d.list else { continue };
+        let ours = list.created || d.filters.contains(&"created");
+        for v in versions(d) {
+            let template = spec_template(v, list.path).expect("the list is in the spec");
+            let spec = query_params(v, template).iter().any(|p| p == "created");
+            assert_eq!(
+                ours,
+                spec,
+                "{} at {}: the list takes created: {ours}; the spec: {spec}",
+                d.object,
+                v.as_str()
             );
+        }
+    }
+}
+
+/// `has_created` says whether the type's schema has `created`.
+#[test]
+fn has_created_follows_the_schema() {
+    for d in REGISTRY {
+        for v in versions(d) {
+            let schema = schema_fields(v, d.object)
+                .iter()
+                .any(|f| f.name == "created");
+            assert_eq!(d.has_created, schema, "{} at {}", d.object, v.as_str());
         }
     }
 }

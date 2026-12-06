@@ -89,9 +89,9 @@ fn has_type(ty: ObjectType, v: ApiVersion) -> bool {
 /// The object's state at `v`, as of truth `seq` `as_of`; `None` if it did not exist yet.
 fn render_state(world: &World, v: ApiVersion, key: &ObjectKey, as_of: u64) -> Option<TruthState> {
     let view = world.view(key.scope.clone(), v, as_of);
-    // Every type so far has a retrieve endpoint and no embedded list. When a type with an
-    // embedded list arrives, its lists are cut to the page size by its renderer; a type with
-    // no retrieve endpoint (invoice lines) must render as its sub-list serves it (spec 12.1).
+    // Embedded lists are cut to the page size by their parent's renderer. A type with no
+    // retrieve endpoint (invoice lines) renders unexpanded as its sub-list serves it
+    // (spec 12.1), which is the same renderer.
     Some(match view.find(key.ty, &key.id)? {
         Found::Live(obj) => TruthState::Live(render(&view, &obj, &ExpandTree::default())),
         Found::Deleted(_) => TruthState::Deleted,

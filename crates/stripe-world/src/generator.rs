@@ -162,7 +162,9 @@ impl World {
     /// Runs one flow that touches `ty` in `scope`, as a pagination write fault asks
     /// (spec 10, 11.2): for a customer, an update of a random live one (a creation if there
     /// is none); for a product or a price, an update of a random live one. `None` while
-    /// activity is off, or when there is nothing to update; later tasks add their types.
+    /// activity is off, or when there is nothing to update; later tasks add their types:
+    /// `update_subscription`, `update_invoice` and `create_invoice_item` for subscriptions,
+    /// invoices and invoice items once those flows exist (Tasks 18-19).
     pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
         if !self.activity {
             return None;
@@ -182,6 +184,13 @@ impl World {
             }
             ObjectType::Product => update_product(&mut pick),
             ObjectType::Price => update_price(&mut pick),
+            // Their flows arrive in Tasks 18-19; the children have no list of their own to
+            // page, or none a write of theirs could change.
+            ObjectType::Subscription
+            | ObjectType::Invoice
+            | ObjectType::InvoiceItem
+            | ObjectType::SubscriptionItem
+            | ObjectType::InvoiceLineItem => None,
             _ => None,
         }?;
         self.run(scope, flow).ok()

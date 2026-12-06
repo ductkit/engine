@@ -57,6 +57,11 @@ pub mod testing {
     use crate::world::World;
 
     pub use crate::types::customer::{Address, Customer};
+    pub use crate::types::invoice::{BillingReason, CollectionMethod, InvStatus, Invoice};
+    pub use crate::types::invoice_item::InvoiceItem;
+    pub use crate::types::invoice_line_item::InvoiceLineItem;
+    pub use crate::types::subscription::{SubStatus, Subscription};
+    pub use crate::types::subscription_item::SubscriptionItem;
     pub use crate::write::{Announce, Evidence, Step, WhenOff};
 
     /// Runs `f` as one step in the platform's scope.

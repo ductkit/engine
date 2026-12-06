@@ -3,7 +3,12 @@
 use ductkit_stripe_schema::ApiVersion;
 
 use crate::id::AccountId;
-use crate::types::{self, customer::Customer, price::Price, product::Product};
+use crate::types::{
+    self, customer::Customer, invoice::Invoice, invoice_item::InvoiceItem,
+    invoice_line_item::InvoiceLineItem, price::Price, product::Product, subscription::Subscription,
+    subscription_item::SubscriptionItem,
+};
+use crate::view::View;
 
 /// Every object type of the mock (spec 5.1).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -43,6 +48,17 @@ pub enum Object {
     Customer(Customer),
     Product(Product),
     Price(Price),
+    // No flow writes the billing types yet (Tasks 18-19); only this crate's tests do.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    Subscription(Subscription),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    SubscriptionItem(SubscriptionItem),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    Invoice(Invoice),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    InvoiceLineItem(InvoiceLineItem),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    InvoiceItem(InvoiceItem),
 }
 
 /// An internal model struct of one type.
@@ -64,15 +80,23 @@ pub struct TypeDescriptor {
     pub retrieve: Option<&'static str>,
     pub list: Option<ListEndpoint>,
     pub sublists: &'static [SubList],
+    /// The list filters. `created` here is a filter that reads a field other than the
+    /// object's `created` (invoice items' `date`); its parameters are `created` and
+    /// `created[gt|gte|lt|lte]`.
     pub filters: &'static [&'static str],
-    /// Whether the object matches list filter `param` = `value`; `None`: bad value.
-    pub filter: fn(&Object, param: &str, value: &str) -> Option<bool>,
+    /// Whether the object, as `view` sees the world, matches list filter `param` = `value`;
+    /// `None`: bad value. The view serves filters on linked objects (a subscription's
+    /// `price` is its items').
+    pub filter: fn(&View, &Object, param: &str, value: &str) -> Option<bool>,
     /// Whether `value` is acceptable for list filter `param`, judged without an object, so
     /// a list refuses a bad value even when it has nothing to list. Shares its value parsing
     /// with `filter`.
     pub filter_value: fn(param: &str, value: &str) -> bool,
-    /// Whether the object is listed when no filter says otherwise.
+    /// Whether the object is listed when no filter of `default_unless` is given.
     pub default_visible: fn(&Object) -> bool,
+    /// The filters that replace `default_visible` when given (subscriptions' `status`).
+    pub default_unless: &'static [&'static str],
+    /// Whether the type's schema has `created`.
     pub has_created: bool,
     pub embedded: &'static [Embedded],
     pub expand: &'static [ExpandPath],
@@ -87,12 +111,17 @@ pub struct TypeDescriptor {
 pub struct Parent {
     pub ty: ObjectType,
     pub link: fn(&Object) -> &str,
+    /// The child's field that holds the parent's ID, e.g. `subscription`.
+    pub field: &'static str,
 }
 
 pub struct ListEndpoint {
     pub path: &'static str,
     /// Required list parameters.
     pub required: &'static [&'static str],
+    /// Whether the list takes `created[gt|gte|lt|lte]` bounds on the objects' `created`.
+    /// A type can have `created` and a list without it (subscription items).
+    pub created: bool,
 }
 
 /// A list of this type nested under a parent's path, e.g. `/v1/invoices/{id}/lines`.
@@ -139,6 +168,11 @@ pub static REGISTRY: &[&TypeDescriptor] = &[
     &types::customer::DESCRIPTOR,
     &types::product::DESCRIPTOR,
     &types::price::DESCRIPTOR,
+    &types::subscription::DESCRIPTOR,
+    &types::subscription_item::DESCRIPTOR,
+    &types::invoice::DESCRIPTOR,
+    &types::invoice_line_item::DESCRIPTOR,
+    &types::invoice_item::DESCRIPTOR,
 ];
 
 /// The descriptor of `ty`. Panics if the type is not registered yet.
@@ -148,4 +182,42 @@ pub fn descriptor(ty: ObjectType) -> &'static TypeDescriptor {
         .copied()
         .find(|d| d.ty == ty)
         .unwrap_or_else(|| panic!("object type {ty:?} is not registered"))
+}
+
+impl TypeDescriptor {
+    /// The order of the type's list: its embedded list's when the list is the URL of one (it
+    /// requires the parent's ID), otherwise newest first.
+    pub fn list_order(&self) -> Order {
+        let Some(parent) = &self.parent else {
+            return Order::NewestFirst;
+        };
+        let serves_embedded = self
+            .list
+            .as_ref()
+            .is_some_and(|l| l.required.contains(&parent.field));
+        match descriptor(parent.ty)
+            .embedded
+            .iter()
+            .find(|e| e.child == self.ty)
+        {
+            Some(e) if serves_embedded => e.order,
+            _ => Order::NewestFirst,
+        }
+    }
+
+    /// The URL of the list of the `child` objects of the object `id` of this type, as its
+    /// embedded list names it: the child's sub-list, or the child's list filtered by its
+    /// parent (`/v1/subscription_items?subscription=sub_1`).
+    pub fn embedded_url(&self, child: ObjectType, id: &str) -> String {
+        let c = descriptor(child);
+        if let Some(sub) = c.sublists.iter().find(|s| s.parent == self.ty) {
+            return sub.path.replace("{id}", id);
+        }
+        match (&c.parent, &c.list) {
+            (Some(p), Some(list)) if p.ty == self.ty && list.required.contains(&p.field) => {
+                format!("{}?{}={id}", list.path, p.field)
+            }
+            _ => panic!("{} embeds {}, which no list serves", self.object, c.object),
+        }
+    }
 }
