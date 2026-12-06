@@ -2,8 +2,13 @@
 
 #![allow(dead_code)]
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
 use ductkit_stripe_mock::{Config, MockStripe};
 use serde_json::Value;
 
@@ -79,4 +84,106 @@ pub async fn page_all(m: &MockStripe, path: &str) -> Vec<Value> {
             .to_string();
         url = format!("{path}{sep}starting_after={last}");
     }
+}
+
+/// One request a [`Receiver`] got.
+#[derive(Debug, Clone)]
+pub struct Received {
+    pub path: String,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Received {
+    pub fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .map(|v| v.to_str().expect("an ASCII header"))
+            .unwrap_or_else(|| panic!("no {name} header"))
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("a JSON body")
+    }
+}
+
+/// What a receiver answers its `n`th request (from 0): a status, after a real delay.
+type Script = dyn Fn(usize) -> (u16, Duration) + Send + Sync;
+
+#[derive(Clone)]
+struct ReceiverState {
+    got: Arc<Mutex<Vec<Received>>>,
+    script: Arc<Script>,
+}
+
+/// A local webhook receiver on `127.0.0.1`: it records every request (path, headers, body)
+/// and answers as its script says.
+pub struct Receiver {
+    addr: std::net::SocketAddr,
+    got: Arc<Mutex<Vec<Received>>>,
+}
+
+async fn receive(
+    State(s): State<ReceiverState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let n = {
+        let mut got = s.got.lock().unwrap();
+        got.push(Received {
+            path: uri.path().to_string(),
+            headers,
+            body: body.to_vec(),
+        });
+        got.len() - 1
+    };
+    let (status, delay) = (s.script)(n);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    StatusCode::from_u16(status).unwrap()
+}
+
+impl Receiver {
+    /// Starts a receiver answering by `script`. Must be called inside a tokio runtime.
+    pub async fn start(
+        script: impl Fn(usize) -> (u16, Duration) + Send + Sync + 'static,
+    ) -> Receiver {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let state = ReceiverState {
+            got: got.clone(),
+            script: Arc::new(script),
+        };
+        let app = Router::new().fallback(receive).with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Receiver { addr, got }
+    }
+
+    /// A receiver answering every request 200 at once.
+    pub async fn ok() -> Receiver {
+        Receiver::start(|_| (200, Duration::ZERO)).await
+    }
+
+    /// The URL of `path` on this receiver.
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    /// Every request so far, in arrival order.
+    pub fn requests(&self) -> Vec<Received> {
+        self.got.lock().unwrap().clone()
+    }
+}
+
+/// Real Unix seconds now.
+pub fn real_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
 }

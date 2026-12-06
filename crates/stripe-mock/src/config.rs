@@ -2,13 +2,17 @@
 //! whole at `start`. Unknown keys are errors. A section arrives with its behaviour: keys of
 //! sections not built yet are unknown keys too.
 
+use std::time::Duration;
+
 use chrono::DateTime;
 use ductkit_stripe_schema::ApiVersion;
-use ductkit_stripe_world::{HistoryConfig, Rates, SimTime};
+use ductkit_stripe_schema::spec::event_types;
+use ductkit_stripe_world::{Distribution, HistoryConfig, Rates, SimTime, parse_duration};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::Segment;
 
 use crate::MockError;
+use crate::events::thin_event_types;
 
 /// The largest `clock.speed`: simulated seconds per real second.
 pub const MAX_SPEED: f64 = 1_000_000.0;
@@ -37,6 +41,13 @@ pub struct Config {
     pub payloads: PayloadsConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    /// Webhook delivery (spec 9.5).
+    #[serde(default)]
+    pub webhooks: WebhooksConfig,
+    /// The webhook destinations present from the start, added at the clock's start: history
+    /// events are never delivered to them.
+    #[serde(default)]
+    pub destinations: Vec<DestinationConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -100,6 +111,176 @@ impl Default for ApiConfig {
     }
 }
 
+/// What a destination receives: snapshot events or thin notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PayloadFormat {
+    Snapshot,
+    Thin,
+}
+
+/// One webhook destination (spec 9.5).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DestinationConfig {
+    /// Unique among the destinations; the handle addresses a destination by it.
+    pub name: String,
+    /// An `http://` URL.
+    pub url: String,
+    pub payload: PayloadFormat,
+    /// Snapshot: exact event types of the destination's version, or `"*"`. Thin: exact thin
+    /// types (`thin_event_types()`), no patterns (F.3).
+    pub enabled_events: Vec<String>,
+    /// The signing secret.
+    pub secret: String,
+    /// Snapshot only: the version its events are rendered at; `None` is the config's.
+    #[serde(default, deserialize_with = "optional_api_version")]
+    pub api_version: Option<ApiVersion>,
+    /// Snapshot only: also receive connected accounts' events.
+    #[serde(default)]
+    pub connect: bool,
+    /// Thin only: `@self` and/or `@accounts`; empty means `["@self"]`.
+    #[serde(default)]
+    pub events_from: Vec<String>,
+}
+
+/// Webhook delivery settings (spec 12.3). Fault settings arrive with the faults.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhooksConfig {
+    /// From an event's `created` to its first attempt, in simulated time.
+    pub delivery_delay: Distribution,
+    /// How long an attempt waits for the response, in real time (F.6).
+    #[serde(deserialize_with = "duration")]
+    pub response_timeout: Duration,
+    /// The simulated wait after the `n`th failed attempt before the next; the last entry
+    /// repeats. Empty: no retries.
+    #[serde(deserialize_with = "durations")]
+    pub retry_schedule: Vec<Duration>,
+    /// No retry is due later than this after the first attempt was due.
+    #[serde(deserialize_with = "duration")]
+    pub max_retry_duration: Duration,
+}
+
+impl Default for WebhooksConfig {
+    fn default() -> WebhooksConfig {
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        WebhooksConfig {
+            delivery_delay: Distribution::Fixed { ms: 0 },
+            response_timeout: Duration::from_secs(30),
+            retry_schedule: vec![
+                minutes(1),
+                minutes(5),
+                minutes(30),
+                minutes(120),
+                minutes(300),
+                minutes(600),
+            ],
+            max_retry_duration: Duration::from_secs(3 * 86_400),
+        }
+    }
+}
+
+impl DestinationConfig {
+    /// Checks the destination on its own, at the config's version `default`: the error is the
+    /// failing key relative to the destination, such as `enabled_events[1]`, and a message.
+    pub(crate) fn check(&self, default: ApiVersion) -> Result<(), (String, String)> {
+        let fail = |key: &str, message: String| Err((key.to_string(), message));
+        if self.name.is_empty() {
+            return fail("name", "must not be empty".to_string());
+        }
+        check_url(&self.url).or_else(|m| fail("url", m))?;
+        if self.secret.is_empty() {
+            return fail("secret", "must not be empty".to_string());
+        }
+        if self.enabled_events.is_empty() {
+            return fail(
+                "enabled_events",
+                "must name at least one event type".to_string(),
+            );
+        }
+        match self.payload {
+            PayloadFormat::Snapshot => {
+                if !self.events_from.is_empty() {
+                    return fail(
+                        "events_from",
+                        "is for thin destinations; a snapshot one takes `connect`".to_string(),
+                    );
+                }
+                let version = self.api_version.unwrap_or(default);
+                let known = event_types(version);
+                for (i, e) in self.enabled_events.iter().enumerate() {
+                    if e != "*" && !known.contains(e) {
+                        return fail(
+                            &format!("enabled_events[{i}]"),
+                            format!("`{e}` is not an event type of {} nor `*`", version.as_str()),
+                        );
+                    }
+                }
+            }
+            PayloadFormat::Thin => {
+                if self.connect {
+                    return fail(
+                        "connect",
+                        "is for snapshot destinations; a thin one takes `events_from`".to_string(),
+                    );
+                }
+                if self.api_version.is_some() {
+                    return fail(
+                        "api_version",
+                        "is for snapshot destinations; thin notifications are unversioned"
+                            .to_string(),
+                    );
+                }
+                for (i, f) in self.events_from.iter().enumerate() {
+                    if f != "@self" && f != "@accounts" {
+                        return fail(
+                            &format!("events_from[{i}]"),
+                            format!("`{f}` is neither `@self` nor `@accounts`"),
+                        );
+                    }
+                }
+                let known = thin_event_types();
+                for (i, e) in self.enabled_events.iter().enumerate() {
+                    if !known.contains(e) {
+                        return fail(
+                            &format!("enabled_events[{i}]"),
+                            format!(
+                                "`{e}` is not a thin event type; a thin destination takes \
+                                 exact types only, no patterns"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `events_from` with its default: `["@self"]` for a thin destination that names none.
+    pub(crate) fn events_from(&self) -> Vec<String> {
+        match self.payload {
+            PayloadFormat::Thin if self.events_from.is_empty() => vec!["@self".to_string()],
+            _ => self.events_from.clone(),
+        }
+    }
+}
+
+/// An `http://` URL with a host. The mock sends over plain HTTP only.
+fn check_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("`{url}` is not a URL: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "`{url}`: the mock sends over plain http only, not {}",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("`{url}` has no host"));
+    }
+    Ok(())
+}
+
 impl Config {
     /// A config with every key but `seed` and `api_version` at its default.
     pub fn new(seed: u64, api_version: ApiVersion) -> Config {
@@ -112,6 +293,8 @@ impl Config {
             rates: Rates::default(),
             payloads: PayloadsConfig::default(),
             api: ApiConfig::default(),
+            webhooks: WebhooksConfig::default(),
+            destinations: Vec::new(),
         }
     }
 
@@ -228,6 +411,34 @@ impl Config {
                 "must be at least 1".to_string(),
             );
         }
+        if self.webhooks.response_timeout.is_zero() {
+            return invalid(
+                "webhooks.response_timeout",
+                "must be longer than 0".to_string(),
+            );
+        }
+        if let Some(i) = self
+            .webhooks
+            .retry_schedule
+            .iter()
+            .position(|d| d.is_zero())
+        {
+            return invalid(
+                &format!("webhooks.retry_schedule[{i}]"),
+                "must be longer than 0".to_string(),
+            );
+        }
+        for (i, d) in self.destinations.iter().enumerate() {
+            if self.destinations[..i].iter().any(|o| o.name == d.name) {
+                return invalid(
+                    &format!("destinations[{i}].name"),
+                    format!("`{}` names an earlier destination too", d.name),
+                );
+            }
+            if let Err((key, message)) = d.check(self.api_version) {
+                return invalid(&format!("destinations[{i}].{key}"), message);
+            }
+        }
         Ok(())
     }
 }
@@ -276,6 +487,29 @@ fn api_version<'de, D: Deserializer<'de>>(d: D) -> Result<ApiVersion, D::Error> 
             supported.join(", ")
         ))
     })
+}
+
+fn optional_api_version<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ApiVersion>, D::Error> {
+    api_version(d).map(Some)
+}
+
+/// A duration string such as `"30s"` (as `history.duration`).
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_duration(&s).ok_or_else(|| bad_duration(&s))
+}
+
+fn durations<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Duration>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|s| parse_duration(s).ok_or_else(|| bad_duration(s)))
+        .collect()
+}
+
+fn bad_duration<E: serde::de::Error>(s: &str) -> E {
+    E::custom(format!(
+        "invalid duration `{s}`; expected a whole number and a unit, such as \"250ms\", \"90s\", \"10m\", \"2h\" or \"3d\""
+    ))
 }
 
 fn sim_time<'de, D: Deserializer<'de>>(d: D) -> Result<SimTime, D::Error> {

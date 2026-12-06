@@ -200,9 +200,21 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.list",
-            "delivery_success=true lists nothing and false lists everything until webhook \
-             deliveries exist: no event has been delivered",
-            Tag::Assumed("the mock delivers no webhooks yet"),
+            "delivery_success=true lists the events no snapshot destination still has to \
+             deliver (pending_webhooks 0, so every event when there is no destination); false \
+             lists the others, pending or given up",
+            Tag::Assumed(
+                "the spec's description of the parameter; the case of no destination is unchecked",
+            ),
+        ),
+        claim(
+            "events.snapshot",
+            "pending_webhooks counts the snapshot destinations that take the event and have not \
+             delivered it, given-up deliveries included, from the moment the event exists; a \
+             removed destination no longer counts",
+            Tag::Assumed(
+                "F.13 saw Stripe's count lag: 0 right after a refusal, 1 later; the mock does not lag",
+            ),
         ),
         claim(
             "events.list",
@@ -348,8 +360,182 @@ pub fn claims() -> Vec<Claim> {
         ),
     ]
     .into_iter()
+    .chain(webhook_claims())
     .chain(snapshot_only)
     .collect()
+}
+
+/// The claims of webhook delivery and the destination views (spec 9.5).
+fn webhook_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "webhooks",
+            "a snapshot destination receives the platform's events, and connected accounts' too \
+             with connect = true",
+            Tag::Calibrated("F.1"),
+        ),
+        claim(
+            "webhooks",
+            "a thin destination takes events_from @self and @accounts, @self by default",
+            Tag::Calibrated("F.2"),
+        ),
+        claim(
+            "webhooks",
+            "a thin destination's enabled_events takes exact thin types only: * and patterns \
+             such as v1.customer.* are refused",
+            Tag::Calibrated("F.3"),
+        ),
+        claim(
+            "webhooks",
+            "a thin destination's enabled_events naming no thin type the mock has is refused",
+            Tag::Assumed("F.3 tried patterns, not unknown names"),
+        ),
+        claim(
+            "webhooks",
+            "a snapshot destination's enabled_events takes *",
+            Tag::Calibrated("F.3"),
+        ),
+        claim(
+            "webhooks",
+            "a snapshot destination's enabled_events otherwise takes exact types of its \
+             version's enabled_events enum, including types the mock never sends; a pattern \
+             such as customer.* or an unknown name is refused",
+            Tag::Assumed(
+                "the spec's enum for POST /v1/webhook_endpoints; F did not try a pattern or an unknown name",
+            ),
+        ),
+        claim(
+            "webhooks",
+            "a destination never receives events created before it was added, history included",
+            Tag::Calibrated("F.11"),
+        ),
+        claim(
+            "webhooks",
+            "a non-2xx answer, or no answer within response_timeout, fails the attempt and it \
+             is retried",
+            Tag::Calibrated("F.6"),
+        ),
+        claim(
+            "webhooks",
+            "a connection failure fails the attempt and it is retried",
+            Tag::Assumed("F.6 did not test a connection failure"),
+        ),
+        claim(
+            "webhooks",
+            "response_timeout defaults to 30 s of real time",
+            Tag::Assumed("F.6 puts Stripe's timeout between 15 s and 36 s"),
+        ),
+        claim(
+            "webhooks",
+            "the first attempt is due delivery_delay after the event, 0 by default",
+            Tag::Assumed("F.5 and F.7 saw about 1 s; delays are spread by a fault setting"),
+        ),
+        claim(
+            "webhooks",
+            "a retry is due 1 min, 5 min, 30 min, 2 h, 5 h, then every 10 h after the failed \
+             attempt, while it falls within 3 days of the first; then the delivery is given up",
+            Tag::Assumed(
+                "F.7 saw only the first 50 minutes of a sandbox: +1 s and about +30 min for snapshot, +1 s, +16 s and +15 min for thin",
+            ),
+        ),
+        claim(
+            "webhooks",
+            "a retry sends the first attempt's body: the event as it was, though a newer event \
+             was delivered since",
+            Tag::Calibrated("F.8"),
+        ),
+        claim(
+            "webhooks",
+            "a retry repeats the first attempt's bytes, pending_webhooks included",
+            Tag::Assumed(
+                "differs from F.8, where pending_webhooks changed between attempts; kept so a retry equals the first attempt",
+            ),
+        ),
+        claim(
+            "webhooks",
+            "Stripe-Signature is t=<real unix seconds at the attempt>,v1=<hex HMAC-SHA256 of \
+             \"{t}.{body}\">, snapshot and thin alike",
+            Tag::Calibrated("F.10"),
+        ),
+        claim(
+            "webhooks",
+            "no v0 value is sent in Stripe-Signature",
+            Tag::Assumed("F.10 saw a v0 on sandbox snapshot signatures; no library checks it"),
+        ),
+        claim(
+            "webhooks",
+            "after a secret rotation each signing secret adds a v1, the new one first; the old \
+             one signs for 24 simulated hours",
+            Tag::Assumed("F.10 did not run a rotation; 24 h is our choice"),
+        ),
+        claim(
+            "webhooks",
+            "User-Agent is Stripe/1.0 (+https://stripe.com/docs/webhooks) for snapshot \
+             deliveries and Stripe/2.0 (+https://stripe.com/docs/webhooks) for thin ones",
+            Tag::Calibrated("F.10"),
+        ),
+        claim(
+            "webhooks",
+            "Content-Type is application/json",
+            Tag::Assumed("not recorded by the calibration"),
+        ),
+        claim(
+            "webhooks",
+            "a removed destination's pending attempts are dropped; an updated one keeps them, \
+             and its new enabled_events apply to events created after the update",
+            Tag::Assumed("not checked on Stripe"),
+        ),
+        claim(
+            "webhooks",
+            "attempts are sent one at a time in due order, ties by destination then event: \
+             deliveries arrive in created order unless delays differ",
+            Tag::Assumed("F.5 saw occasional reordering, which a fault setting will add"),
+        ),
+        claim(
+            "webhooks",
+            "destination URLs are plain http: the mock does not speak TLS",
+            Tag::Assumed("the mock's own rule; Stripe's sandbox takes http and https"),
+        ),
+        claim(
+            "webhooks.view",
+            "GET /v1/webhook_endpoints lists snapshot destinations as webhook_endpoint objects, \
+             newest first: status enabled, api_version null when unset, description and \
+             application null, metadata empty",
+            Tag::Assumed("the spec's shape; the values and the order are not calibrated"),
+        ),
+        claim(
+            "webhooks.view",
+            "a webhook endpoint's or an event destination's secret is never shown",
+            Tag::Assumed(
+                "the spec's descriptions: the secret is returned only at creation, and the mock creates nothing over HTTP",
+            ),
+        ),
+        claim(
+            "webhooks.view",
+            "an unknown webhook endpoint ID or cursor is 404 resource_missing, No such webhook \
+             endpoint",
+            Tag::Assumed("the T.6 pattern; the object's name in the message is unchecked"),
+        ),
+        claim(
+            "webhooks.view",
+            "webhook endpoint IDs are we_ and 24 alphanumerics; event destination IDs are \
+             ed_test_ and 44",
+            Tag::Assumed("F created destinations but did not record their IDs"),
+        ),
+        claim(
+            "webhooks.view",
+            "GET /v2/core/event_destinations lists thin destinations, newest first, paged by \
+             page URL as the thin events list; webhook_endpoint is {} and holds the url only \
+             with include=webhook_endpoint.url",
+            Tag::Assumed("the spec's descriptions of include and webhook_endpoint; not calibrated"),
+        ),
+        claim(
+            "webhooks.view",
+            "an event destination's events_from says self and other_accounts",
+            Tag::Calibrated("F.2"),
+        ),
+    ]
 }
 
 #[cfg(test)]

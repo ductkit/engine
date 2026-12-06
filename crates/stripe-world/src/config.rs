@@ -107,7 +107,7 @@ impl Default for HistoryConfig {
 
 /// A duration written as a whole number and a unit: `ms`, `s`, `m`, `h` or `d`, such as
 /// `"250ms"`, `"90s"` or `"3d"`. `None` for anything else, or when it overflows.
-pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
+pub fn parse_duration(s: &str) -> Option<Duration> {
     let split = s.find(|c: char| !c.is_ascii_digit())?;
     if split == 0 {
         return None;

@@ -160,25 +160,57 @@ fn event_objects(
         p if p.starts_with("/v1/events/") => vec![body],
         _ => return Ok(()),
     };
-    let mut violations = Vec::new();
-    for (i, event) in events.into_iter().enumerate() {
-        let object = &event["data"]["object"];
-        let at = format!("[{i}].data.object");
-        let Some(schema) = object["object"].as_str() else {
-            violations.push(Violation {
-                path: at,
-                message: "an event's data.object has no `object`".to_string(),
-            });
-            continue;
-        };
-        if let Err(vs) = ductkit_stripe_schema::validator::validate_schema(version, schema, object)
-        {
-            violations.extend(vs.into_iter().map(|v| Violation {
+    let violations: Vec<Violation> = events
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, event)| data_object(version, event, &format!("[{i}].data.object")))
+        .collect();
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// The violations of an event's `data.object` against the schema its `object` names,
+/// reported at `at`.
+#[cfg(feature = "validate-payloads")]
+fn data_object(
+    version: ApiVersion,
+    event: &serde_json::Value,
+    at: &str,
+) -> Vec<ductkit_stripe_schema::Violation> {
+    use ductkit_stripe_schema::Violation;
+    let object = &event["data"]["object"];
+    let Some(schema) = object["object"].as_str() else {
+        return vec![Violation {
+            path: at.to_string(),
+            message: "an event's data.object has no `object`".to_string(),
+        }];
+    };
+    match ductkit_stripe_schema::validator::validate_schema(version, schema, object) {
+        Ok(()) => Vec::new(),
+        Err(vs) => vs
+            .into_iter()
+            .map(|v| Violation {
                 path: format!("{at}.{}", v.path),
                 message: v.message,
-            }));
-        }
+            })
+            .collect(),
     }
+}
+
+/// Checks a snapshot event body, as a webhook delivers it, against `event` at `version` and
+/// its `data.object` against its own schema.
+#[cfg(feature = "validate-payloads")]
+pub(crate) fn validate_event(
+    version: ApiVersion,
+    event: &serde_json::Value,
+) -> Result<(), Vec<ductkit_stripe_schema::Violation>> {
+    let mut violations = ductkit_stripe_schema::validator::validate_schema(version, "event", event)
+        .err()
+        .unwrap_or_default();
+    violations.extend(data_object(version, event, "data.object"));
     if violations.is_empty() {
         Ok(())
     } else {

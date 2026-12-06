@@ -1,5 +1,6 @@
-//! The Rust handle a test holds (spec 12.1): it starts the server, moves the clock and runs
-//! flows. The server shuts down when the handle is dropped.
+//! The Rust handle a test holds (spec 12.1): it starts the server, moves the clock, runs
+//! flows and manages webhook destinations. The server shuts down when the handle is
+//! dropped.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -16,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 use crate::clock::Clock;
+use crate::config::DestinationConfig;
+use crate::delivery::{self, Delivery, DeliveryRecord};
 use crate::events::EventInfo;
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{Config, MockError};
@@ -32,13 +35,19 @@ pub(crate) struct Shared {
     request_ids: RequestIds,
     /// Payload validation failures (feature `validate-payloads`).
     pub(crate) failures: Mutex<Vec<String>>,
+    /// Sends webhook attempts.
+    pub(crate) client: reqwest::Client,
+    /// Held by the one `step` or `advance_to` running: they release the world lock while
+    /// sending, and must not interleave.
+    pub(crate) stepping: tokio::sync::Mutex<()>,
 }
 
-/// The world, its clock and the truth subscribers, behind one lock.
+/// The world, its clock, the truth subscribers and webhook delivery, behind one lock.
 pub(crate) struct Sim {
     pub(crate) world: World,
-    clock: Clock,
+    pub(crate) clock: Clock,
     pub(crate) subscribers: Subscribers,
+    pub(crate) delivery: Delivery,
 }
 
 /// The locked world. Whatever was written while it was held is published to the truth
@@ -83,7 +92,7 @@ impl Drop for SimGuard<'_> {
 }
 
 impl Shared {
-    /// The world of a valid `config`, at its start.
+    /// The world of a valid `config`, at its start, with the config's destinations.
     pub(crate) fn new(config: &Config) -> Shared {
         let platform = AccountId::parse(PLATFORM_ACCOUNT).expect("a valid account ID");
         let world = World::new(WorldConfig {
@@ -96,11 +105,14 @@ impl Shared {
             history: Some(config.history.clone()),
         });
         let clock = Clock::new(&config.clock, world.now());
+        let delivery =
+            Delivery::new(config, &world).expect("a valid config's destinations are valid");
         Shared {
             sim: Mutex::new(Sim {
                 world,
                 clock,
                 subscribers: Subscribers::default(),
+                delivery,
             }),
             keys: config.api.keys.clone(),
             api_version: config.api_version,
@@ -109,20 +121,31 @@ impl Shared {
                 next: AtomicU64::new(0),
             },
             failures: Mutex::new(Vec::new()),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("an HTTP client builds"),
+            stepping: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// The world, with the clock caught up (wall mode) and the catch-up's changes
-    /// published. A panic while the lock was held may have left the world half-written, so
-    /// a poisoned lock is fatal.
+    /// The world, with the clock caught up (wall mode), the catch-up's changes published,
+    /// and every event matched to the webhook destinations. A panic while the lock was held
+    /// may have left the world half-written, so a poisoned lock is fatal.
     pub(crate) fn lock(&self) -> SimGuard<'_> {
         let sim = self.sim.lock().unwrap_or_else(|_| {
             panic!("the mock's world is poisoned: a panic while it was locked may have left it half-written")
         });
         let published = sim.world.truth_len();
         let mut guard = SimGuard { sim, published };
-        let Sim { world, clock, .. } = &mut *guard.sim;
+        let Sim {
+            world,
+            clock,
+            delivery,
+            ..
+        } = &mut *guard.sim;
         clock.catch_up(world);
+        delivery.scan(world);
         guard.publish();
         guard
     }
@@ -189,17 +212,17 @@ impl MockStripe {
         self.shared.lock().world.now()
     }
 
-    /// Moves the clock ahead by `d`, running everything due on the way.
+    /// Moves the clock ahead by `d`, running everything due on the way: world tasks, and
+    /// webhook attempts, each at its due time. Returns once every attempt due by then has
+    /// been sent and its outcome logged.
     pub async fn step(&self, d: Duration) -> Result<(), MockError> {
-        let mut sim = self.shared.lock();
-        let t = sim.world.now().plus(d);
-        advance(&mut sim, t)
+        delivery::advance(&self.shared, |now| now.plus(d)).await
     }
 
-    /// Moves the clock to `t`, running everything due on the way. Earlier than now is an
-    /// error; now is a no-op.
+    /// Moves the clock to `t`, running everything due on the way, as `step` does. Earlier
+    /// than now is an error; now sends the attempts due now.
     pub async fn advance_to(&self, t: SimTime) -> Result<(), MockError> {
-        advance(&mut self.shared.lock(), t)
+        delivery::advance(&self.shared, |_| t).await
     }
 
     /// The platform's account ID.
@@ -253,6 +276,44 @@ impl MockStripe {
         crate::events::timeline(&self.shared.lock().world)
     }
 
+    /// Adds a webhook destination now. It receives the events created from now on, its
+    /// attempts sent by `step` and `advance_to`. A name in use, or an invalid destination,
+    /// is a `Config` error naming the key.
+    pub fn add_destination(&self, d: DestinationConfig) -> Result<(), MockError> {
+        let mut sim = self.shared.lock();
+        let Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        delivery.add(world, d)
+    }
+
+    /// Replaces the settings of the destination `name`; `d.name` must be `name`. Its ID and
+    /// pending attempts stay; new `enabled_events` apply to events created from now on.
+    pub fn update_destination(&self, name: &str, d: DestinationConfig) -> Result<(), MockError> {
+        let mut sim = self.shared.lock();
+        let now = sim.world.now();
+        sim.delivery.update(now, name, d)
+    }
+
+    /// Removes the destination `name`; its pending attempts are dropped.
+    pub fn remove_destination(&self, name: &str) -> Result<(), MockError> {
+        self.shared.lock().delivery.remove(name)
+    }
+
+    /// Makes `new_secret` the signing secret of the destination `name`. Deliveries are
+    /// signed with both secrets for 24 simulated hours, then with the new one.
+    pub fn rotate_secret(&self, name: &str, new_secret: String) -> Result<(), MockError> {
+        let mut sim = self.shared.lock();
+        let now = sim.world.now();
+        sim.delivery.rotate(now, name, new_secret)
+    }
+
+    /// Every webhook attempt so far, in the order sent, with a record after the last
+    /// attempt of a delivery given up.
+    pub fn delivery_log(&self) -> Vec<DeliveryRecord> {
+        self.shared.lock().delivery.log().to_vec()
+    }
+
     /// The payload validation failures so far: always empty without the
     /// `validate-payloads` feature.
     pub fn validation_failures(&self) -> Vec<String> {
@@ -262,11 +323,6 @@ impl MockStripe {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-}
-
-fn advance(sim: &mut Sim, t: SimTime) -> Result<(), MockError> {
-    let Sim { world, clock, .. } = sim;
-    Ok(clock.advance_to(world, t)?)
 }
 
 impl Drop for MockStripe {

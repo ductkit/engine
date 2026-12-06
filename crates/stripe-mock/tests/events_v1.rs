@@ -422,12 +422,13 @@ async fn type_with_types_is_400() {
         .join("&");
     let r = get(&m, &format!("/v1/events?{twenty}")).await;
     assert_eq!(r.status(), 200);
-    // `delivery_success` is a boolean; until deliveries exist, nothing has been delivered.
+    // `delivery_success` is a boolean. With no webhook destination, no delivery is pending:
+    // every webhook was delivered, vacuously (the delivery tests cover the rest).
     let r = get(&m, "/v1/events?delivery_success=maybe").await;
     assert_eq!(r.status(), 400);
-    let all = ids(&json(get(&m, "/v1/events?delivery_success=false").await).await);
+    let all = ids(&json(get(&m, "/v1/events?delivery_success=true").await).await);
     assert_eq!(all.len(), 1);
-    let none = ids(&json(get(&m, "/v1/events?delivery_success=true").await).await);
+    let none = ids(&json(get(&m, "/v1/events?delivery_success=false").await).await);
     assert!(none.is_empty());
     // Malformed patterns are refused, naming the parameter.
     for (query, param) in [

@@ -12,12 +12,13 @@
 //! - Paging by `next_page_url` / `previous_page_url` (E.6), paths of the observed form
 //!   `/v2/core/events?page=page_<token>&limit=<n>` followed by the request's filters (T.7).
 //!   The opaque token names the cursor; one that does not decode or names no listed event is
-//!   400.
+//!   400. The paging helpers are shared with `GET /v2/core/event_destinations`.
 //! - A bad parameter value is 400 `invalid_fields` naming the field (T.7); so is a repeated
 //!   parameter other than `types` (assumed). A `types` value naming no thin type (unknown,
 //!   or snapshot-only) matches nothing (assumed).
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -45,20 +46,20 @@ const CREATED: [&str; 4] = ["created[gt]", "created[gte]", "created[lt]", "creat
 
 /// Which side of the cursor a page lies on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-enum Dir {
+pub(crate) enum Dir {
     /// Older than the cursor: the next page.
     After,
     /// Newer than the cursor: the previous page.
     Before,
 }
 
-/// What a page token holds: a thin event ID and the side of it the page lies on. The token
-/// is `page_` and this as hex-encoded JSON.
+/// What a page token holds: the ID of a listed item and the side of it the page lies on.
+/// The token is `page_` and this as hex-encoded JSON.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PageCursor {
-    dir: Dir,
-    id: String,
+pub(crate) struct PageCursor {
+    pub(crate) dir: Dir,
+    pub(crate) id: String,
 }
 
 impl PageCursor {
@@ -67,7 +68,7 @@ impl PageCursor {
         format!("{TOKEN_PREFIX}{}", hex::encode(json))
     }
 
-    fn from_token(token: &str) -> Result<PageCursor, ApiError> {
+    pub(crate) fn from_token(token: &str) -> Result<PageCursor, ApiError> {
         token
             .strip_prefix(TOKEN_PREFIX)
             .and_then(|hex| hex::decode(hex).ok())
@@ -96,18 +97,13 @@ impl Query {
             created: [None; 4],
             cursor: None,
         };
-        // Every parameter but `types` takes one value; a repeated one is refused rather than
-        // read as its first or last value.
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for (key, value) in pairs {
-            if !is_types_key(key) && !seen.insert(key.as_str()) {
-                return Err(ApiError::invalid_field(
-                    key,
-                    "Value must be given only once",
-                ));
+            if !is_types_key(key) {
+                given_once(&mut seen, key)?;
             }
             match key.as_str() {
-                "limit" => q.limit = limit(value)?,
+                "limit" => q.limit = parse_limit(value)?,
                 "page" => q.cursor = Some(PageCursor::from_token(value)?),
                 "object_id" => q.object_id = Some(value.clone()),
                 k if CREATED.contains(&k) => {
@@ -152,35 +148,98 @@ impl Query {
     /// The URL of the page on `dir`'s side of the thin event `id`: the token, the limit, and
     /// the filters needed to continue.
     fn page_url(&self, dir: Dir, id: &str) -> String {
-        let token = PageCursor {
-            dir,
-            id: id.to_string(),
-        }
-        .token();
-        let mut url = format!("{PATH}?page={token}&limit={}", self.limit);
-        let mut push = |key: &str, value: &str| {
-            url.push('&');
-            url.push_str(key);
-            url.push('=');
-            url.extend(form_urlencoded::byte_serialize(value.as_bytes()));
-        };
-        for ty in &self.types {
-            push("types", ty);
-        }
+        let mut filters: Vec<(&str, String)> =
+            self.types.iter().map(|ty| ("types", ty.clone())).collect();
         if let Some(id) = &self.object_id {
-            push("object_id", id);
+            filters.push(("object_id", id.clone()));
         }
         for (name, bound) in CREATED.iter().zip(self.created) {
             if let Some(ms) = bound {
-                push(name, &SimTime(ms).rfc3339_millis());
+                filters.push((name, SimTime(ms).rfc3339_millis()));
             }
         }
-        url
+        page_url(PATH, dir, id, self.limit, &filters)
     }
 }
 
+/// Refuses a second value of `key`: every v2 list parameter but an array takes one, and a
+/// repeated one is refused rather than read as its first or last value.
+pub(crate) fn given_once<'a>(seen: &mut BTreeSet<&'a str>, key: &'a str) -> Result<(), ApiError> {
+    if seen.insert(key) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_field(
+            key,
+            "Value must be given only once",
+        ))
+    }
+}
+
+/// The URL of the page of the list at `path` on `dir`'s side of the item `id`: the token,
+/// the limit, then `filters` (form-encoded) to continue with.
+pub(crate) fn page_url(
+    path: &str,
+    dir: Dir,
+    id: &str,
+    limit: usize,
+    filters: &[(&str, String)],
+) -> String {
+    let token = PageCursor {
+        dir,
+        id: id.to_string(),
+    }
+    .token();
+    let mut url = format!("{path}?page={token}&limit={limit}");
+    for (key, value) in filters {
+        url.push('&');
+        url.push_str(key);
+        url.push('=');
+        url.extend(form_urlencoded::byte_serialize(value.as_bytes()));
+    }
+    url
+}
+
+/// The page of `listed`, which is newest first (`key` descending), as `start..end`: the
+/// first `limit` items without a cursor; with one, the `limit` items on its side of the
+/// cursor item, whose key is the bound.
+pub(crate) fn window<T, K: Ord>(
+    listed: &[T],
+    key: impl Fn(&T) -> K,
+    cursor: Option<(Dir, K)>,
+    limit: usize,
+) -> (usize, usize) {
+    match cursor {
+        None => (0, limit.min(listed.len())),
+        Some((Dir::After, bound)) => {
+            let start = listed.partition_point(|r| key(r) >= bound);
+            (start, (start + limit).min(listed.len()))
+        }
+        Some((Dir::Before, bound)) => {
+            let end = listed.partition_point(|r| key(r) > bound);
+            (end.saturating_sub(limit), end)
+        }
+    }
+}
+
+/// `next_page_url` and `previous_page_url` of the page `start..end` of `listed`: `url` of the
+/// side of the page's last or first item, where there is more.
+pub(crate) fn page_links<T>(
+    listed: &[T],
+    (start, end): (usize, usize),
+    url: impl Fn(Dir, &T) -> String,
+) -> (Option<String>, Option<String>) {
+    let page = &listed[start..end];
+    let next = (end < listed.len())
+        .then(|| page.last().map(|r| url(Dir::After, r)))
+        .flatten();
+    let previous = (start > 0)
+        .then(|| page.first().map(|r| url(Dir::Before, r)))
+        .flatten();
+    (next, previous)
+}
+
 /// `limit`: an integer from 1 to 100.
-fn limit(value: &str) -> Result<usize, ApiError> {
+pub(crate) fn parse_limit(value: &str) -> Result<usize, ApiError> {
     let n: i64 = value
         .parse()
         .map_err(|_| ApiError::invalid_field("limit", "Value must be an integer"))?;
@@ -254,35 +313,19 @@ pub(crate) fn list(shared: &Shared, version: ApiVersion, query: Option<&str>) ->
         let world = &sim.world;
         let mut events: Vec<&EventRecord> = listed(world).filter(|r| q.matches(r)).collect();
         events.sort_by_key(|r| Reverse(order_key(r)));
-        let window = match &q.cursor {
-            None => Ok((0, q.limit.min(events.len()))),
+        let cursor = match &q.cursor {
+            None => Ok(None),
             Some(PageCursor { dir, id }) => listed(world)
                 .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
-                .map(|c| {
-                    let bound = order_key(c);
-                    match dir {
-                        Dir::After => {
-                            let start = events.partition_point(|r| order_key(r) >= bound);
-                            (start, (start + q.limit).min(events.len()))
-                        }
-                        Dir::Before => {
-                            let end = events.partition_point(|r| order_key(r) > bound);
-                            (end.saturating_sub(q.limit), end)
-                        }
-                    }
-                })
+                .map(|c| Some((*dir, order_key(c))))
                 .ok_or_else(ApiError::invalid_page_token),
         };
-        window.map(|(start, end)| {
-            let page = &events[start..end];
-            let thin_id = |r: &EventRecord| r.thin_id.clone().expect("a listed event is thin");
-            let next = (end < events.len())
-                .then(|| page.last().map(|r| q.page_url(Dir::After, &thin_id(r))))
-                .flatten();
-            let previous = (start > 0)
-                .then(|| page.first().map(|r| q.page_url(Dir::Before, &thin_id(r))))
-                .flatten();
-            let data: Vec<Value> = page
+        cursor.map(|cursor| {
+            let (start, end) = window(&events, |r| order_key(r), cursor, q.limit);
+            let (next, previous) = page_links(&events, (start, end), |dir, r| {
+                q.page_url(dir, r.thin_id.as_deref().expect("a listed event is thin"))
+            });
+            let data: Vec<Value> = events[start..end]
                 .iter()
                 .map(|r| render_thin(world, r, true, false, version))
                 .collect();
@@ -316,10 +359,16 @@ pub(crate) fn retrieve(
 /// The body, marked for payload validation at the newest version with `v2.core.event`:
 /// thin events are unversioned.
 fn respond(body: Result<Value, ApiError>) -> Response {
+    respond_v2(body, "v2.core.event")
+}
+
+/// A `/v2/` body, marked for payload validation at the newest version with `schema`: `/v2/`
+/// is served at every version (T.7), the acacia spec having no `/v2/` path.
+pub(crate) fn respond_v2(body: Result<Value, ApiError>, schema: &str) -> Response {
     match body {
         Ok(v) => {
             let mut r = Json(v).into_response();
-            let at = newest_with("v2.core.event").expect("a vendored spec has v2.core.event");
+            let at = newest_with(schema).expect("a vendored spec has the schema");
             r.extensions_mut().insert(RenderedAt(at));
             r
         }

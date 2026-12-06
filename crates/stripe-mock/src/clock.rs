@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use ductkit_stripe_world::{ClockError, SimTime, World};
+use ductkit_stripe_world::{SimTime, World};
 
 use crate::config::{ClockConfig, ClockMode};
 
@@ -54,15 +54,12 @@ impl Clock {
         }
     }
 
-    /// Moves the world to `t`, after catching up. In wall mode, real time maps to `t` from
-    /// this instant on.
-    pub(crate) fn advance_to(&mut self, world: &mut World, t: SimTime) -> Result<(), ClockError> {
-        self.catch_up(world);
-        world.advance_to(t)?;
+    /// Wall mode: real time maps to `t` from this instant on, after a step moved the world
+    /// to `t`. Nothing in virtual mode.
+    pub(crate) fn anchor(&mut self, t: SimTime) {
         if let Some(wall) = &mut self.wall {
             wall.real = Instant::now();
             wall.sim = t;
         }
-        Ok(())
     }
 }

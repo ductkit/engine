@@ -50,7 +50,7 @@ fn unknown_key_is_an_error() {
         "clock.nope"
     );
     // Sections whose behaviour does not exist yet are unknown too.
-    for section in ["accounts", "events", "webhooks"] {
+    for section in ["accounts", "events"] {
         assert_eq!(
             error_key(Config::from_toml_str(&format!("{v}[{section}]\n"))),
             section

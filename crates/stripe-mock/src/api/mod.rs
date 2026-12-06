@@ -1,6 +1,7 @@
 //! The read-only Stripe API over HTTP (spec 9.2). Routes come from the world's type
 //! registry; every request passes the gate first.
 
+mod destinations;
 mod error;
 mod events_v1;
 mod events_v2;
@@ -22,6 +23,9 @@ use ductkit_stripe_world::REGISTRY;
 use crate::api::error::ApiError;
 use crate::api::gate::Served;
 use crate::handle::Shared;
+
+#[cfg(feature = "validate-payloads")]
+pub(crate) use gate::validate_event;
 
 /// The server's routes: a retrieve and a list per registered type that has them, and the
 /// snapshot and thin events.
@@ -67,6 +71,48 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                  RawQuery(q): RawQuery| async move {
                     match id {
                         Ok(Path(id)) => events_v2::retrieve(&s, served.version, &id, q.as_deref()),
+                        Err(_) => ApiError::invalid_path().into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/webhook_endpoints",
+            get(
+                |State(s): State<Arc<Shared>>, RawQuery(q): RawQuery| async move {
+                    destinations::list_v1(&s, q.as_deref())
+                },
+            ),
+        )
+        .route(
+            "/v1/webhook_endpoints/{id}",
+            get(
+                |State(s): State<Arc<Shared>>,
+                 id: Result<Path<String>, PathRejection>,
+                 RawQuery(q): RawQuery| async move {
+                    match id {
+                        Ok(Path(id)) => destinations::retrieve_v1(&s, &id, q.as_deref()),
+                        Err(_) => ApiError::invalid_path().into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v2/core/event_destinations",
+            get(
+                |State(s): State<Arc<Shared>>, RawQuery(q): RawQuery| async move {
+                    destinations::list_v2(&s, q.as_deref())
+                },
+            ),
+        )
+        .route(
+            "/v2/core/event_destinations/{id}",
+            get(
+                |State(s): State<Arc<Shared>>,
+                 id: Result<Path<String>, PathRejection>,
+                 RawQuery(q): RawQuery| async move {
+                    match id {
+                        Ok(Path(id)) => destinations::retrieve_v2(&s, &id, q.as_deref()),
                         Err(_) => ApiError::invalid_path().into_response(),
                     }
                 },

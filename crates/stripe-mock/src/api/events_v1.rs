@@ -5,6 +5,11 @@
 //! - Newest first by `created` in whole seconds, ties by timeline ordinal, later first.
 //! - Filters: `type` or `types[]` (at most 20; a trailing `*` matches a prefix; both together
 //!   is 400, E.4), `created`, `delivery_success`. Paging as every list (`api/list.rs`).
+//! - `pending_webhooks`: the snapshot destinations that take the event and have not
+//!   delivered it, abandoned ones included. `delivery_success=true` lists the events with
+//!   none (every webhook delivered, vacuously so with no destination), `false` the others:
+//!   "still pending or have failed all delivery attempts to a webhook endpoint", as the
+//!   spec's parameter description says.
 //! - Only the platform's events, listed ones only (E.5), of a type the rendered version's
 //!   event enum has and about an object type that version has; a cursor or ID naming no
 //!   such event is 404 `resource_missing`, "No such notification" (E.3, T.6).
@@ -22,14 +27,12 @@ use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::RenderedAt;
 use crate::api::list::{Created, Cursor, Paging, cut, decode};
+use crate::delivery::Delivery;
 use crate::events::{is_listed, render_snapshot, served_at};
 use crate::handle::Shared;
 
 /// The most types `types[]` takes.
 const MAX_TYPES: usize = 20;
-
-/// Webhook deliveries pending per event: none until webhooks exist.
-const PENDING_WEBHOOKS: u64 = 0;
 
 /// The parsed parameters of one events list request.
 struct EventsParams {
@@ -106,9 +109,8 @@ impl EventsParams {
         })
     }
 
-    fn matches(&self, rec: &EventRecord) -> bool {
-        // No event has been delivered until webhook deliveries exist.
-        let delivered = false;
+    fn matches(&self, rec: &EventRecord, delivery: &Delivery) -> bool {
+        let delivered = delivery.pending_webhooks(rec.ordinal) == 0;
         self.created.matches(rec.created.unix_seconds())
             && self
                 .types
@@ -189,7 +191,7 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
     };
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
-        let world = &sim.world;
+        let (world, delivery) = (&sim.world, &sim.delivery);
         let bound = match &params.cursor {
             None => Ok(None),
             Some(c) => {
@@ -202,13 +204,16 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
         };
         bound.map(|bound| {
             let mut events: Vec<&EventRecord> = listed(world, shared)
-                .filter(|r| params.matches(r))
+                .filter(|r| params.matches(r, delivery))
                 .collect();
             events.sort_by_key(|r| Reverse(order_key(r)));
             let (page, has_more) = cut(events, |r| order_key(r), bound, params.limit);
             let data: Vec<Value> = page
                 .iter()
-                .map(|r| render_snapshot(world, r, shared.api_version, PENDING_WEBHOOKS))
+                .map(|r| {
+                    let pending = delivery.pending_webhooks(r.ordinal);
+                    render_snapshot(world, r, shared.api_version, pending)
+                })
                 .collect();
             json!({ "object": "list", "data": data, "has_more": has_more, "url": "/v1/events" })
         })
@@ -231,7 +236,10 @@ pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Respon
         let world = &sim.world;
         listed(world, shared)
             .find(|r| r.id == id)
-            .map(|r| render_snapshot(world, r, shared.api_version, PENDING_WEBHOOKS))
+            .map(|r| {
+                let pending = sim.delivery.pending_webhooks(r.ordinal);
+                render_snapshot(world, r, shared.api_version, pending)
+            })
             .ok_or_else(|| ApiError::resource_missing("notification", id, "id"))
     };
     respond(shared, body)
