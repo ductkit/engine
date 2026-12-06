@@ -28,13 +28,18 @@ pub use world::World;
 pub use write::{Evidence, WhenOff};
 
 /// For this crate's tests only: reaches the crate-internal write interface.
+///
+/// Exists only with the `testing` feature, which this crate's tests enable through a
+/// dev-dependency on the crate itself. No other crate may enable the feature: it would
+/// let that crate write past the announcing interface.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing {
     use crate::registry::Model;
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
-    pub use crate::types::customer::{Address, Customer};
+    pub use crate::types::customer::Customer;
     pub use crate::write::{Announce, Evidence, Step, WhenOff};
 
     /// Runs `f` as one step in the platform's scope.

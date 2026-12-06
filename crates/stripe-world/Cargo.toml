@@ -13,5 +13,11 @@ rand_core.workspace = true
 serde.workspace = true
 sha2.workspace = true
 
+[features]
+# The `testing` module: a write path for this crate's own tests only. No other crate may
+# enable it.
+testing = []
+
 [dev-dependencies]
+ductkit-stripe-world = { workspace = true, features = ["testing"] }
 serde_json.workspace = true

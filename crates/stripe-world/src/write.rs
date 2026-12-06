@@ -1,7 +1,9 @@
 //! The one write interface (spec 8.2). Every write says how it is announced.
 //!
-//! The items here are `pub` inside a private module: the crate root does not re-export
-//! them, so only the crate itself (and tests, through `testing`) can write.
+//! The items here are `pub` inside a private module, and the crate root does not re-export
+//! them. The only path to them from outside is the `testing` module, which exists only with
+//! the `testing` cargo feature; that feature is off by default and enabled only by this
+//! crate's own dev-dependency on itself. Without it, only this crate can write.
 
 use crate::events::{EventRecord, Subject, has_thin_twin};
 use crate::id::AccountId;
@@ -11,6 +13,8 @@ use crate::truth::{Announced, Cause, ChangeKind};
 use crate::world::World;
 
 /// How a write is announced. There is no default.
+// Without the `testing` feature nothing constructs these yet: flows (Task 7) will.
+#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Announce {
     /// The snapshot event names this write emits.
@@ -68,6 +72,8 @@ pub struct Step<'w> {
     scope_writes: Vec<ObjectKey>,
 }
 
+// Without the `testing` feature nothing calls these yet: flows (Task 7) will.
+#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 impl<'w> Step<'w> {
     pub(crate) fn new(world: &'w mut World, scope: AccountId, cause: Cause) -> Step<'w> {
         let first_event = world.events.len();
@@ -141,7 +147,7 @@ impl<'w> Step<'w> {
         if self.world.truth.latest(&key).is_some() {
             panic!("create of {key:?}, which already exists");
         }
-        if let Some(how) = self.resolve(&how) {
+        if let Some(how) = self.resolve(T::TYPE, &how) {
             self.record(key, ChangeKind::Created, obj.into(), how);
         }
     }
@@ -149,7 +155,7 @@ impl<'w> Step<'w> {
     /// Applies `f` to the live object. Returns `false` if nothing changed (or the write was
     /// skipped), in which case nothing is recorded.
     pub fn update<T: Model>(&mut self, id: &str, f: impl FnOnce(&mut T), how: Announce) -> bool {
-        let Some(how) = self.resolve(&how) else {
+        let Some(how) = self.resolve(T::TYPE, &how) else {
             return false;
         };
         let key = self.key(T::TYPE, id);
@@ -168,7 +174,7 @@ impl<'w> Step<'w> {
 
     /// Deletes the live object; its entry keeps the last state.
     pub fn delete(&mut self, ty: ObjectType, id: &str, how: Announce) {
-        let Some(how) = self.resolve(&how) else {
+        let Some(how) = self.resolve(ty, &how) else {
             return;
         };
         let key = self.key(ty, id);
@@ -178,7 +184,7 @@ impl<'w> Step<'w> {
 
     /// Records a new version of the live object with its state unchanged.
     pub fn touch(&mut self, ty: ObjectType, id: &str, how: Announce) {
-        let Some(how) = self.resolve(&how) else {
+        let Some(how) = self.resolve(ty, &how) else {
             return;
         };
         let key = self.key(ty, id);
@@ -211,8 +217,32 @@ impl<'w> Step<'w> {
             .unwrap_or_else(|| panic!("write to {key:?}, which does not exist or is deleted"))
     }
 
-    /// Applies the silent switch; `None` means the write is skipped.
-    fn resolve<'a>(&self, how: &'a Announce) -> Option<Resolved<'a>> {
+    /// Checks the announcement of a write to a `ty` and applies the silent switch; `None`
+    /// means the write is skipped.
+    fn resolve<'a>(&self, ty: ObjectType, how: &'a Announce) -> Option<Resolved<'a>> {
+        let names: &[&'static str] = match how {
+            Announce::Events(names) => names,
+            Announce::Silent {
+                when_off: WhenOff::Announce(name),
+                ..
+            } => std::slice::from_ref(name),
+            _ => &[],
+        };
+        if matches!(how, Announce::Events(_)) && names.is_empty() {
+            panic!(
+                "Announce::Events(&[]) on a {ty:?} write: an unannounced write must be \
+                 Silent with its evidence"
+            );
+        }
+        if cfg!(debug_assertions) {
+            let declared = descriptor(ty).events;
+            if let Some(name) = names.iter().find(|n| !declared.contains(n)) {
+                panic!(
+                    "event {name:?} announced on a {ty:?} write, but the {ty:?} descriptor \
+                     does not declare it"
+                );
+            }
+        }
         Some(match how {
             Announce::Events(names) => Resolved::Events(names),
             Announce::ByParent => Resolved::ByParent,

@@ -263,6 +263,41 @@ fn scope_event_with_application_event_passes() {
 }
 
 #[test]
+#[should_panic(expected = "Announce::Events(&[])")]
+fn empty_events_panics() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create("cus_a".into(), customer("cus_a"), Announce::Events(&[]))
+    });
+}
+
+#[test]
+#[should_panic(expected = "does not declare it")]
+fn events_not_declared_by_the_type_panic() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create(
+            "cus_a".into(),
+            customer("cus_a"),
+            Announce::Events(&["invoice.created"]),
+        )
+    });
+}
+
+#[test]
+#[should_panic(expected = "does not declare it")]
+fn when_off_event_not_declared_by_the_type_panics() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create(
+            "cus_a".into(),
+            customer("cus_a"),
+            silent(WhenOff::Announce("invoice.updated")),
+        )
+    });
+}
+
+#[test]
 fn registry_has_no_duplicate_prefixes_or_objects() {
     let mut prefixes = HashSet::new();
     let mut objects = HashSet::new();

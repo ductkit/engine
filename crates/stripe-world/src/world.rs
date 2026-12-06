@@ -51,6 +51,8 @@ impl World {
 
     /// Runs one flow step in `scope`: every write goes through the `Step`, and the step's
     /// rules are checked when `f` returns.
+    // Without the `testing` feature nothing calls this yet: flows (Task 7) will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) fn step<R>(
         &mut self,
         scope: &AccountId,

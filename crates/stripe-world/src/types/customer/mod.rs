@@ -4,4 +4,4 @@ mod descriptor;
 mod model;
 
 pub(crate) use descriptor::DESCRIPTOR;
-pub use model::{Address, Customer};
+pub use model::Customer;
