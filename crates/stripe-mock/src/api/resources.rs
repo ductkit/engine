@@ -127,7 +127,7 @@ pub(crate) fn sublist(
                 &params,
                 children,
                 sub.child_order,
-                Some(scope),
+                &[scope],
             )
             .map(|(objs, has_more)| {
                 let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();

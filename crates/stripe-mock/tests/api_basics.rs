@@ -771,6 +771,38 @@ async fn payment_lists_judge_their_filters_on_empty_lists() {
         let body = json(r).await;
         assert_eq!(error_of(&body)["param"], param, "{path}");
     }
+    // `payment` requires `type` (in the specs); a key it does not have is unknown, as is a
+    // sub-key on a filter that takes none.
+    for (path, code, param) in [
+        (
+            "/v1/invoice_payments?payment[payment_intent]=pi_1",
+            "parameter_missing",
+            "payment[type]",
+        ),
+        (
+            "/v1/invoice_payments?payment[payment_record]=pr_1",
+            "parameter_missing",
+            "payment[type]",
+        ),
+        (
+            "/v1/invoice_payments?payment[bogus]=1",
+            "parameter_unknown",
+            "payment[bogus]",
+        ),
+        (
+            "/v1/invoices?status[x]=paid",
+            "parameter_unknown",
+            "status[x]",
+        ),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["type"], "invalid_request_error", "{path}");
+        assert_eq!(error["code"], code, "{path}");
+        assert_eq!(error["param"], param, "{path}");
+    }
     for path in [
         "/v1/payment_intents?customer=cus_1&created[gt]=1",
         "/v1/charges?customer=cus_1&payment_intent=pi_1&created[lte]=1",
@@ -779,6 +811,7 @@ async fn payment_lists_judge_their_filters_on_empty_lists() {
         "/v1/payment_methods?type=sepa_debit",
         "/v1/invoice_payments?invoice=in_1&created[gt]=1",
         "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_1",
+        "/v1/invoice_payments?payment[type]=payment_record",
         "/v1/charges?expand[]=data.refunds.data.payment_intent",
         "/v1/charges?expand[]=data.balance_transaction",
         "/v1/payment_intents?expand[]=data.latest_charge.invoice",
@@ -836,6 +869,13 @@ async fn payment_lists_naming_an_unknown_object_are_404() {
             "customer",
             "cus_unknown",
             "customer",
+        ),
+        // The url of a charge's embedded refunds (in the specs).
+        (
+            "/v1/charges/ch_unknown/refunds",
+            "charge",
+            "ch_unknown",
+            "charge",
         ),
     ] {
         let r = get(&m, path).await;

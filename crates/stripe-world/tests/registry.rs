@@ -25,17 +25,6 @@ const FREE_TEXT: &[(&str, &str)] = &[
     ("invoice_payment", "payment[payment_record]"),
 ];
 
-/// Deep-object filters (`payment[type]`) with their keys; free-text keys are in FREE_TEXT.
-const DEEP: &[(&str, &str, &[&str])] = &[(
-    "invoice_payment",
-    "payment",
-    &[
-        "payment[type]",
-        "payment[payment_intent]",
-        "payment[payment_record]",
-    ],
-)];
-
 /// Values some filter accepts.
 const GOOD: &[&str] = &[
     "true",
@@ -56,13 +45,16 @@ const GOOD: &[&str] = &[
 fn every_filter_judges_values_without_an_object() {
     for d in REGISTRY {
         // A deep-object filter is judged per key (`payment[type]`).
-        let params = d.filters.iter().flat_map(|&f| {
-            match DEEP.iter().find(|(o, p, _)| (*o, *p) == (d.object, f)) {
-                Some((_, _, keys)) => keys.to_vec(),
-                None => vec![f],
-            }
-        });
+        let deep = d.list.as_ref().map_or(&[][..], |l| l.deep);
+        let params = d
+            .filters
+            .iter()
+            .flat_map(|&f| match deep.iter().find(|x| x.name == f) {
+                Some(x) => x.keys.iter().map(|k| format!("{f}[{k}]")).collect(),
+                None => vec![f.to_owned()],
+            });
         for param in params {
+            let param = param.as_str();
             let free = FREE_TEXT.contains(&(d.object, param));
             assert!(
                 GOOD.iter().any(|v| (d.filter_value)(param, v)),
@@ -118,8 +110,9 @@ fn every_child_is_embedded_in_its_parent_in_its_sub_list_order() {
     }
 }
 
-/// Every embedded list has a URL: a sub-list of its parent, or the child's list filtered by
-/// the parent (`Embedded::by`, or a child's parent field).
+/// Every embedded list has a URL: a sub-list of its parent where there is one (a charge's
+/// refunds, an invoice's lines), or the child's list filtered by the parent
+/// (`Embedded::by`, or a child's parent field).
 #[test]
 fn every_embedded_list_is_served_by_a_list() {
     for d in REGISTRY {
@@ -129,14 +122,26 @@ fn every_embedded_list_is_served_by_a_list() {
                 e.by.or_else(|| c.parent.as_ref().filter(|p| p.ty == d.ty).map(|p| p.field));
             let by =
                 by.unwrap_or_else(|| panic!("{}.{}: neither a child nor `by`", d.object, e.field));
-            let sub = c.sublists.iter().any(|s| s.parent == d.ty);
+            let sub = c.sublists.iter().find(|s| s.parent == d.ty);
             let by_list = c.list.is_some() && c.filters.contains(&by);
             assert!(
-                sub || by_list,
+                sub.is_some() || by_list,
                 "{}.{}: no list serves its embedded list",
                 d.object,
                 e.field
             );
+            // A sub-list of the parent is the list's url, and lists the same members in the
+            // same order.
+            if let Some(sub) = sub {
+                let what = format!("{}.{}", d.object, e.field);
+                assert_eq!(
+                    d.embedded_url(e, "x_1"),
+                    sub.path.replace("{id}", "x_1"),
+                    "{what}"
+                );
+                assert_eq!(sub.by, e.by, "{what}");
+                assert_eq!(sub.child_order, e.order, "{what}");
+            }
         }
     }
 }

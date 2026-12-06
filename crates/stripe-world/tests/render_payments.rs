@@ -556,7 +556,7 @@ fn charge_refunds_list_is_absent_unless_expanded() {
         assert_eq!(ids(refunds), ["re_700", "re_300"], "newest first");
         assert_eq!(refunds["has_more"], false);
         assert_eq!(refunds["total_count"], 2);
-        assert_eq!(refunds["url"], "/v1/refunds?charge=ch_paid");
+        assert_eq!(refunds["url"], "/v1/charges/ch_paid/refunds");
         assert_eq!(
             refunds["data"][0],
             render_live(&view, ObjectType::Refund, "re_700")

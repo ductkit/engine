@@ -21,6 +21,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         required: &[],
         created: true,
         lookups: &[],
+        deep: &[],
     }),
     sublists: &[],
     filters: &["customer", "subscription", "status"],
@@ -74,10 +75,11 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             target: Some(ObjectType::InvoicePayment),
         },
         // The mock's invoices are paid with the customer's or the subscription's payment
-        // method and never set their own: always null.
+        // method and never set their own: always null, but paths below it are checked
+        // against a payment method's.
         ExpandPath {
             path: "default_payment_method",
-            target: None,
+            target: Some(ObjectType::PaymentMethod),
         },
         // The mock does not model Connect applications, sources, revisions, quotes or test
         // clocks, and never sets `on_behalf_of`: always null.

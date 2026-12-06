@@ -26,8 +26,8 @@ pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
 pub use flows::{CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, StepDecl, flow_decls};
 pub use id::{AccountId, new_id};
 pub use registry::{
-    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType, Order, Parent,
-    REGISTRY, SubList, TypeDescriptor, descriptor,
+    DeepFilter, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType,
+    Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
 };
 pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
 pub use rng::{RngStreams, SimRng};

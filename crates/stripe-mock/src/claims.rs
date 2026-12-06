@@ -185,8 +185,30 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "/v1/refunds?charge= naming no charge is 404 resource_missing, param charge",
+            "/v1/refunds?charge= naming no charge is 404",
             Tag::Calibrated("H.8"),
+        ),
+        claim(
+            "rest.list",
+            "that 404 is resource_missing, No such charge, param charge",
+            Tag::Assumed("H.8 recorded the status only; as a required parent parameter (T.8)"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/refunds?charge= confines its cursor to that charge's refunds",
+            Tag::Assumed("not run; treated as a cursor naming nothing (E.3)"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/invoice_payments: a payment[...] key without payment[type] is 400 parameter_missing, param payment[type]; a key payment does not have is parameter_unknown",
+            Tag::Assumed(
+                "the vendored OpenAPI specs mark type required inside the payment filter; not run",
+            ),
+        ),
+        claim(
+            "rest.list",
+            "a sub-key on a filter that takes none (status[x]) is 400 parameter_unknown",
+            Tag::Assumed("a parameter the spec does not have, as any unknown parameter"),
         ),
         claim(
             "rest.list",
@@ -227,8 +249,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "charge.refunds is newest first with url /v1/refunds?charge=<id>; invoice.payments oldest first with url /v1/invoice_payments?invoice=<id>",
-            Tag::Assumed("H.12 recorded presence only, not order or url"),
+            "charge.refunds has url /v1/charges/{id}/refunds, served as a sub-list taking paging only",
+            Tag::Documented("the vendored OpenAPI specs' GET /v1/charges/{charge}/refunds"),
+        ),
+        claim(
+            "rest.list",
+            "charge.refunds and /v1/charges/{id}/refunds are newest first; invoice.payments oldest first with url /v1/invoice_payments?invoice=<id>",
+            Tag::Assumed("H.12 recorded presence only, not order or the payments url"),
         ),
         claim(
             "rest.list",

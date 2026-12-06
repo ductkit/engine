@@ -139,6 +139,16 @@ pub struct ListEndpoint {
     /// Filters whose value must name an existing object: one naming none is 404 on it
     /// (refunds' `charge`).
     pub lookups: &'static [Lookup],
+    /// Filters that take keys (`payment[type]`) rather than a value of their own.
+    pub deep: &'static [DeepFilter],
+}
+
+/// A deep-object list filter: `name[key]` for each of `keys`; once any is given, every one
+/// of `required` must be (`payment[type]` on `/v1/invoice_payments`).
+pub struct DeepFilter {
+    pub name: &'static str,
+    pub keys: &'static [&'static str],
+    pub required: &'static [&'static str],
 }
 
 /// A list filter whose value names an object of type `ty`.

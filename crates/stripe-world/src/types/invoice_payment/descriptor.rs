@@ -5,7 +5,8 @@ use ductkit_stripe_schema::generated::dahlia::InvoicesPaymentsInvoicePaymentAsso
 
 use super::model::InvoicePayment;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent, TypeDescriptor,
+    DeepFilter, DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent,
+    TypeDescriptor,
 };
 use crate::view::View;
 
@@ -27,6 +28,12 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         required: &[],
         created: true,
         lookups: &[],
+        // The specs require `type` inside `payment` (assumed: not calibrated).
+        deep: &[DeepFilter {
+            name: "payment",
+            keys: &["type", "payment_intent", "payment_record"],
+            required: &["type"],
+        }],
     }),
     sublists: &[],
     // `payment` is a deep object: `payment[type]`, `payment[payment_intent]`,

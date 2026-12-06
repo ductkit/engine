@@ -21,6 +21,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         required: &[],
         created: true,
         lookups: &[],
+        deep: &[],
     }),
     sublists: &[],
     filters: &["customer", "payment_intent"],
@@ -32,7 +33,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     embedded: &[Embedded {
         field: "refunds",
         child: ObjectType::Refund,
-        // Assumed: newest first, as the refunds list.
+        // Assumed: newest first, as the refunds list. Its url is the sub-list
+        // `/v1/charges/{id}/refunds` (in the specs).
         order: Order::NewestFirst,
         // Absent unless expanded (calibration H.12).
         includable: true,

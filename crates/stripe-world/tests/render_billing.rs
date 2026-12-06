@@ -12,9 +12,9 @@ use ductkit_stripe_world::testing::{
     SubStatus, Subscription, SubscriptionItem, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, CustomerChange, ExpandTree, Flow, Found, Interval, Obj, ObjectKey, ObjectType,
-    Presence, Rates, Recurring, SimTime, View, World, WorldConfig, descriptor, field_presence,
-    render,
+    AccountId, CustomerChange, ExpandError, ExpandTree, Flow, Found, Interval, Obj, ObjectKey,
+    ObjectType, Presence, Rates, Recurring, SimTime, View, World, WorldConfig, descriptor,
+    field_presence, render,
 };
 use serde_json::{Value, json};
 
@@ -463,6 +463,44 @@ fn each_billing_type_validates_at_every_version() {
             }
         }
     }
+}
+
+#[test]
+fn subscription_default_payment_method_expands() {
+    let b = billing();
+    for v in ApiVersion::ALL {
+        let view = view(&b.w, v);
+        let path = ["default_payment_method"];
+        let full = render_expanded(&view, ObjectType::Subscription, "sub_full", &path);
+        let pm = &full["default_payment_method"];
+        assert_eq!(pm["id"], "pm_1Full", "{v:?}");
+        assert_eq!(pm["object"], "payment_method", "{v:?}");
+        assert_eq!(validate_schema(v, "subscription", &full), Ok(()), "{v:?}");
+        // Unset, it stays null when expanded.
+        let plain = render_expanded(&view, ObjectType::Subscription, "sub_plain", &path);
+        assert_eq!(plain["default_payment_method"], Value::Null, "{v:?}");
+    }
+}
+
+#[test]
+fn invoice_default_payment_method_paths_are_a_payment_methods() {
+    let parse = |p: &str| ExpandTree::parse(ObjectType::Invoice, &[p.to_owned()], false);
+    assert!(parse("default_payment_method").is_ok());
+    assert!(parse("default_payment_method.customer").is_ok());
+    assert_eq!(
+        parse("default_payment_method.bogus"),
+        Err(ExpandError::Unknown("default_payment_method.bogus".into()))
+    );
+    // The field is never set: expanded, it stays null.
+    let b = billing();
+    let view = view(&b.w, ApiVersion::Endive);
+    let inv = render_expanded(
+        &view,
+        ObjectType::Invoice,
+        "in_full",
+        &["default_payment_method"],
+    );
+    assert_eq!(inv["default_payment_method"], Value::Null);
 }
 
 #[test]

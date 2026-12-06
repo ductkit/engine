@@ -18,7 +18,7 @@
 //!   sub-list, the parent's object (T.8). Its cursor must name a child of the same parent.
 
 use ductkit_stripe_world::{
-    Found, Obj, ObjectType, Order, SubList, TypeDescriptor, View, World, descriptor,
+    DeepFilter, Found, Obj, ObjectType, Order, SubList, TypeDescriptor, View, World, descriptor,
 };
 
 use crate::api::error::ApiError;
@@ -144,11 +144,11 @@ impl ListParams {
         d: &TypeDescriptor,
         pairs: &[(String, String)],
     ) -> Result<ListParams, ApiError> {
-        let (required, created) = match &d.list {
-            Some(list) => (list.required, list.created),
-            None => (&[][..], false),
+        let (required, created, deep) = match &d.list {
+            Some(list) => (list.required, list.created, list.deep),
+            None => (&[][..], false, &[][..]),
         };
-        ListParams::parse_with(d, d.filters, required, created, pairs)
+        ListParams::parse_with(d, d.filters, deep, required, created, pairs)
     }
 
     /// Parses the query of the sub-list `sub` of `d`'s type: its own filters, none
@@ -158,12 +158,13 @@ impl ListParams {
         sub: &SubList,
         pairs: &[(String, String)],
     ) -> Result<ListParams, ApiError> {
-        ListParams::parse_with(d, sub.filters, &[], false, pairs)
+        ListParams::parse_with(d, sub.filters, &[], &[], false, pairs)
     }
 
     fn parse_with(
         d: &TypeDescriptor,
         filters_taken: &[&str],
+        deep: &[DeepFilter],
         required: &[&str],
         created: bool,
         pairs: &[(String, String)],
@@ -175,7 +176,7 @@ impl ListParams {
                 continue;
             }
             match key.as_str() {
-                k if filters_taken.contains(&filter_name(k)) => {
+                k if filters_taken.contains(&filter_name(k, deep)) => {
                     // Judged before any object is read, so an empty list refuses it too.
                     if !(d.filter_value)(key, value) {
                         return Err(bad_filter_value(key, value));
@@ -191,6 +192,19 @@ impl ListParams {
                 return Err(ApiError::parameter_missing(required));
             }
         }
+        // A deep-object filter given any key needs its required keys (`payment[type]`).
+        for f in deep {
+            let given = |key: &str| {
+                filters
+                    .iter()
+                    .any(|(k, _)| *k == format!("{}[{key}]", f.name))
+            };
+            if f.keys.iter().any(|k| given(k))
+                && let Some(key) = f.required.iter().find(|k| !given(k))
+            {
+                return Err(ApiError::parameter_missing(&format!("{}[{key}]", f.name)));
+            }
+        }
         let (limit, cursor, created) = paging.finish()?;
         Ok(ListParams {
             limit,
@@ -202,9 +216,21 @@ impl ListParams {
 }
 
 /// The descriptor filter a query key names: `created[gt]` names the filter `created`, and
-/// `payment[type]` the deep-object filter `payment`.
-fn filter_name(key: &str) -> &str {
-    key.split('[').next().unwrap_or(key)
+/// `payment[type]` the deep-object filter `payment` when `type` is one of its keys. Any other
+/// key with a sub-key names itself, which no filter is: a parameter the spec does not have
+/// (`status[x]`) is unknown.
+fn filter_name<'k>(key: &'k str, deep: &[DeepFilter]) -> &'k str {
+    let Some((name, rest)) = key.split_once('[') else {
+        return key;
+    };
+    if name == "created" {
+        return name;
+    }
+    let sub = rest.strip_suffix(']');
+    match deep.iter().find(|f| f.name == name) {
+        Some(f) if sub.is_some_and(|sub| f.keys.contains(&sub)) => name,
+        _ => key,
+    }
 }
 
 fn bad_filter_value(param: &str, value: &str) -> ApiError {
@@ -271,26 +297,28 @@ pub(crate) fn page<'w>(
             }),
         _ => None,
     };
-    if let Some(scope) = &scope {
-        scope.check(view)?;
-    }
-    for lookup in d.list.iter().flat_map(|l| l.lookups) {
-        for (_, id) in p.filters.iter().filter(|(k, _)| k == lookup.param) {
-            let named = ParentScope {
+    let lookups = d.list.iter().flat_map(|l| l.lookups).flat_map(|lookup| {
+        p.filters
+            .iter()
+            .filter(|(k, _)| k == lookup.param)
+            .map(|(_, id)| ParentScope {
                 ty: lookup.ty,
                 id,
                 param: lookup.param,
                 by: Some(lookup.param),
-            };
-            named.check(view)?;
-        }
+            })
+    });
+    let scopes: Vec<ParentScope> = scope.into_iter().chain(lookups).collect();
+    for scope in &scopes {
+        scope.check(view)?;
     }
-    page_of(world, view, d, p, view.all(d.ty), d.list_order(), scope)
+    page_of(world, view, d, p, view.all(d.ty), d.list_order(), &scopes)
 }
 
 /// One page of `objs` (all live objects of `d`'s type that the list may show, in creation
-/// order), listed in `order`, and `has_more`. Within a `scope`, a cursor naming a child of
-/// another parent is refused as one naming nothing.
+/// order), listed in `order`, and `has_more`. Within `scopes`, a cursor naming an object
+/// outside any of them (a child of another parent, a refund of another charge) is refused as
+/// one naming nothing.
 pub(crate) fn page_of<'w>(
     world: &'w World,
     view: &View<'w>,
@@ -298,7 +326,7 @@ pub(crate) fn page_of<'w>(
     p: &ListParams,
     objs: Vec<Obj<'w>>,
     order: Order,
-    scope: Option<ParentScope>,
+    scopes: &[ParentScope],
 ) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
     // `cut` takes the list in descending key order: oldest first is descending negated.
     let key = |o: &Obj| {
@@ -316,7 +344,7 @@ pub(crate) fn page_of<'w>(
                 .find(d.ty, id)
                 .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
             let (Found::Live(obj) | Found::Deleted(obj)) = found;
-            if let Some(scope) = &scope {
+            for scope in scopes {
                 let within = match scope.by {
                     Some(by) => obj.passes(view, by, scope.id) == Some(true),
                     None => world
@@ -438,6 +466,8 @@ mod tests {
             ("test_clock=clock_1", Some("parameter_unknown")),
             ("starting_after=a&ending_before=b", None),
             ("email=", None),
+            // A sub-key on a filter that takes none is a parameter the spec does not have.
+            ("email[x]=a@example.com", Some("parameter_unknown")),
         ] {
             let e = ListParams::parse(customer(), &pairs(q)).unwrap_err();
             assert_eq!(e.status, 400, "{q}");
@@ -447,6 +477,21 @@ mod tests {
         assert!(ListParams::parse(customer(), &pairs(&long)).is_err());
         let ok = format!("starting_after={}", "c".repeat(255));
         assert!(ListParams::parse(customer(), &pairs(&ok)).is_ok());
+    }
+
+    #[test]
+    fn a_deep_filter_needs_its_required_keys() {
+        let d = ductkit_stripe_world::descriptor(ductkit_stripe_world::ObjectType::InvoicePayment);
+        let e = ListParams::parse(d, &pairs("payment[payment_intent]=pi_1")).unwrap_err();
+        assert_eq!(
+            (e.code, e.param.as_deref()),
+            (Some("parameter_missing"), Some("payment[type]"))
+        );
+        let e = ListParams::parse(d, &pairs("payment[bogus]=1")).unwrap_err();
+        assert_eq!(e.code, Some("parameter_unknown"));
+        let ok = "payment[type]=payment_intent&payment[payment_intent]=pi_1";
+        assert!(ListParams::parse(d, &pairs(ok)).is_ok());
+        assert!(ListParams::parse(d, &pairs("invoice=in_1")).is_ok());
     }
 
     #[test]
@@ -473,6 +518,7 @@ mod tests {
                 required: &["owner"],
                 created: false,
                 lookups: &[],
+                deep: &[],
             }),
             sublists: &[],
             filters: &["owner"],

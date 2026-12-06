@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Refund;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType, TypeDescriptor,
+    DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType, Order, SubList,
+    TypeDescriptor,
 };
 use crate::view::View;
 
@@ -25,8 +26,17 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             param: "charge",
             ty: ObjectType::Charge,
         }],
+        deep: &[],
     }),
-    sublists: &[],
+    // A charge's refunds: the url of its embedded `refunds`.
+    sublists: &[SubList {
+        path: "/v1/charges/{id}/refunds",
+        parent: ObjectType::Charge,
+        child_order: Order::NewestFirst,
+        by: Some("charge"),
+        // The specs give it paging parameters only.
+        filters: &[],
+    }],
     filters: &["charge", "payment_intent"],
     filter,
     filter_value,
