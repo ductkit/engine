@@ -484,3 +484,94 @@ fn thin_event_types_are_the_declared_types_with_a_twin() {
     assert!(types.iter().all(|t| t.starts_with("v1.")), "{types:?}");
     assert!(!types.iter().any(|t| t == "v1.invoice.upcoming"));
 }
+
+#[tokio::test]
+async fn repeated_parameters_are_400() {
+    let m = mock(config()).await;
+    let cus = create_customer(&m);
+    create_customer(&m);
+    let page = json(get(&m, "/v2/core/events?limit=1").await).await;
+    let next = page["next_page_url"].as_str().expect("a next page");
+    let token = next
+        .strip_prefix("/v2/core/events?page=")
+        .and_then(|rest| rest.split('&').next())
+        .unwrap();
+    for (q, field) in [
+        (format!("object_id={cus}&object_id=cus_other"), "object_id"),
+        ("limit=5&limit=7".to_string(), "limit"),
+        (
+            "created[gte]=2026-01-01T00:00:00Z&created[gte]=2026-01-02T00:00:00Z".to_string(),
+            "created[gte]",
+        ),
+        (format!("page={token}&page={token}"), "page"),
+    ] {
+        let r = get(&m, &format!("/v2/core/events?{q}")).await;
+        assert_eq!(r.status(), 400, "{q}");
+        assert_eq!(
+            json(r).await,
+            invalid_field(field, "Value must be given only once"),
+            "{q}"
+        );
+    }
+    // `types` repeats: that is its normal form.
+    let r = get(
+        &m,
+        "/v2/core/events?types=v1.customer.created&types=v1.customer.updated",
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(json(r).await["data"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn unknown_or_snapshot_only_types_match_nothing() {
+    let m = mock(config()).await;
+    create_customer(&m);
+    for ty in [
+        "v1.nothing.happened",
+        "v1.invoice.upcoming",
+        "customer.created",
+    ] {
+        let r = get(&m, &format!("/v2/core/events?types={ty}")).await;
+        assert_eq!(r.status(), 200, "{ty}");
+        let page = json(r).await;
+        assert_eq!(page["data"], json!([]), "{ty}");
+        assert_eq!(page["next_page_url"], Value::Null, "{ty}");
+    }
+    // Alongside a known type, it does not hide that type's events.
+    let got = page_all(
+        &m,
+        "/v2/core/events?types=v1.nothing.happened&types=v1.customer.created",
+    )
+    .await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn page_token_naming_no_listed_event_is_400() {
+    let m = mock(config()).await;
+    create_customer(&m);
+    // A well-formed token, in the form the mock issues, whose cursor names no event.
+    let token = format!(
+        "page_{}",
+        hex::encode(br#"{"dir":"After","id":"evt_test_unknown"}"#)
+    );
+    for q in [format!("page={token}"), format!("page={token}&limit=5")] {
+        let r = get(&m, &format!("/v2/core/events?{q}")).await;
+        assert_eq!(r.status(), 400, "{q}");
+        assert_eq!(
+            json(r).await,
+            invalid_field("page", "Invalid value for page token parameter."),
+            "{q}"
+        );
+    }
+    // The snapshot twin's ID is no thin event either.
+    let snapshot = m.event_timeline()[0].id.clone();
+    let token = format!(
+        "page_{}",
+        hex::encode(format!(r#"{{"dir":"Before","id":"{snapshot}"}}"#))
+    );
+    let r = get(&m, &format!("/v2/core/events?page={token}")).await;
+    assert_eq!(r.status(), 400);
+}

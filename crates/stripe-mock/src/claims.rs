@@ -231,7 +231,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.request",
-            "/v2/ errors: an unknown ID is 404 not_found, No such event: '<id>'; a bad limit or page token is 400 invalid_fields with message Some fields in the request were invalid: '<field>: <message>' and invalid_fields [{field, message}]; limit=0 says Value must be greater than 0, a bad page token Invalid value for page token parameter.",
+            "/v2/ errors: an unknown ID is 404 not_found, No such event: '<id>'; limit=0 is 400 invalid_fields with message Some fields in the request were invalid: 'limit: Value must be greater than 0' and invalid_fields [{field: limit, message: Value must be greater than 0}]; a bad page token is the same shape with field page and message Invalid value for page token parameter.",
             Tag::Calibrated("T.7"),
         ),
         claim(
@@ -241,7 +241,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.request",
-            "on /v2/ a limit above 100, a non-integer limit, a bad created time, an empty types value and more than 20 types are each 400 invalid_fields naming the field, with messages of the mock's own",
+            "on /v2/ a negative limit says Value must be greater than 0, as limit=0 does; a limit above 100, a non-integer limit, a bad created time, an empty types value and more than 20 types are each 400 invalid_fields naming the field, with messages of the mock's own",
             Tag::Assumed("T.7 read only limit=0 and a bad page token"),
         ),
         claim(
@@ -262,7 +262,9 @@ pub fn claims() -> Vec<Claim> {
         claim(
             "events.thin",
             "thin-only event types such as v1.product.deactivated are not modelled",
-            Tag::Assumed("thin-only event types such as v1.product.deactivated are not modelled"),
+            Tag::Assumed(
+                "the mock has no model of thin-only types; real Stripe sends them (T.7, C.12)",
+            ),
         ),
         claim(
             "events.thin",
@@ -313,6 +315,16 @@ pub fn claims() -> Vec<Claim> {
             "events.thin_list",
             "newest first by created in milliseconds, ties in timeline order",
             Tag::Assumed("E.6 did not record the order"),
+        ),
+        claim(
+            "rest.request",
+            "on /v2/ a repeated parameter other than types (limit, page, object_id, a created bound) is 400 invalid_fields naming it, message Value must be given only once",
+            Tag::Assumed("Stripe's answer to a repeated v2 parameter is unchecked"),
+        ),
+        claim(
+            "events.thin_list",
+            "a types value naming no thin event type, unknown or snapshot-only (v1.invoice.upcoming), matches nothing and is not refused",
+            Tag::Assumed("Stripe's answer to an unknown types value is unchecked"),
         ),
         claim(
             "events.thin_list",

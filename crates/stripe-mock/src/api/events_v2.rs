@@ -13,7 +13,9 @@
 //!   `/v2/core/events?page=page_<token>&limit=<n>` followed by the request's filters (T.7).
 //!   The opaque token names the cursor; one that does not decode or names no listed event is
 //!   400.
-//! - A bad parameter value is 400 `invalid_fields` naming the field (T.7).
+//! - A bad parameter value is 400 `invalid_fields` naming the field (T.7); so is a repeated
+//!   parameter other than `types` (assumed). A `types` value naming no thin type (unknown,
+//!   or snapshot-only) matches nothing (assumed).
 
 use std::cmp::Reverse;
 
@@ -94,7 +96,16 @@ impl Query {
             created: [None; 4],
             cursor: None,
         };
+        // Every parameter but `types` takes one value; a repeated one is refused rather than
+        // read as its first or last value.
+        let mut seen = std::collections::BTreeSet::new();
         for (key, value) in pairs {
+            if !is_types_key(key) && !seen.insert(key.as_str()) {
+                return Err(ApiError::invalid_field(
+                    key,
+                    "Value must be given only once",
+                ));
+            }
             match key.as_str() {
                 "limit" => q.limit = limit(value)?,
                 "page" => q.cursor = Some(PageCursor::from_token(value)?),
