@@ -19,7 +19,7 @@ fn config() -> Config {
 }
 
 /// A config whose generator creates, updates, archives and deletes customers, products and
-/// prices.
+/// prices, and makes payments and refunds.
 fn busy_config() -> Config {
     let mut c = config();
     let r = &mut c.rates;
@@ -33,6 +33,9 @@ fn busy_config() -> Config {
     r.create_price = 10.0;
     r.update_price = 3.0;
     r.archive_price = 2.0;
+    r.one_off_payment = 10.0;
+    r.refund = 3.0;
+    r.detach_payment_method = 1.0;
     c
 }
 
@@ -187,7 +190,15 @@ async fn state_equals_the_api_for_every_object() {
     }
     assert_eq!(
         types,
-        BTreeSet::from([ObjectType::Customer, ObjectType::Product, ObjectType::Price])
+        BTreeSet::from([
+            ObjectType::Customer,
+            ObjectType::Product,
+            ObjectType::Price,
+            ObjectType::PaymentIntent,
+            ObjectType::Charge,
+            ObjectType::Refund,
+            ObjectType::PaymentMethod,
+        ])
     );
     assert!(deleted > 0, "the run deleted nothing");
     let missing = key(&m, ObjectType::Customer, "cus_nothing");

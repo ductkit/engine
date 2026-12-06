@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a charge yet (Task 17); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Charge {
     pub id: String,
@@ -35,7 +33,6 @@ pub struct Charge {
 }
 
 /// A charge is created in its final status; the mock skips `pending` (calibration C.6).
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChargeStatus {
     Succeeded,

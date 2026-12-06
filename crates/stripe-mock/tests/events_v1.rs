@@ -12,8 +12,10 @@ use ductkit_stripe_mock::{
 use ductkit_stripe_world::CustomerChange;
 use serde_json::{Map, Value, json};
 
-// `data_object_shows_the_end_of_step_state` arrives with the invoice flows: no flow writes
-// one object twice in a step yet, and this crate may not use the world's `testing` writes.
+// `data_object_shows_the_end_of_step_state` arrives with the invoice flows. The one-off
+// payment writes its intent twice in one step, but A.13 recorded `payment_intent.created`
+// showing `requires_payment_method`, not the end of the request (D.2): that case is not the
+// rule's example.
 
 fn config() -> Config {
     Config::new(7, ApiVersion::Endive)

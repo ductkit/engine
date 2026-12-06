@@ -165,19 +165,9 @@ const FLOWS_PENDING: &[(&str, u32)] = &[
     ("invoice.upcoming", 19),
     ("invoiceitem.created", 19),
     ("invoiceitem.deleted", 19),
-    ("payment_intent.created", 17),
-    ("payment_intent.succeeded", 17),
-    ("payment_intent.payment_failed", 17),
-    ("payment_intent.canceled", 17),
-    ("charge.succeeded", 17),
-    ("charge.failed", 17),
-    ("charge.updated", 17),
-    ("charge.refunded", 17),
-    ("refund.created", 17),
-    ("refund.updated", 17),
-    ("charge.refund.updated", 17),
-    ("payment_method.attached", 17),
-    ("payment_method.detached", 17),
+    // Voiding a one-off invoice after a failed payment cancels its intent (spec 8.4,
+    // `one_off_invoice`; A.11); no payment flow of Task 17 cancels an intent.
+    ("payment_intent.canceled", 18),
     ("invoice_payment.paid", 18),
 ];
 
@@ -207,7 +197,8 @@ fn every_declared_event_is_in_the_enum_and_emitted() {
             let emitted = decls
                 .iter()
                 .flat_map(|f| f.steps)
-                .any(|s| s.events.iter().any(|e| e.name() == *name));
+                .flat_map(|s| s.outcomes())
+                .any(|o| o.events.iter().any(|e| e.name() == *name));
             match FLOWS_PENDING.iter().find(|(n, _)| n == name) {
                 Some((_, task)) => assert!(
                     !emitted,

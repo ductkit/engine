@@ -7,10 +7,10 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 
-use crate::flows::{Continues, Flow};
+use crate::flows::{Continues, Flow, FlowError};
 use crate::id::AccountId;
 use crate::time::SimTime;
-use crate::world::World;
+use crate::world::{Continued, World};
 
 /// How a queued task behaves while the world's activity is off (spec 8.5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,9 +119,6 @@ pub(crate) struct TaskQueue {
 }
 
 impl TaskQueue {
-    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
-    // will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     fn push(
         &mut self,
         at: SimTime,
@@ -169,10 +166,8 @@ enum Next {
 }
 
 impl World {
-    /// Queues `flow` in `scope` at `at` (see `Step::queue`).
-    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
-    // will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    /// Queues `flow` in `scope` at `at` (see `Step::queue`). In debug and test builds,
+    /// panics inside a `FillIn` task: a fill-in queues nothing.
     pub(crate) fn queue_task(
         &mut self,
         at: SimTime,
@@ -184,6 +179,12 @@ impl World {
         if cfg!(debug_assertions) && self.in_task == Some(TaskClass::FillIn) {
             panic!("a FillIn task queued {flow:?}: fill-in tasks must queue nothing (spec 8.5)");
         }
+        let run = self.continued.entry(continues.run).or_insert(Continued {
+            last_step: continues.step,
+            pending: 0,
+        });
+        run.last_step = run.last_step.max(continues.step);
+        run.pending += 1;
         let rank = self.scope_rank(scope);
         self.tasks
             .push(at, (rank, scope.clone()), class, flow, continues);
@@ -279,13 +280,36 @@ impl World {
         .min_by_key(|&(slot, _)| slot)
     }
 
-    /// Runs the head task of `class` as a later step of the run it continues. A task whose
-    /// flow fails (its object changed meanwhile) fails before writing and is dropped.
+    /// Runs the head task of `class` as the next steps of the run it continues, after the
+    /// run's last step so far. A task whose object is gone (`Deleted`) or no longer in the
+    /// state the task needs (`Stale`) fails before writing and is dropped; any other failure
+    /// is a bug, and panics naming the flow and the error.
     fn run_task(&mut self, class: TaskClass) {
         let Reverse(task) = self.tasks.heap(class).pop().expect("a task is due");
+        let name = task.flow.name();
+        let run = task.continues.run;
+        let continues = Continues {
+            step: self.continued[&run].last_step,
+            ..task.continues
+        };
         self.in_task = Some(class);
-        let _ = self.run_as(&task.scope, task.flow, Some(task.continues));
+        let result = self.run_as(&task.scope, task.flow, Some(continues));
         self.in_task = None;
+        let pending = self
+            .continued
+            .get_mut(&run)
+            .expect("the run has this task pending");
+        pending.pending -= 1;
+        if pending.pending == 0 {
+            self.continued.remove(&run);
+        }
+        match result {
+            Ok(_) | Err(FlowError::Deleted(_) | FlowError::Stale(_)) => {}
+            Err(e) => panic!(
+                "the queued {name} task (continuing {} run {run}) failed: {e}",
+                continues.flow
+            ),
+        }
     }
 }
 
@@ -309,24 +333,32 @@ mod tests {
         })
     }
 
+    /// A step's two continuations, queued in the reverse of their time order: each gets
+    /// its own step, in the order they run.
     #[test]
-    #[should_panic(expected = "fill-in tasks must queue nothing")]
-    fn a_fill_in_task_that_queues_panics() {
+    fn continuations_are_numbered_in_the_order_they_run() {
         let mut w = world();
         let scope = w.platform().clone();
-        w.in_task = Some(TaskClass::FillIn);
         let cause = Cause {
             flow: "test",
-            run: 0,
-            step: 1,
-            origin: Origin::Time,
+            run: 3,
+            step: 4,
+            origin: Origin::Request,
         };
+        let product = |name: &str| Flow::CreateProduct { name: name.into() };
         w.step(&scope, cause, None, |s| {
-            s.queue(
-                Duration::from_secs(1),
-                TaskClass::Scheduled,
-                Flow::CreateProduct { name: "x".into() },
-            )
+            s.queue(Duration::from_secs(2), TaskClass::FillIn, product("b"));
+            s.queue(Duration::from_secs(1), TaskClass::Scheduled, product("a"));
         });
+        assert_eq!(w.continued[&3].pending, 2);
+        w.advance_to(w.now().plus(Duration::from_secs(5))).unwrap();
+        let steps: Vec<(u64, u32)> = w
+            .entries(0..w.truth_len())
+            .iter()
+            .map(|e| (e.cause.run, e.cause.step))
+            .collect();
+        assert_eq!(steps, [(3, 5), (3, 6)]);
+        // Nothing is kept for a run once its tasks have run.
+        assert!(w.continued.is_empty());
     }
 }

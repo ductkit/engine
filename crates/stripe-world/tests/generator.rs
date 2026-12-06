@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use ductkit_stripe_world::testing::{Customer, state};
+use ductkit_stripe_world::testing::{Charge, Customer, state};
 use ductkit_stripe_world::{
     AccountId, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig,
 };
@@ -17,6 +17,18 @@ fn config(seed: u64, rates: Rates) -> WorldConfig {
         nested_list_page_size: 10,
         rates,
         history: None,
+    }
+}
+
+/// Payments and the catalog they need: customers, products and prices.
+fn payment_rates() -> Rates {
+    Rates {
+        create_product: 2.0,
+        create_price: 4.0,
+        one_off_payment: 20.0,
+        refund: 6.0,
+        detach_payment_method: 2.0,
+        ..busy_rates()
     }
 }
 
@@ -59,6 +71,99 @@ fn same_config_and_seed_give_the_same_truth_log() {
     assert_eq!(sa, signature(&b));
     let c = advanced(config(8, busy_rates()), DAY);
     assert_ne!(sa, signature(&c));
+}
+
+#[test]
+fn same_config_and_seed_give_the_same_payments() {
+    let a = advanced(config(7, payment_rates()), DAY);
+    let b = advanced(config(7, payment_rates()), DAY);
+    let sa = signature(&a);
+    for ty in [
+        ObjectType::PaymentIntent,
+        ObjectType::Charge,
+        ObjectType::Refund,
+        ObjectType::PaymentMethod,
+    ] {
+        assert!(sa.iter().any(|(_, _, key, ..)| key.ty == ty), "no {ty:?}");
+    }
+    assert_eq!(sa, signature(&b));
+    assert_eq!(a.events(), b.events());
+    let c = advanced(config(8, payment_rates()), DAY);
+    assert_ne!(sa, signature(&c));
+}
+
+/// Every customer, product and price entry, `seq` aside.
+fn catalog_entries(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.key.ty,
+                ObjectType::Customer | ObjectType::Product | ObjectType::Price
+            )
+        })
+        .map(|e| (e.at, e.key.clone(), e.version, e.kind))
+        .collect()
+}
+
+#[test]
+fn payment_rates_leave_the_other_flows_draws_unchanged() {
+    let with = advanced(config(7, payment_rates()), DAY);
+    let without = advanced(
+        config(
+            7,
+            Rates {
+                one_off_payment: 0.0,
+                refund: 0.0,
+                detach_payment_method: 0.0,
+                ..payment_rates()
+            },
+        ),
+        DAY,
+    );
+    assert!(with.truth_len() > without.truth_len());
+    assert_eq!(catalog_entries(&with), catalog_entries(&without));
+    assert_eq!(customer_entries(&with), customer_entries(&without));
+}
+
+/// With nothing to pay with or for, payment draws do nothing, in both switch positions.
+#[test]
+fn payment_draws_in_an_empty_world_do_nothing() {
+    for silent_changes in [true, false] {
+        let rates = Rates {
+            one_off_payment: 30.0,
+            refund: 30.0,
+            detach_payment_method: 30.0,
+            ..Rates::default()
+        };
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(7, rates.clone())
+            },
+            DAY,
+        );
+        assert_eq!(w.truth_len(), 0);
+        // Customers but no price: still nothing to pay for.
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(
+                    7,
+                    Rates {
+                        create_customer: 5.0,
+                        ..rates
+                    },
+                )
+            },
+            DAY,
+        );
+        assert!(
+            w.entries(0..w.truth_len())
+                .iter()
+                .all(|e| e.key.ty == ObjectType::Customer)
+        );
+    }
 }
 
 #[test]
@@ -185,6 +290,44 @@ fn every_generated_flow_runs() {
     }
 }
 
+/// The payment flows run from the generator; with the switch off, cards are attached and
+/// so can be detached.
+#[test]
+fn every_generated_payment_flow_runs() {
+    let w = advanced(
+        WorldConfig {
+            silent_changes: false,
+            ..config(7, payment_rates())
+        },
+        DAY,
+    );
+    let entries = w.entries(0..w.truth_len());
+    for flow in ["one_off_payment", "refund", "detach_payment_method"] {
+        assert!(
+            entries.iter().any(|e| e.cause.flow == flow),
+            "{flow} never wrote"
+        );
+    }
+    let names: Vec<&str> = w.events().iter().map(|e| e.ty).collect();
+    for ty in [
+        "payment_method.attached",
+        "payment_method.detached",
+        "charge.succeeded",
+        "charge.failed",
+        "charge.updated",
+        "refund.updated",
+        "charge.refund.updated",
+    ] {
+        assert!(names.contains(&ty), "no {ty}");
+    }
+    // Every generated payment is in range.
+    for e in entries {
+        if let Some(c) = state::<Charge>(e) {
+            assert!((1..=99_999_999).contains(&c.amount), "{}", c.amount);
+        }
+    }
+}
+
 #[test]
 fn history_entries_precede_start() {
     let rates = Rates {
@@ -279,6 +422,49 @@ fn pagination_write_is_refused_while_activity_is_off() {
     let last = w.entries(w.truth_len() - 1..w.truth_len())[0].clone();
     assert_eq!(last.kind, ChangeKind::Updated);
     assert_eq!(w.events().last().unwrap().ty, "customer.updated");
+}
+
+#[test]
+fn pagination_write_on_a_payment_type_runs_a_payment_flow() {
+    let mut w = World::new(WorldConfig {
+        silent_changes: false,
+        ..config(7, Rates::default())
+    });
+    let scope = w.platform().clone();
+    // Nothing to pay for yet.
+    for ty in [
+        ObjectType::PaymentIntent,
+        ObjectType::Charge,
+        ObjectType::Refund,
+        ObjectType::PaymentMethod,
+    ] {
+        assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
+    }
+    assert_eq!(w.truth_len(), 0);
+    w.set_rates(payment_rates());
+    w.advance_to(START.plus(DAY / 4)).unwrap();
+    w.set_rates(Rates::default());
+    let flow = |w: &mut World, ty| w.pagination_write(&scope, ty).map(|r| r.flow);
+    assert_eq!(
+        flow(&mut w, ObjectType::PaymentIntent),
+        Some("one_off_payment")
+    );
+    assert_eq!(flow(&mut w, ObjectType::Charge), Some("one_off_payment"));
+    // Some refunds can be refused (nothing left on the charge drawn): try a few.
+    assert!((0..20).any(|_| flow(&mut w, ObjectType::Refund) == Some("refund")));
+    assert_eq!(
+        flow(&mut w, ObjectType::PaymentMethod),
+        Some("detach_payment_method")
+    );
+    // Once no card is attached, a payment.
+    let mut last = None;
+    for _ in 0..1_000 {
+        last = flow(&mut w, ObjectType::PaymentMethod);
+        if last != Some("detach_payment_method") {
+            break;
+        }
+    }
+    assert_eq!(last, Some("one_off_payment"));
 }
 
 #[test]

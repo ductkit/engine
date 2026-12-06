@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ductkit_stripe_world::testing::{Customer, queue, state};
+use ductkit_stripe_world::testing::{Charge, Customer, Product, queue, queue_from_one_step, state};
 use ductkit_stripe_world::{
     AccountId, ChangeKind, ClockError, Flow, ObjectType, Origin, Rates, SimTime, TaskClass, World,
     WorldConfig,
@@ -181,4 +181,141 @@ fn advance_to_now_is_a_noop() {
     assert_eq!(w.now(), START);
     assert_eq!(w.truth_len(), 0);
     assert_eq!(w.next_due(), due);
+}
+
+fn create_product(name: &str) -> Flow {
+    Flow::CreateProduct { name: name.into() }
+}
+
+fn product_names(w: &World) -> Vec<(String, u32)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter_map(|e| Some((state::<Product>(e)?.name.clone(), e.cause.step)))
+        .collect()
+}
+
+/// Two tasks queued by one step continue its run as steps of their own, numbered in the
+/// order they run.
+#[test]
+fn continuations_of_one_step_get_their_own_step_numbers() {
+    let mut w = world(Rates::default());
+    let s = Duration::from_secs(1);
+    queue_from_one_step(
+        &mut w,
+        vec![
+            (2 * s, TaskClass::FillIn, create_product("later")),
+            (s, TaskClass::Scheduled, create_product("sooner")),
+        ],
+    );
+    w.advance_to(START.plus(3 * s)).unwrap();
+    assert_eq!(
+        product_names(&w),
+        [("sooner".to_owned(), 1), ("later".to_owned(), 2)]
+    );
+    // The same again, deterministically.
+    let mut again = world(Rates::default());
+    queue_from_one_step(
+        &mut again,
+        vec![
+            (2 * s, TaskClass::FillIn, create_product("later")),
+            (s, TaskClass::Scheduled, create_product("sooner")),
+        ],
+    );
+    again.advance_to(START.plus(3 * s)).unwrap();
+    assert_eq!(product_names(&again), product_names(&w));
+}
+
+/// A task whose object was deleted meanwhile, or no longer needs it, is dropped.
+#[test]
+fn a_task_whose_object_is_gone_or_done_is_dropped() {
+    let mut w = world(Rates::default());
+    let scope = w.platform().clone();
+    let run = w.run(&scope, create_customer("Gone")).unwrap();
+    let id = run.created[0].id.clone();
+    queue(
+        &mut w,
+        HOUR,
+        TaskClass::Scheduled,
+        Flow::DeleteCustomer { id: id.clone() },
+    );
+    w.run(&scope, Flow::DeleteCustomer { id }).unwrap();
+    let before = w.truth_len();
+    w.advance_to(START.plus(2 * HOUR)).unwrap();
+    assert_eq!(w.truth_len(), before);
+
+    // A charge's balance transaction filled in early: the payment's own fill-in finds
+    // nothing left to do.
+    let paid = w
+        .run(
+            &scope,
+            Flow::OneOffPayment {
+                customer: None,
+                amount: 100,
+                currency: "usd".into(),
+                fail: Some(false),
+            },
+        )
+        .unwrap();
+    let ch = paid
+        .created
+        .iter()
+        .find(|k| k.ty == ObjectType::Charge)
+        .unwrap()
+        .id
+        .clone();
+    queue(
+        &mut w,
+        Duration::from_secs(1),
+        TaskClass::FillIn,
+        Flow::ChargeFillIn { charge: ch.clone() },
+    );
+    let from = w.events().len();
+    w.advance_to(w.now().plus(Duration::from_secs(10))).unwrap();
+    let updated: Vec<&str> = w.events()[from..].iter().map(|e| e.ty).collect();
+    assert_eq!(updated, ["charge.updated"]);
+    let charges: Vec<&Charge> = w
+        .entries(0..w.truth_len())
+        .iter()
+        .filter_map(state::<Charge>)
+        .collect();
+    assert_eq!(charges.len(), 2, "created, then filled in once");
+}
+
+/// Any other failure of a queued task is a bug: it panics, naming the flow and the error.
+#[test]
+#[should_panic(
+    expected = "the queued refund task (continuing test run 0) failed: no Charge ch_nope"
+)]
+fn a_task_that_fails_otherwise_panics() {
+    let mut w = world(Rates::default());
+    queue(
+        &mut w,
+        HOUR,
+        TaskClass::Scheduled,
+        Flow::Refund {
+            charge: "ch_nope".into(),
+            amount: None,
+        },
+    );
+    w.advance_to(START.plus(2 * HOUR)).unwrap();
+}
+
+/// A fill-in queues nothing: a real flow that queues, run as a fill-in, panics.
+#[test]
+#[should_panic(expected = "fill-in tasks must queue nothing")]
+fn a_fill_in_that_queues_panics() {
+    let mut w = world(Rates::default());
+    // A succeeded payment queues its charge's fill-in.
+    queue(
+        &mut w,
+        HOUR,
+        TaskClass::FillIn,
+        Flow::OneOffPayment {
+            customer: None,
+            amount: 100,
+            currency: "usd".into(),
+            fail: Some(false),
+        },
+    );
+    w.advance_to(START.plus(2 * HOUR)).unwrap();
 }

@@ -32,8 +32,20 @@ pub struct World {
     pub(crate) activity: bool,
     /// The class of the task running now, if one is.
     pub(crate) in_task: Option<TaskClass>,
+    /// Per run with queued tasks pending, its last step so far: a task continuing the run
+    /// takes the steps after it when it runs (spec 8.5).
+    pub(crate) continued: BTreeMap<u64, Continued>,
     /// The named random streams drawn from so far.
     pub(crate) rngs: BTreeMap<String, SimRng>,
+}
+
+/// A run with queued tasks pending.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Continued {
+    /// The highest step number the run has used.
+    pub(crate) last_step: u32,
+    /// Its queued tasks not yet run.
+    pub(crate) pending: u32,
 }
 
 impl World {
@@ -56,6 +68,7 @@ impl World {
             tasks: TaskQueue::default(),
             activity: true,
             in_task: None,
+            continued: BTreeMap::new(),
             rngs: BTreeMap::new(),
         };
         match history {

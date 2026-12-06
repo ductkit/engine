@@ -4,8 +4,6 @@
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a payment method yet (Task 17); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PaymentMethod {
     pub id: String,

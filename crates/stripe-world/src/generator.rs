@@ -3,18 +3,22 @@
 //! changing one rate leaves every other flow's draws as they were.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::time::Duration;
 
 use crate::config::Rates;
+use crate::flows::MAX_AMOUNT;
 use crate::flows::{CustomerChange, Flow, FlowError, FlowRun};
 use crate::id::AccountId;
-use crate::registry::ObjectType;
+use crate::registry::{Model, ObjectKey, ObjectType};
 use crate::rng::SimRng;
 use crate::tasks::{Slot, SlotKind};
 use crate::time::SimTime;
 use crate::truth::Truth;
-use crate::types::price::{Interval, Recurring};
+use crate::types::charge::{Charge, ChargeStatus};
+use crate::types::payment_method::PaymentMethod;
+use crate::types::price::{Interval, Price, Recurring};
+use crate::types::refund::Refund;
 use crate::world::{World, stream};
 
 /// One flow the generator draws: its name (the last part of its stream's name), its rate,
@@ -28,8 +32,8 @@ struct Generated {
 /// Every flow the generator draws, in tie order. The rates of flows not built yet are
 /// accepted and ignored until the task that builds the flow adds its line here:
 /// `start_subscription`, `cancel_subscription`, `update_subscription`, `one_off_invoice`,
-/// `update_invoice`, `create_invoice_item`, `delete_invoice_item`, `one_off_payment`,
-/// `refund`, `detach_payment_method`, `checkout`.
+/// `update_invoice`, `create_invoice_item`, `delete_invoice_item`, `checkout`. A new line goes
+/// last, so the tie order of the others stays as it was.
 static GENERATED: &[Generated] = &[
     Generated {
         name: "create_customer",
@@ -93,6 +97,21 @@ static GENERATED: &[Generated] = &[
             Some(Flow::ArchivePrice { id })
         },
     },
+    Generated {
+        name: "one_off_payment",
+        rate: |r| r.one_off_payment,
+        pick: one_off_payment,
+    },
+    Generated {
+        name: "refund",
+        rate: |r| r.refund,
+        pick: refund,
+    },
+    Generated {
+        name: "detach_payment_method",
+        rate: |r| r.detach_payment_method,
+        pick: detach_payment_method,
+    },
 ];
 
 /// The generator's state: the configured rates, the current multiplier (history's `scale`,
@@ -149,6 +168,11 @@ impl Generator {
     pub(crate) fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
     }
+
+    /// The configured rates in force (without the history scale).
+    pub(crate) fn rates(&self) -> &Rates {
+        &self.rates
+    }
 }
 
 impl World {
@@ -161,8 +185,11 @@ impl World {
 
     /// Runs one flow that touches `ty` in `scope`, as a pagination write fault asks
     /// (spec 10, 11.2): for a customer, an update of a random live one (a creation if there
-    /// is none); for a product or a price, an update of a random live one. `None` while
-    /// activity is off, or when there is nothing to update; later tasks add their types:
+    /// is none); for a product or a price, an update of a random live one; for a payment
+    /// intent or a charge, a one-off payment; for a refund, a refund; for a payment method,
+    /// a detach if one is attached, else a one-off payment. `None` while activity is off,
+    /// when there is nothing to change, or when the flow is refused; later tasks add their
+    /// types:
     /// `update_subscription`, `update_invoice` and `create_invoice_item` for subscriptions,
     /// invoices and invoice items once those flows exist (Tasks 18-19).
     pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
@@ -184,6 +211,11 @@ impl World {
             }
             ObjectType::Product => update_product(&mut pick),
             ObjectType::Price => update_price(&mut pick),
+            ObjectType::PaymentIntent | ObjectType::Charge => one_off_payment(&mut pick),
+            ObjectType::Refund => refund(&mut pick),
+            ObjectType::PaymentMethod => {
+                detach_payment_method(&mut pick).or_else(|| one_off_payment(&mut pick))
+            }
             // Their flows arrive in Tasks 18-19; the children have no list of their own to
             // page, or none a write of theirs could change.
             ObjectType::Subscription
@@ -300,11 +332,28 @@ struct Pick<'a> {
     serial: &'a mut u64,
 }
 
-impl Pick<'_> {
+impl<'a> Pick<'a> {
     /// A random live object of type `ty`, if there is one.
     fn live(&mut self, ty: ObjectType) -> Option<String> {
         let ids = self.truth.live_ids(self.scope, ty);
         (!ids.is_empty()).then(|| self.rng.pick(ids).clone())
+    }
+
+    /// The live objects of type `T`, in the order of `Truth::live_ids`.
+    fn states<T: Model>(&self) -> Vec<&'a T> {
+        let truth: &'a Truth = self.truth;
+        truth
+            .live_ids(self.scope, T::TYPE)
+            .iter()
+            .filter_map(|id| {
+                let key = ObjectKey {
+                    scope: self.scope.clone(),
+                    ty: T::TYPE,
+                    id: id.clone(),
+                };
+                truth.live(&key).and_then(T::of)
+            })
+            .collect()
     }
 
     /// A tag no earlier value from any source has: the source's mark and its next count.
@@ -399,6 +448,76 @@ fn create_price(p: &mut Pick<'_>) -> Option<Flow> {
         unit_amount,
         currency,
         recurring,
+    })
+}
+
+/// A payment of an active price times a quantity of 1 to 5, lowered until it fits the
+/// largest charge, by a random live customer or, with probability 0.2, none. The outcome is
+/// drawn by the flow. `None` while no price is active.
+fn one_off_payment(p: &mut Pick<'_>) -> Option<Flow> {
+    let prices: Vec<(i64, String)> = p
+        .states::<Price>()
+        .into_iter()
+        .filter(|price| price.active)
+        .map(|price| (price.unit_amount, price.currency.clone()))
+        .collect();
+    if prices.is_empty() {
+        return None;
+    }
+    let customer = if p.rng.chance(0.2) {
+        None
+    } else {
+        p.live(ObjectType::Customer)
+    };
+    let (unit, currency) = p.rng.pick(&prices).clone();
+    let mut quantity = p.rng.range(1..=5) as i64;
+    while quantity > 1 && unit.saturating_mul(quantity) > MAX_AMOUNT {
+        quantity -= 1;
+    }
+    Some(Flow::OneOffPayment {
+        customer,
+        amount: unit.saturating_mul(quantity).min(MAX_AMOUNT),
+        currency,
+        fail: None,
+    })
+}
+
+/// A refund of a random succeeded charge with something left to refund; its amount is
+/// drawn by the flow.
+fn refund(p: &mut Pick<'_>) -> Option<Flow> {
+    let mut refunded: BTreeMap<&str, i64> = BTreeMap::new();
+    for r in p.states::<Refund>() {
+        *refunded.entry(r.charge.as_str()).or_default() += r.amount;
+    }
+    let refundable: Vec<String> = p
+        .states::<Charge>()
+        .into_iter()
+        .filter(|c| c.status == ChargeStatus::Succeeded)
+        .filter(|c| c.amount > refunded.get(c.id.as_str()).copied().unwrap_or(0))
+        .map(|c| c.id.clone())
+        .collect();
+    if refundable.is_empty() {
+        return None;
+    }
+    Some(Flow::Refund {
+        charge: p.rng.pick(&refundable).clone(),
+        amount: None,
+    })
+}
+
+/// A detach of a random attached payment method.
+fn detach_payment_method(p: &mut Pick<'_>) -> Option<Flow> {
+    let attached: Vec<String> = p
+        .states::<PaymentMethod>()
+        .into_iter()
+        .filter(|pm| pm.customer.is_some())
+        .map(|pm| pm.id.clone())
+        .collect();
+    if attached.is_empty() {
+        return None;
+    }
+    Some(Flow::DetachPaymentMethod {
+        id: p.rng.pick(&attached).clone(),
     })
 }
 

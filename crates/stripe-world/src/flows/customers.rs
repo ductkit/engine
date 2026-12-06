@@ -16,6 +16,7 @@ pub(crate) static CREATE_CUSTOMER: FlowDecl = FlowDecl {
         origin: Origin::Request,
         events: &[Ev::One("customer.created")],
         tag: FROM_V1,
+        otherwise: &[],
     }],
 };
 
@@ -27,6 +28,7 @@ pub(crate) static UPDATE_CUSTOMER: FlowDecl = FlowDecl {
         origin: Origin::Request,
         events: &[Ev::Opt("customer.updated")],
         tag: FROM_V1,
+        otherwise: &[],
     }],
 };
 
@@ -38,6 +40,7 @@ pub(crate) static DELETE_CUSTOMER: FlowDecl = FlowDecl {
         origin: Origin::Request,
         events: &[Ev::One("customer.deleted")],
         tag: FROM_V1,
+        otherwise: &[],
     }],
 };
 

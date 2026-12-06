@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
 
+use ductkit_stripe_world::testing::{Announce, PaymentMethod, run_unchecked, with_step};
 use ductkit_stripe_world::{
     AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, ObjectType, Rates,
-    Recurring, SimTime, World, WorldConfig, claims, flow_decls,
+    Recurring, SimTime, Tag, World, WorldConfig, claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
 
 fn world() -> World {
+    world_with(true)
+}
+
+fn world_with(silent_changes: bool) -> World {
     World::new(WorldConfig {
         seed: 7,
         start: START,
-        silent_changes: true,
+        silent_changes,
         platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
         nested_list_page_size: 10,
         rates: Rates::default(),
@@ -60,8 +65,53 @@ fn price(w: &mut World) -> String {
     created(w, flow, ObjectType::Price)
 }
 
-/// One case per declared flow: its name, and a function that prepares a fresh world and
-/// returns the flow to run. Later tasks add cases.
+/// Runs a succeeded one-off payment of `amount` for a new customer; returns the charge's ID.
+fn charge(w: &mut World, amount: i64) -> String {
+    let flow = Flow::OneOffPayment {
+        customer: Some(customer(w)),
+        amount,
+        currency: "usd".into(),
+        fail: Some(false),
+    };
+    created(w, flow, ObjectType::Charge)
+}
+
+/// Creates a refund of part of a new charge; returns its ID.
+fn refund(w: &mut World) -> String {
+    let charge = charge(w, 1000);
+    let flow = Flow::Refund {
+        charge,
+        amount: Some(250),
+    };
+    created(w, flow, ObjectType::Refund)
+}
+
+/// A card attached to a new customer, written directly so that the case works in both
+/// positions of the silent switch.
+fn attached_card(w: &mut World) -> String {
+    let customer = customer(w);
+    let now = w.now();
+    with_step(w, |s| {
+        let card = PaymentMethod {
+            id: "pm_attached".into(),
+            created: now,
+            customer: Some(customer),
+            brand: "visa".into(),
+            last4: "4242".into(),
+            exp_month: 12,
+            exp_year: 2034,
+        };
+        s.create(
+            card.id.clone(),
+            card,
+            Announce::Events(&["payment_method.attached"]),
+        );
+    });
+    "pm_attached".into()
+}
+
+/// One case per declared flow and outcome: its name, and a function that prepares a fresh
+/// world and returns the flow to run. Later tasks add cases.
 type Case = (&'static str, fn(&mut World) -> Flow);
 
 const CASES: &[Case] = &[
@@ -102,6 +152,35 @@ const CASES: &[Case] = &[
         nickname: "Launch price".into(),
     }),
     ("archive_price", |w| Flow::ArchivePrice { id: price(w) }),
+    // No customer named: with the switch off, the payment draws the customer made here.
+    ("one_off_payment", |w| {
+        customer(w);
+        Flow::OneOffPayment {
+            customer: None,
+            amount: 1999,
+            currency: "usd".into(),
+            fail: Some(false),
+        }
+    }),
+    ("one_off_payment", |w| Flow::OneOffPayment {
+        customer: Some(customer(w)),
+        amount: 1999,
+        currency: "eur".into(),
+        fail: Some(true),
+    }),
+    ("refund", |w| Flow::Refund {
+        charge: charge(w, 1000),
+        amount: None,
+    }),
+    ("detach_payment_method", |w| Flow::DetachPaymentMethod {
+        id: attached_card(w),
+    }),
+    ("charge_fill_in", |w| Flow::ChargeFillIn {
+        charge: charge(w, 500),
+    }),
+    ("refund_fill_in", |w| Flow::RefundFillIn {
+        refund: refund(w),
+    }),
 ];
 
 /// Whether `names` fit `declared`: `One` exactly once, `Opt` zero or once, `Each` zero or
@@ -139,8 +218,23 @@ fn fits_lets_a_one_take_a_name_an_earlier_opt_also_declares() {
     assert!(fits(&[Ev::Each(x), Ev::One(x)], &[x, x, x]));
 }
 
+/// Whether `names` fit one of the outcomes of `step`.
+fn fits_an_outcome(step: &ductkit_stripe_world::StepDecl, names: &[&str]) -> bool {
+    step.outcomes().iter().any(|o| fits(o.events, names))
+}
+
 #[test]
 fn every_flow_emits_what_it_declares() {
+    every_flow_emits_what_it_declares_with(true);
+}
+
+/// With the switch off, silent writes do what their `when_off` says, and still fit.
+#[test]
+fn every_flow_emits_what_it_declares_with_silent_changes_off() {
+    every_flow_emits_what_it_declares_with(false);
+}
+
+fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
     let decls: Vec<&FlowDecl> = flow_decls();
     for decl in &decls {
         assert!(
@@ -154,13 +248,11 @@ fn every_flow_emits_what_it_declares() {
             .iter()
             .find(|d| d.name == *name)
             .unwrap_or_else(|| panic!("case {name} names no declared flow"));
-        let mut w = world();
+        let mut w = world_with(silent_changes);
         let flow = make(&mut w);
         let first_event = w.events().len();
-        let scope = w.platform().clone();
-        let run = w
-            .run(&scope, flow)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        // Continuations run here as runs of their own, so their steps are their own.
+        let run = run_unchecked(&mut w, flow).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(run.flow, *name);
 
         // The run's events, grouped by the step of the write that emitted them.
@@ -189,10 +281,10 @@ fn every_flow_emits_what_it_declares() {
         for (i, step) in decl.steps.iter().enumerate() {
             let names = by_step.get(&(i as u32 + 1)).cloned().unwrap_or_default();
             assert!(
-                fits(step.events, &names),
+                fits_an_outcome(step, &names),
                 "{name} step {} emitted {names:?}, declared {:?}",
                 i + 1,
-                step.events
+                step.outcomes()
             );
         }
     }
@@ -230,9 +322,52 @@ fn a_scope_that_is_no_account_of_the_world_is_refused() {
     assert!(w.events().is_empty());
 }
 
+/// Both outcomes of a payment are declared, each with its own order and evidence.
+#[test]
+fn a_payment_declares_both_outcomes() {
+    let decl = flow_decls()
+        .into_iter()
+        .find(|d| d.name == "one_off_payment")
+        .unwrap();
+    assert_eq!(decl.steps.len(), 1);
+    let outcomes = decl.steps[0].outcomes();
+    let attached = Ev::Opt("payment_method.attached");
+    let events: Vec<&[Ev]> = outcomes.iter().map(|o| o.events).collect();
+    assert_eq!(
+        events,
+        [
+            &[
+                attached,
+                Ev::One("payment_intent.created"),
+                Ev::One("charge.succeeded"),
+                Ev::One("payment_intent.succeeded"),
+            ][..],
+            &[
+                attached,
+                Ev::One("payment_intent.created"),
+                Ev::One("charge.failed"),
+                Ev::One("payment_intent.payment_failed"),
+            ][..],
+        ]
+    );
+    assert_eq!(outcomes[0].tag, Tag::Calibrated("A.13"));
+    assert!(matches!(outcomes[1].tag, Tag::Assumed(_)));
+    // A mix of the two fits neither.
+    let mixed = [
+        "payment_intent.created",
+        "charge.succeeded",
+        "payment_intent.payment_failed",
+    ];
+    assert!(!fits_an_outcome(&decl.steps[0], &mixed));
+}
+
 #[test]
 fn claims_list_every_step() {
-    let steps: usize = flow_decls().iter().map(|d| d.steps.len()).sum();
+    let steps: usize = flow_decls()
+        .iter()
+        .flat_map(|d| d.steps)
+        .map(|s| s.outcomes().len())
+        .sum();
     let claims = claims();
     assert!(claims.len() >= steps);
     for decl in flow_decls() {

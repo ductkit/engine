@@ -7,10 +7,12 @@
 
 use std::time::Duration;
 
+use crate::config::Rates;
 use crate::events::{EventRecord, Subject, has_thin_twin};
 use crate::flows::{Continues, Flow};
 use crate::id::{AccountId, new_id};
 use crate::registry::{Model, Object, ObjectKey, ObjectType, descriptor};
+use crate::rng::SimRng;
 use crate::tasks::TaskClass;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind, Origin};
@@ -30,8 +32,6 @@ pub enum Announce {
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     ScopeEvent,
     /// No event.
-    // Without the `testing` feature no flow writes this way yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Silent {
         evidence: Evidence,
         when_off: WhenOff,
@@ -149,8 +149,6 @@ impl<'w> Step<'w> {
     }
 
     /// The object's current state; `None` if it does not exist or is deleted.
-    // Without the `testing` feature no flow calls this yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn get<T: Model>(&self, id: &str) -> Option<&T> {
         self.world
             .truth
@@ -203,8 +201,6 @@ impl<'w> Step<'w> {
     }
 
     /// Records a new version of the live object with its state unchanged.
-    // Without the `testing` feature no flow calls this yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn touch(&mut self, ty: ObjectType, id: &str, how: Announce) {
         let Some(how) = self.resolve(ty, &how) else {
             return;
@@ -221,12 +217,10 @@ impl<'w> Step<'w> {
         self.push_event(event, subject, None);
     }
 
-    /// Queues `flow` to run `after` from now in this step's scope, as the next step of this
-    /// step's run, caused by time (spec 8.5). In debug and test builds, panics inside a
-    /// `FillIn` task: a fill-in queues nothing.
-    // Without the `testing` feature no flow queues a task yet; the payment flows (Task 17)
-    // will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    /// Queues `flow` to run `after` from now in this step's scope, continuing this step's
+    /// run, caused by time: its steps are numbered after the run's last when it runs (spec
+    /// 8.5). In debug and test builds, panics inside a `FillIn` task: a fill-in queues
+    /// nothing.
     pub(crate) fn queue(&mut self, after: Duration, class: TaskClass, flow: Flow) {
         let continues = Continues {
             flow: self.cause.flow,
@@ -241,6 +235,29 @@ impl<'w> Step<'w> {
     /// Whether silent writes stay silent in this run.
     pub fn silent_on(&self) -> bool {
         self.world.config.silent_changes
+    }
+
+    /// The step's scope's random stream called `name`: the world's stream `"{scope}/{name}"`.
+    pub(crate) fn rng(&mut self, name: &str) -> &mut SimRng {
+        let name = format!("{}/{name}", self.scope.as_str());
+        self.world.rng(&name)
+    }
+
+    /// A new ID for an object of type `ty`, drawn from `"{scope}/ids/{object}"` as
+    /// `Run::new_id` draws it.
+    pub(crate) fn new_id(&mut self, ty: ObjectType) -> String {
+        let d = descriptor(ty);
+        new_id(self.rng(&format!("ids/{}", d.object)), d.prefix, 14)
+    }
+
+    /// The IDs of the scope's live objects of type `ty`.
+    pub(crate) fn live_ids(&self, ty: ObjectType) -> &[String] {
+        self.world.truth.live_ids(&self.scope, ty)
+    }
+
+    /// The generator's rates in force.
+    pub(crate) fn rates(&self) -> &Rates {
+        self.world.generator.rates()
     }
 
     fn key(&self, ty: ObjectType, id: &str) -> ObjectKey {

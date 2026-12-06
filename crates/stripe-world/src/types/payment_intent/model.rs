@@ -9,8 +9,6 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a payment intent yet (Task 17); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PaymentIntent {
     pub id: String,
@@ -35,7 +33,6 @@ pub struct PaymentIntent {
 
 /// The statuses the mock's flows give an intent: created and confirmed in one call it is
 /// `requires_payment_method` until a charge succeeds (calibration L.1).
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PiStatus {
     RequiresPaymentMethod,
@@ -44,7 +41,6 @@ pub enum PiStatus {
 }
 
 /// Why the latest charge failed: a card error.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PaymentError {
     /// The failed charge's ID.
@@ -61,8 +57,6 @@ pub struct PaymentError {
 impl PiStatus {
     /// Whether an intent in this status may move to `next`: one that requires a payment
     /// method succeeds or is canceled; `succeeded` and `canceled` are final.
-    // No flow changes a status yet (Task 17).
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn can_become(self, next: PiStatus) -> bool {
         use PiStatus::*;
         matches!((self, next), (RequiresPaymentMethod, Succeeded | Canceled))

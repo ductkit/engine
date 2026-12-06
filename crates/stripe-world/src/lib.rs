@@ -23,7 +23,9 @@ mod write;
 pub use config::{HistoryConfig, Rates, WorldConfig, parse_duration};
 pub use dist::Distribution;
 pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
-pub use flows::{CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, StepDecl, flow_decls};
+pub use flows::{
+    CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, Outcome, StepDecl, flow_decls,
+};
 pub use id::{AccountId, new_id};
 pub use registry::{
     DeepFilter, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType,
@@ -50,7 +52,7 @@ pub use write::{Evidence, WhenOff};
 pub mod testing {
     use std::time::Duration;
 
-    use crate::flows::Flow;
+    use crate::flows::{Flow, FlowError, FlowRun};
     use crate::registry::Model;
     use crate::tasks::TaskClass;
     use crate::truth::{Cause, Entry, Origin};
@@ -64,6 +66,7 @@ pub mod testing {
     pub use crate::types::invoice_payment::{InpayStatus, InvoicePayment};
     pub use crate::types::payment_intent::{PaymentError, PaymentIntent, PiStatus};
     pub use crate::types::payment_method::PaymentMethod;
+    pub use crate::types::product::Product;
     pub use crate::types::refund::{Refund, RefundStatus};
     pub use crate::types::subscription::{SubStatus, Subscription};
     pub use crate::types::subscription_item::SubscriptionItem;
@@ -85,6 +88,22 @@ pub mod testing {
     /// (cause `test`, run 0, step 0): the task runs as step 1 of that run.
     pub fn queue(world: &mut World, after: Duration, class: TaskClass, flow: Flow) {
         with_step(world, |s| s.queue(after, class, flow));
+    }
+
+    /// Queues every `(after, class, flow)` of `tasks` from one `with_step` step.
+    pub fn queue_from_one_step(world: &mut World, tasks: Vec<(Duration, TaskClass, Flow)>) {
+        with_step(world, |s| {
+            for (after, class, flow) in tasks {
+                s.queue(after, class, flow);
+            }
+        });
+    }
+
+    /// Runs `flow` in the platform's scope under the next run number, as `World::run` does,
+    /// but without refusing a continuation: it runs as a run of its own.
+    pub fn run_unchecked(world: &mut World, flow: Flow) -> Result<FlowRun, FlowError> {
+        let scope = world.platform().clone();
+        world.run_as(&scope, flow, None)
     }
 
     /// The entry's state, if it is a `T`.

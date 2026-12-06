@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a refund yet (Task 17); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Refund {
     pub id: String,
@@ -28,7 +26,6 @@ pub struct Refund {
 }
 
 /// A card refund is created `succeeded` and stays so (calibration A.14).
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RefundStatus {
     Succeeded,

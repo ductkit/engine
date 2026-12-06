@@ -4,6 +4,7 @@
 
 mod catalog;
 mod customers;
+mod payments;
 
 use std::fmt;
 
@@ -15,10 +16,11 @@ use crate::tags::Tag;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind, Origin};
 use crate::types::price::Recurring;
-use crate::world::World;
+use crate::world::{Continued, World};
 use crate::write::Step;
 
 pub use customers::CustomerChange;
+pub(crate) use payments::{MAX_AMOUNT, silent_claims};
 
 /// One event of a step's declaration.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,6 +50,32 @@ pub struct StepDecl {
     pub events: &'static [Ev],
     /// The evidence for that order.
     pub tag: Tag,
+    /// The step's other outcomes (a declined payment), each with its own events and
+    /// evidence. A run of the step emits what `events` or exactly one of these declares.
+    pub otherwise: &'static [Outcome],
+}
+
+/// One outcome of a step: what it is called, its events in the order Stripe lists them, and
+/// the evidence for that order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Outcome {
+    pub name: &'static str,
+    pub events: &'static [Ev],
+    pub tag: Tag,
+}
+
+impl StepDecl {
+    /// Every outcome of the step: the first is `events` under the step's own name.
+    pub fn outcomes(&self) -> Vec<Outcome> {
+        let first = Outcome {
+            name: self.name,
+            events: self.events,
+            tag: self.tag,
+        };
+        std::iter::once(first)
+            .chain(self.otherwise.iter().copied())
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +101,11 @@ pub fn flow_decls() -> Vec<&'static FlowDecl> {
         &catalog::CREATE_PRICE,
         &catalog::UPDATE_PRICE,
         &catalog::ARCHIVE_PRICE,
+        &payments::ONE_OFF_PAYMENT,
+        &payments::REFUND,
+        &payments::DETACH_PAYMENT_METHOD,
+        &payments::CHARGE_FILL_IN,
+        &payments::REFUND_FILL_IN,
     ]
 }
 
@@ -118,9 +151,50 @@ pub enum Flow {
     ArchivePrice {
         id: String,
     },
+    /// A payment intent created and confirmed in one call, with no invoice. `customer:
+    /// None` pays without a customer, unless silent changes are off (the payment then draws
+    /// one). `amount` is in the minor unit, at most 99,999,999. `fail: None` draws the
+    /// outcome from `Rates::payment_failure_probability`.
+    OneOffPayment {
+        customer: Option<String>,
+        amount: i64,
+        currency: String,
+        fail: Option<bool>,
+    },
+    /// Refunds a succeeded charge. `amount: None` refunds everything left with probability
+    /// 0.7, else a uniform part of it.
+    Refund {
+        charge: String,
+        amount: Option<i64>,
+    },
+    /// Clears an attached payment method's `customer`.
+    DetachPaymentMethod {
+        id: String,
+    },
+    /// Internal: fills in a succeeded charge's `balance_transaction`, about 3 s after it
+    /// succeeded. Only the task queue runs it; `World::run` refuses it.
+    ChargeFillIn {
+        charge: String,
+    },
+    /// Internal: fills in a refund's network `reference`, about 1 s after it was created.
+    /// Only the task queue runs it; `World::run` refuses it.
+    RefundFillIn {
+        refund: String,
+    },
 }
 
 impl Flow {
+    /// The flow's name: its declaration's.
+    pub fn name(&self) -> &'static str {
+        self.decl().name
+    }
+
+    /// Whether the flow only continues a run, queued by the step it completes: such a flow
+    /// is run by the task queue alone.
+    pub fn is_continuation(&self) -> bool {
+        matches!(self, Flow::ChargeFillIn { .. } | Flow::RefundFillIn { .. })
+    }
+
     fn decl(&self) -> &'static FlowDecl {
         match self {
             Flow::CreateCustomer { .. } => &customers::CREATE_CUSTOMER,
@@ -133,6 +207,11 @@ impl Flow {
             Flow::CreatePrice { .. } => &catalog::CREATE_PRICE,
             Flow::UpdatePrice { .. } => &catalog::UPDATE_PRICE,
             Flow::ArchivePrice { .. } => &catalog::ARCHIVE_PRICE,
+            Flow::OneOffPayment { .. } => &payments::ONE_OFF_PAYMENT,
+            Flow::Refund { .. } => &payments::REFUND,
+            Flow::DetachPaymentMethod { .. } => &payments::DETACH_PAYMENT_METHOD,
+            Flow::ChargeFillIn { .. } => &payments::CHARGE_FILL_IN,
+            Flow::RefundFillIn { .. } => &payments::REFUND_FILL_IN,
         }
     }
 }
@@ -153,6 +232,11 @@ pub enum FlowError {
     Deleted(ObjectKey),
     /// Stripe would refuse the request; the reason.
     Refused(&'static str),
+    /// The object a queued task works on is no longer in the state the task needs (its work
+    /// is done, or no longer applies); the reason. The queue drops such a task.
+    Stale(&'static str),
+    /// The flow, named, continues a run: only the task queue runs it.
+    Continuation(&'static str),
     /// The scope is not an account of the world.
     UnknownScope(AccountId),
 }
@@ -167,6 +251,10 @@ impl fmt::Display for FlowError {
                 write!(f, "{:?} {} in {} is deleted", k.ty, k.id, k.scope.as_str())
             }
             FlowError::Refused(reason) => write!(f, "refused: {reason}"),
+            FlowError::Stale(reason) => write!(f, "no longer needed: {reason}"),
+            FlowError::Continuation(flow) => {
+                write!(f, "{flow} continues a run: only the task queue runs it")
+            }
             FlowError::UnknownScope(scope) => {
                 write!(f, "{} is not an account of the world", scope.as_str())
             }
@@ -176,8 +264,10 @@ impl fmt::Display for FlowError {
 
 impl std::error::Error for FlowError {}
 
-/// The step a queued flow continues: its writes carry this flow name and run number, and
-/// its first step is `step + 1` (spec 8.5).
+/// The run a queued flow continues: its writes carry this flow name and run number, and
+/// its first step is `step + 1` (spec 8.5). When queued, `step` is the step that queued it;
+/// when the task runs, the queue sets it to the run's last step so far, so that every
+/// continuation of a run gets step numbers of its own, in the order the tasks run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Continues {
     pub(crate) flow: &'static str,
@@ -186,8 +276,13 @@ pub(crate) struct Continues {
 }
 
 impl World {
-    /// Runs `flow` in `scope` under the next run number.
+    /// Runs `flow` in `scope` under the next run number. A continuation (`ChargeFillIn`,
+    /// `RefundFillIn`) is refused with `FlowError::Continuation`: it completes a step that
+    /// queued it, so only the task queue runs it.
     pub fn run(&mut self, scope: &AccountId, flow: Flow) -> Result<FlowRun, FlowError> {
+        if flow.is_continuation() {
+            return Err(FlowError::Continuation(flow.name()));
+        }
         self.run_as(scope, flow, None)
     }
 
@@ -243,6 +338,16 @@ impl World {
             } => catalog::create_price(&mut cx, product, unit_amount, currency, recurring),
             Flow::UpdatePrice { id, nickname } => catalog::update_price(&mut cx, &id, nickname),
             Flow::ArchivePrice { id } => catalog::archive_price(&mut cx, &id),
+            Flow::OneOffPayment {
+                customer,
+                amount,
+                currency,
+                fail,
+            } => payments::one_off_payment(&mut cx, customer, amount, currency, fail),
+            Flow::Refund { charge, amount } => payments::refund(&mut cx, &charge, amount),
+            Flow::DetachPaymentMethod { id } => payments::detach_payment_method(&mut cx, &id),
+            Flow::ChargeFillIn { charge } => payments::charge_fill_in(&mut cx, &charge),
+            Flow::RefundFillIn { refund } => payments::refund_fill_in(&mut cx, &refund),
         };
         if let Err(e) = result {
             debug_assert!(
@@ -311,12 +416,27 @@ impl Run<'_> {
     }
 
     /// Whether any object of type `T` in the scope, deleted or not, satisfies `pred`.
-    pub(crate) fn any<T: Model>(&self, pred: impl Fn(&T) -> bool) -> bool {
+    pub(crate) fn any<T: Model + 'static>(&self, pred: impl Fn(&T) -> bool) -> bool {
+        self.each::<T>().any(pred)
+    }
+
+    /// The latest state of every object of type `T` in the scope, deleted or not, in key
+    /// order.
+    pub(crate) fn each<T: Model + 'static>(&self) -> impl Iterator<Item = &T> {
         let truth = &self.world.truth;
         truth
             .keys(&self.scope, T::TYPE)
             .filter_map(|k| truth.latest(k).and_then(|e| T::of(&e.state)))
-            .any(pred)
+    }
+
+    /// The IDs of the scope's live objects of type `ty`.
+    pub(crate) fn live_ids(&self, ty: ObjectType) -> Vec<String> {
+        self.world.truth.live_ids(&self.scope, ty).to_vec()
+    }
+
+    /// Whether silent writes stay silent in this run.
+    pub(crate) fn silent_on(&self) -> bool {
+        self.world.config.silent_changes
     }
 
     /// The run's scope's random stream called `name`: the world's stream `"{scope}/{name}"`.
@@ -342,6 +462,10 @@ impl Run<'_> {
             step: self.first_step + n,
             origin: self.origin.unwrap_or(decl.origin),
         };
+        // A run with queued tasks numbers their steps after its last.
+        if let Some(Continued { last_step, .. }) = self.world.continued.get_mut(&self.run) {
+            *last_step = (*last_step).max(cause.step);
+        }
         let first_event = self.world.events.len();
         let first_seq = self.world.truth.len();
         let r = self
@@ -354,8 +478,9 @@ impl Run<'_> {
 
 /// Sorts the events step `n` emitted (from `first_event` on; its writes are from `first_seq`
 /// on) into the order of the step's declaration and renumbers them, keeping the truth's
-/// references to them. In debug and test builds, panics if the events do not fit the
-/// declaration: `One` exactly once, `Opt` zero or once, `Each` zero or more.
+/// references to them. The events must fit one of the step's outcomes; the first that fits
+/// gives the order. In debug and test builds, panics if they fit none: `One` exactly once,
+/// `Opt` zero or once, `Each` zero or more.
 ///
 /// The events of one name keep their emission order: they fill that name's slots in
 /// declaration order, an earlier event never in a later slot than a later event. An `Opt`
@@ -368,61 +493,41 @@ fn order_step_events(
     flow: &FlowDecl,
     n: u32,
 ) {
-    let declared = flow.steps[n as usize - 1].events;
+    let outcomes = flow.steps[n as usize - 1].outcomes();
     let emitted = &world.events[first_event..];
-    // The declared slot of each emitted event; `usize::MAX` for one that fits none.
-    let mut slots = vec![usize::MAX; emitted.len()];
-    let mut done: Vec<&str> = Vec::new();
-    for ev in declared {
-        let name = ev.name();
-        if done.contains(&name) {
-            continue;
-        }
-        done.push(name);
-        let events: Vec<usize> = (0..emitted.len())
-            .filter(|&i| emitted[i].ty == name)
-            .collect();
-        let named: Vec<usize> = (0..declared.len())
-            .filter(|&s| declared[s].name() == name)
-            .collect();
-        let mut next = 0;
-        for (j, &s) in named.iter().enumerate() {
-            let left = events.len() - next;
-            let later_ones = named[j + 1..]
-                .iter()
-                .filter(|&&t| matches!(declared[t], Ev::One(_)))
-                .count();
-            let spare = left.saturating_sub(later_ones);
-            let take = match declared[s] {
-                Ev::One(_) if left == 0 => {
-                    if cfg!(debug_assertions) {
-                        panic!(
-                            "{} step {n} did not emit {name:?}, which its declaration requires",
-                            flow.name
-                        );
-                    }
-                    0
-                }
-                Ev::One(_) => 1,
-                Ev::Opt(_) => spare.min(1),
-                Ev::Each(_) => spare,
-            };
-            for &i in &events[next..next + take] {
-                slots[i] = s;
+    let mut fitted = None;
+    let mut misfits = Vec::new();
+    for outcome in &outcomes {
+        match slots_of(outcome.events, emitted) {
+            Ok(slots) => {
+                fitted = Some(slots);
+                break;
             }
-            next += take;
+            Err((slots, why)) => misfits.push((slots, outcome, why)),
         }
     }
-    if cfg!(debug_assertions)
-        && let Some(i) = slots.iter().position(|&s| s == usize::MAX)
-    {
-        panic!(
-            "{} step {n} emitted {:?}, which its declaration {declared:?} does not allow \
-             (again)",
-            flow.name, emitted[i].ty
-        );
-    }
-
+    let slots = match fitted {
+        Some(slots) => slots,
+        None => {
+            if cfg!(debug_assertions) {
+                match &misfits[..] {
+                    [(_, _, why)] => panic!("{} step {n} {why}", flow.name),
+                    _ => {
+                        let whys: Vec<String> = misfits
+                            .iter()
+                            .map(|(_, o, why)| format!("{}: {why}", o.name))
+                            .collect();
+                        panic!(
+                            "{} step {n} fits none of its outcomes: {}",
+                            flow.name,
+                            whys.join("; ")
+                        )
+                    }
+                }
+            }
+            misfits.swap_remove(0).0
+        }
+    };
     let mut order: Vec<usize> = (0..slots.len()).collect();
     order.sort_by_key(|&i| slots[i]);
     if order.iter().enumerate().all(|(pos, &i)| pos == i) {
@@ -451,6 +556,64 @@ fn order_step_events(
     }
 }
 
+/// The declared slot of each of `emitted` in `declared` (see `order_step_events`), or, if
+/// they do not fit, the slots as far as they go (`usize::MAX` for an event that fits none)
+/// and why not.
+fn slots_of(declared: &[Ev], emitted: &[EventRecord]) -> Result<Vec<usize>, (Vec<usize>, String)> {
+    let mut slots = vec![usize::MAX; emitted.len()];
+    let mut why = None;
+    let mut done: Vec<&str> = Vec::new();
+    for ev in declared {
+        let name = ev.name();
+        if done.contains(&name) {
+            continue;
+        }
+        done.push(name);
+        let events: Vec<usize> = (0..emitted.len())
+            .filter(|&i| emitted[i].ty == name)
+            .collect();
+        let named: Vec<usize> = (0..declared.len())
+            .filter(|&s| declared[s].name() == name)
+            .collect();
+        let mut next = 0;
+        for (j, &s) in named.iter().enumerate() {
+            let left = events.len() - next;
+            let later_ones = named[j + 1..]
+                .iter()
+                .filter(|&&t| matches!(declared[t], Ev::One(_)))
+                .count();
+            let spare = left.saturating_sub(later_ones);
+            let take = match declared[s] {
+                Ev::One(_) if left == 0 => {
+                    why.get_or_insert_with(|| {
+                        format!("did not emit {name:?}, which its declaration requires")
+                    });
+                    0
+                }
+                Ev::One(_) => 1,
+                Ev::Opt(_) => spare.min(1),
+                Ev::Each(_) => spare,
+            };
+            for &i in &events[next..next + take] {
+                slots[i] = s;
+            }
+            next += take;
+        }
+    }
+    if why.is_none()
+        && let Some(i) = slots.iter().position(|&s| s == usize::MAX)
+    {
+        why = Some(format!(
+            "emitted {:?}, which its declaration {declared:?} does not allow (again)",
+            emitted[i].ty
+        ));
+    }
+    match why {
+        None => Ok(slots),
+        Some(why) => Err((slots, why)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -468,6 +631,7 @@ mod tests {
                 origin: Origin::Request,
                 events: &[Ev::Each("customer.created")],
                 tag: FROM_V1,
+                otherwise: &[],
             },
             StepDecl {
                 name: "mixed",
@@ -478,6 +642,7 @@ mod tests {
                     Ev::Each("customer.updated"),
                 ],
                 tag: FROM_V1,
+                otherwise: &[],
             },
         ],
     };
@@ -661,6 +826,7 @@ mod tests {
                 origin: Origin::Request,
                 events,
                 tag: FROM_V1,
+                otherwise: &[],
             }])),
         }))
     }
