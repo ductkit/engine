@@ -345,3 +345,16 @@ These stay assumptions. Each row says what the assumption rests on.
 ## Out of scope
 
 Not behaviour of Stripe, so nothing to calibrate: the control API, the latest-state subscription, replay, config rules, and the mix and rates of generated actions. Also left out on purpose by the mock, so absent from this list: writes through the Stripe API, `trialing` and `paused` subscriptions, cancelled payouts, `mixed` credit notes, `not_started` schedules, manual capture, and payment methods other than cards.
+
+## T. Additions for the v2 design (2026-12-06)
+
+Observed with the Stripe CLI on a sandbox (a German account that is not a Connect platform), for `docs/2026-12-06-stripe-mock-v2-design.md`.
+
+| Row | Question | Result |
+|---|---|---|
+| T.1 | Does a deleted customer's pending invoice item still exist? | Yes. It is still retrievable with `invoice: null` and the deleted customer's ID, `GET /v1/invoiceitems?customer=` still lists it, and no `invoiceitem.deleted` is sent. |
+| T.2 | What does deleting a product with no prices send and leave? | `product.deleted` is sent. A retrieve afterwards is 404 `resource_missing` ("No such product"), not a deleted stub. |
+| T.3 | What does creating a customer's first pending invoice item send? | `customer.updated`, then `invoiceitem.created`. What changed on the customer was not read; the currency is the likely field. |
+| T.4 | What is `context` on the platform's own snapshot events? | The platform's account ID, on every event read; `account` is absent. |
+| T.5 | What is the status of a request naming an unknown account? | Not answered: the sandbox is not a Connect platform, so the error was 403 `platform_account_required`, not `account_invalid`. |
+
