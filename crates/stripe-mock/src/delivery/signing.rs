@@ -26,9 +26,16 @@ pub(crate) fn sign(t: i64, body: &[u8], secrets: &[String]) -> String {
     header
 }
 
-/// Verifies a `Stripe-Signature` header as Stripe's libraries do: some `v1` is the HMAC of
-/// `body` under `secret` (compared in constant time), and `t` is within `tolerance` of
-/// `now_unix`. Other keys, such as `v0`, are ignored.
+/// Verifies a `Stripe-Signature` header with the rule of Stripe's official libraries
+/// (stripe-node's and stripe-python's checks, as we know them; not re-read here):
+///
+/// - the header must hold a `t` that parses as an integer and at least one `v1`; other keys,
+///   such as `v0`, are ignored;
+/// - some `v1` must be the HMAC-SHA256 of `"{t}.{body}"` under `secret`, compared in
+///   constant time; others may be anything;
+/// - only an old `t` is refused: one more than `tolerance` before `now_unix`. A `t` exactly
+///   `tolerance` old passes, a `t` in the future passes, and a zero `tolerance` turns the
+///   age check off.
 pub fn verify_signature(
     secret: &str,
     header: &str,
@@ -47,7 +54,7 @@ pub fn verify_signature(
     }
     let Some(t) = t else { return false };
     let tolerance = i64::try_from(tolerance.as_secs()).unwrap_or(i64::MAX);
-    if now_unix.abs_diff(t) > tolerance.unsigned_abs() {
+    if tolerance > 0 && now_unix.saturating_sub(t) > tolerance {
         return false;
     }
     signatures.iter().any(|sig| {
@@ -60,72 +67,70 @@ mod tests {
     use super::*;
 
     const FIVE_MINUTES: Duration = Duration::from_secs(300);
+    const T: i64 = 1_700_000_000;
+    const BODY: &[u8] = br#"{"a":1}"#;
+
+    fn header(secrets: &[&str]) -> String {
+        let secrets: Vec<String> = secrets.iter().map(|s| s.to_string()).collect();
+        sign(T, BODY, &secrets)
+    }
+
+    fn ok(secret: &str, header: &str, tolerance: Duration, now: i64) -> bool {
+        verify_signature(secret, header, BODY, tolerance, now)
+    }
 
     #[test]
-    fn sign_then_verify() {
-        let secrets = ["whsec_new".to_string(), "whsec_old".to_string()];
-        let h = sign(1_700_000_000, br#"{"a":1}"#, &secrets);
+    fn several_v1_of_which_one_matches() {
+        let h = header(&["whsec_new", "whsec_old"]);
         assert!(h.starts_with("t=1700000000,v1="), "{h}");
         assert_eq!(h.matches("v1=").count(), 2);
-        for s in &secrets {
-            assert!(verify_signature(
-                s,
-                &h,
-                br#"{"a":1}"#,
-                FIVE_MINUTES,
-                1_700_000_100
-            ));
-        }
-        assert!(!verify_signature(
-            "whsec_x",
-            &h,
-            br#"{"a":1}"#,
-            FIVE_MINUTES,
-            1_700_000_100
-        ));
+        assert!(ok("whsec_new", &h, FIVE_MINUTES, T));
+        assert!(ok("whsec_old", &h, FIVE_MINUTES, T));
+        assert!(!ok("whsec_x", &h, FIVE_MINUTES, T));
         assert!(!verify_signature(
             "whsec_new",
             &h,
             br#"{"a":2}"#,
             FIVE_MINUTES,
-            1_700_000_100
+            T
         ));
-        // Outside the tolerance, either way.
-        assert!(!verify_signature(
-            "whsec_new",
-            &h,
-            br#"{"a":1}"#,
-            FIVE_MINUTES,
-            1_700_000_301
-        ));
-        assert!(!verify_signature(
-            "whsec_new",
-            &h,
-            br#"{"a":1}"#,
-            FIVE_MINUTES,
-            1_699_999_699
-        ));
-        assert!(verify_signature(
-            "whsec_new",
-            &format!("{h},v0=junk,x=y"),
-            br#"{"a":1}"#,
-            FIVE_MINUTES,
-            1_700_000_000
-        ));
-        assert!(!verify_signature(
-            "whsec_new",
-            "garbage",
-            b"",
-            FIVE_MINUTES,
-            0
-        ));
-        assert!(!verify_signature(
-            "whsec_new",
-            "t=1,v1=zz",
-            b"",
-            FIVE_MINUTES,
-            1
-        ));
+        // A bad v1 beside a good one does not matter; v0 and unknown keys are ignored.
+        let mixed = format!(
+            "t={T},v1=00ff,v1=zz,v0=junk,x=y,{}",
+            &h[h.find("v1=").unwrap()..]
+        );
+        assert!(ok("whsec_new", &mixed, FIVE_MINUTES, T));
+    }
+
+    #[test]
+    fn only_an_old_timestamp_is_refused() {
+        let h = header(&["whsec_new"]);
+        // Exactly at the tolerance passes; one second older does not.
+        assert!(ok("whsec_new", &h, FIVE_MINUTES, T + 300));
+        assert!(!ok("whsec_new", &h, FIVE_MINUTES, T + 301));
+        // A timestamp in the future passes, however far.
+        assert!(ok("whsec_new", &h, FIVE_MINUTES, T - 301));
+        assert!(ok("whsec_new", &h, FIVE_MINUTES, T - 86_400));
+        // A zero tolerance turns the age check off.
+        assert!(ok("whsec_new", &h, Duration::ZERO, T + 86_400));
+        assert!(!ok("whsec_x", &h, Duration::ZERO, T + 86_400));
+    }
+
+    #[test]
+    fn malformed_headers_are_refused() {
+        let h = header(&["whsec_new"]);
+        let v1 = &h[h.find(",v1=").unwrap()..];
+        for bad in [
+            String::new(),
+            "garbage".to_string(),
+            format!("t={T}"),
+            format!("t={T},v0=abc"),
+            format!("t=soon{v1}"),
+            v1.trim_start_matches(',').to_string(),
+            format!("t={T},v1=zz"),
+        ] {
+            assert!(!ok("whsec_new", &bad, FIVE_MINUTES, T), "{bad:?}");
+        }
     }
 
     #[test]

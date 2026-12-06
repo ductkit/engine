@@ -423,6 +423,29 @@ fn webhook_claims() -> Vec<Claim> {
         ),
         claim(
             "webhooks",
+            "a redirect is a non-2xx answer: the attempt fails, and the redirect is not followed",
+            Tag::Assumed("F.6 tried a 500 and a slow 200, not a redirect"),
+        ),
+        claim(
+            "webhooks",
+            "connect_timeout defaults to 10 s of real time; a connection not made by then is a \
+             connection failure",
+            Tag::Assumed("the mock's setting; Stripe's connect timeout is not recorded"),
+        ),
+        claim(
+            "webhooks",
+            "in wall clock mode a background task sends each attempt once real time has brought \
+             the simulated clock to it, with no step needed",
+            Tag::Assumed("the mock's own timing model (spec 11.1), not a Stripe behaviour"),
+        ),
+        claim(
+            "webhooks",
+            "verify_signature refuses only a t older than the tolerance (a future t passes, a \
+             zero tolerance checks no age) and needs one matching v1",
+            Tag::Assumed("the rule of Stripe's libraries as we know it; their source not re-read"),
+        ),
+        claim(
+            "webhooks",
             "response_timeout defaults to 30 s of real time",
             Tag::Assumed("F.6 puts Stripe's timeout between 15 s and 36 s"),
         ),

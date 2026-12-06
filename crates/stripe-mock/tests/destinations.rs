@@ -399,6 +399,7 @@ api_version = "2026-11-18.endive"
 [webhooks]
 delivery_delay = { Fixed = { ms = 250 } }
 response_timeout = "2s"
+connect_timeout = "500ms"
 retry_schedule = ["1m", "30m"]
 max_retry_duration = "1d"
 
@@ -426,6 +427,7 @@ events_from = ["@self", "@accounts"]
         WebhooksConfig {
             delivery_delay: Distribution::Fixed { ms: 250 },
             response_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_millis(500),
             retry_schedule: vec![Duration::from_secs(60), Duration::from_secs(1800)],
             max_retry_duration: Duration::from_secs(86_400),
         }
@@ -439,6 +441,7 @@ events_from = ["@self", "@accounts"]
     let d = WebhooksConfig::default();
     assert_eq!(d.delivery_delay, Distribution::Fixed { ms: 0 });
     assert_eq!(d.response_timeout, Duration::from_secs(30));
+    assert_eq!(d.connect_timeout, Duration::from_secs(10));
     let m = 60;
     assert_eq!(
         d.retry_schedule,
@@ -455,6 +458,10 @@ fn bad_webhook_config_names_the_key() {
         other => panic!("expected a config error for {s}, got {other:?}"),
     };
     assert_eq!(key("[webhooks]\nnope = 1\n"), "webhooks.nope");
+    assert_eq!(
+        key("[webhooks]\nconnect_timeout = \"0s\"\n"),
+        "webhooks.connect_timeout"
+    );
     assert_eq!(
         key("[webhooks]\nresponse_timeout = \"soon\"\n"),
         "webhooks.response_timeout"
@@ -478,4 +485,18 @@ fn bad_webhook_config_names_the_key() {
         key(&dest.replace("snapshot", "fat")),
         "destinations[0].payload"
     );
+}
+
+#[test]
+fn debug_output_hides_the_secret() {
+    let d = DestinationConfig {
+        secret: "whsec_do_not_print".to_string(),
+        ..snapshot("a", &["*"])
+    };
+    let shown = format!("{d:?}");
+    assert!(!shown.contains("whsec_do_not_print"), "{shown}");
+    assert!(shown.contains("redacted"), "{shown}");
+    let mut c = config();
+    c.destinations.push(d);
+    assert!(!format!("{c:?}").contains("whsec_do_not_print"));
 }

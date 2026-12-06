@@ -114,6 +114,8 @@ type Script = dyn Fn(usize) -> (u16, Duration) + Send + Sync;
 struct ReceiverState {
     got: Arc<Mutex<Vec<Received>>>,
     script: Arc<Script>,
+    /// A `Location` header to answer with.
+    location: Option<String>,
 }
 
 /// A local webhook receiver on `127.0.0.1`: it records every request (path, headers, body)
@@ -128,7 +130,8 @@ async fn receive(
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> StatusCode {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let n = {
         let mut got = s.got.lock().unwrap();
         got.push(Received {
@@ -142,7 +145,11 @@ async fn receive(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    StatusCode::from_u16(status).unwrap()
+    let status = StatusCode::from_u16(status).unwrap();
+    match s.location {
+        Some(to) => (status, [(axum::http::header::LOCATION, to)]).into_response(),
+        None => status.into_response(),
+    }
 }
 
 impl Receiver {
@@ -150,12 +157,22 @@ impl Receiver {
     pub async fn start(
         script: impl Fn(usize) -> (u16, Duration) + Send + Sync + 'static,
     ) -> Receiver {
+        Receiver::serve(Arc::new(script), None).await
+    }
+
+    /// A receiver answering every request `status` with `Location: to`.
+    pub async fn redirecting(status: u16, to: String) -> Receiver {
+        Receiver::serve(Arc::new(move |_| (status, Duration::ZERO)), Some(to)).await
+    }
+
+    async fn serve(script: Arc<Script>, location: Option<String>) -> Receiver {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let state = ReceiverState {
             got: got.clone(),
-            script: Arc::new(script),
+            script,
+            location,
         };
         let app = Router::new().fallback(receive).with_state(state);
         tokio::spawn(async move {
@@ -177,6 +194,21 @@ impl Receiver {
     /// Every request so far, in arrival order.
     pub fn requests(&self) -> Vec<Received> {
         self.got.lock().unwrap().clone()
+    }
+}
+
+/// Polls `cond` every 10 ms until it holds or `deadline` of real time passes; whether it
+/// held.
+pub async fn eventually(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if cond() {
+            return true;
+        }
+        if start.elapsed() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

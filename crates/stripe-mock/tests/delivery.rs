@@ -5,10 +5,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Receiver, get, json, mock, real_now};
+use common::{Receiver, eventually, get, json, mock, real_now};
 use ductkit_stripe_mock::{
-    ApiVersion, AttemptOutcome, Config, DeliveryRecord, DestinationConfig, Distribution, Flow,
-    MockStripe, PayloadFormat, SimTime, thin_event_types, verify_signature,
+    ApiVersion, AttemptOutcome, ClockMode, Config, DeliveryRecord, DestinationConfig, Distribution,
+    Flow, MockStripe, PayloadFormat, SimTime, thin_event_types, verify_signature,
 };
 use ductkit_stripe_schema::validator::validate_schema;
 use ductkit_stripe_world::CustomerChange;
@@ -301,10 +301,11 @@ async fn unreachable_receiver_fails_and_does_not_hang() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    // Short: on Windows a refused connection to localhost takes about 2 s to report (the
-    // connect is retried), so there the attempts end by this timeout.
+    // On Windows a refused connection to localhost takes about 2 s to report (the connect
+    // is retried); the connect timeout makes it a fast connection failure on every OS. The
+    // response timeout stays at its default.
     let mut c = config();
-    c.webhooks.response_timeout = Duration::from_millis(250);
+    c.webhooks.connect_timeout = Duration::from_millis(250);
     let m = mock(c).await;
     m.add_destination(snapshot(
         "closed",
@@ -323,11 +324,126 @@ async fn unreachable_receiver_fails_and_does_not_hang() {
     let log = m.delivery_log();
     assert!(!log.is_empty());
     for r in &log {
+        // Which of the two depends on how the OS reports a closed port; both are fixed.
         assert!(
-            matches!(&r.outcome, AttemptOutcome::Failed { status: None, .. }),
+            matches!(&r.outcome, AttemptOutcome::Failed { status: None, reason }
+                if reason == "connection failed" || reason == "timeout"),
             "{r:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_redirect_is_a_failure_and_is_not_followed() {
+    let target = Receiver::ok().await;
+    let statuses = [301, 302, 303, 307, 308];
+    let mut redirecting = Vec::new();
+    for status in statuses {
+        redirecting.push(Receiver::redirecting(status, target.url("/elsewhere")).await);
+    }
+    let m = mock(config()).await;
+    for (status, rx) in statuses.iter().zip(&redirecting) {
+        m.add_destination(snapshot(&format!("r{status}"), rx.url("/"), &["*"]))
+            .unwrap();
+    }
+    create_customer(&m, "Ada");
+    m.step(Duration::ZERO).await.unwrap();
+    let got: Vec<AttemptOutcome> = m.delivery_log().into_iter().map(|r| r.outcome).collect();
+    assert_eq!(got, statuses.map(failed));
+    assert!(target.requests().is_empty(), "no redirect was followed");
+    for rx in &redirecting {
+        assert_eq!(rx.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_step_dropped_mid_send_leaves_the_attempt_due() {
+    // The first answer takes 2 s, within the default 30 s response timeout.
+    let rx = Receiver::start(|n| {
+        let delay = if n == 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        (200, delay)
+    })
+    .await;
+    let m = mock(config()).await;
+    m.add_destination(snapshot("snap", rx.url("/"), &["*"]))
+        .unwrap();
+    create_customer(&m, "Ada");
+    let cut = tokio::time::timeout(Duration::from_millis(300), m.step(Duration::ZERO)).await;
+    assert!(
+        cut.is_err(),
+        "the step was dropped while the attempt was out"
+    );
+    assert_eq!(rx.requests().len(), 1, "the attempt reached the receiver");
+    assert!(
+        m.delivery_log().is_empty(),
+        "nothing is logged for the interrupted attempt"
+    );
+    let events = json(get(&m, "/v1/events").await).await;
+    assert_eq!(events["data"][0]["pending_webhooks"], 1);
+    // The next step sends it again, as attempt 1, at its own due time.
+    m.step(Duration::ZERO).await.unwrap();
+    let log = m.delivery_log();
+    assert_eq!(outcomes(&log), [(1, delivered())]);
+    assert_eq!(log[0].sent_at, log[0].due);
+    let got = rx.requests();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].body, got[0].body, "the body rendered first is sent");
+    let events = json(get(&m, "/v1/events").await).await;
+    assert_eq!(events["data"][0]["pending_webhooks"], 0);
+}
+
+fn wall(speed: f64) -> Config {
+    let mut c = config();
+    c.clock.mode = ClockMode::Wall;
+    c.clock.speed = speed;
+    c
+}
+
+#[tokio::test]
+async fn wall_mode_delivers_without_a_step() {
+    let rx = Receiver::ok().await;
+    // 5 simulated seconds after the event: 5 ms of real time at this speed.
+    let mut c = wall(1000.0);
+    c.webhooks.delivery_delay = Distribution::Fixed { ms: 5_000 };
+    let m = mock(c).await;
+    m.add_destination(snapshot("snap", rx.url("/"), &["*"]))
+        .unwrap();
+    create_customer(&m, "Ada");
+    assert!(
+        eventually(Duration::from_secs(5), || m.delivery_log().len() == 1).await,
+        "delivered within 5 s of real time"
+    );
+    let log = m.delivery_log();
+    assert_eq!(outcomes(&log), [(1, delivered())]);
+    assert!(log[0].sent_at >= log[0].due);
+    assert_eq!(rx.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn wall_mode_retries_until_the_mock_is_dropped() {
+    let rx = Receiver::start(|_| (500, Duration::ZERO)).await;
+    // A one-minute retry is 60 ms of real time at this speed.
+    let mut c = wall(1000.0);
+    c.webhooks.retry_schedule = vec![minutes(1)];
+    let m = mock(c).await;
+    m.add_destination(snapshot("snap", rx.url("/"), &["*"]))
+        .unwrap();
+    create_customer(&m, "Ada");
+    assert!(eventually(Duration::from_secs(5), || rx.requests().len() >= 3).await);
+    drop(m);
+    // Let an attempt already out arrive, then nothing more may.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_drop = rx.requests().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rx.requests().len(),
+        after_drop,
+        "the driver stopped with the mock"
+    );
 }
 
 #[tokio::test]

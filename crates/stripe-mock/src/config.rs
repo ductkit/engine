@@ -55,7 +55,9 @@ pub struct Config {
 pub enum ClockMode {
     /// Simulated time moves only when the handle steps it.
     Virtual,
-    /// Simulated time follows real elapsed time multiplied by `speed`.
+    /// Simulated time follows real elapsed time multiplied by `speed`. A background task
+    /// sends webhook attempts as the clock reaches them; `step` and `advance_to` still jump
+    /// ahead.
     Wall,
 }
 
@@ -119,8 +121,8 @@ pub enum PayloadFormat {
     Thin,
 }
 
-/// One webhook destination (spec 9.5).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// One webhook destination (spec 9.5). Its `Debug` output hides the secret.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
     /// Unique among the destinations; the handle addresses a destination by it.
@@ -144,6 +146,21 @@ pub struct DestinationConfig {
     pub events_from: Vec<String>,
 }
 
+impl std::fmt::Debug for DestinationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationConfig")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("payload", &self.payload)
+            .field("enabled_events", &self.enabled_events)
+            .field("secret", &"<redacted>")
+            .field("api_version", &self.api_version)
+            .field("connect", &self.connect)
+            .field("events_from", &self.events_from)
+            .finish()
+    }
+}
+
 /// Webhook delivery settings (spec 12.3). Fault settings arrive with the faults.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -153,6 +170,11 @@ pub struct WebhooksConfig {
     /// How long an attempt waits for the response, in real time (F.6).
     #[serde(deserialize_with = "duration")]
     pub response_timeout: Duration,
+    /// How long an attempt waits for the connection, in real time; within
+    /// `response_timeout`, which bounds the whole exchange. A connection not made by then
+    /// is a connection failure.
+    #[serde(deserialize_with = "duration")]
+    pub connect_timeout: Duration,
     /// The simulated wait after the `n`th failed attempt before the next; the last entry
     /// repeats. Empty: no retries.
     #[serde(deserialize_with = "durations")]
@@ -168,6 +190,7 @@ impl Default for WebhooksConfig {
         WebhooksConfig {
             delivery_delay: Distribution::Fixed { ms: 0 },
             response_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(10),
             retry_schedule: vec![
                 minutes(1),
                 minutes(5),
@@ -414,6 +437,12 @@ impl Config {
         if self.webhooks.response_timeout.is_zero() {
             return invalid(
                 "webhooks.response_timeout",
+                "must be longer than 0".to_string(),
+            );
+        }
+        if self.webhooks.connect_timeout.is_zero() {
+            return invalid(
+                "webhooks.connect_timeout",
                 "must be longer than 0".to_string(),
             );
         }

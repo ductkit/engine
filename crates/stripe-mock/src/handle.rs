@@ -21,7 +21,7 @@ use crate::config::DestinationConfig;
 use crate::delivery::{self, Delivery, DeliveryRecord};
 use crate::events::EventInfo;
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
-use crate::{Config, MockError};
+use crate::{ClockMode, Config, MockError};
 
 /// The platform's account ID until the `accounts` section arrives (spec 12.3 default).
 const PLATFORM_ACCOUNT: &str = "acct_1PlatformMock000";
@@ -40,6 +40,8 @@ pub(crate) struct Shared {
     /// Held by the one `step` or `advance_to` running: they release the world lock while
     /// sending, and must not interleave.
     pub(crate) stepping: tokio::sync::Mutex<()>,
+    /// Wakes the wall-mode delivery driver after a handle call changed what is due.
+    pub(crate) wake: tokio::sync::Notify,
 }
 
 /// The world, its clock, the truth subscribers and webhook delivery, behind one lock.
@@ -121,11 +123,15 @@ impl Shared {
                 next: AtomicU64::new(0),
             },
             failures: Mutex::new(Vec::new()),
+            // A redirect is an answer like any other: a non-2xx one fails the attempt.
             client: reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(config.webhooks.connect_timeout)
                 .build()
                 .expect("an HTTP client builds"),
             stepping: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -176,6 +182,8 @@ pub struct MockStripe {
     shared: Arc<Shared>,
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
+    /// Stops the wall-mode delivery driver; `None` in virtual mode.
+    stop_driver: Option<oneshot::Sender<()>>,
 }
 
 impl MockStripe {
@@ -195,10 +203,19 @@ impl MockStripe {
                 })
                 .await;
         });
+        let stop_driver = match config.clock.mode {
+            ClockMode::Virtual => None,
+            ClockMode::Wall => {
+                let (stop, stopped) = oneshot::channel();
+                delivery::spawn_wall_driver(shared.clone(), config.clock.speed, stopped);
+                Some(stop)
+            }
+        };
         Ok(MockStripe {
             shared,
             addr,
             shutdown: Some(tx),
+            stop_driver,
         })
     }
 
@@ -216,13 +233,13 @@ impl MockStripe {
     /// webhook attempts, each at its due time. Returns once every attempt due by then has
     /// been sent and its outcome logged.
     pub async fn step(&self, d: Duration) -> Result<(), MockError> {
-        delivery::advance(&self.shared, |now| now.plus(d)).await
+        delivery::advance(&self.shared, |now| now.plus(d), true).await
     }
 
     /// Moves the clock to `t`, running everything due on the way, as `step` does. Earlier
     /// than now is an error; now sends the attempts due now.
     pub async fn advance_to(&self, t: SimTime) -> Result<(), MockError> {
-        delivery::advance(&self.shared, |_| t).await
+        delivery::advance(&self.shared, |_| t, true).await
     }
 
     /// The platform's account ID.
@@ -232,12 +249,15 @@ impl MockStripe {
 
     /// Runs `flow` in `scope` now.
     pub fn run(&self, scope: &AccountId, flow: Flow) -> Result<FlowRun, MockError> {
-        Ok(self.shared.lock().world.run(scope, flow)?)
+        let run = self.shared.lock().world.run(scope, flow)?;
+        self.shared.wake.notify_one();
+        Ok(run)
     }
 
     /// Replaces the generator's rates from now on.
     pub fn update_rates(&self, rates: Rates) {
         self.shared.lock().world.set_rates(rates);
+        self.shared.wake.notify_one();
     }
 
     /// The truth log's entries with `seq` in `range.start + 1..=range.end` (the convention
@@ -284,7 +304,10 @@ impl MockStripe {
         let Sim {
             world, delivery, ..
         } = &mut *sim;
-        delivery.add(world, d)
+        delivery.add(world, d)?;
+        drop(sim);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Replaces the settings of the destination `name`; `d.name` must be `name`. Its ID and
@@ -292,12 +315,17 @@ impl MockStripe {
     pub fn update_destination(&self, name: &str, d: DestinationConfig) -> Result<(), MockError> {
         let mut sim = self.shared.lock();
         let now = sim.world.now();
-        sim.delivery.update(now, name, d)
+        sim.delivery.update(now, name, d)?;
+        drop(sim);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Removes the destination `name`; its pending attempts are dropped.
     pub fn remove_destination(&self, name: &str) -> Result<(), MockError> {
-        self.shared.lock().delivery.remove(name)
+        self.shared.lock().delivery.remove(name)?;
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Makes `new_secret` the signing secret of the destination `name`. Deliveries are
@@ -305,7 +333,10 @@ impl MockStripe {
     pub fn rotate_secret(&self, name: &str, new_secret: String) -> Result<(), MockError> {
         let mut sim = self.shared.lock();
         let now = sim.world.now();
-        sim.delivery.rotate(now, name, new_secret)
+        sim.delivery.rotate(now, name, new_secret)?;
+        drop(sim);
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Every webhook attempt so far, in the order sent, with a record after the last
@@ -328,6 +359,9 @@ impl MockStripe {
 impl Drop for MockStripe {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(tx) = self.stop_driver.take() {
             let _ = tx.send(());
         }
     }

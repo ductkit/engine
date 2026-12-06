@@ -14,11 +14,13 @@
 //! - Everything that decides what is sent when is simulated; the HTTP exchange, its
 //!   `response_timeout` and the signature's `t` are real (spec 10, Timing).
 
+mod driver;
 mod log;
 mod queue;
 mod sender;
 mod signing;
 
+pub(crate) use driver::{advance, spawn_wall_driver};
 pub use log::{AttemptOutcome, DeliveryRecord};
 pub use signing::verify_signature;
 
@@ -26,16 +28,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ductkit_stripe_schema::ApiVersion;
-use ductkit_stripe_world::{
-    AccountId, ClockError, EventRecord, RngStreams, SimRng, SimTime, World, new_id,
-};
+use ductkit_stripe_world::{AccountId, EventRecord, RngStreams, SimRng, SimTime, World, new_id};
 
 use crate::config::{DestinationConfig, PayloadFormat, WebhooksConfig};
 use crate::delivery::log::DeliveryLog;
 use crate::delivery::queue::{JobKey, JobState, Queue, next_retry};
 use crate::delivery::sender::Attempt;
 use crate::events::{render_snapshot, render_thin, served_at};
-use crate::handle::{Shared, Sim};
 use crate::{Config, MockError};
 
 /// How long a rotated-out secret keeps signing, in simulated time.
@@ -335,6 +334,23 @@ impl Delivery {
         })
     }
 
+    /// Puts back an attempt that was prepared but whose outcome was never recorded (the
+    /// step was dropped while it was out): it is due again at its own due time, with its
+    /// number, and its body kept. Nothing is logged for it.
+    fn unsend(&mut self, a: &Attempt) {
+        if let Some(job) = self.queue.job_mut(a.key)
+            && job.state == JobState::Pending
+        {
+            job.attempts -= 1;
+            self.queue.requeue(a.key, a.due);
+        }
+    }
+
+    /// When the earliest queued attempt is due.
+    fn next_due(&self) -> Option<SimTime> {
+        self.queue.next_due()
+    }
+
     /// Logs the attempt's outcome and queues the retry, or gives the job up. A job whose
     /// destination was removed while the attempt was out is only logged.
     fn record(&mut self, a: Attempt, outcome: AttemptOutcome) {
@@ -353,7 +369,10 @@ impl Delivery {
             return;
         };
         match outcome {
-            AttemptOutcome::Delivered { .. } => job.state = JobState::Delivered,
+            AttemptOutcome::Delivered { .. } => {
+                job.state = JobState::Delivered;
+                job.body = None;
+            }
             _ => {
                 let retry = next_retry(
                     &self.config.retry_schedule,
@@ -366,6 +385,7 @@ impl Delivery {
                     Some(due) => self.queue.requeue(a.key, due),
                     None => {
                         job.state = JobState::Abandoned;
+                        job.body = None;
                         self.log.push(record(AttemptOutcome::AbandonedAfterRetries));
                     }
                 }
@@ -381,96 +401,89 @@ fn config_error(key: &str, message: String) -> MockError {
     }
 }
 
-/// Moves the clock to `target(now)`, interleaving the world's activity with the attempts
-/// that fall due on the way; returns once every attempt due by then has been sent and
-/// logged. One advance runs at a time.
-pub(crate) async fn advance(
-    shared: &Shared,
-    target: impl FnOnce(SimTime) -> SimTime,
-) -> Result<(), MockError> {
-    let _turn = shared.stepping.lock().await;
-    let t = {
-        let sim = shared.lock();
-        let now = sim.world.now();
-        let t = target(now);
-        if t < now {
-            return Err(ClockError::InThePast { now, target: t }.into());
-        }
-        if t > sim.world.time_limit() {
-            return Err(ClockError::TooFar { now, target: t }.into());
-        }
-        t
-    };
-    loop {
-        let attempt = {
-            let mut guard = shared.lock();
-            let Sim {
-                world,
-                clock,
-                delivery,
-                ..
-            } = &mut *guard;
-            loop {
-                let now = world.now();
-                if let Some(a) = delivery.prepare(world, now) {
-                    break Some(a);
-                }
-                if now >= t {
-                    clock.anchor(now);
-                    break None;
-                }
-                // Nothing is due by `now`, so each candidate is later than it.
-                let next = [delivery.queue.next_due(), world.next_due()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|at| *at > now)
-                    .fold(t, SimTime::min);
-                world.advance_to(next)?;
-                delivery.scan(world);
-            }
-        };
-        let Some(attempt) = attempt else {
-            return Ok(());
-        };
-        validate(shared, &attempt);
-        let outcome = sender::send(&shared.client, &attempt).await;
-        shared.lock().delivery.record(attempt, outcome);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handle::Shared;
 
-/// With `validate-payloads`: checks a first attempt's body, a snapshot event against
-/// `event` (and its `data.object` against its own schema) at its version, a thin
-/// notification against `v2.core.event`. A violation is recorded and panics, as a served
-/// body's does.
-#[cfg(feature = "validate-payloads")]
-fn validate(shared: &Shared, a: &Attempt) {
-    use ductkit_stripe_schema::spec::newest_with;
-    use ductkit_stripe_schema::validator::validate_schema;
-    if a.attempt != 1 {
-        return;
-    }
-    let body: serde_json::Value = serde_json::from_slice(&a.body).expect("a JSON body");
-    let (version, result) = match a.version {
-        Some(v) => (v, crate::api::validate_event(v, &body)),
-        None => {
-            let v = newest_with("v2.core.event").expect("a vendored spec has v2.core.event");
-            (v, validate_schema(v, "v2.core.event", &body))
+    /// A world with two snapshot destinations and one `customer.created` event, its two
+    /// first attempts due now.
+    fn shared() -> Shared {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        for name in ["a", "b"] {
+            config.destinations.push(DestinationConfig {
+                name: name.to_string(),
+                url: format!("http://127.0.0.1:9/{name}"),
+                payload: PayloadFormat::Snapshot,
+                enabled_events: vec!["*".to_string()],
+                secret: "whsec_test".to_string(),
+                api_version: None,
+                connect: false,
+                events_from: Vec::new(),
+            });
         }
-    };
-    if let Err(violations) = result {
-        let failure = format!(
-            "delivery to {} at {}: {violations:?}\n{body:#}",
-            a.destination,
-            version.as_str()
-        );
+        let shared = Shared::new(&config);
+        {
+            let mut sim = shared.lock();
+            let scope = sim.world.platform().clone();
+            sim.world
+                .run(
+                    &scope,
+                    ductkit_stripe_world::Flow::CreateCustomer {
+                        email: None,
+                        name: None,
+                    },
+                )
+                .unwrap();
+        }
         shared
-            .failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(failure.clone());
-        panic!("the mock delivered a payload its spec refuses: {failure}");
+    }
+
+    fn failed() -> AttemptOutcome {
+        AttemptOutcome::Failed {
+            status: Some(500),
+            reason: "status 500".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_finished_job_lets_go_of_its_body() {
+        let shared = shared();
+        let mut sim = shared.lock();
+        let crate::handle::Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        let now = world.now();
+        let a = delivery.prepare(world, now).unwrap();
+        let b = delivery.prepare(world, now).unwrap();
+        let (ka, kb) = (a.key, b.key);
+        delivery.record(a, AttemptOutcome::Delivered { status: 200 });
+        assert!(delivery.queue.job_mut(ka).unwrap().body.is_none());
+        // A failed attempt keeps the body for its retry; given up, it lets go.
+        delivery.config.max_retry_duration = Duration::ZERO;
+        delivery.record(b, failed());
+        let job = delivery.queue.job_mut(kb).unwrap();
+        assert_eq!(job.state, JobState::Abandoned);
+        assert!(job.body.is_none());
+        // Both still count where they must: one delivered, one pending.
+        assert_eq!(delivery.pending_webhooks(ka.ordinal), 1);
+        assert_eq!(delivery.log().len(), 3);
+    }
+
+    #[test]
+    fn an_unrecorded_attempt_is_put_back_as_it_was() {
+        let shared = shared();
+        let mut sim = shared.lock();
+        let crate::handle::Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        let now = world.now();
+        let a = delivery.prepare(world, now).unwrap();
+        assert_eq!(a.attempt, 1);
+        delivery.unsend(&a);
+        let again = delivery.prepare(world, now).unwrap();
+        assert_eq!((again.key, again.attempt, again.due), (a.key, 1, a.due));
+        assert_eq!(again.body, a.body, "the body rendered first is kept");
+        assert!(delivery.log().is_empty());
     }
 }
-
-#[cfg(not(feature = "validate-payloads"))]
-fn validate(_: &Shared, _: &Attempt) {}

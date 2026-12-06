@@ -16,8 +16,9 @@ use crate::delivery::signing::sign;
 const USER_AGENT_SNAPSHOT: &str = "Stripe/1.0 (+https://stripe.com/docs/webhooks)";
 const USER_AGENT_THIN: &str = "Stripe/2.0 (+https://stripe.com/docs/webhooks)";
 
-/// One attempt, prepared under the world lock and sent without it.
-#[derive(Clone, Debug)]
+/// One attempt, prepared under the world lock and sent without it. Its `Debug` output hides
+/// the secrets.
+#[derive(Clone)]
 pub(crate) struct Attempt {
     pub(crate) key: JobKey,
     pub(crate) destination: String,
@@ -35,6 +36,27 @@ pub(crate) struct Attempt {
     /// The snapshot body's version; `None` for a thin notification.
     pub(crate) version: Option<ApiVersion>,
     pub(crate) timeout: Duration,
+}
+
+impl std::fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attempt")
+            .field("key", &self.key)
+            .field("destination", &self.destination)
+            .field("event_id", &self.event_id)
+            .field("attempt", &self.attempt)
+            .field("due", &self.due)
+            .field("sent_at", &self.sent_at)
+            .field("url", &self.url)
+            .field("body_seq", &self.body_seq)
+            .field(
+                "secrets",
+                &format_args!("<{} redacted>", self.secrets.len()),
+            )
+            .field("version", &self.version)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 fn real_unix_now() -> i64 {
@@ -69,7 +91,12 @@ pub(crate) async fn send(client: &reqwest::Client, a: &Attempt) -> AttemptOutcom
             reason: format!("status {}", r.status().as_u16()),
         },
         // Fixed reasons: an error's text names ports and timings, which would make the log
-        // differ between runs.
+        // differ between runs. A connection not made within `connect_timeout` is a
+        // connection failure, though reqwest also calls it a timeout.
+        Err(e) if e.is_connect() => AttemptOutcome::Failed {
+            status: None,
+            reason: "connection failed".to_string(),
+        },
         Err(e) if e.is_timeout() => AttemptOutcome::Failed {
             status: None,
             reason: "timeout".to_string(),
@@ -78,5 +105,34 @@ pub(crate) async fn send(client: &reqwest::Client, a: &Attempt) -> AttemptOutcom
             status: None,
             reason: "connection failed".to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_the_secrets() {
+        let a = Attempt {
+            key: JobKey {
+                ordinal: 1,
+                rank: 0,
+            },
+            destination: "d".into(),
+            event_id: "evt_1".into(),
+            attempt: 1,
+            due: SimTime(0),
+            sent_at: SimTime(0),
+            url: "http://127.0.0.1/".into(),
+            body: Arc::new(b"{}".to_vec()),
+            body_seq: 1,
+            secrets: vec!["whsec_very_secret".into(), "whsec_old_secret".into()],
+            version: None,
+            timeout: Duration::from_secs(1),
+        };
+        let shown = format!("{a:?}");
+        assert!(!shown.contains("whsec_"), "{shown}");
+        assert!(shown.contains("<2 redacted>"), "{shown}");
     }
 }
