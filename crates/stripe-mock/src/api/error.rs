@@ -1,4 +1,6 @@
-//! Error bodies in Stripe's envelope: `{"error": {"type", "code"?, "message", "param"?}}`.
+//! Error bodies in Stripe's envelope: `{"error": {"type", "code"?, "message", "param"?}}` on
+//! `/v1/`; on `/v2/`, `{"error": {"code", "message"}}`, with no `type` (G.5) and no `param`
+//! (the `v2.error` schema has none). The gate re-renders every error of a `/v2/` path.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -126,7 +128,19 @@ impl ApiError {
         ApiError::invalid_request(StatusCode::BAD_REQUEST, message).with_param(param)
     }
 
-    /// The body.
+    /// A `/v2/` retrieve of an unknown ID: 404 `not_found` (G.5).
+    pub(crate) fn v2_not_found(message: String) -> ApiError {
+        ApiError::invalid_request(StatusCode::NOT_FOUND, message).with_code("not_found")
+    }
+
+    /// A `/v2/` list `page` token that does not decode or names no listed item.
+    pub(crate) fn invalid_page_token() -> ApiError {
+        ApiError::invalid_request(StatusCode::BAD_REQUEST, "Invalid page token.".to_string())
+            .with_code("invalid_page_token")
+            .with_param("page")
+    }
+
+    /// The `/v1/` body.
     pub(crate) fn body(&self) -> Value {
         let mut error = Map::new();
         error.insert("type".into(), json!(self.kind));
@@ -139,11 +153,33 @@ impl ApiError {
         }
         json!({ "error": error })
     }
+
+    /// The `/v2/` body: `code` (by status where the error has none, as the schema requires
+    /// one) and `message`.
+    pub(crate) fn v2_body(&self) -> Value {
+        let code = self.code.unwrap_or(match self.status {
+            StatusCode::BAD_REQUEST => "bad_request",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "not_found",
+            _ => "internal_server_error",
+        });
+        json!({ "error": { "code": code, "message": self.message } })
+    }
+
+    /// The response with the `/v2/` body.
+    pub(crate) fn into_v2_response(self) -> Response {
+        (self.status, Json(self.v2_body())).into_response()
+    }
 }
 
 impl IntoResponse for ApiError {
+    /// The `/v1/` response. The error rides along in the extensions, so the gate can
+    /// re-render it on a `/v2/` path.
     fn into_response(self) -> Response {
-        (self.status, Json(self.body())).into_response()
+        let mut r = (self.status, Json(self.body())).into_response();
+        r.extensions_mut().insert(self);
+        r
     }
 }
 

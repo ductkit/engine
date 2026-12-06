@@ -12,6 +12,7 @@ ductkit-stripe-schema.workspace = true
 ductkit-stripe-world.workspace = true
 form_urlencoded.workspace = true
 futures-core.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

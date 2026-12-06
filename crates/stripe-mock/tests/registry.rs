@@ -1,10 +1,18 @@
 //! The type registry checked against the vendored OpenAPI specs (spec 13.3).
 
+mod common;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use common::{get_with, json, mock};
+use ductkit_stripe_mock::{Config, ObjectKey, TruthState};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::{
     event_types, has_path, query_params, resolve_path, schema_fields,
 };
 use ductkit_stripe_world::{ObjectType, REGISTRY, TypeDescriptor, flow_decls};
+use serde_json::Value;
 
 /// The versions that have `d`'s type.
 fn versions(d: &TypeDescriptor) -> impl Iterator<Item = ApiVersion> {
@@ -138,4 +146,73 @@ fn every_declared_event_is_in_the_enum_and_emitted() {
             );
         }
     }
+}
+
+/// Spec 9.4: for one event of every thin type a busy run produces, `GET related_object.url`
+/// with the event's context answers 200 (the object or its deleted stub), or 404 only when
+/// the truth says the object is deleted.
+#[tokio::test]
+async fn every_thin_related_object_url_resolves() {
+    let mut c = Config::new(11, ApiVersion::Endive);
+    let r = &mut c.rates;
+    r.create_customer = 20.0;
+    r.update_customer = 10.0;
+    r.delete_customer = 4.0;
+    r.create_product = 6.0;
+    r.update_product = 3.0;
+    r.archive_product = 1.0;
+    r.delete_product = 2.0;
+    r.create_price = 10.0;
+    r.update_price = 3.0;
+    r.archive_price = 2.0;
+    let m = mock(c).await;
+    m.step(Duration::from_secs(4 * 3600)).await.unwrap();
+
+    // One event of each type: the newest, as the list gives them newest first.
+    let mut by_type: BTreeMap<String, Value> = BTreeMap::new();
+    let mut url = "/v2/core/events?limit=100".to_string();
+    loop {
+        let page = json(get_with(&m, &url, &[]).await).await;
+        for ev in page["data"].as_array().expect("data") {
+            by_type
+                .entry(ev["type"].as_str().unwrap().to_string())
+                .or_insert_with(|| ev.clone());
+        }
+        match page["next_page_url"].as_str() {
+            Some(next) => url = next.to_string(),
+            None => break,
+        }
+    }
+    assert!(!by_type.is_empty());
+    for t in [
+        "v1.customer.created",
+        "v1.customer.updated",
+        "v1.customer.deleted",
+    ] {
+        assert!(by_type.contains_key(t), "no {t}: {:?}", by_type.keys());
+    }
+    for (ty, ev) in &by_type {
+        let related = &ev["related_object"];
+        let url = related["url"].as_str().unwrap();
+        let context = ev["context"].as_str().unwrap();
+        let resp = get_with(&m, url, &[("Stripe-Context", context)]).await;
+        let status = resp.status();
+        let body = json(resp).await;
+        let d = REGISTRY
+            .iter()
+            .find(|d| d.object == related["type"])
+            .unwrap_or_else(|| panic!("{ty}: no registered type {}", related["type"]));
+        let key = ObjectKey {
+            scope: m.platform(),
+            ty: d.ty,
+            id: related["id"].as_str().unwrap().to_string(),
+        };
+        let deleted = m.object(ApiVersion::Endive, &key) == Some(TruthState::Deleted);
+        match status.as_u16() {
+            200 => assert_eq!(body["id"], related["id"], "{ty}: {url}"),
+            404 => assert!(deleted, "{ty}: {url} is 404, but the object is not deleted"),
+            other => panic!("{ty}: GET {url} answered {other}: {body}"),
+        }
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
 }

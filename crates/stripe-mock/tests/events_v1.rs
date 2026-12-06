@@ -387,11 +387,11 @@ async fn listed_newest_first_and_paged_once_each() {
         assert_eq!(&one, ev);
     }
 
-    // The timeline names each event's subject and `seq`; nothing is hidden yet.
+    // The timeline names each event's subject, `seq` and thin twin; nothing is hidden yet.
     for e in &timeline {
         assert_eq!(e.scope, m.platform());
         assert_eq!(e.visible_at, e.created);
-        assert_eq!(e.thin_id, None);
+        assert!(e.thin_id.is_some(), "{} has a thin twin", e.ty);
         assert!(e.object.is_some());
         assert!(e.seq > 0);
     }

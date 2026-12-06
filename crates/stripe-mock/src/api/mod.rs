@@ -3,6 +3,7 @@
 
 mod error;
 mod events_v1;
+mod events_v2;
 mod expand;
 mod gate;
 mod list;
@@ -23,7 +24,7 @@ use crate::api::gate::Served;
 use crate::handle::Shared;
 
 /// The server's routes: a retrieve and a list per registered type that has them, and the
-/// events.
+/// snapshot and thin events.
 pub(crate) fn router(shared: Arc<Shared>) -> Router {
     let mut router: Router<Arc<Shared>> = Router::new()
         .route(
@@ -42,6 +43,27 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                  RawQuery(q): RawQuery| async move {
                     match id {
                         Ok(Path(id)) => events_v1::retrieve(&s, &id, q.as_deref()),
+                        Err(_) => ApiError::invalid_path().into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v2/core/events",
+            get(
+                |State(s): State<Arc<Shared>>, RawQuery(q): RawQuery| async move {
+                    events_v2::list(&s, q.as_deref())
+                },
+            ),
+        )
+        .route(
+            "/v2/core/events/{id}",
+            get(
+                |State(s): State<Arc<Shared>>,
+                 id: Result<Path<String>, PathRejection>,
+                 RawQuery(q): RawQuery| async move {
+                    match id {
+                        Ok(Path(id)) => events_v2::retrieve(&s, &id, q.as_deref()),
                         Err(_) => ApiError::invalid_path().into_response(),
                     }
                 },

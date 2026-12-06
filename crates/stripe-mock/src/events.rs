@@ -8,12 +8,32 @@
 //! - `request`: the run's request ID for a request-caused event, both `null` for a
 //!   time-caused one (D.5). `context`: the platform's account ID, and no `account` (T.4),
 //!   at the versions whose event schema has `context`.
+//!
+//! Thin events (spec 9.4): the twin of each snapshot event whose type has one
+//! (`EventRecord::thin`), rendered from `generated::v2` with no object data:
+//!
+//! - `id`: the record's `thin_id` (`evt_test_`, 55 characters, E.8); `type`: `v1.` and the
+//!   snapshot type (D.7); `created`: the snapshot's time in RFC 3339 with milliseconds (D.8);
+//! - `context`: the platform's account ID for the platform's events (D.9);
+//! - `related_object {id, type, url}`: the subject, its descriptor's `object` and its
+//!   retrieve path (D.8);
+//! - `reason`: for a request-caused event, `{type: request, request: {id, idempotency_key}}`
+//!   (D.8); none for a time-caused one;
+//! - the full event (`GET /v2/core/events/{id}`) adds `snapshot_event` (D.9). D.9 saw
+//!   `changes` and `data` as `null`; the schema allows neither as `null`, so both are left
+//!   out.
+
+use std::collections::BTreeSet;
 
 use ductkit_stripe_schema::ApiVersion;
+use ductkit_stripe_schema::generated::v2::{
+    V2CoreEvent, V2CoreEventObject, V2CoreEventReason, V2CoreEventReasonRequest,
+    V2CoreEventReasonType, V2CoreEventRelatedObject,
+};
 use ductkit_stripe_schema::spec::{event_types, schema_fields};
 use ductkit_stripe_world::{
-    AccountId, EventRecord, ExpandTree, Found, ObjectKey, ObjectType, Origin, SimTime, Subject,
-    World, descriptor, render,
+    AccountId, EventRecord, ExpandTree, Found, ObjectKey, ObjectType, Origin, REGISTRY, SimTime,
+    Subject, World, descriptor, has_thin_twin, render,
 };
 use serde_json::{Map, Value, json};
 
@@ -22,7 +42,7 @@ use serde_json::{Map, Value, json};
 pub struct EventInfo {
     /// The snapshot event's ID.
     pub id: String,
-    /// The thin twin's ID; `None` until thin events exist.
+    /// The thin twin's ID; `None` for a snapshot-only event.
     pub thin_id: Option<String>,
     pub ty: String,
     pub scope: AccountId,
@@ -39,7 +59,7 @@ impl EventInfo {
     pub(crate) fn of(rec: &EventRecord) -> EventInfo {
         EventInfo {
             id: rec.id.clone(),
-            thin_id: None,
+            thin_id: rec.thin_id.clone(),
             ty: rec.ty.to_string(),
             scope: rec.scope.clone(),
             created: rec.created,
@@ -193,6 +213,88 @@ pub(crate) fn previous_attributes(old: &Value, new: &Value) -> Value {
     Value::Object(out)
 }
 
+/// The thin twin of `rec`, as listed (`full = false`: the notification) or retrieved
+/// (`full = true`: with `snapshot_event`). `delivery`: rendered for a webhook delivery, whose
+/// `context` differs for a connected account (F.1); the platform's is the same.
+pub(crate) fn render_thin(world: &World, rec: &EventRecord, full: bool, delivery: bool) -> Value {
+    let id = rec
+        .thin_id
+        .clone()
+        .unwrap_or_else(|| panic!("a {} event has no thin twin", rec.ty));
+    let key = match &rec.subject {
+        Subject::Object(key) => key,
+        // Their types are snapshot-only (spec 5.4), so they have no `thin_id`.
+        Subject::UpcomingInvoice { .. } | Subject::Application => {
+            unreachable!("a {} event has no thin twin", rec.ty)
+        }
+    };
+    let d = descriptor(key.ty);
+    let url = match d.retrieve {
+        Some(path) => path.replace("{id}", &key.id),
+        // A child with no retrieve path uses its parent's: the first such type is the invoice
+        // line item (Task 15).
+        None => unimplemented!("{} has no retrieve path", d.object),
+    };
+    let reason = match rec.origin {
+        Origin::Request => Some(V2CoreEventReason {
+            request: Some(V2CoreEventReasonRequest {
+                id: rec
+                    .request_id
+                    .clone()
+                    .unwrap_or_else(|| panic!("a request-caused {} event has a request", rec.ty)),
+                // The schema requires a string; the mock takes no idempotency keys.
+                idempotency_key: String::new(),
+            }),
+            type_: V2CoreEventReasonType::Request,
+        }),
+        Origin::Time => None,
+    };
+    let event = V2CoreEvent {
+        changes: None,
+        context: Some(thin_context(world, &rec.scope, delivery)),
+        created: rec.created.rfc3339_millis(),
+        data: None,
+        id,
+        livemode: false,
+        object: V2CoreEventObject::V2CoreEvent,
+        reason,
+        related_object: Some(V2CoreEventRelatedObject {
+            id: Some(key.id.clone()),
+            type_: d.object.to_string(),
+            url,
+        }),
+        snapshot_event: full.then(|| rec.id.clone()),
+        type_: format!("v1.{}", rec.ty),
+    };
+    serde_json::to_value(event).expect("a generated type serializes")
+}
+
+/// A thin event's `context`: the platform's account ID for the platform's events (D.9), in
+/// a delivery too. A connected account's, `{platform}/{account}` or in a delivery the bare
+/// account ID (D.6, F.1), arrives with Connect.
+fn thin_context(world: &World, scope: &AccountId, _delivery: bool) -> String {
+    assert_eq!(
+        scope,
+        world.platform(),
+        "connected accounts' events are rendered once Connect arrives"
+    );
+    scope.as_str().to_string()
+}
+
+/// Every thin event type: `v1.` and each snapshot type a registered type declares that has a
+/// thin twin, sorted. What a thin webhook destination that wants everything must list, as
+/// Stripe takes exact names only there (F.3).
+pub fn thin_event_types() -> Vec<String> {
+    REGISTRY
+        .iter()
+        .flat_map(|d| d.events.iter())
+        .filter(|t| has_thin_twin(t))
+        .map(|t| format!("v1.{t}"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// The timeline as tests see it.
 pub(crate) fn timeline(world: &World) -> Vec<EventInfo> {
     world.events().iter().map(EventInfo::of).collect()
@@ -260,6 +362,82 @@ mod tests {
             ApiVersion::Acacia,
             since_endive
         ));
+    }
+
+    /// A world with one `customer.created` event, request-caused.
+    fn one_event() -> (crate::handle::Shared, EventRecord) {
+        let shared = crate::handle::Shared::new(&crate::Config::new(7, ApiVersion::Endive));
+        let rec = {
+            let mut sim = shared.lock();
+            let scope = sim.world.platform().clone();
+            sim.world
+                .run(
+                    &scope,
+                    ductkit_stripe_world::Flow::CreateCustomer {
+                        email: None,
+                        name: None,
+                    },
+                )
+                .unwrap();
+            sim.world.events()[0].clone()
+        };
+        (shared, rec)
+    }
+
+    #[test]
+    fn time_caused_event_has_no_reason() {
+        let (shared, rec) = one_event();
+        let sim = shared.lock();
+        let request = render_thin(&sim.world, &rec, false, false);
+        assert_eq!(request["reason"]["type"], "request");
+        assert_eq!(
+            request["reason"]["request"]["id"],
+            rec.request_id.as_deref().unwrap()
+        );
+        // No flow is time caused yet, so the record is made one.
+        let timed = EventRecord {
+            origin: Origin::Time,
+            request_id: None,
+            ..rec
+        };
+        for full in [false, true] {
+            let thin = render_thin(&sim.world, &timed, full, false);
+            assert!(thin.get("reason").is_none(), "{thin}");
+            assert_eq!(thin.get("snapshot_event").is_some(), full, "{thin}");
+            let v = ductkit_stripe_schema::spec::newest_with("v2.core.event").unwrap();
+            ductkit_stripe_schema::validator::validate_schema(v, "v2.core.event", &thin).unwrap();
+        }
+        // A delivery renders the platform's event the same way.
+        assert_eq!(
+            render_thin(&sim.world, &timed, false, true),
+            render_thin(&sim.world, &timed, false, false)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "has no thin twin")]
+    fn a_snapshot_only_event_has_no_thin_rendering() {
+        let (shared, rec) = one_event();
+        let sim = shared.lock();
+        let upcoming = EventRecord {
+            ty: "invoice.upcoming",
+            subject: Subject::UpcomingInvoice {
+                subscription: "sub_1".into(),
+            },
+            thin: false,
+            thin_id: None,
+            ..rec
+        };
+        render_thin(&sim.world, &upcoming, false, false);
+    }
+
+    #[test]
+    fn thin_event_types_skip_snapshot_only_types() {
+        let types = thin_event_types();
+        assert!(types.iter().any(|t| t == "v1.customer.created"));
+        for t in ductkit_stripe_world::SNAPSHOT_ONLY {
+            assert!(!types.contains(&format!("v1.{t}")), "{t}");
+        }
     }
 
     #[test]

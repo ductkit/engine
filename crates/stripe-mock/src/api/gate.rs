@@ -6,8 +6,12 @@
 //! 3. `Stripe-Version`: an unsupported one is 400; none means the config's version;
 //! 4. scope: the platform (connected-account scopes arrive later; their headers are
 //!    ignored until then);
-//! 5. the path exists in the spec of the served version, else 404;
+//! 5. the path exists in the spec of the served version, else 404 (the acacia spec has no
+//!    `/v2/` paths, so `/v2/` at acacia is 404);
 //! 6. the handler.
+//!
+//! Every error of a `/v2/` path, from the gate, the fallback or a handler, leaves in the v2
+//! envelope (`error.rs`).
 
 use std::sync::Arc;
 
@@ -42,6 +46,7 @@ pub(crate) async fn gate(
     next: Next,
 ) -> Response {
     let request_id = shared.request_id();
+    let v2 = req.uri().path().starts_with("/v2/");
     let mut response = match check(&shared, &req) {
         Err(e) => e.into_response(),
         Ok(served) => {
@@ -51,6 +56,11 @@ pub(crate) async fn gate(
             validate(&shared, served.version, &path, response).await
         }
     };
+    if let Some(e) = response.extensions_mut().remove::<ApiError>()
+        && v2
+    {
+        response = e.into_v2_response();
+    }
     response.headers_mut().insert(
         "Request-Id",
         HeaderValue::from_str(&request_id).expect("a request ID is a valid header value"),
@@ -212,6 +222,28 @@ mod tests {
         let failures = shared.failures.lock().unwrap().clone();
         assert_eq!(failures.len(), 2);
         assert!(failures[1].contains("data.object"), "{failures:?}");
+        // A thin event is checked against `v2.core.event` at the version it is marked
+        // rendered at.
+        let thin = serde_json::json!({
+            "id": "evt_test_1", "object": "v2.core.event", "type": "v1.customer.created",
+            "created": "2026-01-01T00:00:00.000Z", "livemode": false,
+            "reason": {"type": "request", "request": {"id": "req_1", "idempotency_key": null}},
+        });
+        let mut bad = axum::Json(serde_json::json!({
+            "data": [thin], "next_page_url": null, "previous_page_url": null,
+        }))
+        .into_response();
+        bad.extensions_mut().insert(RenderedAt(ApiVersion::Endive));
+        let task = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                validate(&shared, ApiVersion::Dahlia, "/v2/core/events", bad).await
+            })
+        };
+        assert!(task.await.unwrap_err().is_panic());
+        let failures = shared.failures.lock().unwrap().clone();
+        assert_eq!(failures.len(), 3);
+        assert!(failures[2].contains("idempotency_key"), "{failures:?}");
         // An error response is not checked.
         let error = ApiError::parameter_unknown("x").into_response();
         let r = validate(&shared, ApiVersion::Endive, "/v1/customers", error).await;

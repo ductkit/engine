@@ -2,9 +2,32 @@
 
 use ductkit_stripe_world::{Claim, Tag};
 
+/// The snapshot event types with no thin twin (spec 5.4), each with its evidence. Must name
+/// the same types as the world's `SNAPSHOT_ONLY`, which decides `EventRecord::thin`.
+const SNAPSHOT_ONLY: &[(&str, &str, Tag)] = &[
+    (
+        "account.application.authorized",
+        "account.application.authorized has no thin twin",
+        Tag::Calibrated("D.7"),
+    ),
+    (
+        "account.application.deauthorized",
+        "account.application.deauthorized has no thin twin",
+        Tag::Assumed("as its authorized pair (D.7); not observed"),
+    ),
+    (
+        "invoice.upcoming",
+        "invoice.upcoming has no thin twin",
+        Tag::Assumed("it announces no object that exists; not observed"),
+    ),
+];
+
 /// Every tagged claim the mock's REST layer makes.
 pub fn claims() -> Vec<Claim> {
     let claim = |area, what, tag| Claim { area, what, tag };
+    let snapshot_only = SNAPSHOT_ONLY
+        .iter()
+        .map(|&(_, what, tag)| claim("events.thin", what, tag));
     vec![
         claim(
             "rest.request",
@@ -201,12 +224,114 @@ pub fn claims() -> Vec<Claim> {
             "an unknown cursor says No such <object>, with the cursor's name as param",
             Tag::Calibrated("T.6"),
         ),
+        claim(
+            "rest.request",
+            "on /v2/ errors are {error: {code, message}} with no type; an unknown ID is 404              not_found",
+            Tag::Calibrated("G.5"),
+        ),
+        claim(
+            "rest.request",
+            "a /v2/ error without a code of its own takes one by status (bad_request,              unauthorized, not_found); a v1 code (parameter_unknown, ...) is kept",
+            Tag::Assumed("the v2.error schema requires a code; Stripe's v2 codes are unchecked"),
+        ),
+        claim(
+            "rest.request",
+            "/v2/ paths at 2025-02-24.acacia are 404: its spec has no /v2/ paths",
+            Tag::Assumed("read from the acacia spec; not observed on Stripe"),
+        ),
+        claim(
+            "events.thin",
+            "every snapshot event type has a thin twin v1.<type> with the same created, but              the snapshot-only ones",
+            Tag::Calibrated("D.7"),
+        ),
+        claim(
+            "events.thin",
+            "a thin event has id, object v2.core.event, type, created in ISO 8601 with              milliseconds, livemode false, context, related_object {id, type, url} with url the              object's retrieve path, reason for a request-caused event, and no object data",
+            Tag::Calibrated("D.8"),
+        ),
+        claim(
+            "events.thin",
+            "a time-caused thin event has no reason",
+            Tag::Assumed("D.8 read reason on request-caused events only"),
+        ),
+        claim(
+            "events.thin",
+            "reason.request.idempotency_key is the empty string",
+            Tag::Assumed("the schema requires a string and the mock takes no idempotency keys"),
+        ),
+        claim(
+            "events.thin",
+            "GET /v2/core/events/{id} adds snapshot_event, the snapshot twin's ID; changes and              data, null on Stripe, are left out as the schema allows neither as null",
+            Tag::Calibrated("D.9"),
+        ),
+        claim(
+            "events.thin",
+            "the platform's thin events carry context, its account ID",
+            Tag::Calibrated("D.9"),
+        ),
+        claim(
+            "events.thin",
+            "thin event IDs are evt_test_ and 55 characters, apart from the snapshot twin's evt_",
+            Tag::Calibrated("E.8"),
+        ),
+        claim(
+            "events.thin",
+            "thin events are the same whatever Stripe-Version names",
+            Tag::Assumed("v2.core.event payloads are unversioned; not observed"),
+        ),
+        claim(
+            "events.thin_list",
+            "GET /v2/core/events lists every thin event with no filter needed; types and              object_id filter; it pages by next_page_url",
+            Tag::Calibrated("E.6"),
+        ),
+        claim(
+            "events.thin_list",
+            "newest first by created in milliseconds, ties in timeline order",
+            Tag::Assumed("E.6 did not record the order"),
+        ),
+        claim(
+            "events.thin_list",
+            "the listed items are the notification, without snapshot_event",
+            Tag::Assumed("spec 9.4 gives snapshot_event to the retrieve only; unchecked"),
+        ),
+        claim(
+            "events.thin_list",
+            "at most 20 types",
+            Tag::Documented("https://docs.stripe.com/api/v2/core/events/list"),
+        ),
+        claim(
+            "events.thin_list",
+            "types takes exact names, created takes RFC 3339 times, limit defaults to 10 and a              limit outside 1 to 100 is 400",
+            Tag::Assumed("F.3 shows exact names for destinations only; the rest is unchecked"),
+        ),
+        claim(
+            "events.thin_list",
+            "next_page_url and previous_page_url are paths with an opaque page token that              carries the filters; page with another parameter is 400; a token that does not              decode or names no listed event is 400 invalid_page_token",
+            Tag::Assumed("E.6 did not record the URL's form or the token's errors"),
+        ),
+        claim(
+            "events.thin_list",
+            "an unknown thin event ID is 404 not_found, No such event",
+            Tag::Assumed("G.5 saw not_found; the message is unchecked"),
+        ),
     ]
+    .into_iter()
+    .chain(snapshot_only)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_only_names_the_worlds_list() {
+        let mut ours: Vec<&str> = SNAPSHOT_ONLY.iter().map(|(t, _, _)| *t).collect();
+        let mut world = ductkit_stripe_world::SNAPSHOT_ONLY.to_vec();
+        ours.sort();
+        world.sort();
+        assert_eq!(ours, world);
+    }
 
     #[test]
     fn calibrated_claims_cite_rows_of_the_record() {

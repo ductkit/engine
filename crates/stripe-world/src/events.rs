@@ -7,14 +7,14 @@ use crate::time::SimTime;
 use crate::truth::Origin;
 
 /// The snapshot event types with no `v1.` thin twin (spec 5.4).
-const SNAPSHOT_ONLY: &[&str] = &[
+pub const SNAPSHOT_ONLY: &[&str] = &[
     "invoice.upcoming",
     "account.application.authorized",
     "account.application.deauthorized",
 ];
 
 /// Whether the snapshot event type `ty` has a thin twin.
-pub(crate) fn has_thin_twin(ty: &str) -> bool {
+pub fn has_thin_twin(ty: &str) -> bool {
     !SNAPSHOT_ONLY.contains(&ty)
 }
 
@@ -52,4 +52,8 @@ pub struct EventRecord {
     pub request_id: Option<String>,
     /// Whether the event has a thin twin.
     pub thin: bool,
+    /// The thin twin's ID: `evt_test_` and 46 alphanumerics (55 characters), drawn when the
+    /// event is emitted from the stream `"{scope}/ids/thin_event"`. `Some` exactly when
+    /// `thin` is true.
+    pub thin_id: Option<String>,
 }

@@ -336,6 +336,11 @@ impl<'w> Step<'w> {
         let ordinal = self.world.events.len() as u64 + 1;
         let stream = format!("{}/ids/event", self.scope.as_str());
         let id = new_id(self.world.rng(&stream), "evt_", 24);
+        let thin = has_thin_twin(ty);
+        let thin_id = thin.then(|| {
+            let stream = format!("{}/ids/thin_event", self.scope.as_str());
+            new_id(self.world.rng(&stream), "evt_test_", 46)
+        });
         self.world.events.push(EventRecord {
             ordinal,
             id,
@@ -347,7 +352,8 @@ impl<'w> Step<'w> {
             seq: 0,
             origin: self.cause.origin,
             request_id: self.request_id.clone(),
-            thin: has_thin_twin(ty),
+            thin,
+            thin_id,
         });
         ordinal
     }

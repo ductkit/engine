@@ -18,7 +18,7 @@ pub use ductkit_stripe_world::{
     AccountId, Cause, ChangeKind, Claim, ClockError, Flow, FlowError, FlowRun, HistoryConfig,
     ObjectKey, ObjectType, Origin, Rates, SimTime, Tag,
 };
-pub use events::EventInfo;
+pub use events::{EventInfo, thin_event_types};
 pub use handle::MockStripe;
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};
 
