@@ -1,11 +1,56 @@
-//! The simulated Stripe world: time, randomness and IDs, with state added on top.
+//! The simulated Stripe world: time, randomness and IDs, the type registry, the truth log
+//! and the one write interface.
 
+mod config;
 mod dist;
+mod events;
 mod id;
+mod registry;
 mod rng;
 mod time;
+mod truth;
+mod types;
+mod world;
+mod write;
 
+pub use config::WorldConfig;
 pub use dist::Distribution;
+pub use events::{EventRecord, Subject};
 pub use id::{AccountId, new_id};
+pub use registry::{
+    DeleteStyle, Embedded, ExpandPath, ListEndpoint, ObjectKey, ObjectType, Order, Parent,
+    REGISTRY, SubList, TypeDescriptor, descriptor,
+};
 pub use rng::{RngStreams, SimRng};
 pub use time::SimTime;
+pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
+pub use world::World;
+pub use write::{Evidence, WhenOff};
+
+/// For this crate's tests only: reaches the crate-internal write interface.
+#[doc(hidden)]
+pub mod testing {
+    use crate::registry::Model;
+    use crate::truth::{Cause, Entry, Origin};
+    use crate::world::World;
+
+    pub use crate::types::customer::{Address, Customer};
+    pub use crate::write::{Announce, Evidence, Step, WhenOff};
+
+    /// Runs `f` as one step in the platform's scope.
+    pub fn with_step<R>(world: &mut World, f: impl FnOnce(&mut Step<'_>) -> R) -> R {
+        let scope = world.platform().clone();
+        let cause = Cause {
+            flow: "test",
+            run: 0,
+            step: 0,
+            origin: Origin::Request,
+        };
+        world.step(&scope, cause, f)
+    }
+
+    /// The entry's state, if it is a `T`.
+    pub fn state<T: Model>(entry: &Entry) -> Option<&T> {
+        T::of(&entry.state)
+    }
+}

@@ -130,6 +130,7 @@ name = "ductkit-stripe-world"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ductkit-stripe-schema",
  "rand_chacha",
  "rand_core",
  "serde",

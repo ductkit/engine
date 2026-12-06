@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 chrono.workspace = true
+ductkit-stripe-schema.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
 serde.workspace = true

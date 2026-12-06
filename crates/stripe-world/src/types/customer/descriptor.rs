@@ -1,0 +1,37 @@
+//! The customer's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+
+use super::model::Customer;
+use crate::registry::{DeleteStyle, ListEndpoint, Model, Object, ObjectType, TypeDescriptor};
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::Customer,
+    object: "customer",
+    prefix: "cus_",
+    parent: None,
+    since: ApiVersion::Acacia,
+    retrieve: Some("/v1/customers/{id}"),
+    list: Some(ListEndpoint {
+        path: "/v1/customers",
+        required: &[],
+    }),
+    sublists: &[],
+    filters: &["email"],
+    filter,
+    default_visible: |_| true,
+    has_created: true,
+    embedded: &[],
+    expand: &[],
+    delete: DeleteStyle::Stub,
+    events: &["customer.created", "customer.updated", "customer.deleted"],
+    scope_object: false,
+};
+
+fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
+    let c = Customer::of(o).expect("customer filter applied to another type");
+    match param {
+        "email" => Some(c.email.as_deref() == Some(value)),
+        _ => panic!("customer has no list filter {param:?}"),
+    }
+}
