@@ -74,6 +74,12 @@ impl Truth {
         &self.entries[range.start as usize..range.end as usize]
     }
 
+    /// `entries`, to rewrite how they were announced (a step's events are renumbered when
+    /// they are sorted into the declared order).
+    pub(crate) fn entries_mut(&mut self, range: Range<u64>) -> &mut [Entry] {
+        &mut self.entries[range.start as usize..range.end as usize]
+    }
+
     /// The entry with `seq`.
     pub(crate) fn entry(&self, seq: u64) -> &Entry {
         &self.entries[(seq - 1) as usize]

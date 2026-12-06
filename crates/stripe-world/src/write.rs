@@ -13,17 +13,21 @@ use crate::truth::{Announced, Cause, ChangeKind};
 use crate::world::World;
 
 /// How a write is announced. There is no default.
-// Without the `testing` feature nothing constructs these yet: flows (Task 7) will.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Announce {
     /// The snapshot event names this write emits.
     Events(&'static [&'static str]),
     /// A child write announced by its parent's event in the same step.
+    // Without the `testing` feature no flow writes this way yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     ByParent,
     /// A scope object's write, announced by the step's `account.application.*` event.
+    // Without the `testing` feature no flow writes this way yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     ScopeEvent,
     /// No event.
+    // Without the `testing` feature no flow writes this way yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Silent {
         evidence: Evidence,
         when_off: WhenOff,
@@ -72,8 +76,6 @@ pub struct Step<'w> {
     scope_writes: Vec<ObjectKey>,
 }
 
-// Without the `testing` feature nothing calls these yet: flows (Task 7) will.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 impl<'w> Step<'w> {
     pub(crate) fn new(world: &'w mut World, scope: AccountId, cause: Cause) -> Step<'w> {
         let first_event = world.events.len();
@@ -131,6 +133,8 @@ impl<'w> Step<'w> {
     }
 
     /// The object's current state; `None` if it does not exist or is deleted.
+    // Without the `testing` feature no flow calls this yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn get<T: Model>(&self, id: &str) -> Option<&T> {
         self.world
             .truth
@@ -183,6 +187,8 @@ impl<'w> Step<'w> {
     }
 
     /// Records a new version of the live object with its state unchanged.
+    // Without the `testing` feature no flow calls this yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn touch(&mut self, ty: ObjectType, id: &str, how: Announce) {
         let Some(how) = self.resolve(ty, &how) else {
             return;
@@ -193,6 +199,8 @@ impl<'w> Step<'w> {
     }
 
     /// An event with no write of its own (`invoice.upcoming`, `account.application.*`).
+    // Without the `testing` feature no flow calls this yet; later flows will.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn emit(&mut self, event: &'static str, subject: Subject) {
         self.push_event(event, subject, None);
     }

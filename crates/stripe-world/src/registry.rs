@@ -3,7 +3,7 @@
 use ductkit_stripe_schema::ApiVersion;
 
 use crate::id::AccountId;
-use crate::types::{self, customer::Customer};
+use crate::types::{self, customer::Customer, price::Price, product::Product};
 
 /// Every object type of the mock (spec 5.1).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -35,9 +35,14 @@ pub struct ObjectKey {
 
 /// The internal state of one object. Version-neutral: never rendered JSON.
 /// One variant per registered type.
+// The variants differ in size as the types do; each truth entry holds one, and boxing them
+// would buy little.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Debug)]
 pub enum Object {
     Customer(Customer),
+    Product(Product),
+    Price(Price),
 }
 
 /// An internal model struct of one type.
@@ -123,7 +128,11 @@ pub enum Order {
 }
 
 /// All registered types.
-pub static REGISTRY: &[&TypeDescriptor] = &[&types::customer::DESCRIPTOR];
+pub static REGISTRY: &[&TypeDescriptor] = &[
+    &types::customer::DESCRIPTOR,
+    &types::product::DESCRIPTOR,
+    &types::price::DESCRIPTOR,
+];
 
 /// The descriptor of `ty`. Panics if the type is not registered yet.
 pub fn descriptor(ty: ObjectType) -> &'static TypeDescriptor {

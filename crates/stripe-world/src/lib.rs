@@ -1,13 +1,16 @@
 //! The simulated Stripe world: time, randomness and IDs, the type registry, the truth log
-//! and the one write interface; views of the world and rendering into Stripe JSON.
+//! and the one write interface; flows, the only writers; views of the world and rendering
+//! into Stripe JSON.
 
 mod config;
 mod dist;
 mod events;
+mod flows;
 mod id;
 mod registry;
 mod render;
 mod rng;
+mod tags;
 mod time;
 mod truth;
 mod types;
@@ -18,6 +21,7 @@ mod write;
 pub use config::WorldConfig;
 pub use dist::Distribution;
 pub use events::{EventRecord, Subject};
+pub use flows::{CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, StepDecl, flow_decls};
 pub use id::{AccountId, new_id};
 pub use registry::{
     DeleteStyle, Embedded, ExpandPath, ListEndpoint, ObjectKey, ObjectType, Order, Parent,
@@ -25,8 +29,10 @@ pub use registry::{
 };
 pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
 pub use rng::{RngStreams, SimRng};
+pub use tags::{Claim, Tag, claims};
 pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
+pub use types::price::{Interval, Recurring};
 pub use view::{Found, Obj, View};
 pub use world::World;
 pub use write::{Evidence, WhenOff};

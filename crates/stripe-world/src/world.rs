@@ -1,10 +1,12 @@
 //! The simulated Stripe state: the truth log and the event timeline.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::config::WorldConfig;
 use crate::events::EventRecord;
 use crate::id::AccountId;
+use crate::rng::{RngStreams, SimRng};
 use crate::time::SimTime;
 use crate::truth::{Cause, Entry, Truth};
 use crate::write::Step;
@@ -14,6 +16,10 @@ pub struct World {
     pub(crate) now: SimTime,
     pub(crate) truth: Truth,
     pub(crate) events: Vec<EventRecord>,
+    /// The number of the last flow run.
+    pub(crate) runs: u64,
+    /// The named random streams drawn from so far.
+    rngs: BTreeMap<&'static str, SimRng>,
 }
 
 impl World {
@@ -23,6 +29,8 @@ impl World {
             config,
             truth: Truth::default(),
             events: Vec::new(),
+            runs: 0,
+            rngs: BTreeMap::new(),
         }
     }
 
@@ -49,10 +57,16 @@ impl World {
         &self.events
     }
 
+    /// The random stream called `name`, continuing where its last draw left off.
+    pub(crate) fn rng(&mut self, name: &'static str) -> &mut SimRng {
+        let seed = self.config.seed;
+        self.rngs
+            .entry(name)
+            .or_insert_with(|| RngStreams::new(seed).stream(name))
+    }
+
     /// Runs one flow step in `scope`: every write goes through the `Step`, and the step's
     /// rules are checked when `f` returns.
-    // Without the `testing` feature nothing calls this yet: flows (Task 7) will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) fn step<R>(
         &mut self,
         scope: &AccountId,

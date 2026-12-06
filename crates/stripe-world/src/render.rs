@@ -7,7 +7,7 @@ use ductkit_stripe_schema::ApiVersion;
 use serde_json::Value;
 
 use crate::registry::{DeleteStyle, ExpandPath, Object, ObjectType, descriptor};
-use crate::types::customer;
+use crate::types::{customer, price, product};
 use crate::view::{Obj, View};
 
 /// Stripe expands at most this many levels.
@@ -82,6 +82,8 @@ impl ExpandTree {
 pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
     match obj.state() {
         Object::Customer(c) => customer::render::render(view, c, expand),
+        Object::Product(p) => product::render::render(view, p, expand),
+        Object::Price(p) => price::render::render(view, p, expand),
     }
 }
 
@@ -92,6 +94,9 @@ pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
     }
     Some(match obj.state() {
         Object::Customer(c) => customer::render::render_deleted(view, c),
+        Object::Product(_) | Object::Price(_) => {
+            unreachable!("products answer 404 once deleted; prices are never deleted")
+        }
     })
 }
 
@@ -109,6 +114,8 @@ pub enum Presence {
 pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'static str, Presence)] {
     match ty {
         ObjectType::Customer => customer::fields::field_presence(version),
+        ObjectType::Product => product::fields::field_presence(version),
+        ObjectType::Price => price::fields::field_presence(version),
         _ => panic!("object type {ty:?} has no renderer yet"),
     }
 }

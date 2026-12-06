@@ -44,6 +44,7 @@ impl Model for Customer {
     fn of(o: &Object) -> Option<&Customer> {
         match o {
             Object::Customer(c) => Some(c),
+            _ => None,
         }
     }
 }

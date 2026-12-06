@@ -1,0 +1,505 @@
+//! Flows (spec 8.3): the only code that writes to the world. Each flow is one named function
+//! for one thing that happens in Stripe, run in one scope as one or more steps, with a
+//! declaration of each step's events in the order Stripe lists them.
+
+mod catalog;
+mod customers;
+
+use crate::events::EventRecord;
+use crate::id::{AccountId, new_id};
+use crate::registry::{Model, ObjectKey, ObjectType, descriptor};
+use crate::rng::SimRng;
+use crate::tags::Tag;
+use crate::time::SimTime;
+use crate::truth::{Announced, Cause, ChangeKind, Origin};
+use crate::types::price::Recurring;
+use crate::world::World;
+use crate::write::Step;
+
+pub use customers::CustomerChange;
+
+/// One event of a step's declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ev {
+    /// Exactly once.
+    One(&'static str),
+    /// Zero or once.
+    Opt(&'static str),
+    /// Zero or more.
+    Each(&'static str),
+}
+
+impl Ev {
+    pub fn name(self) -> &'static str {
+        match self {
+            Ev::One(n) | Ev::Opt(n) | Ev::Each(n) => n,
+        }
+    }
+}
+
+/// One step of a flow: what one Stripe request or one piece of time-driven work does.
+#[derive(Debug)]
+pub struct StepDecl {
+    pub name: &'static str,
+    pub origin: Origin,
+    /// The step's events, in the order Stripe lists them.
+    pub events: &'static [Ev],
+    /// The evidence for that order.
+    pub tag: Tag,
+}
+
+#[derive(Debug)]
+pub struct FlowDecl {
+    pub name: &'static str,
+    /// Step `n` (from 1) is `steps[n - 1]`.
+    pub steps: &'static [StepDecl],
+}
+
+/// The tag of an event order carried from v1's code and not yet checked against Stripe.
+pub(crate) const FROM_V1: Tag = Tag::Assumed("carried from v1");
+
+/// Every flow's declaration.
+pub fn flow_decls() -> Vec<&'static FlowDecl> {
+    vec![
+        &customers::CREATE_CUSTOMER,
+        &customers::UPDATE_CUSTOMER,
+        &customers::DELETE_CUSTOMER,
+        &catalog::CREATE_PRODUCT,
+        &catalog::UPDATE_PRODUCT,
+        &catalog::ARCHIVE_PRODUCT,
+        &catalog::DELETE_PRODUCT,
+        &catalog::CREATE_PRICE,
+        &catalog::UPDATE_PRICE,
+        &catalog::ARCHIVE_PRICE,
+    ]
+}
+
+/// A flow and its parameters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Flow {
+    CreateCustomer {
+        email: Option<String>,
+        name: Option<String>,
+    },
+    UpdateCustomer {
+        id: String,
+        change: CustomerChange,
+    },
+    DeleteCustomer {
+        id: String,
+    },
+    CreateProduct {
+        name: String,
+    },
+    UpdateProduct {
+        id: String,
+        name: String,
+    },
+    /// Sets `active: false`; the product stays and stays listed.
+    ArchiveProduct {
+        id: String,
+    },
+    DeleteProduct {
+        id: String,
+    },
+    CreatePrice {
+        product: String,
+        unit_amount: i64,
+        currency: String,
+        recurring: Option<Recurring>,
+    },
+    UpdatePrice {
+        id: String,
+        nickname: String,
+    },
+    /// Sets `active: false`; the price stays and stays listed.
+    ArchivePrice {
+        id: String,
+    },
+}
+
+impl Flow {
+    fn decl(&self) -> &'static FlowDecl {
+        match self {
+            Flow::CreateCustomer { .. } => &customers::CREATE_CUSTOMER,
+            Flow::UpdateCustomer { .. } => &customers::UPDATE_CUSTOMER,
+            Flow::DeleteCustomer { .. } => &customers::DELETE_CUSTOMER,
+            Flow::CreateProduct { .. } => &catalog::CREATE_PRODUCT,
+            Flow::UpdateProduct { .. } => &catalog::UPDATE_PRODUCT,
+            Flow::ArchiveProduct { .. } => &catalog::ARCHIVE_PRODUCT,
+            Flow::DeleteProduct { .. } => &catalog::DELETE_PRODUCT,
+            Flow::CreatePrice { .. } => &catalog::CREATE_PRICE,
+            Flow::UpdatePrice { .. } => &catalog::UPDATE_PRICE,
+            Flow::ArchivePrice { .. } => &catalog::ARCHIVE_PRICE,
+        }
+    }
+}
+
+/// A finished flow run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FlowRun {
+    pub flow: &'static str,
+    pub run: u64,
+    /// The objects the run created, in creation order.
+    pub created: Vec<ObjectKey>,
+}
+
+/// Why a flow did not run. A flow fails before its first write.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FlowError {
+    NoSuchObject(ObjectKey),
+    Deleted(ObjectKey),
+    /// Stripe would refuse the request; the reason.
+    Refused(&'static str),
+    /// The scope is not an account of the world.
+    UnknownScope(AccountId),
+}
+
+impl World {
+    /// Runs `flow` in `scope` under the next run number.
+    pub fn run(&mut self, scope: &AccountId, flow: Flow) -> Result<FlowRun, FlowError> {
+        // Until Connect accounts exist, the platform is the world's only account.
+        if *scope != self.config.platform_account {
+            return Err(FlowError::UnknownScope(scope.clone()));
+        }
+        let decl = flow.decl();
+        self.runs += 1;
+        let run = self.runs;
+        let first_seq = self.truth.len();
+        let mut cx = Run {
+            world: self,
+            scope: scope.clone(),
+            decl,
+            run,
+        };
+        match flow {
+            Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
+            Flow::UpdateCustomer { id, change } => customers::update(&mut cx, &id, change),
+            Flow::DeleteCustomer { id } => customers::delete(&mut cx, &id),
+            Flow::CreateProduct { name } => catalog::create_product(&mut cx, name),
+            Flow::UpdateProduct { id, name } => catalog::update_product(&mut cx, &id, name),
+            Flow::ArchiveProduct { id } => catalog::archive_product(&mut cx, &id),
+            Flow::DeleteProduct { id } => catalog::delete_product(&mut cx, &id),
+            Flow::CreatePrice {
+                product,
+                unit_amount,
+                currency,
+                recurring,
+            } => catalog::create_price(&mut cx, product, unit_amount, currency, recurring),
+            Flow::UpdatePrice { id, nickname } => catalog::update_price(&mut cx, &id, nickname),
+            Flow::ArchivePrice { id } => catalog::archive_price(&mut cx, &id),
+        }?;
+        let created = self
+            .truth
+            .entries(first_seq..self.truth.len())
+            .iter()
+            .filter(|e| e.kind == ChangeKind::Created)
+            .map(|e| e.key.clone())
+            .collect();
+        Ok(FlowRun {
+            flow: decl.name,
+            run,
+            created,
+        })
+    }
+}
+
+/// One flow run in progress: what a flow function reads and writes through.
+pub(crate) struct Run<'w> {
+    world: &'w mut World,
+    scope: AccountId,
+    decl: &'static FlowDecl,
+    run: u64,
+}
+
+impl Run<'_> {
+    pub(crate) fn now(&self) -> SimTime {
+        self.world.now
+    }
+
+    /// The object's current state, or why there is none.
+    pub(crate) fn live<T: Model>(&self, id: &str) -> Result<&T, FlowError> {
+        let key = ObjectKey {
+            scope: self.scope.clone(),
+            ty: T::TYPE,
+            id: id.to_owned(),
+        };
+        match self.world.truth.latest(&key) {
+            None => Err(FlowError::NoSuchObject(key)),
+            Some(e) if e.kind == ChangeKind::Deleted => Err(FlowError::Deleted(key)),
+            Some(e) => Ok(T::of(&e.state).unwrap_or_else(|| panic!("{key:?} holds another type"))),
+        }
+    }
+
+    /// Whether any object of type `T` in the scope, deleted or not, satisfies `pred`.
+    pub(crate) fn any<T: Model>(&self, pred: impl Fn(&T) -> bool) -> bool {
+        let truth = &self.world.truth;
+        truth
+            .keys(&self.scope, T::TYPE)
+            .filter_map(|k| truth.latest(k).and_then(|e| T::of(&e.state)))
+            .any(pred)
+    }
+
+    /// The named random stream.
+    pub(crate) fn rng(&mut self, name: &'static str) -> &mut SimRng {
+        self.world.rng(name)
+    }
+
+    /// A new ID for an object of type `ty`: its prefix and 14 alphanumerics, as Stripe's.
+    pub(crate) fn new_id(&mut self, ty: ObjectType) -> String {
+        new_id(self.rng("ids"), descriptor(ty).prefix, 14)
+    }
+
+    /// Runs step `n` (from 1) of the flow, then sorts the step's events into the order its
+    /// declaration lists.
+    pub(crate) fn step<R>(&mut self, n: u32, f: impl FnOnce(&mut Step<'_>) -> R) -> R {
+        let decl = &self.decl.steps[n as usize - 1];
+        let cause = Cause {
+            flow: self.decl.name,
+            run: self.run,
+            step: n,
+            origin: decl.origin,
+        };
+        let first_event = self.world.events.len();
+        let first_seq = self.world.truth.len();
+        let r = self.world.step(&self.scope, cause, f);
+        order_step_events(self.world, first_event, first_seq, self.decl, n);
+        r
+    }
+}
+
+/// Sorts the events step `n` emitted (from `first_event` on; its writes are from `first_seq`
+/// on) into the order of the step's declaration and renumbers them, keeping the truth's
+/// references to them. In debug and test builds, panics if the events do not fit the
+/// declaration: `One` exactly once, `Opt` zero or once, `Each` zero or more.
+///
+/// Each event fills the first declared slot with its name that still has room, so a name
+/// declared twice (a second `invoice.updated`) fills its slots in emission order.
+fn order_step_events(
+    world: &mut World,
+    first_event: usize,
+    first_seq: u64,
+    flow: &FlowDecl,
+    n: u32,
+) {
+    let declared = flow.steps[n as usize - 1].events;
+    let mut filled = vec![0usize; declared.len()];
+    let mut slots = Vec::new();
+    for e in &world.events[first_event..] {
+        let slot = declared
+            .iter()
+            .zip(&filled)
+            .position(|(ev, &k)| ev.name() == e.ty && (matches!(ev, Ev::Each(_)) || k == 0));
+        match slot {
+            Some(i) => {
+                filled[i] += 1;
+                slots.push(i);
+            }
+            None => {
+                if cfg!(debug_assertions) {
+                    panic!(
+                        "{} step {n} emitted {:?}, which its declaration {declared:?} does not \
+                         allow (again)",
+                        flow.name, e.ty
+                    );
+                }
+                slots.push(usize::MAX);
+            }
+        }
+    }
+    if cfg!(debug_assertions)
+        && let Some((ev, _)) = declared
+            .iter()
+            .zip(&filled)
+            .find(|&(ev, &k)| matches!(ev, Ev::One(_)) && k == 0)
+    {
+        panic!(
+            "{} step {n} did not emit {:?}, which its declaration requires",
+            flow.name,
+            ev.name()
+        );
+    }
+
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| slots[i]);
+    if order.iter().enumerate().all(|(pos, &i)| pos == i) {
+        return;
+    }
+    // The ordinal of emitted event `i` after sorting.
+    let base = first_event as u64;
+    let mut renumbered = vec![0u64; order.len()];
+    for (pos, &i) in order.iter().enumerate() {
+        renumbered[i] = base + pos as u64 + 1;
+    }
+    let mut emitted: Vec<Option<EventRecord>> =
+        world.events.drain(first_event..).map(Some).collect();
+    for &i in &order {
+        let mut e = emitted[i].take().expect("each event is moved once");
+        e.ordinal = renumbered[i];
+        world.events.push(e);
+    }
+    let last_seq = world.truth.len();
+    for entry in world.truth.entries_mut(first_seq..last_seq) {
+        if let Announced::Events(ordinals) = &mut entry.announced {
+            for o in ordinals {
+                *o = renumbered[(*o - base - 1) as usize];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::WorldConfig;
+    use crate::types::customer::Customer;
+    use crate::write::Announce;
+
+    static SYNTHETIC: FlowDecl = FlowDecl {
+        name: "synthetic",
+        steps: &[
+            StepDecl {
+                name: "setup",
+                origin: Origin::Request,
+                events: &[Ev::Each("customer.created")],
+                tag: FROM_V1,
+            },
+            StepDecl {
+                name: "mixed",
+                origin: Origin::Time,
+                events: &[
+                    Ev::One("customer.created"),
+                    Ev::Opt("customer.deleted"),
+                    Ev::Each("customer.updated"),
+                ],
+                tag: FROM_V1,
+            },
+        ],
+    };
+
+    fn world() -> World {
+        World::new(WorldConfig {
+            seed: 7,
+            start: SimTime(1_767_225_600_000),
+            silent_changes: true,
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            nested_list_page_size: 10,
+        })
+    }
+
+    fn customer(id: &str) -> Customer {
+        Customer {
+            id: id.to_owned(),
+            created: SimTime(0),
+            email: None,
+            name: None,
+            description: None,
+            metadata: BTreeMap::new(),
+            address: None,
+            currency: None,
+            invoice_prefix: "A1B2C3D4".into(),
+            delinquent: false,
+            balance: 0,
+        }
+    }
+
+    const CREATED: Announce = Announce::Events(&["customer.created"]);
+    const UPDATED: Announce = Announce::Events(&["customer.updated"]);
+
+    /// Runs `SYNTHETIC` step 1 (creating `cus_a` and `cus_b`), then step 2 with `f`.
+    fn run_synthetic(w: &mut World, f: impl FnOnce(&mut Step<'_>)) {
+        let scope = w.platform().clone();
+        let mut run = Run {
+            world: w,
+            scope,
+            decl: &SYNTHETIC,
+            run: 1,
+        };
+        run.step(1, |s| {
+            s.create("cus_a".into(), customer("cus_a"), CREATED);
+            s.create("cus_b".into(), customer("cus_b"), CREATED);
+        });
+        run.step(2, f);
+    }
+
+    #[test]
+    fn a_step_s_events_are_sorted_into_the_declared_order() {
+        let mut w = world();
+        run_synthetic(&mut w, |s| {
+            s.update::<Customer>("cus_a", |c| c.balance = 1, UPDATED);
+            s.update::<Customer>("cus_b", |c| c.balance = 1, UPDATED);
+            s.create("cus_c".into(), customer("cus_c"), CREATED);
+        });
+        let events = w.events();
+        let types: Vec<&str> = events.iter().map(|e| e.ty).collect();
+        assert_eq!(
+            types,
+            [
+                "customer.created",
+                "customer.created",
+                "customer.created",
+                "customer.updated",
+                "customer.updated"
+            ]
+        );
+        let ordinals: Vec<u64> = events.iter().map(|e| e.ordinal).collect();
+        assert_eq!(ordinals, [1, 2, 3, 4, 5]);
+        // The updates keep their write order among themselves.
+        let subjects: Vec<u64> = events[3..].iter().map(|e| e.write_seq.unwrap()).collect();
+        assert_eq!(subjects, [3, 4]);
+        // Each truth entry still names its own event.
+        for entry in w.entries(0..w.truth_len()) {
+            let Announced::Events(ordinals) = &entry.announced else {
+                panic!("announced with events");
+            };
+            for &o in ordinals {
+                assert_eq!(events[o as usize - 1].write_seq, Some(entry.seq));
+            }
+        }
+        let step2: Vec<u32> = w.entries(2..5).iter().map(|e| e.cause.step).collect();
+        assert_eq!(step2, [2, 2, 2]);
+        assert!(
+            w.entries(2..5)
+                .iter()
+                .all(|e| e.cause.origin == Origin::Time)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "did not emit \"customer.created\"")]
+    fn a_missing_one_panics() {
+        let mut w = world();
+        run_synthetic(&mut w, |s| {
+            s.update::<Customer>("cus_a", |c| c.balance = 1, UPDATED);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not allow")]
+    fn a_one_emitted_twice_panics() {
+        let mut w = world();
+        run_synthetic(&mut w, |s| {
+            s.create("cus_c".into(), customer("cus_c"), CREATED);
+            s.create("cus_d".into(), customer("cus_d"), CREATED);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not allow")]
+    fn an_undeclared_event_panics() {
+        let mut w = world();
+        let scope = w.platform().clone();
+        let mut run = Run {
+            world: &mut w,
+            scope,
+            decl: &SYNTHETIC,
+            run: 1,
+        };
+        run.step(1, |s| {
+            s.create("cus_a".into(), customer("cus_a"), CREATED);
+            s.update::<Customer>("cus_a", |c| c.balance = 1, UPDATED);
+        });
+    }
+}
