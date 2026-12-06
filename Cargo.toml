@@ -10,6 +10,7 @@ repository = "https://github.com/ductkit/engine"
 
 [workspace.dependencies]
 ductkit-stripe-schema = { path = "crates/stripe-schema" }
+ductkit-stripe-codegen = { path = "crates/stripe-codegen" }
 axum = { version = "0.8.9", features = ["ws"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 form_urlencoded = "1.2.3"

@@ -6,10 +6,10 @@ Guidance for Claude Code when working in this repository.
 
 `ductkit/engine` — a Rust (edition 2024) Cargo workspace. All crates live under `crates/` and are picked up automatically by the `crates/*` member glob.
 
-The Stripe mock is being rebuilt as four crates (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4). Only the first exists so far; the rest are planned:
+The Stripe mock is being rebuilt as four crates (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4). The first two exist so far; the rest are planned:
 
-- `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions and their vendored OpenAPI specs (`openapi/`).
-- `ductkit-stripe-codegen` (planned) — generates code from the specs.
+- `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions, their vendored OpenAPI specs (`openapi/`), and the Rust types generated from them (`src/generated/`, shapes shared between versions).
+- `crates/stripe-codegen` (package `ductkit-stripe-codegen`) — generates `stripe-schema`'s `src/generated/` from the specs.
 - `ductkit-stripe-world` (planned) — the simulated Stripe state.
 - `ductkit-stripe-mock` (planned) — the mock server and test fixture.
 
