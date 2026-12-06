@@ -26,6 +26,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         parent: ObjectType::Invoice,
         // Newest first (calibration H.11).
         child_order: Order::NewestFirst,
+        by: None,
+        filters: &[],
     }],
     filters: &[],
     filter,

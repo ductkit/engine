@@ -1,5 +1,6 @@
 //! The invoice's renderers: one per distinct shape. Its lines are embedded as their own
-//! renderers draw them, and its amounts are summed over its live lines. Fields the model does
+//! renderers draw them, and its amounts are summed over its live lines. From dahlia its
+//! payments are includable; acacia names the paying intent and charge instead. Fields the model does
 //! not carry render as Stripe returns them for an invoice with no discount, tax, credit note
 //! or shipping (values carried from v1).
 
@@ -12,9 +13,11 @@ use serde_json::Value;
 
 use super::model::{BillingReason, CollectionMethod, InvStatus, Invoice};
 use crate::registry::{Model, ObjectType};
-use crate::render::{ExpandTree, embedded_list, link, to_value};
+use crate::render::{ExpandTree, embedded_list, included_list, link, link_opt, linked, to_value};
 use crate::time::SimTime;
 use crate::types::invoice_line_item::{self, InvoiceLineItem};
+use crate::types::invoice_payment::{self, InvoicePayment};
+use crate::types::payment_intent::PaymentIntent;
 use crate::types::subscription::render::issuer;
 use crate::view::View;
 
@@ -30,11 +33,60 @@ pub(crate) fn render(view: &View, i: &Invoice, expand: &ExpandTree) -> Value {
                 .subscription
                 .as_deref()
                 .map(|id| link(view, expand, "subscription", ObjectType::Subscription, id));
-            to_value(acacia(view, i, customer, subscription))
+            let payment = AcaciaPayment::of(view, i, expand);
+            to_value(acacia(view, i, customer, subscription, payment))
         }
-        ApiVersion::Dahlia => to_value(dahlia(view, i, customer)),
-        ApiVersion::Endive => to_value(endive(view, i, customer)),
+        ApiVersion::Dahlia => to_value(dahlia(view, i, customer, expand)),
+        ApiVersion::Endive => to_value(endive(view, i, customer, expand)),
     }
+}
+
+/// Acacia's `payment_intent` and `charge`: the intent of the invoice's first invoice
+/// payment and that intent's latest charge (spec 6.1). The newer versions list the
+/// payments instead.
+struct AcaciaPayment {
+    payment_intent: Option<Expandable<Value>>,
+    charge: Option<Expandable<Value>>,
+}
+
+impl AcaciaPayment {
+    fn of(view: &View, i: &Invoice, expand: &ExpandTree) -> AcaciaPayment {
+        let intent = view
+            .children(ObjectType::Invoice, &i.id, ObjectType::InvoicePayment)
+            .first()
+            .and_then(|o| InvoicePayment::of(o.state()))
+            .map(|p| linked::<PaymentIntent>(view, &p.payment_intent));
+        AcaciaPayment {
+            payment_intent: link_opt(
+                view,
+                expand,
+                "payment_intent",
+                ObjectType::PaymentIntent,
+                intent.map(|p| p.id.as_str()),
+            ),
+            charge: link_opt(
+                view,
+                expand,
+                "charge",
+                ObjectType::Charge,
+                intent.and_then(|p| p.latest_charge.as_deref()),
+            ),
+        }
+    }
+}
+
+/// The includable `payments` (from dahlia): `None` unless the request expands it.
+fn payments(view: &View, i: &Invoice, expand: &ExpandTree) -> Option<List<dahlia::InvoicePayment>> {
+    included_list(
+        view,
+        expand,
+        ObjectType::Invoice,
+        &i.id,
+        "payments",
+        |o, sub| {
+            invoice_payment::render::shape(view, InvoicePayment::of(o).expect("a payment"), sub)
+        },
+    )
 }
 
 /// The amounts of an invoice, which are not stored (spec 6.1). With no discount, tax or
@@ -94,6 +146,7 @@ fn acacia(
     i: &Invoice,
     customer: Expandable<Value>,
     subscription: Option<Expandable<Value>>,
+    payment: AcaciaPayment,
 ) -> acacia::Invoice {
     use acacia::{
         AutomaticTax, InvoiceBillingReason as Reason, InvoiceCollectionMethod as Method,
@@ -126,8 +179,7 @@ fn acacia(
             BillingReason::SubscriptionCycle => Reason::SubscriptionCycle,
             BillingReason::Manual => Reason::Manual,
         })),
-        // The paying charge and intent arrive with the payment objects (Task 16).
-        charge: Some(None),
+        charge: Some(payment.charge),
         collection_method: match i.collection_method {
             CollectionMethod::ChargeAutomatically => Method::ChargeAutomatically,
             CollectionMethod::SendInvoice => Method::SendInvoice,
@@ -170,7 +222,7 @@ fn acacia(
         // Acacia's (spec 7.3); the mock never marks an invoice paid outside Stripe.
         paid: i.status == InvStatus::Paid,
         paid_out_of_band: false,
-        payment_intent: Some(None),
+        payment_intent: Some(payment.payment_intent),
         payment_settings: InvoicesPaymentSettings {
             default_mandate: Some(None),
             payment_method_options: Some(None),
@@ -215,7 +267,12 @@ fn acacia(
     }
 }
 
-fn dahlia(view: &View, i: &Invoice, customer: Expandable<Value>) -> dahlia::Invoice {
+fn dahlia(
+    view: &View,
+    i: &Invoice,
+    customer: Expandable<Value>,
+    expand: &ExpandTree,
+) -> dahlia::Invoice {
     use dahlia::{
         InvoiceBillingReason as Reason, InvoiceCollectionMethod as Method,
         InvoiceCustomerTaxExempt, InvoiceObject, InvoiceStatus as Status, InvoicesPaymentSettings,
@@ -289,7 +346,7 @@ fn dahlia(view: &View, i: &Invoice, customer: Expandable<Value>) -> dahlia::Invo
             payment_method_types: Some(None),
         },
         // Includable only.
-        payments: None,
+        payments: payments(view, i, expand),
         period_end: i.period_end.unix_seconds(),
         period_start: i.period_start.unix_seconds(),
         post_payment_credit_notes_amount: 0,
@@ -321,7 +378,12 @@ fn dahlia(view: &View, i: &Invoice, customer: Expandable<Value>) -> dahlia::Invo
     }
 }
 
-fn endive(view: &View, i: &Invoice, customer: Expandable<Value>) -> endive::Invoice {
+fn endive(
+    view: &View,
+    i: &Invoice,
+    customer: Expandable<Value>,
+    expand: &ExpandTree,
+) -> endive::Invoice {
     use endive::{
         InvoiceBillingReason as Reason, InvoiceCollectionMethod as Method,
         InvoiceCustomerTaxExempt, InvoiceObject, InvoiceStatus as Status, InvoicesPaymentSettings,
@@ -394,7 +456,7 @@ fn endive(view: &View, i: &Invoice, customer: Expandable<Value>) -> endive::Invo
             payment_method_options: Some(None),
             payment_method_types: Some(None),
         },
-        payments: None,
+        payments: payments(view, i, expand),
         period_end: i.period_end.unix_seconds(),
         period_start: i.period_start.unix_seconds(),
         post_payment_credit_notes_amount: 0,

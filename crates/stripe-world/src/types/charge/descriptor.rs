@@ -1,0 +1,105 @@
+//! The charge's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+
+use super::model::Charge;
+use crate::registry::{
+    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Model, Object, ObjectType, Order,
+    TypeDescriptor,
+};
+use crate::view::View;
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::Charge,
+    object: "charge",
+    prefix: "ch_",
+    parent: None,
+    since: ApiVersion::Acacia,
+    retrieve: Some("/v1/charges/{id}"),
+    list: Some(ListEndpoint {
+        path: "/v1/charges",
+        required: &[],
+        created: true,
+        lookups: &[],
+    }),
+    sublists: &[],
+    filters: &["customer", "payment_intent"],
+    filter,
+    filter_value,
+    default_visible: |_| true,
+    default_unless: &[],
+    has_created: true,
+    embedded: &[Embedded {
+        field: "refunds",
+        child: ObjectType::Refund,
+        // Assumed: newest first, as the refunds list.
+        order: Order::NewestFirst,
+        // Absent unless expanded (calibration H.12).
+        includable: true,
+        by: Some("charge"),
+    }],
+    expand: &[
+        ExpandPath {
+            path: "customer",
+            target: Some(ObjectType::Customer),
+        },
+        ExpandPath {
+            path: "payment_intent",
+            target: Some(ObjectType::PaymentIntent),
+        },
+        ExpandPath {
+            path: "refunds",
+            target: Some(ObjectType::Refund),
+        },
+        // Acacia only (spec 6.1).
+        ExpandPath {
+            path: "invoice",
+            target: Some(ObjectType::Invoice),
+        },
+        // Accepted, never expanded: Connect applications and their fees, reviews and
+        // transfers are not modelled (always null), and the balance transaction is an ID no
+        // endpoint serves (spec 5.1).
+        never_set("application"),
+        never_set("application_fee"),
+        never_set("balance_transaction"),
+        never_set("failure_balance_transaction"),
+        never_set("on_behalf_of"),
+        never_set("review"),
+        never_set("source_transfer"),
+        never_set("transfer"),
+    ],
+    // A charge is never removed (spec 5.1).
+    delete: DeleteStyle::Never,
+    events: &[
+        "charge.succeeded",
+        "charge.failed",
+        "charge.updated",
+        "charge.refunded",
+    ],
+    scope_object: false,
+};
+
+/// An expand path Stripe accepts on a field the mock never expands.
+const fn never_set(path: &'static str) -> ExpandPath {
+    ExpandPath { path, target: None }
+}
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        // IDs: free text.
+        "customer" | "payment_intent" => !value.is_empty(),
+        _ => false,
+    }
+}
+
+fn filter(_view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
+    let c = Charge::of(o).expect("charge filter applied to another type");
+    if !filter_value(param, value) {
+        return None;
+    }
+    match param {
+        "customer" => Some(c.customer.as_deref() == Some(value)),
+        "payment_intent" => Some(c.payment_intent == value),
+        _ => panic!("charge has no list filter {param:?}"),
+    }
+}

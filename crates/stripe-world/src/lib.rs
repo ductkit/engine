@@ -26,7 +26,7 @@ pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
 pub use flows::{CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, StepDecl, flow_decls};
 pub use id::{AccountId, new_id};
 pub use registry::{
-    DeleteStyle, Embedded, ExpandPath, ListEndpoint, ObjectKey, ObjectType, Order, Parent,
+    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType, Order, Parent,
     REGISTRY, SubList, TypeDescriptor, descriptor,
 };
 pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
@@ -56,10 +56,15 @@ pub mod testing {
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
+    pub use crate::types::charge::{Charge, ChargeStatus};
     pub use crate::types::customer::{Address, Customer};
     pub use crate::types::invoice::{BillingReason, CollectionMethod, InvStatus, Invoice};
     pub use crate::types::invoice_item::InvoiceItem;
     pub use crate::types::invoice_line_item::InvoiceLineItem;
+    pub use crate::types::invoice_payment::{InpayStatus, InvoicePayment};
+    pub use crate::types::payment_intent::{PaymentError, PaymentIntent, PiStatus};
+    pub use crate::types::payment_method::PaymentMethod;
+    pub use crate::types::refund::{Refund, RefundStatus};
     pub use crate::types::subscription::{SubStatus, Subscription};
     pub use crate::types::subscription_item::SubscriptionItem;
     pub use crate::write::{Announce, Evidence, Step, WhenOff};

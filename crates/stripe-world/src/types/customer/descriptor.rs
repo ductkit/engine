@@ -19,6 +19,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/customers",
         required: &[],
         created: true,
+        lookups: &[],
     }),
     sublists: &[],
     filters: &["email"],

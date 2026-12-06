@@ -1,11 +1,16 @@
 //! One module per object type: its internal model and its descriptor (spec 6.2).
 
+pub(crate) mod charge;
 pub(crate) mod customer;
 pub(crate) mod invoice;
 pub(crate) mod invoice_item;
 pub(crate) mod invoice_line_item;
+pub(crate) mod invoice_payment;
+pub(crate) mod payment_intent;
+pub(crate) mod payment_method;
 pub(crate) mod price;
 pub(crate) mod product;
+pub(crate) mod refund;
 pub(crate) mod subscription;
 pub(crate) mod subscription_item;
 

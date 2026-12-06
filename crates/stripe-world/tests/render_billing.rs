@@ -7,7 +7,8 @@ use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::schema_fields;
 use ductkit_stripe_schema::validator::validate_schema;
 use ductkit_stripe_world::testing::{
-    Announce, BillingReason, CollectionMethod, InvStatus, Invoice, InvoiceItem, InvoiceLineItem,
+    Announce, BillingReason, Charge, ChargeStatus, CollectionMethod, InpayStatus, InvStatus,
+    Invoice, InvoiceItem, InvoiceLineItem, InvoicePayment, PaymentIntent, PaymentMethod, PiStatus,
     SubStatus, Subscription, SubscriptionItem, with_step,
 };
 use ductkit_stripe_world::{
@@ -360,7 +361,80 @@ fn billing() -> Billing {
         };
         s.create(pending.id.clone(), pending, II_CREATED);
     });
+    pay_full_invoice(&mut w, &c.customer);
     Billing { w, c }
+}
+
+/// `in_full`'s payment (Task 16): the card `pm_1Full` (also `sub_full`'s default), an
+/// intent and its charge, and the invoice payment that names them.
+fn pay_full_invoice(w: &mut World, customer: &str) {
+    with_step(w, |s| {
+        let pm = PaymentMethod {
+            id: "pm_1Full".into(),
+            created: START,
+            customer: Some(customer.into()),
+            brand: "visa".into(),
+            last4: "4242".into(),
+            exp_month: 12,
+            exp_year: 2034,
+        };
+        s.create(
+            pm.id.clone(),
+            pm,
+            Announce::Events(&["payment_method.attached"]),
+        );
+        let pi = PaymentIntent {
+            id: "pi_1Full".into(),
+            created: START,
+            customer: Some(customer.into()),
+            amount: 1000,
+            currency: "usd".into(),
+            status: PiStatus::Succeeded,
+            payment_method: Some("pm_1Full".into()),
+            latest_charge: Some("ch_1Full".into()),
+            invoice: Some("in_full".into()),
+            last_payment_error: None,
+            canceled_at: None,
+            metadata: BTreeMap::new(),
+        };
+        s.create(
+            pi.id.clone(),
+            pi,
+            Announce::Events(&["payment_intent.succeeded"]),
+        );
+        let ch = Charge {
+            id: "ch_1Full".into(),
+            created: START,
+            customer: Some(customer.into()),
+            payment_intent: "pi_1Full".into(),
+            payment_method: "pm_1Full".into(),
+            amount: 1000,
+            currency: "usd".into(),
+            status: ChargeStatus::Succeeded,
+            failure_code: None,
+            failure_message: None,
+            balance_transaction: None,
+            invoice: Some("in_full".into()),
+            metadata: BTreeMap::new(),
+        };
+        s.create(ch.id.clone(), ch, Announce::Events(&["charge.succeeded"]));
+        let ip = InvoicePayment {
+            id: "inpay_1Full".into(),
+            created: START,
+            invoice: "in_full".into(),
+            payment_intent: "pi_1Full".into(),
+            amount_requested: 1000,
+            amount_paid: Some(1000),
+            currency: "usd".into(),
+            status: InpayStatus::Paid,
+            paid_at: Some(START),
+        };
+        s.create(
+            ip.id.clone(),
+            ip,
+            Announce::Events(&["invoice_payment.paid"]),
+        );
+    });
 }
 
 /// Every object of `billing()`, by type: the full ones first.
@@ -467,6 +541,9 @@ const MODEL_OPTIONAL: &[(ObjectType, &[&str])] = &[
             "subscription",
             "subscription_details",
             "parent",
+            // Acacia's: set once an invoice payment exists.
+            "payment_intent",
+            "charge",
             "automatically_finalizes_at",
             "webhooks_delivered_at",
             "effective_at",

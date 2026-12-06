@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::model::{SubStatus, Subscription};
 use crate::registry::{Model, ObjectType};
-use crate::render::{ExpandTree, embedded_list, link, to_value};
+use crate::render::{ExpandTree, embedded_list, link, link_opt, to_value};
 use crate::types::subscription_item::{self, SubscriptionItem};
 use crate::view::View;
 
@@ -26,7 +26,6 @@ pub(crate) fn render(view: &View, s: &Subscription, expand: &ExpandTree) -> Valu
 struct Links {
     customer: Expandable<Value>,
     latest_invoice: Option<Expandable<Value>>,
-    /// Never expanded: no payment method exists before Task 16.
     default_payment_method: Option<Expandable<Value>>,
 }
 
@@ -38,7 +37,13 @@ impl Links {
                 .latest_invoice
                 .as_deref()
                 .map(|id| link(view, expand, "latest_invoice", ObjectType::Invoice, id)),
-            default_payment_method: s.default_payment_method.clone().map(Expandable::Id),
+            default_payment_method: link_opt(
+                view,
+                expand,
+                "default_payment_method",
+                ObjectType::PaymentMethod,
+                s.default_payment_method.as_deref(),
+            ),
         }
     }
 }

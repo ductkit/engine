@@ -20,6 +20,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/prices",
         required: &[],
         created: true,
+        lookups: &[],
     }),
     sublists: &[],
     filters: &["active", "product", "type", "currency"],

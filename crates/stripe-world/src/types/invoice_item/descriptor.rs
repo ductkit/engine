@@ -21,6 +21,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/invoiceitems",
         required: &[],
         created: false,
+        lookups: &[],
     }),
     sublists: &[],
     filters: &["customer", "invoice", "pending", "created"],

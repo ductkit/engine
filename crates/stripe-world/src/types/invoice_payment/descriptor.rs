@@ -1,0 +1,91 @@
+//! The invoice payment's descriptor.
+
+use ductkit_stripe_schema::ApiVersion;
+use ductkit_stripe_schema::generated::dahlia::InvoicesPaymentsInvoicePaymentAssociatedPaymentType;
+
+use super::model::InvoicePayment;
+use crate::registry::{
+    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent, TypeDescriptor,
+};
+use crate::view::View;
+
+pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
+    ty: ObjectType::InvoicePayment,
+    object: "invoice_payment",
+    prefix: "inpay_",
+    parent: Some(Parent {
+        ty: ObjectType::Invoice,
+        link: |o| &payment(o).invoice,
+        field: "invoice",
+    }),
+    // Acacia has no invoice payments (spec 6.1).
+    since: ApiVersion::Dahlia,
+    retrieve: Some("/v1/invoice_payments/{id}"),
+    // No filter is required (calibration H.8).
+    list: Some(ListEndpoint {
+        path: "/v1/invoice_payments",
+        required: &[],
+        created: true,
+        lookups: &[],
+    }),
+    sublists: &[],
+    // `payment` is a deep object: `payment[type]`, `payment[payment_intent]`,
+    // `payment[payment_record]`.
+    filters: &["invoice", "payment"],
+    filter,
+    filter_value,
+    default_visible: |_| true,
+    default_unless: &[],
+    has_created: true,
+    embedded: &[],
+    expand: &[
+        ExpandPath {
+            path: "invoice",
+            target: Some(ObjectType::Invoice),
+        },
+        ExpandPath {
+            path: "payment.payment_intent",
+            target: Some(ObjectType::PaymentIntent),
+        },
+        // Set only for a charge without an intent, which the mock does not make.
+        ExpandPath {
+            path: "payment.charge",
+            target: None,
+        },
+    ],
+    // Goes with its draft invoice (spec 5.1).
+    delete: DeleteStyle::NotFound,
+    events: &["invoice_payment.paid"],
+    scope_object: false,
+};
+
+fn payment(o: &Object) -> &InvoicePayment {
+    InvoicePayment::of(o).expect("invoice payment descriptor applied to another type")
+}
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        "payment[type]" => serde_json::from_value::<
+            InvoicesPaymentsInvoicePaymentAssociatedPaymentType,
+        >(value.into())
+        .is_ok_and(|t| t != InvoicesPaymentsInvoicePaymentAssociatedPaymentType::Charge),
+        // IDs: free text.
+        "invoice" | "payment[payment_intent]" | "payment[payment_record]" => !value.is_empty(),
+        _ => false,
+    }
+}
+
+fn filter(_view: &View, o: &Object, param: &str, value: &str) -> Option<bool> {
+    let p = payment(o);
+    if !filter_value(param, value) {
+        return None;
+    }
+    match param {
+        "invoice" => Some(p.invoice == value),
+        // Every invoice payment the mock makes is paid by an intent.
+        "payment[type]" => Some(value == "payment_intent"),
+        "payment[payment_intent]" => Some(p.payment_intent == value),
+        "payment[payment_record]" => Some(false),
+        _ => panic!("invoice payment has no list filter {param:?}"),
+    }
+}

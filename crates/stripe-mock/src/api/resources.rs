@@ -82,8 +82,9 @@ pub(crate) fn list(
     respond(body)
 }
 
-/// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live children of the
-/// parent `parent_id` in the sub-list's order, as a list. A parent the view does not see
+/// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live members of the
+/// parent `parent_id` (its children, or those `SubList::by` selects) in the sub-list's
+/// order, as a list. A parent the view does not see
 /// live is 404 `resource_missing` with `param` the parent's object (calibration T.8).
 pub(crate) fn sublist(
     shared: &Shared,
@@ -102,7 +103,7 @@ pub(crate) fn sublist(
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
-    let params = match ListParams::parse(d, &rest) {
+    let params = match ListParams::parse_sub(d, sub, &rest) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -115,9 +116,10 @@ pub(crate) fn sublist(
             id: parent_id,
             // Stripe names the parent's object (calibration T.8).
             param: descriptor(sub.parent).object,
+            by: sub.by,
         };
         scope.check(&view).and_then(|()| {
-            let children = view.children(sub.parent, parent_id, d.ty);
+            let children = view.members(sub.parent, parent_id, d.ty, sub.by);
             page_of(
                 world,
                 &view,

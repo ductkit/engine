@@ -185,6 +185,53 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
+            "/v1/refunds?charge= naming no charge is 404 resource_missing, param charge",
+            Tag::Calibrated("H.8"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/refunds?payment_intent= naming no intent lists nothing",
+            Tag::Assumed("H.8 recorded the charge filter only"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/invoice_payments needs no filter",
+            Tag::Calibrated("H.8"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/payment_methods does not require customer",
+            Tag::Calibrated("H.9"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/payment_methods and /v1/customers/{id}/payment_methods take no created",
+            Tag::Assumed(
+                "the vendored OpenAPI specs list no created parameter on either path; not run",
+            ),
+        ),
+        claim(
+            "rest.list",
+            "a payment method type filter accepts the newest spec's types",
+            Tag::Assumed("Stripe's check of type values was not calibrated"),
+        ),
+        claim(
+            "rest.list",
+            "/v1/customers/{id}/payment_methods lists the customer's attached cards newest first",
+            Tag::Assumed("not run; the order of /v1/payment_methods"),
+        ),
+        claim(
+            "rest.list",
+            "charge.refunds and invoice.payments are absent unless expand[] names them",
+            Tag::Calibrated("H.12"),
+        ),
+        claim(
+            "rest.list",
+            "charge.refunds is newest first with url /v1/refunds?charge=<id>; invoice.payments oldest first with url /v1/invoice_payments?invoice=<id>",
+            Tag::Assumed("H.12 recorded presence only, not order or url"),
+        ),
+        claim(
+            "rest.list",
             "a cursor longer than 255 bytes is 400",
             Tag::Assumed("Stripe IDs are at most 255 characters"),
         ),

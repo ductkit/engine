@@ -4,9 +4,10 @@ use ductkit_stripe_schema::ApiVersion;
 
 use crate::id::AccountId;
 use crate::types::{
-    self, customer::Customer, invoice::Invoice, invoice_item::InvoiceItem,
-    invoice_line_item::InvoiceLineItem, price::Price, product::Product, subscription::Subscription,
-    subscription_item::SubscriptionItem,
+    self, charge::Charge, customer::Customer, invoice::Invoice, invoice_item::InvoiceItem,
+    invoice_line_item::InvoiceLineItem, invoice_payment::InvoicePayment,
+    payment_intent::PaymentIntent, payment_method::PaymentMethod, price::Price, product::Product,
+    refund::Refund, subscription::Subscription, subscription_item::SubscriptionItem,
 };
 use crate::view::View;
 
@@ -59,6 +60,17 @@ pub enum Object {
     InvoiceLineItem(InvoiceLineItem),
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     InvoiceItem(InvoiceItem),
+    // No flow writes the payment types yet (Tasks 17-18); only this crate's tests do.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    PaymentIntent(PaymentIntent),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    Charge(Charge),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    Refund(Refund),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    PaymentMethod(PaymentMethod),
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    InvoicePayment(InvoicePayment),
 }
 
 /// An internal model struct of one type.
@@ -82,7 +94,8 @@ pub struct TypeDescriptor {
     pub sublists: &'static [SubList],
     /// The list filters. `created` here is a filter that reads a field other than the
     /// object's `created` (invoice items' `date`); its parameters are `created` and
-    /// `created[gt|gte|lt|lte]`.
+    /// `created[gt|gte|lt|lte]`. A filter whose spec parameter is an object (invoice
+    /// payments' `payment`) takes its keys: `payment[type]`, `payment[payment_intent]`.
     pub filters: &'static [&'static str],
     /// Whether the object, as `view` sees the world, matches list filter `param` = `value`;
     /// `None`: bad value. The view serves filters on linked objects (a subscription's
@@ -120,8 +133,18 @@ pub struct ListEndpoint {
     /// Required list parameters.
     pub required: &'static [&'static str],
     /// Whether the list takes `created[gt|gte|lt|lte]` bounds on the objects' `created`.
-    /// A type can have `created` and a list without it (subscription items).
+    /// A type can have `created` and a list without it (subscription items, payment
+    /// methods).
     pub created: bool,
+    /// Filters whose value must name an existing object: one naming none is 404 on it
+    /// (refunds' `charge`).
+    pub lookups: &'static [Lookup],
+}
+
+/// A list filter whose value names an object of type `ty`.
+pub struct Lookup {
+    pub param: &'static str,
+    pub ty: ObjectType,
 }
 
 /// A list of this type nested under a parent's path, e.g. `/v1/invoices/{id}/lines`.
@@ -129,6 +152,12 @@ pub struct SubList {
     pub path: &'static str,
     pub parent: ObjectType,
     pub child_order: Order,
+    /// `None`: the list holds the type's children of the parent. `Some(filter)`: the type
+    /// is no child of the parent, and the list holds the objects whose list filter
+    /// `filter` names it (a customer's payment methods by `customer`).
+    pub by: Option<&'static str>,
+    /// The sub-list's own filters, beyond paging.
+    pub filters: &'static [&'static str],
 }
 
 /// An embedded list this type carries.
@@ -136,8 +165,12 @@ pub struct Embedded {
     pub field: &'static str,
     pub child: ObjectType,
     pub order: Order,
-    /// `true`: present only when requested; `false`: always present.
+    /// `true`: present only when `expand[]` names it (spec 9.2), and paths below it go
+    /// through its `data` (`refunds.data.charge`); `false`: always present.
     pub includable: bool,
+    /// As `SubList::by`: `None` for the type's children, or the child's list filter that
+    /// names this object (a charge's refunds by `charge`).
+    pub by: Option<&'static str>,
 }
 
 pub struct ExpandPath {
@@ -173,6 +206,11 @@ pub static REGISTRY: &[&TypeDescriptor] = &[
     &types::invoice::DESCRIPTOR,
     &types::invoice_line_item::DESCRIPTOR,
     &types::invoice_item::DESCRIPTOR,
+    &types::payment_intent::DESCRIPTOR,
+    &types::charge::DESCRIPTOR,
+    &types::refund::DESCRIPTOR,
+    &types::payment_method::DESCRIPTOR,
+    &types::invoice_payment::DESCRIPTOR,
 ];
 
 /// The descriptor of `ty`. Panics if the type is not registered yet.
@@ -205,18 +243,24 @@ impl TypeDescriptor {
         }
     }
 
-    /// The URL of the list of the `child` objects of the object `id` of this type, as its
-    /// embedded list names it: the child's sub-list, or the child's list filtered by its
-    /// parent (`/v1/subscription_items?subscription=sub_1`).
-    pub fn embedded_url(&self, child: ObjectType, id: &str) -> String {
-        let c = descriptor(child);
+    /// The URL of the list of the objects of the embedded list `e` of the object `id` of
+    /// this type: the child's sub-list, or the child's list filtered by the parent
+    /// (`/v1/subscription_items?subscription=sub_1`, `/v1/refunds?charge=ch_1`).
+    pub fn embedded_url(&self, e: &Embedded, id: &str) -> String {
+        let c = descriptor(e.child);
         if let Some(sub) = c.sublists.iter().find(|s| s.parent == self.ty) {
             return sub.path.replace("{id}", id);
         }
-        match (&c.parent, &c.list) {
-            (Some(p), Some(list)) if p.ty == self.ty && list.required.contains(&p.field) => {
-                format!("{}?{}={id}", list.path, p.field)
-            }
+        let filter = match (e.by, &c.parent) {
+            (Some(by), _) => by,
+            (None, Some(p)) if p.ty == self.ty => p.field,
+            _ => panic!(
+                "{} embeds {}, which is not its child",
+                self.object, c.object
+            ),
+        };
+        match &c.list {
+            Some(list) if c.filters.contains(&filter) => format!("{}?{filter}={id}", list.path),
             _ => panic!("{} embeds {}, which no list serves", self.object, c.object),
         }
     }

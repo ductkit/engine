@@ -50,20 +50,43 @@ fn every_endpoint_is_in_the_spec_or_declared_absent() {
 #[test]
 fn every_filter_is_in_the_spec() {
     for d in REGISTRY {
-        let Some(list) = &d.list else { continue };
-        for v in versions(d) {
-            let Some(template) = spec_template(v, list.path) else {
-                continue;
-            };
-            let params = query_params(v, template);
-            for filter in d.filters {
-                assert!(
-                    params.iter().any(|p| p == filter),
-                    "{} at {}: filter {filter} is not a query parameter of {template}: {params:?}",
-                    d.object,
-                    v.as_str()
-                );
+        // The list with the descriptor's filters, each sub-list with its own.
+        let lists = d
+            .list
+            .iter()
+            .map(|l| (l.path, d.filters))
+            .chain(d.sublists.iter().map(|s| (s.path, s.filters)));
+        for (path, filters) in lists {
+            for v in versions(d) {
+                let Some(template) = spec_template(v, path) else {
+                    continue;
+                };
+                let params = query_params(v, template);
+                for filter in filters {
+                    assert!(
+                        params.iter().any(|p| p == filter),
+                        "{} at {}: filter {filter} is not a query parameter of {template}: {params:?}",
+                        d.object,
+                        v.as_str()
+                    );
+                }
             }
+        }
+    }
+}
+
+/// A filter that must name an existing object is one of the list's filters.
+#[test]
+fn every_lookup_is_a_filter() {
+    for d in REGISTRY {
+        let Some(list) = &d.list else { continue };
+        for lookup in list.lookups {
+            assert!(
+                d.filters.contains(&lookup.param),
+                "{}: lookup {} is not a filter",
+                d.object,
+                lookup.param
+            );
         }
     }
 }
@@ -142,6 +165,20 @@ const FLOWS_PENDING: &[(&str, u32)] = &[
     ("invoice.upcoming", 19),
     ("invoiceitem.created", 19),
     ("invoiceitem.deleted", 19),
+    ("payment_intent.created", 17),
+    ("payment_intent.succeeded", 17),
+    ("payment_intent.payment_failed", 17),
+    ("payment_intent.canceled", 17),
+    ("charge.succeeded", 17),
+    ("charge.failed", 17),
+    ("charge.updated", 17),
+    ("charge.refunded", 17),
+    ("refund.created", 17),
+    ("refund.updated", 17),
+    ("charge.refund.updated", 17),
+    ("payment_method.attached", 17),
+    ("payment_method.detached", 17),
+    ("invoice_payment.paid", 18),
 ];
 
 #[test]

@@ -437,7 +437,7 @@ async fn odd_retrieve_paths_get_an_error_envelope() {
 #[tokio::test]
 async fn unknown_paths_are_404() {
     let m = mock(config()).await;
-    for path in ["/v1/nothing_here", "/v1/charges", "/"] {
+    for path in ["/v1/nothing_here", "/v1/disputes", "/"] {
         let r = get(&m, path).await;
         assert_eq!(r.status(), 404, "{path}");
         error_of(&json(r).await);
@@ -727,6 +727,192 @@ async fn child_lists_naming_an_unknown_parent_are_404() {
             "{path}"
         );
         assert_eq!(error["param"], param, "{path}");
+    }
+    assert_valid(&m);
+}
+
+/// The payment lists, judged on empty lists. The behaviour with objects is tested in the
+/// world crate (`tests/render_payments.rs`) until the payment flows can make them here.
+#[tokio::test]
+async fn payment_methods_list_refuses_a_created_filter() {
+    let m = mock(config()).await;
+    // Payment methods have `created`, but their list takes no bounds on it.
+    for path in [
+        "/v1/payment_methods?created[gt]=1",
+        "/v1/payment_methods?customer=cus_1&created[lte]=1",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["code"], "parameter_unknown", "{path}");
+        assert!(
+            body["error"]["param"]
+                .as_str()
+                .unwrap()
+                .starts_with("created["),
+            "{path}"
+        );
+    }
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn payment_lists_judge_their_filters_on_empty_lists() {
+    let m = mock(config()).await;
+    for (path, param) in [
+        ("/v1/payment_methods?type=bogus", "type"),
+        ("/v1/payment_methods?customer=", "customer"),
+        ("/v1/invoice_payments?payment[type]=charge", "payment[type]"),
+        ("/v1/invoice_payments?payment=pi_1", "payment"),
+        ("/v1/refunds?payment_intent=", "payment_intent"),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["param"], param, "{path}");
+    }
+    for path in [
+        "/v1/payment_intents?customer=cus_1&created[gt]=1",
+        "/v1/charges?customer=cus_1&payment_intent=pi_1&created[lte]=1",
+        "/v1/refunds?payment_intent=pi_1&created[gt]=1",
+        "/v1/payment_methods?customer=cus_1&type=card",
+        "/v1/payment_methods?type=sepa_debit",
+        "/v1/invoice_payments?invoice=in_1&created[gt]=1",
+        "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_1",
+        "/v1/charges?expand[]=data.refunds.data.payment_intent",
+        "/v1/charges?expand[]=data.balance_transaction",
+        "/v1/payment_intents?expand[]=data.latest_charge.invoice",
+        "/v1/invoice_payments?expand[]=data.payment.payment_intent",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        let body = json(r).await;
+        assert_eq!(body["data"], Value::Array(Vec::new()), "{path}");
+    }
+    // Below an includable list, paths go through its `data`.
+    let r = get(&m, "/v1/charges?expand[]=data.refunds.payment_intent").await;
+    assert_eq!(r.status(), 400);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn payment_objects_that_do_not_exist_are_404() {
+    let m = mock(config()).await;
+    for (path, object) in [
+        ("/v1/payment_intents/pi_none", "payment_intent"),
+        ("/v1/charges/ch_none", "charge"),
+        ("/v1/refunds/re_none", "refund"),
+        ("/v1/payment_methods/pm_none", "payment_method"),
+        ("/v1/invoice_payments/inpay_none", "invoice_payment"),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["code"], "resource_missing", "{path}");
+        let id = path.split('/').nth(3).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            format!("No such {object}: '{id}'"),
+            "{path}"
+        );
+    }
+    assert_valid(&m);
+}
+
+/// A refund list naming a charge that does not exist is 404 on the charge (calibration
+/// H.8), as a customer's payment methods of a customer that does not exist are.
+#[tokio::test]
+async fn payment_lists_naming_an_unknown_object_are_404() {
+    let m = mock(config()).await;
+    for (path, object, id, param) in [
+        (
+            "/v1/refunds?charge=ch_unknown",
+            "charge",
+            "ch_unknown",
+            "charge",
+        ),
+        (
+            "/v1/customers/cus_unknown/payment_methods",
+            "customer",
+            "cus_unknown",
+            "customer",
+        ),
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["code"], "resource_missing", "{path}");
+        assert_eq!(
+            error["message"],
+            format!("No such {object}: '{id}'"),
+            "{path}"
+        );
+        assert_eq!(error["param"], param, "{path}");
+    }
+    // An intent that does not exist only empties the list: no source says otherwise.
+    let r = get(&m, "/v1/refunds?payment_intent=pi_unknown").await;
+    assert_eq!(r.status(), 200);
+    assert_valid(&m);
+}
+
+#[tokio::test]
+async fn a_customers_payment_methods_take_their_own_filters() {
+    let m = mock(config()).await;
+    let cus = create_customer(&m, None);
+    let base = format!("/v1/customers/{cus}/payment_methods");
+    for query in ["", "?type=card", "?limit=3"] {
+        let path = format!("{base}{query}");
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        let body = json(r).await;
+        assert_eq!(body["data"], Value::Array(Vec::new()), "{path}");
+        assert_eq!(body["url"], base, "{path}");
+    }
+    for (query, code) in [
+        ("?type=bogus", None),
+        ("?customer=cus_1", Some("parameter_unknown")),
+        ("?created[gt]=1", Some("parameter_unknown")),
+    ] {
+        let path = format!("{base}{query}");
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["code"].as_str(), code, "{path}");
+    }
+    assert_valid(&m);
+}
+
+/// Invoice payments exist from dahlia (spec 5.3): acacia's spec has neither path.
+#[tokio::test]
+async fn invoice_payments_are_not_served_at_acacia() {
+    let m = mock(config()).await;
+    let acacia = [("Stripe-Version", ApiVersion::Acacia.as_str())];
+    let dahlia = [("Stripe-Version", ApiVersion::Dahlia.as_str())];
+    for path in ["/v1/invoice_payments", "/v1/invoice_payments/inpay_1"] {
+        let r = get_with(&m, path, &acacia).await;
+        assert_eq!(r.status(), 404, "{path} at acacia");
+        let body = json(r).await;
+        assert_eq!(
+            error_of(&body)["message"],
+            format!("Unrecognized request URL (GET: {path})."),
+            "{path}"
+        );
+    }
+    let r = get_with(&m, "/v1/invoice_payments", &dahlia).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(json(r).await["data"], Value::Array(Vec::new()));
+    let r = get_with(&m, "/v1/invoice_payments/inpay_1", &dahlia).await;
+    assert_eq!(r.status(), 404);
+    assert_eq!(json(r).await["error"]["code"], "resource_missing");
+    // The other payment lists are served at acacia.
+    for path in [
+        "/v1/payment_intents",
+        "/v1/charges",
+        "/v1/refunds",
+        "/v1/payment_methods",
+    ] {
+        assert_eq!(get_with(&m, path, &acacia).await.status(), 200, "{path}");
     }
     assert_valid(&m);
 }

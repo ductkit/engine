@@ -18,7 +18,7 @@
 //!   sub-list, the parent's object (T.8). Its cursor must name a child of the same parent.
 
 use ductkit_stripe_world::{
-    Found, Obj, ObjectType, Order, TypeDescriptor, View, World, descriptor,
+    Found, Obj, ObjectType, Order, SubList, TypeDescriptor, View, World, descriptor,
 };
 
 use crate::api::error::ApiError;
@@ -139,20 +139,43 @@ impl Cursor {
 }
 
 impl ListParams {
-    /// Parses the query of a list of `d`'s type.
+    /// Parses the query of the list of `d`'s type.
     pub(crate) fn parse(
         d: &TypeDescriptor,
         pairs: &[(String, String)],
     ) -> Result<ListParams, ApiError> {
+        let (required, created) = match &d.list {
+            Some(list) => (list.required, list.created),
+            None => (&[][..], false),
+        };
+        ListParams::parse_with(d, d.filters, required, created, pairs)
+    }
+
+    /// Parses the query of the sub-list `sub` of `d`'s type: its own filters, none
+    /// required, no `created`.
+    pub(crate) fn parse_sub(
+        d: &TypeDescriptor,
+        sub: &SubList,
+        pairs: &[(String, String)],
+    ) -> Result<ListParams, ApiError> {
+        ListParams::parse_with(d, sub.filters, &[], false, pairs)
+    }
+
+    fn parse_with(
+        d: &TypeDescriptor,
+        filters_taken: &[&str],
+        required: &[&str],
+        created: bool,
+        pairs: &[(String, String)],
+    ) -> Result<ListParams, ApiError> {
         let mut paging = Paging::default();
         let mut filters = Vec::new();
-        let created = d.list.as_ref().is_some_and(|l| l.created);
         for (key, value) in pairs {
             if paging.take(key, value, created)? {
                 continue;
             }
             match key.as_str() {
-                k if d.filters.contains(&filter_name(k)) => {
+                k if filters_taken.contains(&filter_name(k)) => {
                     // Judged before any object is read, so an empty list refuses it too.
                     if !(d.filter_value)(key, value) {
                         return Err(bad_filter_value(key, value));
@@ -163,11 +186,9 @@ impl ListParams {
                 _ => return Err(ApiError::parameter_unknown(key)),
             }
         }
-        if let Some(list) = &d.list {
-            for required in list.required {
-                if !filters.iter().any(|(k, _)| k == required) {
-                    return Err(ApiError::parameter_missing(required));
-                }
+        for required in required {
+            if !filters.iter().any(|(k, _)| k == required) {
+                return Err(ApiError::parameter_missing(required));
             }
         }
         let (limit, cursor, created) = paging.finish()?;
@@ -180,13 +201,10 @@ impl ListParams {
     }
 }
 
-/// The descriptor filter a query key names: `created[gt]` names the filter `created`.
+/// The descriptor filter a query key names: `created[gt]` names the filter `created`, and
+/// `payment[type]` the deep-object filter `payment`.
 fn filter_name(key: &str) -> &str {
-    if key.starts_with("created[") {
-        "created"
-    } else {
-        key
-    }
+    key.split('[').next().unwrap_or(key)
 }
 
 fn bad_filter_value(param: &str, value: &str) -> ApiError {
@@ -203,14 +221,18 @@ fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
     Ok(value.to_string())
 }
 
-/// The one parent a child list is confined to: a sub-list's path parent, or a list's
-/// required parent parameter (`/v1/subscription_items?subscription=`).
+/// The one object a list is confined to: a sub-list's path parent, a list's required parent
+/// parameter (`/v1/subscription_items?subscription=`), or a parameter that must name an
+/// existing object (`ListEndpoint::lookups`).
 #[derive(Clone, Copy)]
 pub(crate) struct ParentScope<'a> {
     pub(crate) ty: ObjectType,
     pub(crate) id: &'a str,
     /// What an error names: the parameter, or for a sub-list the parent's object.
     pub(crate) param: &'a str,
+    /// How a listed object belongs to it: through the list filter `by` (`SubList::by`), or,
+    /// when `None`, as its child.
+    pub(crate) by: Option<&'a str>,
 }
 
 impl ParentScope<'_> {
@@ -228,7 +250,8 @@ impl ParentScope<'_> {
 }
 
 /// One page of the list of `d`'s type as `view` sees it, in the list's order, and
-/// `has_more`. A list that requires its parent's parameter is confined to that parent.
+/// `has_more`. A list that requires its parent's parameter is confined to that parent; a
+/// lookup parameter naming no live object is 404 (`ListEndpoint::lookups`).
 pub(crate) fn page<'w>(
     world: &'w World,
     view: &View<'w>,
@@ -244,11 +267,23 @@ pub(crate) fn page<'w>(
                 ty: parent.ty,
                 id,
                 param: parent.field,
+                by: None,
             }),
         _ => None,
     };
     if let Some(scope) = &scope {
         scope.check(view)?;
+    }
+    for lookup in d.list.iter().flat_map(|l| l.lookups) {
+        for (_, id) in p.filters.iter().filter(|(k, _)| k == lookup.param) {
+            let named = ParentScope {
+                ty: lookup.ty,
+                id,
+                param: lookup.param,
+                by: Some(lookup.param),
+            };
+            named.check(view)?;
+        }
     }
     page_of(world, view, d, p, view.all(d.ty), d.list_order(), scope)
 }
@@ -282,8 +317,13 @@ pub(crate) fn page_of<'w>(
                 .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
             let (Found::Live(obj) | Found::Deleted(obj)) = found;
             if let Some(scope) = &scope {
-                let parent = world.parent_of(&obj.key());
-                if !parent.is_some_and(|k| k.ty == scope.ty && k.id == scope.id) {
+                let within = match scope.by {
+                    Some(by) => obj.passes(view, by, scope.id) == Some(true),
+                    None => world
+                        .parent_of(&obj.key())
+                        .is_some_and(|k| k.ty == scope.ty && k.id == scope.id),
+                };
+                if !within {
                     return Err(ApiError::resource_missing(d.object, id, param));
                 }
             }
@@ -432,6 +472,7 @@ mod tests {
                 path: "/v1/things",
                 required: &["owner"],
                 created: false,
+                lookups: &[],
             }),
             sublists: &[],
             filters: &["owner"],

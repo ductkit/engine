@@ -20,6 +20,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/invoices",
         required: &[],
         created: true,
+        lookups: &[],
     }),
     sublists: &[],
     filters: &["customer", "subscription", "status"],
@@ -29,13 +30,25 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     default_visible: |_| true,
     default_unless: &[],
     has_created: true,
-    embedded: &[Embedded {
-        field: "lines",
-        child: ObjectType::InvoiceLineItem,
-        // Newest first, embedded and in the sub-list (calibration H.11).
-        order: Order::NewestFirst,
-        includable: false,
-    }],
+    embedded: &[
+        Embedded {
+            field: "lines",
+            child: ObjectType::InvoiceLineItem,
+            // Newest first, embedded and in the sub-list (calibration H.11).
+            order: Order::NewestFirst,
+            includable: false,
+            by: None,
+        },
+        Embedded {
+            field: "payments",
+            child: ObjectType::InvoicePayment,
+            // Oldest first: assumed, as the default payment is the first.
+            order: Order::CreationAsc,
+            // From dahlia, absent unless expanded (calibration H.12).
+            includable: true,
+            by: None,
+        },
+    ],
     expand: &[
         ExpandPath {
             path: "customer",
@@ -46,20 +59,24 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "subscription",
             target: Some(ObjectType::Subscription),
         },
-        // No payment objects exist until Task 16, which sets these fields and the targets
-        // `Some(ObjectType::PaymentMethod)`, `Some(ObjectType::PaymentIntent)` and
-        // `Some(ObjectType::Charge)`; until then they are always null. `payment_intent` and
-        // `charge` are acacia's (spec 7.3).
-        ExpandPath {
-            path: "default_payment_method",
-            target: None,
-        },
+        // Acacia only: the first invoice payment's intent and its latest charge (spec 6.1).
         ExpandPath {
             path: "payment_intent",
-            target: None,
+            target: Some(ObjectType::PaymentIntent),
         },
         ExpandPath {
             path: "charge",
+            target: Some(ObjectType::Charge),
+        },
+        // From dahlia.
+        ExpandPath {
+            path: "payments",
+            target: Some(ObjectType::InvoicePayment),
+        },
+        // The mock's invoices are paid with the customer's or the subscription's payment
+        // method and never set their own: always null.
+        ExpandPath {
+            path: "default_payment_method",
             target: None,
         },
         // The mock does not model Connect applications, sources, revisions, quotes or test

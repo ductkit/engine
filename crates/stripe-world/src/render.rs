@@ -8,10 +8,10 @@ use ductkit_stripe_schema::support::{Expandable, List};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::registry::{DeleteStyle, ExpandPath, Object, ObjectType, descriptor};
+use crate::registry::{DeleteStyle, Embedded, ExpandPath, Object, ObjectType, descriptor};
 use crate::types::{
-    customer, invoice, invoice_item, invoice_line_item, price, product, subscription,
-    subscription_item,
+    charge, customer, invoice, invoice_item, invoice_line_item, invoice_payment, payment_intent,
+    payment_method, price, product, refund, subscription, subscription_item,
 };
 use crate::view::{Found, Obj, View};
 
@@ -35,15 +35,24 @@ pub enum ExpandError {
 impl ExpandTree {
     /// Parses `expand[]` values for an object of type `ty`. With `list`, the paths are for
     /// a list response and must start with `data.`. Depth counts the dot-separated segments
-    /// after any `data.`.
+    /// after any `data.`. Below an includable embedded list, a path goes through the list's
+    /// `data` (`refunds.data.charge`).
     pub fn parse(ty: ObjectType, paths: &[String], list: bool) -> Result<ExpandTree, ExpandError> {
-        ExpandTree::parse_with(|ty| descriptor(ty).expand, ty, paths, list)
+        ExpandTree::parse_with(
+            |ty| descriptor(ty).expand,
+            |ty| descriptor(ty).embedded,
+            ty,
+            paths,
+            list,
+        )
     }
 
-    /// `parse`, with each type's expand paths read from `expand_of`. Where two of a type's
-    /// paths match (`a` and `a.b`), the longer one is taken.
+    /// `parse`, with each type's expand paths read from `expand_of` and its embedded lists
+    /// from `embedded_of`. Where two of a type's paths match (`a` and `a.b`), the longer one
+    /// is taken.
     fn parse_with(
         expand_of: impl Fn(ObjectType) -> &'static [ExpandPath],
+        embedded_of: impl Fn(ObjectType) -> &'static [Embedded],
         ty: ObjectType,
         paths: &[String],
         list: bool,
@@ -73,6 +82,16 @@ impl ExpandTree {
                 node = node.children.entry(step.path.to_owned()).or_default();
                 // A field the mock never sets: nothing further to check or expand.
                 let Some(target) = step.target else { break };
+                // An includable list: what follows names its items, through `data`.
+                let is_list = embedded_of(ty)
+                    .iter()
+                    .any(|e| e.includable && e.field == step.path);
+                if is_list && i < segments.len() {
+                    if segments[i] != "data" {
+                        return Err(unknown());
+                    }
+                    i += 1;
+                }
                 ty = target;
             }
         }
@@ -96,6 +115,11 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
         Object::Invoice(i) => invoice::render::render(view, i, expand),
         Object::InvoiceLineItem(l) => invoice_line_item::render::render(view, l, expand),
         Object::InvoiceItem(i) => invoice_item::render::render(view, i, expand),
+        Object::PaymentIntent(p) => payment_intent::render::render(view, p, expand),
+        Object::Charge(c) => charge::render::render(view, c, expand),
+        Object::Refund(r) => refund::render::render(view, r, expand),
+        Object::PaymentMethod(p) => payment_method::render::render(view, p, expand),
+        Object::InvoicePayment(p) => invoice_payment::render::render(view, p, expand),
     }
 }
 
@@ -112,7 +136,12 @@ pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
         | Object::SubscriptionItem(_)
         | Object::Invoice(_)
         | Object::InvoiceLineItem(_)
-        | Object::InvoiceItem(_) => {
+        | Object::InvoiceItem(_)
+        | Object::PaymentIntent(_)
+        | Object::Charge(_)
+        | Object::Refund(_)
+        | Object::PaymentMethod(_)
+        | Object::InvoicePayment(_) => {
             unreachable!("only customers delete to a stub")
         }
     })
@@ -134,16 +163,50 @@ pub(crate) fn link(
     ty: ObjectType,
     id: &str,
 ) -> Expandable<Value> {
+    link_with(view, expand, field, ty, id, true)
+}
+
+/// `link` for a field whose schema expands to the live object only (a payment method's
+/// `customer`): a deleted object stays an ID.
+pub(crate) fn link_live(
+    view: &View,
+    expand: &ExpandTree,
+    field: &str,
+    ty: ObjectType,
+    id: &str,
+) -> Expandable<Value> {
+    link_with(view, expand, field, ty, id, false)
+}
+
+fn link_with(
+    view: &View,
+    expand: &ExpandTree,
+    field: &str,
+    ty: ObjectType,
+    id: &str,
+    stub: bool,
+) -> Expandable<Value> {
     let id_only = || Expandable::Id(id.to_owned());
     let Some(sub) = expand.child(field) else {
         return id_only();
     };
     match view.find(ty, id) {
         Some(Found::Live(obj)) => Expandable::Object(Box::new(render(view, &obj, sub))),
-        Some(Found::Deleted(obj)) => render_deleted(view, &obj)
+        Some(Found::Deleted(obj)) if stub => render_deleted(view, &obj)
             .map_or_else(id_only, |stub| Expandable::Object(Box::new(stub))),
-        None => id_only(),
+        Some(Found::Deleted(_)) | None => id_only(),
     }
+}
+
+/// The optional link `id` (see `link`).
+pub(crate) fn link_opt(
+    view: &View,
+    expand: &ExpandTree,
+    field: &str,
+    ty: ObjectType,
+    id: Option<&str>,
+) -> Option<Expandable<Value>> {
+    id.map(|id| link(view, expand, field, ty, id))
 }
 
 /// The embedded list `field` of the `parent` object `parent_id` (spec 9.2): the first page
@@ -163,7 +226,7 @@ pub(crate) fn embedded_list<T>(
         .iter()
         .find(|e| e.field == field)
         .unwrap_or_else(|| panic!("{} embeds no list {field}", d.object));
-    let children = view.children_in(parent, parent_id, e.child, e.order);
+    let children = view.members_in(parent, parent_id, e.child, e.by, e.order);
     let total = children.len();
     List {
         data: children
@@ -172,9 +235,25 @@ pub(crate) fn embedded_list<T>(
             .map(|o| child(o.state()))
             .collect(),
         has_more: total > view.page_size(),
-        url: d.embedded_url(e.child, parent_id),
+        url: d.embedded_url(e, parent_id),
         total_count: Some(total as u64),
     }
+}
+
+/// The includable list `field` (spec 9.2): `None` unless the request expands it; then as
+/// `embedded_list`, each item rendered by `child` with the paths below the list.
+pub(crate) fn included_list<T>(
+    view: &View,
+    expand: &ExpandTree,
+    parent: ObjectType,
+    parent_id: &str,
+    field: &str,
+    child: impl Fn(&Object, &ExpandTree) -> T,
+) -> Option<List<T>> {
+    let sub = expand.child(field)?;
+    Some(embedded_list(view, parent, parent_id, field, |o| {
+        child(o, sub)
+    }))
 }
 
 /// The object `id` of type `T` as the view sees it, deleted or not. Panics if the view does
@@ -209,6 +288,11 @@ pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'stati
         ObjectType::Invoice => invoice::fields::field_presence(version),
         ObjectType::InvoiceLineItem => invoice_line_item::fields::field_presence(version),
         ObjectType::InvoiceItem => invoice_item::fields::field_presence(version),
+        ObjectType::PaymentIntent => payment_intent::fields::field_presence(version),
+        ObjectType::Charge => charge::fields::field_presence(version),
+        ObjectType::Refund => refund::fields::field_presence(version),
+        ObjectType::PaymentMethod => payment_method::fields::field_presence(version),
+        ObjectType::InvoicePayment => invoice_payment::fields::field_presence(version),
         _ => panic!("object type {ty:?} has no renderer yet"),
     }
 }
@@ -287,7 +371,7 @@ mod tests {
 
     fn parse_synthetic(paths: &[&str], list: bool) -> Result<ExpandTree, ExpandError> {
         let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
-        ExpandTree::parse_with(synthetic, ObjectType::Customer, &paths, list)
+        ExpandTree::parse_with(synthetic, |_| &[], ObjectType::Customer, &paths, list)
     }
 
     /// The tree's paths, each as its nodes' keys joined by `/`, depth first.
@@ -311,7 +395,7 @@ mod tests {
             |ty: ObjectType| -> &'static [ExpandPath] { if ty == Customer { &OWNER } else { &[] } };
         let parse = |paths: &[&str], list: bool| {
             let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
-            ExpandTree::parse_with(of, Customer, &paths, list)
+            ExpandTree::parse_with(of, |_| &[], Customer, &paths, list)
         };
         // One segment.
         let tree = parse(&["gone"], false).unwrap();

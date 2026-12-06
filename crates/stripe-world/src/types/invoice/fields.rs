@@ -1,8 +1,9 @@
 //! Which invoice fields the default rendering carries (spec 13.2).
 //!
 //! Convention: a field the model may leave unset (`number`, the subscription, the
-//! status times, the customer copies) is `Present`, as for a finalized subscription invoice
-//! with every model field set. `Null` fields are null for every one.
+//! status times, the customer copies, acacia's paying intent and charge) is `Present`, as for
+//! a finalized subscription invoice with every model field set and a payment. `Null` fields
+//! are null for every one.
 
 use ductkit_stripe_schema::ApiVersion;
 
@@ -32,8 +33,7 @@ const ACACIA: &[(&str, Presence)] = &[
     ("automatic_tax", Present),
     ("automatically_finalizes_at", Present),
     ("billing_reason", Present),
-    // Until payment objects exist (Task 16).
-    ("charge", Null),
+    ("charge", Present),
     ("collection_method", Present),
     ("created", Present),
     ("currency", Present),
@@ -72,8 +72,7 @@ const ACACIA: &[(&str, Presence)] = &[
     ("on_behalf_of", Null),
     ("paid", Present),
     ("paid_out_of_band", Present),
-    // Until payment objects exist (Task 16).
-    ("payment_intent", Null),
+    ("payment_intent", Present),
     ("payment_settings", Present),
     ("period_end", Present),
     ("period_start", Present),

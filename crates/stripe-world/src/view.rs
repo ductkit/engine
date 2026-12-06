@@ -84,15 +84,34 @@ impl<'w> View<'w> {
         objs
     }
 
-    /// The live `child` objects of the `parent` object `parent_id`, in `order`.
-    pub fn children_in(
+    /// The live `child` objects that belong to the `parent` object `parent_id`, in creation
+    /// order: its children, or with `by` (`SubList::by`, `Embedded::by`) those whose list
+    /// filter `by` names it.
+    pub fn members(
         &self,
         parent: ObjectType,
         parent_id: &str,
         child: ObjectType,
+        by: Option<&str>,
+    ) -> Vec<Obj<'w>> {
+        let Some(by) = by else {
+            return self.children(parent, parent_id, child);
+        };
+        let mut objs = self.all(child);
+        objs.retain(|o| o.passes(self, by, parent_id) == Some(true));
+        objs
+    }
+
+    /// `members`, in `order`.
+    pub fn members_in(
+        &self,
+        parent: ObjectType,
+        parent_id: &str,
+        child: ObjectType,
+        by: Option<&str>,
         order: Order,
     ) -> Vec<Obj<'w>> {
-        let mut objs = self.children(parent, parent_id, child);
+        let mut objs = self.members(parent, parent_id, child, by);
         if order == Order::NewestFirst {
             objs.reverse();
         }

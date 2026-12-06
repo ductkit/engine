@@ -21,6 +21,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/subscriptions",
         required: &[],
         created: true,
+        lookups: &[],
     }),
     sublists: &[],
     filters: &["customer", "price", "status"],
@@ -37,6 +38,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         // Assumed (spec 9.2); H.11 checked only invoice lines.
         order: Order::CreationAsc,
         includable: false,
+        by: None,
     }],
     expand: &[
         ExpandPath {
@@ -47,11 +49,9 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "latest_invoice",
             target: Some(ObjectType::Invoice),
         },
-        // No payment method exists until Task 16, which sets the field and the target
-        // `Some(ObjectType::PaymentMethod)`; until then it is always null.
         ExpandPath {
             path: "default_payment_method",
-            target: None,
+            target: Some(ObjectType::PaymentMethod),
         },
         // The mock does not model Connect applications, sources, setup intents, schedules or
         // test clocks, and never sets `on_behalf_of`: always null.
