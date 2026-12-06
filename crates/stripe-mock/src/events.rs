@@ -12,7 +12,8 @@
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::{event_types, schema_fields};
 use ductkit_stripe_world::{
-    AccountId, EventRecord, ExpandTree, Found, ObjectKey, Origin, SimTime, Subject, World, render,
+    AccountId, EventRecord, ExpandTree, Found, ObjectKey, ObjectType, Origin, SimTime, Subject,
+    World, descriptor, render,
 };
 use serde_json::{Map, Value, json};
 
@@ -57,10 +58,27 @@ pub(crate) fn is_listed(_rec: &EventRecord, _now: SimTime) -> bool {
     true
 }
 
-/// Whether `version` has the event's type: an event of a type the version's event enum
-/// lacks is not served at it.
-pub(crate) fn in_version(rec: &EventRecord, version: ApiVersion) -> bool {
+/// Whether the event can be served at `version`: the version's event enum has its type and
+/// the version has its subject's object type. Otherwise it is neither listed nor
+/// retrievable at that version (the truth reads guard types the same way).
+pub(crate) fn served_at(rec: &EventRecord, version: ApiVersion) -> bool {
     event_types(version).iter().any(|t| t == rec.ty)
+        && has_subject(&rec.subject, version, |ty| descriptor(ty).since)
+}
+
+/// Whether `version` has the subject's object type, the first version of each type read
+/// from `since`.
+fn has_subject(
+    subject: &Subject,
+    version: ApiVersion,
+    since: impl Fn(ObjectType) -> ApiVersion,
+) -> bool {
+    match subject {
+        Subject::Object(key) => since(key.ty) <= version,
+        Subject::UpcomingInvoice { .. } => since(ObjectType::Invoice) <= version,
+        // The application is no object type of the registry.
+        Subject::Application => true,
+    }
 }
 
 /// Whether events of `ty` carry `previous_attributes` (D.4): `*.updated`, and the named
@@ -217,6 +235,31 @@ mod tests {
             })
         );
         assert_eq!(previous_attributes(&old, &old), json!({}));
+    }
+
+    #[test]
+    fn a_subject_type_newer_than_the_version_is_not_served() {
+        let key = ObjectKey {
+            scope: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ty: ObjectType::Customer,
+            id: "cus_1".into(),
+        };
+        let subject = Subject::Object(key);
+        let since_dahlia = |_| ApiVersion::Dahlia;
+        assert!(!has_subject(&subject, ApiVersion::Acacia, since_dahlia));
+        assert!(has_subject(&subject, ApiVersion::Dahlia, since_dahlia));
+        assert!(has_subject(&subject, ApiVersion::Endive, since_dahlia));
+        let upcoming = Subject::UpcomingInvoice {
+            subscription: "sub_1".into(),
+        };
+        let since_endive = |_| ApiVersion::Endive;
+        assert!(!has_subject(&upcoming, ApiVersion::Dahlia, since_endive));
+        assert!(has_subject(&upcoming, ApiVersion::Endive, since_endive));
+        assert!(has_subject(
+            &Subject::Application,
+            ApiVersion::Acacia,
+            since_endive
+        ));
     }
 
     #[test]

@@ -122,7 +122,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "request {id, idempotency_key} is filled for request-caused events, both null for \
+            "request.id is the run's request ID for request-caused events and null for \
              time-caused ones; livemode false",
             Tag::Calibrated("D.5"),
         ),
@@ -134,13 +134,35 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "the platform's own events carry context, its account ID, and no account",
+            "request.idempotency_key is always null: the mock takes no idempotency keys",
+            Tag::Assumed("the mock serves no writes, so no request carries a key"),
+        ),
+        claim(
+            "events.snapshot",
+            "the platform's own events carry context, its account ID, and no account, at the \
+             versions whose event schema has context",
             Tag::Calibrated("T.4"),
         ),
         claim(
+            "events.snapshot",
+            "at 2025-02-24.acacia events carry no context: its event schema has no such field",
+            Tag::Assumed("read from the acacia spec; not observed on Stripe"),
+        ),
+        claim(
             "events.list",
-            "a cursor naming no listed event is 404 resource_missing, No such notification",
+            "a cursor naming no listed event is 404 resource_missing",
             Tag::Calibrated("E.3"),
+        ),
+        claim(
+            "events.list",
+            "an unknown event cursor says No such notification, with the cursor's name as param",
+            Tag::Calibrated("T.6"),
+        ),
+        claim(
+            "events.list",
+            "an empty type or types[] value, a * anywhere but the end of a pattern, and a \
+             repeated type are each 400 with param type or types",
+            Tag::Assumed("Stripe's answer to malformed type patterns is unchecked"),
         ),
         claim(
             "events.list",
@@ -166,8 +188,18 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.retrieve",
-            "an unknown event ID is 404 resource_missing, No such event",
-            Tag::Assumed("E.3 saw the message for cursors only"),
+            "an unknown event ID is 404 resource_missing, No such notification, param id",
+            Tag::Calibrated("T.6"),
+        ),
+        claim(
+            "rest.retrieve",
+            "an unknown ID is 404 resource_missing, No such <object>, param id",
+            Tag::Calibrated("T.6"),
+        ),
+        claim(
+            "rest.list",
+            "an unknown cursor says No such <object>, with the cursor's name as param",
+            Tag::Calibrated("T.6"),
         ),
     ]
 }

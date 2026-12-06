@@ -357,4 +357,5 @@ Observed with the Stripe CLI on a sandbox (a German account that is not a Connec
 | T.3 | What does creating a customer's first pending invoice item send? | `customer.updated`, then `invoiceitem.created`. What changed on the customer was not read; the currency is the likely field. |
 | T.4 | What is `context` on the platform's own snapshot events? | The platform's account ID, on every event read; `account` is absent. |
 | T.5 | What is the status of a request naming an unknown account? | Not answered: the sandbox is not a Connect platform, so the error was 403 `platform_account_required`, not `account_invalid`. |
+| T.6 | What do a retrieve and a list cursor naming nothing answer? (2026-12-06) | 404 `resource_missing`, type `invalid_request_error`. Retrieve: `GET /v1/events/<unknown>` says `No such notification: 'evt_…'`; `GET /v1/customers/<unknown>` says `No such customer: '<id>'`; products likewise (`No such product: '<id>'`); `param` is `id` on each. An unknown list cursor: `param` is the cursor's name (`starting_after` or `ending_before`), message `No such customer: '<id>'` on `/v1/customers` and `No such notification: '<id>'` on `/v1/events`. |
 

@@ -285,6 +285,7 @@ async fn deleted_product_is_404_resource_missing() {
     assert_eq!(error["type"], "invalid_request_error");
     assert_eq!(error["code"], "resource_missing");
     assert_eq!(error["message"], format!("No such product: '{id}'"));
+    assert_eq!(error["param"], "id");
     assert!(page_all(&m, "/v1/products").await.is_empty());
 
     let r = get(&m, "/v1/customers/cus_nothing").await;
@@ -292,6 +293,8 @@ async fn deleted_product_is_404_resource_missing() {
     let body = json(r).await;
     assert_eq!(body["error"]["message"], "No such customer: 'cus_nothing'");
     assert_eq!(body["error"]["code"], "resource_missing");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["param"], "id");
     assert_valid(&m);
 }
 
@@ -334,7 +337,9 @@ async fn unknown_cursor_is_404() {
         let body = json(r).await;
         let error = error_of(&body);
         assert_eq!(error["code"], "resource_missing");
+        assert_eq!(error["type"], "invalid_request_error");
         assert_eq!(error["param"], param);
+        assert_eq!(error["message"], format!("No such customer: '{id}'"));
     }
 }
 

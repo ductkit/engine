@@ -5,8 +5,11 @@
 //! - Newest first by `created` in whole seconds, ties by timeline ordinal, later first.
 //! - Filters: `type` or `types[]` (at most 20; a trailing `*` matches a prefix; both together
 //!   is 400, E.4), `created`, `delivery_success`. Paging as every list (`api/list.rs`).
-//! - Only the platform's events, listed ones only (E.5); a cursor or ID naming no listed
-//!   event is 404 `resource_missing` (E.3).
+//! - Only the platform's events, listed ones only (E.5), of a type the rendered version's
+//!   event enum has and about an object type that version has; a cursor or ID naming no
+//!   such event is 404 `resource_missing`, "No such notification" (E.3, T.6).
+//! - Malformed patterns are 400 (assumed): an empty `type` or `types[]` value, a `*`
+//!   anywhere but the end, a repeated `type`.
 
 use std::cmp::Reverse;
 
@@ -19,7 +22,7 @@ use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::RenderedAt;
 use crate::api::list::{Created, Cursor, Paging, cut, decode};
-use crate::events::{in_version, is_listed, render_snapshot};
+use crate::events::{is_listed, render_snapshot, served_at};
 use crate::handle::Shared;
 
 /// The most types `types[]` takes.
@@ -49,7 +52,15 @@ impl EventsParams {
                 continue;
             }
             match key.as_str() {
-                "type" => single = Some(value.clone()),
+                "type" => {
+                    if single.is_some() {
+                        return Err(ApiError::invalid_value(
+                            "type",
+                            "You may only specify type once.".to_string(),
+                        ));
+                    }
+                    single = Some(pattern("type", value)?);
+                }
                 "delivery_success" => {
                     delivery_success = Some(match value.as_str() {
                         "true" => true,
@@ -57,7 +68,9 @@ impl EventsParams {
                         _ => return Err(ApiError::invalid_boolean(key, value)),
                     });
                 }
-                k if is_array_key(k, "types") => types.get_or_insert_default().push(value.clone()),
+                k if is_array_key(k, "types") => {
+                    types.get_or_insert_default().push(pattern("types", value)?)
+                }
                 "types" => {
                     return Err(ApiError::invalid_value(
                         "types",
@@ -105,6 +118,24 @@ impl EventsParams {
     }
 }
 
+/// `value` as a type pattern of `param`: a type name, or a prefix ending in `*`. An empty
+/// value or a `*` anywhere but the end is a 400.
+fn pattern(param: &str, value: &str) -> Result<String, ApiError> {
+    if value.is_empty() {
+        return Err(ApiError::invalid_value(
+            param,
+            format!("Invalid {param}: an event type must not be empty."),
+        ));
+    }
+    if value.find('*').is_some_and(|i| i != value.len() - 1) {
+        return Err(ApiError::invalid_value(
+            param,
+            format!("Invalid {param}: '{value}'. A wildcard `*` may only end a type."),
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// `key` is `name[]` or `name[<index>]`.
 fn is_array_key(key: &str, name: &str) -> bool {
     key.strip_prefix(name)
@@ -138,8 +169,8 @@ fn order_key(rec: &EventRecord) -> (i64, u64) {
     (rec.created.unix_seconds(), rec.ordinal)
 }
 
-/// The events served at the config's version: the platform's, listed now, of a type the
-/// version has.
+/// The events served at the config's version: the platform's, listed now, that the version
+/// can show (`served_at`). Listing, cursors and retrieve all read through this.
 fn listed<'w>(world: &'w World, shared: &Shared) -> impl Iterator<Item = &'w EventRecord> {
     let now = world.now();
     let version = shared.api_version;
@@ -147,7 +178,7 @@ fn listed<'w>(world: &'w World, shared: &Shared) -> impl Iterator<Item = &'w Eve
     world
         .events()
         .iter()
-        .filter(move |r| r.scope == scope && is_listed(r, now) && in_version(r, version))
+        .filter(move |r| r.scope == scope && is_listed(r, now) && served_at(r, version))
 }
 
 /// `GET /v1/events`.
@@ -201,7 +232,7 @@ pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Respon
         listed(world, shared)
             .find(|r| r.id == id)
             .map(|r| render_snapshot(world, r, shared.api_version, PENDING_WEBHOOKS))
-            .ok_or_else(|| ApiError::resource_missing("event", id, "id"))
+            .ok_or_else(|| ApiError::resource_missing("notification", id, "id"))
     };
     respond(shared, body)
 }
@@ -229,6 +260,25 @@ mod tests {
         assert!(type_matches("customer.*", "customer.subscription.created"));
         assert!(type_matches("*", "price.updated"));
         assert!(!type_matches("customer.*", "price.updated"));
+    }
+
+    #[test]
+    fn malformed_patterns_are_refused() {
+        for (param, value) in [
+            ("type", ""),
+            ("types", ""),
+            ("type", "*.created"),
+            ("types", "customer.*.x"),
+            ("type", "**"),
+        ] {
+            let e = pattern(param, value).unwrap_err();
+            assert_eq!(e.status, 400, "{param}={value}");
+            assert_eq!(e.kind, "invalid_request_error");
+            assert_eq!(e.param.as_deref(), Some(param));
+        }
+        for value in ["*", "customer.*", "customer.created"] {
+            assert_eq!(pattern("type", value).unwrap(), value);
+        }
     }
 
     #[test]

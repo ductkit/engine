@@ -429,6 +429,26 @@ async fn type_with_types_is_400() {
     assert_eq!(all.len(), 1);
     let none = ids(&json(get(&m, "/v1/events?delivery_success=true").await).await);
     assert!(none.is_empty());
+    // Malformed patterns are refused, naming the parameter.
+    for (query, param) in [
+        ("type=", "type"),
+        ("types[]=", "types"),
+        ("type=*.created", "type"),
+        (
+            "types[]=customer.created&types[]=cus*tomer.created",
+            "types",
+        ),
+        ("type=customer.created&type=customer.updated", "type"),
+    ] {
+        let r = get(&m, &format!("/v1/events?{query}")).await;
+        assert_eq!(r.status(), 400, "{query}");
+        let body = json(r).await;
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{query}");
+        assert_eq!(body["error"]["param"], param, "{query}");
+    }
+    // `*` alone matches every type.
+    let all = ids(&json(get(&m, "/v1/events?type=*").await).await);
+    assert_eq!(all.len(), 1);
     // Unknown parameters are refused.
     let r = get(&m, "/v1/events?object=customer").await;
     assert_eq!(r.status(), 400);
@@ -489,6 +509,7 @@ async fn cursor_must_name_a_listed_event() {
             assert_eq!(r.status(), 404, "{param}={id}");
             let body = json(r).await;
             assert_eq!(body["error"]["code"], "resource_missing");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
             assert_eq!(
                 body["error"]["message"],
                 format!("No such notification: '{id}'")
@@ -499,7 +520,12 @@ async fn cursor_must_name_a_listed_event() {
     let r = get(&m, "/v1/events/evt_nothing").await;
     assert_eq!(r.status(), 404);
     let body = json(r).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "resource_missing");
+    assert_eq!(
+        body["error"]["message"],
+        "No such notification: 'evt_nothing'"
+    );
     assert_eq!(body["error"]["param"], "id");
     // A listed event is a cursor.
     let first = m.event_timeline()[0].id.clone();
