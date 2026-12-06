@@ -67,6 +67,10 @@ pub struct TypeDescriptor {
     pub filters: &'static [&'static str],
     /// Whether the object matches list filter `param` = `value`; `None`: bad value.
     pub filter: fn(&Object, param: &str, value: &str) -> Option<bool>,
+    /// Whether `value` is acceptable for list filter `param`, judged without an object, so
+    /// a list refuses a bad value even when it has nothing to list. Shares its value parsing
+    /// with `filter`.
+    pub filter_value: fn(param: &str, value: &str) -> bool,
     /// Whether the object is listed when no filter says otherwise.
     pub default_visible: fn(&Object) -> bool,
     pub has_created: bool,

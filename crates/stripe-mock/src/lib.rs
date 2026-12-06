@@ -9,7 +9,7 @@ mod handle;
 
 use std::fmt;
 
-pub use config::{ApiConfig, ClockConfig, ClockMode, Config, PayloadsConfig};
+pub use config::{ApiConfig, ClockConfig, ClockMode, Config, MAX_SPEED, PayloadsConfig};
 pub use ductkit_stripe_schema::ApiVersion;
 pub use ductkit_stripe_world::{
     AccountId, Claim, ClockError, Flow, FlowError, FlowRun, HistoryConfig, Rates, SimTime, Tag,

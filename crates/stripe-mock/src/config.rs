@@ -10,6 +10,9 @@ use serde_path_to_error::Segment;
 
 use crate::MockError;
 
+/// The largest `clock.speed`: simulated seconds per real second.
+pub const MAX_SPEED: f64 = 1_000_000.0;
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -138,30 +141,56 @@ impl Config {
 
     /// Checks what the types alone cannot.
     pub fn validate(&self) -> Result<(), MockError> {
-        let r = &self.rates;
+        // Exhaustive, with no `..`: a field added to `Rates` must be validated here.
+        let Rates {
+            create_customer,
+            update_customer,
+            delete_customer,
+            create_product,
+            update_product,
+            archive_product,
+            delete_product,
+            create_price,
+            update_price,
+            archive_price,
+            start_subscription,
+            cancel_subscription,
+            update_subscription,
+            one_off_invoice,
+            update_invoice,
+            create_invoice_item,
+            delete_invoice_item,
+            one_off_payment,
+            refund,
+            detach_payment_method,
+            checkout,
+            payment_failure_probability,
+            retry_schedule: _,
+        } = &self.rates;
         for (name, rate) in [
-            ("create_customer", r.create_customer),
-            ("update_customer", r.update_customer),
-            ("delete_customer", r.delete_customer),
-            ("create_product", r.create_product),
-            ("update_product", r.update_product),
-            ("archive_product", r.archive_product),
-            ("delete_product", r.delete_product),
-            ("create_price", r.create_price),
-            ("update_price", r.update_price),
-            ("archive_price", r.archive_price),
-            ("start_subscription", r.start_subscription),
-            ("cancel_subscription", r.cancel_subscription),
-            ("update_subscription", r.update_subscription),
-            ("one_off_invoice", r.one_off_invoice),
-            ("update_invoice", r.update_invoice),
-            ("create_invoice_item", r.create_invoice_item),
-            ("delete_invoice_item", r.delete_invoice_item),
-            ("one_off_payment", r.one_off_payment),
-            ("refund", r.refund),
-            ("detach_payment_method", r.detach_payment_method),
-            ("checkout", r.checkout),
+            ("create_customer", create_customer),
+            ("update_customer", update_customer),
+            ("delete_customer", delete_customer),
+            ("create_product", create_product),
+            ("update_product", update_product),
+            ("archive_product", archive_product),
+            ("delete_product", delete_product),
+            ("create_price", create_price),
+            ("update_price", update_price),
+            ("archive_price", archive_price),
+            ("start_subscription", start_subscription),
+            ("cancel_subscription", cancel_subscription),
+            ("update_subscription", update_subscription),
+            ("one_off_invoice", one_off_invoice),
+            ("update_invoice", update_invoice),
+            ("create_invoice_item", create_invoice_item),
+            ("delete_invoice_item", delete_invoice_item),
+            ("one_off_payment", one_off_payment),
+            ("refund", refund),
+            ("detach_payment_method", detach_payment_method),
+            ("checkout", checkout),
         ] {
+            let rate = *rate;
             if !rate.is_finite() || rate < 0.0 {
                 return invalid(
                     &format!("rates.{name}"),
@@ -169,7 +198,7 @@ impl Config {
                 );
             }
         }
-        let p = r.payment_failure_probability;
+        let p = *payment_failure_probability;
         if !(0.0..=1.0).contains(&p) {
             return invalid(
                 "rates.payment_failure_probability",
@@ -184,10 +213,10 @@ impl Config {
             );
         }
         let speed = self.clock.speed;
-        if !speed.is_finite() || speed <= 0.0 {
+        if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
             return invalid(
                 "clock.speed",
-                format!("must be a finite number > 0, got {speed}"),
+                format!("must be a finite number > 0 and at most {MAX_SPEED}, got {speed}"),
             );
         }
         if self.api.keys.is_empty() {

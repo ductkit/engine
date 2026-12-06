@@ -152,6 +152,24 @@ fn advance_to_the_past_is_an_error() {
 }
 
 #[test]
+fn advance_too_far_is_an_error() {
+    let mut w = world(Rates {
+        create_customer: 30.0,
+        ..Rates::default()
+    });
+    let limit = w.time_limit();
+    assert!(limit > START.plus(Duration::from_secs(999 * 365 * 86_400)));
+    let target = SimTime(i64::MAX);
+    assert_eq!(
+        w.advance_to(target),
+        Err(ClockError::TooFar { now: START, target })
+    );
+    assert_eq!(w.now(), START);
+    let message = w.advance_to(target).unwrap_err().to_string();
+    assert!(message.contains("1,000 years"), "{message}");
+}
+
+#[test]
 fn advance_to_now_is_a_noop() {
     let rates = Rates {
         create_customer: 30.0,

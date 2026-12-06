@@ -179,7 +179,7 @@ fn validate_rejects_bad_values() {
         c.rates.payment_failure_probability = p;
         assert_eq!(invalid_key(c), "rates.payment_failure_probability", "{p}");
     }
-    for speed in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    for speed in [0.0, -1.0, f64::NAN, f64::INFINITY, 1_000_001.0] {
         let mut c = base();
         c.clock.speed = speed;
         assert_eq!(invalid_key(c), "clock.speed", "{speed}");
@@ -197,6 +197,7 @@ fn validate_rejects_bad_values() {
     let mut c = base();
     c.rates.payment_failure_probability = 1.0;
     c.rates.create_customer = 0.0;
+    c.clock.speed = ductkit_stripe_mock::MAX_SPEED;
     c.validate().unwrap();
 }
 

@@ -22,6 +22,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     sublists: &[],
     filters: &["active", "product", "type", "currency"],
     filter,
+    filter_value,
     default_visible: |_| true,
     has_created: true,
     embedded: &[],
@@ -34,16 +35,34 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     scope_object: false,
 };
 
+/// The `type` filter's value: whether it asks for recurring prices.
+fn recurring(value: &str) -> Option<bool> {
+    match value {
+        "one_time" => Some(false),
+        "recurring" => Some(true),
+        _ => None,
+    }
+}
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        "active" => parse_bool(value).is_some(),
+        "type" => recurring(value).is_some(),
+        // Free text.
+        "product" | "currency" => !value.is_empty(),
+        _ => false,
+    }
+}
+
 fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
     let p = Price::of(o).expect("price filter applied to another type");
+    if !filter_value(param, value) {
+        return None;
+    }
     match param {
         "active" => parse_bool(value).map(|v| p.active == v),
         "product" => Some(p.product == value),
-        "type" => match value {
-            "one_time" => Some(p.recurring.is_none()),
-            "recurring" => Some(p.recurring.is_some()),
-            _ => None,
-        },
+        "type" => recurring(value).map(|r| p.recurring.is_some() == r),
         "currency" => Some(p.currency == value),
         _ => panic!("price has no list filter {param:?}"),
     }

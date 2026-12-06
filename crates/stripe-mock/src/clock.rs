@@ -42,9 +42,11 @@ impl Clock {
     pub(crate) fn catch_up(&self, world: &mut World) {
         let Some(wall) = &self.wall else { return };
         let elapsed = wall.real.elapsed().as_secs_f64() * wall.speed;
+        // Never past the world's limit: the generator would run toward it forever.
         let target = wall
             .sim
-            .plus(Duration::try_from_secs_f64(elapsed).unwrap_or(Duration::MAX));
+            .plus(Duration::try_from_secs_f64(elapsed).unwrap_or(Duration::MAX))
+            .min(world.time_limit());
         if target > world.now() {
             world
                 .advance_to(target)

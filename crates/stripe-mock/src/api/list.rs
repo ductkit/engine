@@ -86,7 +86,13 @@ impl ListParams {
                 "created[gte]" if d.has_created => created.gte = Some(integer()?),
                 "created[lt]" if d.has_created => created.lt = Some(integer()?),
                 "created[lte]" if d.has_created => created.lte = Some(integer()?),
-                k if d.filters.contains(&k) => filters.push((key.clone(), value.clone())),
+                k if d.filters.contains(&k) => {
+                    // Judged before any object is read, so an empty list refuses it too.
+                    if !(d.filter_value)(key, value) {
+                        return Err(bad_filter_value(key, value));
+                    }
+                    filters.push((key.clone(), value.clone()));
+                }
                 // Unknown, or listed by the spec but not implemented: never ignored.
                 _ => return Err(ApiError::parameter_unknown(key)),
             }
@@ -117,6 +123,10 @@ impl ListParams {
             filters,
         })
     }
+}
+
+fn bad_filter_value(param: &str, value: &str) -> ApiError {
+    ApiError::invalid_value(param, format!("Invalid value for {param}: '{value}'"))
 }
 
 fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
@@ -161,12 +171,8 @@ pub(crate) fn page<'w>(
         for (param, value) in &p.filters {
             match obj.passes(param, value) {
                 Some(ok) => pass &= ok,
-                None => {
-                    return Err(ApiError::invalid_value(
-                        param,
-                        format!("Invalid value for {param}: '{value}'"),
-                    ));
-                }
+                // `filter_value` accepted it at parse time; the two share their parsing.
+                None => return Err(bad_filter_value(param, value)),
             }
         }
         if pass && !p.created.is_empty() && !p.created.matches(created_at(world, &obj)) {
@@ -246,6 +252,7 @@ mod tests {
             ("expand[]=data.x", Some("parameter_unknown")),
             ("test_clock=clock_1", Some("parameter_unknown")),
             ("starting_after=a&ending_before=b", None),
+            ("email=", None),
         ] {
             let e = ListParams::parse(customer(), &pairs(q)).unwrap_err();
             assert_eq!(e.status, 400, "{q}");
@@ -283,6 +290,7 @@ mod tests {
             sublists: &[],
             filters: &["owner"],
             filter: |_, _, _| Some(true),
+            filter_value: |_, _| true,
             default_visible: |_| true,
             has_created: false,
             embedded: &[],

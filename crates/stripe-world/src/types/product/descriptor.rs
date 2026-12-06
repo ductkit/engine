@@ -20,6 +20,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     sublists: &[],
     filters: &["active"],
     filter,
+    filter_value,
     default_visible: |_| true,
     has_created: true,
     embedded: &[],
@@ -29,6 +30,13 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     events: &["product.created", "product.updated", "product.deleted"],
     scope_object: false,
 };
+
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        "active" => parse_bool(value).is_some(),
+        _ => false,
+    }
+}
 
 fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
     let p = Product::of(o).expect("product filter applied to another type");

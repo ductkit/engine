@@ -5,7 +5,9 @@ mod common;
 use std::time::Duration;
 
 use common::{get, get_with, json, mock, page_all, send};
-use ductkit_stripe_mock::{ApiVersion, ClockMode, Config, Flow, MockError, MockStripe, Rates};
+use ductkit_stripe_mock::{
+    ApiVersion, ClockError, ClockMode, Config, Flow, MockError, MockStripe, Rates, SimTime,
+};
 use ductkit_stripe_schema::validator::validate_response;
 use serde_json::Value;
 
@@ -385,6 +387,49 @@ async fn malformed_input_is_a_400_not_a_500() {
 }
 
 #[tokio::test]
+async fn a_bad_filter_value_is_400_on_an_empty_list() {
+    let m = mock(config()).await;
+    for path in [
+        "/v1/products?active=maybe",
+        "/v1/prices?type=bogus",
+        "/v1/prices?active=1",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        let error = error_of(&body);
+        assert_eq!(error["type"], "invalid_request_error", "{path}");
+        let param = path.split(['?', '=']).nth(1).unwrap();
+        assert_eq!(error["param"], param, "{path}");
+    }
+    // Good values on the same empty lists.
+    for path in ["/v1/products?active=false", "/v1/prices?type=recurring"] {
+        assert_eq!(get(&m, path).await.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn odd_retrieve_paths_get_an_error_envelope() {
+    let m = mock(config()).await;
+    // Invalid percent-encoding: the ID does not decode.
+    let r = get(&m, "/v1/customers/%FF").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(error_of(&json(r).await)["type"], "invalid_request_error");
+    // An encoded slash is part of the ID, which names nothing.
+    let r = get(&m, "/v1/customers/cus_a%2Fb").await;
+    assert_eq!(r.status(), 404);
+    let body = json(r).await;
+    assert_eq!(error_of(&body)["code"], "resource_missing");
+    assert_eq!(body["error"]["message"], "No such customer: 'cus_a/b'");
+    // Trailing slashes.
+    for path in ["/v1/customers/", "/v1/customers/cus_a/"] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        error_of(&json(r).await);
+    }
+}
+
+#[tokio::test]
 async fn unknown_paths_are_404() {
     let m = mock(config()).await;
     for path in ["/v1/nothing_here", "/v1/charges", "/"] {
@@ -453,6 +498,41 @@ async fn clock_misuse_is_an_error() {
         .await
         .unwrap();
     assert_eq!(m.now(), now.plus(Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn a_step_too_far_is_an_error() {
+    let mut c = config();
+    c.rates.create_customer = 30.0;
+    let m = mock(c).await;
+    let now = m.now();
+    let err = m.step(Duration::MAX).await.unwrap_err();
+    assert!(
+        matches!(err, MockError::Clock(ClockError::TooFar { .. })),
+        "{err:?}"
+    );
+    assert_eq!(m.now(), now);
+    let err = m.advance_to(SimTime(i64::MAX)).await.unwrap_err();
+    assert!(matches!(err, MockError::Clock(ClockError::TooFar { .. })));
+    assert_eq!(m.now(), now);
+}
+
+#[tokio::test]
+async fn wall_clock_catch_up_stops_at_the_limit() {
+    let mut c = config();
+    c.clock.mode = ClockMode::Wall;
+    c.clock.speed = ductkit_stripe_mock::MAX_SPEED;
+    // Start a few seconds of real time at full speed short of the 1,000-year limit.
+    c.clock.start = SimTime(0);
+    let m = mock(c).await;
+    let limit = SimTime(0).plus(Duration::from_secs(1_000 * 365 * 86_400));
+    m.advance_to(limit.minus(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(m.now(), limit);
+    let err = m.step(Duration::from_secs(1)).await.unwrap_err();
+    assert!(matches!(err, MockError::Clock(ClockError::TooFar { .. })));
 }
 
 #[tokio::test]

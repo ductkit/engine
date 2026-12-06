@@ -25,8 +25,20 @@ pub enum TaskClass {
 /// Why the clock did not move.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClockError {
-    InThePast { now: SimTime, target: SimTime },
+    InThePast {
+        now: SimTime,
+        target: SimTime,
+    },
+    /// The target is later than the clock's limit, `World::time_limit`.
+    TooFar {
+        now: SimTime,
+        target: SimTime,
+    },
 }
+
+/// How far past the configured start the clock may go: 1,000 years.
+pub(crate) const TIME_SPAN: std::time::Duration =
+    std::time::Duration::from_secs(1_000 * 365 * 86_400);
 
 impl fmt::Display for ClockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,6 +48,12 @@ impl fmt::Display for ClockError {
                 "cannot move the clock into the past: it is {}, the target is {}",
                 now.rfc3339_millis(),
                 target.rfc3339_millis()
+            ),
+            ClockError::TooFar { now, target } => write!(
+                f,
+                "cannot move the clock that far: it is {}, the target is {} ms since the epoch,                  more than 1,000 years after the start",
+                now.rfc3339_millis(),
+                target.0
             ),
         }
     }
@@ -180,9 +198,20 @@ impl World {
                 target: t,
             });
         }
+        if t > self.time_limit() {
+            return Err(ClockError::TooFar {
+                now: self.now,
+                target: t,
+            });
+        }
         self.run_due(t);
         self.now = t;
         Ok(())
+    }
+
+    /// The latest time the clock may reach: 1,000 years after the configured start.
+    pub fn time_limit(&self) -> SimTime {
+        self.config.start.plus(TIME_SPAN)
     }
 
     /// The due time of the earliest runnable task or generator draw: while activity is off,

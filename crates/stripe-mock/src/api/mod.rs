@@ -9,6 +9,7 @@ mod resources;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, RawQuery, Request, State};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -29,9 +30,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                 get(
                     move |State(s): State<Arc<Shared>>,
                           Extension(served): Extension<Served>,
-                          Path(id): Path<String>,
+                          id: Result<Path<String>, PathRejection>,
                           RawQuery(q): RawQuery| async move {
-                        resources::retrieve(&s, d, served, &id, q.as_deref())
+                        match id {
+                            Ok(Path(id)) => resources::retrieve(&s, d, served, &id, q.as_deref()),
+                            Err(_) => ApiError::invalid_path().into_response(),
+                        }
                     },
                 ),
             );

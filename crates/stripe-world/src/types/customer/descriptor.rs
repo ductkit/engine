@@ -19,6 +19,7 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     sublists: &[],
     filters: &["email"],
     filter,
+    filter_value,
     default_visible: |_| true,
     has_created: true,
     embedded: &[],
@@ -28,8 +29,19 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     scope_object: false,
 };
 
+fn filter_value(param: &str, value: &str) -> bool {
+    match param {
+        // Free text.
+        "email" => !value.is_empty(),
+        _ => false,
+    }
+}
+
 fn filter(o: &Object, param: &str, value: &str) -> Option<bool> {
     let c = Customer::of(o).expect("customer filter applied to another type");
+    if !filter_value(param, value) {
+        return None;
+    }
     match param {
         "email" => Some(c.email.as_deref() == Some(value)),
         _ => panic!("customer has no list filter {param:?}"),

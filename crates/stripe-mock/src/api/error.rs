@@ -76,6 +76,14 @@ impl ApiError {
         )
     }
 
+    /// An ID in the path that does not decode, such as invalid percent-encoding.
+    pub(crate) fn invalid_path() -> ApiError {
+        ApiError::invalid_request(
+            StatusCode::BAD_REQUEST,
+            "The ID in the request path is not valid: it does not decode to UTF-8.".to_string(),
+        )
+    }
+
     /// `No such <object>: '<id>'`, naming `param` if a parameter held the ID.
     pub(crate) fn resource_missing(object: &str, id: &str, param: &str) -> ApiError {
         ApiError::invalid_request(StatusCode::NOT_FOUND, format!("No such {object}: '{id}'"))
