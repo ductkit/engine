@@ -1,0 +1,14 @@
+[package]
+name = "ductkit-stripe-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+hex.workspace = true
