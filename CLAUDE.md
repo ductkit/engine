@@ -10,7 +10,7 @@ The Stripe mock is being rebuilt as four crates (design: `docs/2026-12-06-stripe
 
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions, their vendored OpenAPI specs (`openapi/`), and the Rust types generated from them (`src/generated/`, shapes shared between versions).
 - `crates/stripe-codegen` (package `ductkit-stripe-codegen`) — generates `stripe-schema`'s `src/generated/` from the specs.
-- `ductkit-stripe-world` (planned) — the simulated Stripe state.
+- `crates/stripe-world` (package `ductkit-stripe-world`) — the simulated Stripe state: world time, named random streams, delay distributions and IDs so far.
 - `ductkit-stripe-mock` (planned) — the mock server and test fixture.
 
 The first Stripe mock (v1) was removed; it is preserved at git tag `stripe-mock-v1`.

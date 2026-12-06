@@ -1,0 +1,16 @@
+[package]
+name = "ductkit-stripe-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
