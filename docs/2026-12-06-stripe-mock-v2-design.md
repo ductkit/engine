@@ -408,7 +408,11 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 
 ### 9.4 Thin events
 
-- Fields: `id` (`evt_test_`, 55 characters, E.8), `object: "v2.core.event"`, `type`, `created` (ISO 8601 with milliseconds, D.8), `livemode`, `context`, `related_object {id, type, url}`, `reason` for request-caused steps (D.8). `GET /v2/core/events/{id}` adds `snapshot_event` (D.9). D.9 saw `changes: null` and `data: null`; the schema allows neither as `null`, so both keys are left out, and no `changes` content is generated. **[C]**
+- Fields: `id` (`evt_test_`, 55 characters, E.8), `object: "v2.core.event"`, `type`, `created` (ISO 8601 with milliseconds, D.8), `livemode`, `context`, `related_object {id, type, url}`, `reason` (D.8).
+- The API body follows what Stripe serves (T.7), and its shape depends on the API version: `data: null` and `reason` (null unless a request caused the step) at every version; `changes: null` from `2026-08-26.dahlia`; `snapshot_event` from `2026-11-18.endive`. List items and the retrieve body have the same shape. `idempotency_key` is `""` when the request sent none. No `changes` content is generated. The schema allows none of `changes`, `data`, `reason` as `null`, so the validator carries a reviewed allowance for them (13.1). This replaces the first draft's call to leave the null keys out, which D.9 and then T.7 showed does not match Stripe. **[C]**
+- Both `/v2/core/events` endpoints answer at every supported API version (T.7). Error bodies have the v2 shape: `{error: {code, message, invalid_fields?}}` (T.7).
+- A webhook notification keeps the D.8 shape.
+- Thin-only event types, such as `v1.product.deactivated` (T.7, C.12), are not modelled.
 - `context` is the platform's account ID for platform events and `{platform}/{account}` for a connected account's (D.6, D.9); in a delivery it is the bare account ID (F.1).
 - `GET /v2/core/events`: `types`, `object_id`, `created`, `limit`, paging by `next_page_url` (E.6). Ordered by `created` in milliseconds. **[C]**
 - A registry test fetches `related_object.url` of every thin event type with the event's context and requires 200, a stub, or 404 for a deleted object, never another error.
@@ -542,7 +546,7 @@ Every fault defaults to off. **[C]** Distribution defaults follow v1's values.
 
 - Renderers return generated types, so shape errors are compile errors per version.
 - An independent validator reads the vendored spec files and checks every body the mock serves during any test, at the version it was served in: responses, event payloads, webhook bodies. It is installed in the test build of the HTTP layer and the delivery sender, so no test has to remember to call it. **[C]**
-- Reviewed allowances, kept as one list: `invoice.upcoming` has no `id`; `total_count` on embedded lists.
+- Reviewed allowances, kept as one list: `invoice.upcoming` has no `id`; `total_count` on embedded lists; null `changes`, `data` and `reason` on `v2.core.event` (T.7).
 
 ### 13.2 Field presence
 
