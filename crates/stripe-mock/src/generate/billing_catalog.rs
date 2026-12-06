@@ -119,10 +119,69 @@ pub(crate) fn archive(engine: &mut Engine, t: ObjectType, id: &str, cause: &Caus
         other => panic!("{other:?} cannot be archived here"),
     };
     done.expect("archiving a live object");
+    if t == ObjectType::TaxRate {
+        sync_tax_rate_copies(engine, id, cause);
+    }
 }
 
-/// Deletes a coupon: its active promotion codes are deactivated first (discounts that use
-/// the coupon outlive it).
+/// The copies of the tax rate `id` embedded in subscriptions and draft invoices follow the
+/// live rate, with no event (calibration K.8). A finalized invoice keeps its copy.
+fn sync_tax_rate_copies(engine: &mut Engine, id: &str, cause: &Cause) {
+    let Some(rate) = engine.latest_obj::<stripe::TaxRate>(ObjectType::TaxRate, id) else {
+        return;
+    };
+    let holders = |engine: &Engine, t: ObjectType| -> Vec<String> {
+        engine
+            .store()
+            .in_creation_order(t)
+            .into_iter()
+            .filter(|o| {
+                !o.deleted
+                    && (t != ObjectType::Invoice || o.latest.state["status"] == "draft")
+                    && o.latest.state["default_tax_rates"]
+                        .as_array()
+                        .is_some_and(|rates| rates.iter().any(|r| r["id"] == id))
+            })
+            .map(|o| o.latest.object_id.clone())
+            .collect()
+    };
+    for sub in holders(engine, ObjectType::Subscription) {
+        let _ = engine.update_obj::<stripe::Subscription>(
+            ObjectType::Subscription,
+            &sub,
+            |s| {
+                for r in s.default_tax_rates.iter_mut().flatten().flatten() {
+                    if r.id == id {
+                        *r = rate.clone();
+                    }
+                }
+            },
+            cause.clone(),
+            ChangeKind::Updated,
+            &[],
+        );
+    }
+    for invoice in holders(engine, ObjectType::Invoice) {
+        let _ = engine.update_obj::<stripe::Invoice>(
+            ObjectType::Invoice,
+            &invoice,
+            |i| {
+                for r in &mut i.default_tax_rates {
+                    if r.id == id {
+                        *r = rate.clone();
+                    }
+                }
+            },
+            cause.clone(),
+            ChangeKind::Updated,
+            &[],
+        );
+    }
+}
+
+/// Deletes a coupon (`coupon.deleted`, the only event; calibration A.20). With no event,
+/// its active promotion codes become inactive and the live discounts made from it
+/// disappear (a subscription's `discounts` becomes empty).
 fn delete_coupon_now(engine: &mut Engine, id: &str, cause: &Cause) {
     let codes: Vec<String> = active_of(engine, ObjectType::PromotionCode)
         .into_iter()
@@ -133,7 +192,30 @@ fn delete_coupon_now(engine: &mut Engine, id: &str, cause: &Cause) {
         })
         .collect();
     for code in codes {
-        archive(engine, ObjectType::PromotionCode, &code, cause);
+        engine
+            .update_obj::<stripe::PromotionCode>(
+                ObjectType::PromotionCode,
+                &code,
+                |p| p.active = false,
+                cause.clone(),
+                ChangeKind::Archived,
+                &[],
+            )
+            .expect("archiving a live promotion code");
+    }
+    let discounts: Vec<String> = engine
+        .store()
+        .live_ids(ObjectType::Discount)
+        .iter()
+        .filter(|di| {
+            engine
+                .latest(ObjectType::Discount, di)
+                .is_some_and(|u| u.state["source"]["coupon"].as_str() == Some(id))
+        })
+        .cloned()
+        .collect();
+    for di in discounts {
+        crate::generate::discounts::drop_silently(engine, &di, cause);
     }
     engine
         .delete(

@@ -81,6 +81,9 @@ async fn fee_setup() -> (MockStripe, String, String, String) {
     let charge = only_id(&caused(&m, &cause), ObjectType::Charge);
     let fees = json(&m, &format!("/v1/application_fees?charge={charge}")).await;
     let fee = fees["data"][0]["id"].as_str().unwrap().to_string();
+    // Calibration A.30: the charge names its fee and balance transaction in the
+    // `charge.updated` a few seconds after it succeeds.
+    m.step(Duration::from_secs(4)).await.unwrap();
     (m, acct, charge, fee)
 }
 
@@ -93,6 +96,10 @@ async fn direct_charge_carries_application_fee() {
     let charge = only_id(&mine, ObjectType::Charge);
     let pi = only_id(&mine, ObjectType::PaymentIntent);
 
+    // Calibration A.30: `charge.succeeded` shows no fee yet; `charge.updated` names it.
+    let ch = json_as(&m, &format!("/v1/charges/{charge}"), &acct).await;
+    assert_eq!(ch["application_fee"], Value::Null);
+    m.step(Duration::from_secs(4)).await.unwrap();
     // The account's payment objects carry the fee.
     let ch = json_as(&m, &format!("/v1/charges/{charge}"), &acct).await;
     assert_eq!(ch["application_fee_amount"], 100);
@@ -232,6 +239,7 @@ async fn platform_charges_never_carry_fees() {
     let mine = caused(&m, &cause);
     let charge = only_id(&mine, ObjectType::Charge);
     let pi = only_id(&mine, ObjectType::PaymentIntent);
+    m.step(Duration::from_secs(4)).await.unwrap();
     let ch = json(&m, &format!("/v1/charges/{charge}")).await;
     assert!(ch["application_fee"].is_null());
     assert!(ch["application_fee_amount"].is_null());
@@ -321,7 +329,9 @@ async fn fee_refund_partial_then_full() {
         &acct,
     )
     .await;
-    assert_eq!(abt["type"], "application_fee_refund");
+    // Calibration K.2: on the account's side the credit is an `adjustment` (`fee`).
+    assert_eq!(abt["type"], "adjustment");
+    assert_eq!(abt["reporting_category"], "fee");
     assert_eq!(abt["amount"], 30);
     assert_eq!(abt["status"], "available");
 

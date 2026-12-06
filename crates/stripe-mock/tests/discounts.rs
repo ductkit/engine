@@ -8,7 +8,7 @@ use common::{get, mock_with, recurring_prices};
 use ductkit_stripe_mock::stripe::check_payload;
 use ductkit_stripe_mock::{
     Action, Cause, ChangeKind, EventFormat, InvoiceOutcome, MockError, MockStripe, ObjectType,
-    StateUpdate,
+    SimTime, StateUpdate,
 };
 use serde_json::Value;
 
@@ -218,9 +218,14 @@ async fn subscription_discount_wins_over_customer() {
     assert_amounts(&state(&m, ObjectType::Invoice, &first), Some(&cust_di));
     let cause = m.run_action(add(None, Some(&sub), Some(&coupon))).unwrap();
     let sub_di = created_by(&m, &cause, ObjectType::Discount);
+    // Calibration A.21: the coupon's redemption is announced first.
     assert_eq!(
         events_of(&m, &cause),
-        ["customer.discount.created", "customer.subscription.updated"]
+        [
+            "coupon.updated",
+            "customer.discount.created",
+            "customer.subscription.updated"
+        ]
     );
     let s = state(&m, ObjectType::Subscription, &sub);
     assert_eq!(s["discounts"], serde_json::json!([sub_di]));
@@ -355,7 +360,7 @@ async fn deleted_discount_stays_expandable_on_old_invoices() {
 }
 
 #[tokio::test]
-async fn customer_deletion_removes_its_discount_first() {
+async fn customer_deletion_drops_its_discount_silently() {
     let m = mock_with("seed = 9").await;
     let coupon = percent_coupon(&m, "forever");
     let (cust, di) = discounted_customer(&m, &coupon);
@@ -374,9 +379,13 @@ async fn customer_deletion_removes_its_discount_first() {
         .unwrap()
         .cause
         .unwrap();
+    // Calibration A.3: `customer.deleted` first, then its subscription; the customer's
+    // discount goes with it, with no event.
     let events = events_of(&m, &deletion);
-    assert_eq!(events[0], "customer.discount.deleted", "{events:?}");
-    assert_eq!(events.last().unwrap(), "customer.deleted");
+    assert_eq!(
+        events,
+        ["customer.deleted", "customer.subscription.deleted"]
+    );
     assert_eq!(
         m.get(ObjectType::Discount, &di).unwrap().kind,
         ChangeKind::Deleted
@@ -384,7 +393,7 @@ async fn customer_deletion_removes_its_discount_first() {
 }
 
 #[tokio::test]
-async fn canceled_subscription_keeps_its_discount() {
+async fn canceled_subscription_loses_its_discount_silently() {
     let m = mock_with("seed = 9").await;
     let coupon = percent_coupon(&m, "forever");
     let cust = m.create_customer(Default::default()).unwrap();
@@ -399,18 +408,33 @@ async fn canceled_subscription_keeps_its_discount() {
     m.step(DAY).await.unwrap();
     let cause = m.run_action(add(None, Some(&sub), Some(&coupon))).unwrap();
     let di = created_by(&m, &cause, ObjectType::Discount);
-    m.run_action(Action::CancelSubscription {
-        id: Some(sub.clone()),
-        at_period_end: Some(false),
-    })
-    .unwrap();
+    let cancel = m
+        .run_action(Action::CancelSubscription {
+            id: Some(sub.clone()),
+            at_period_end: Some(false),
+        })
+        .unwrap();
+    // Calibration, decision 39: `customer.subscription.deleted` still shows the discount;
+    // afterwards `discounts` is empty and the discount is gone, with no event for either.
+    assert_eq!(events_of(&m, &cancel), ["customer.subscription.deleted"]);
+    let deleted = m
+        .event_timeline()
+        .into_iter()
+        .find(|e| e.event_type == "customer.subscription.deleted" && e.object_id == sub)
+        .unwrap();
+    let r = get(&m, &format!("/v1/events/{}", deleted.id)).await;
+    let event: Value = r.json().await.unwrap();
     assert_eq!(
-        state(&m, ObjectType::Subscription, &sub)["discounts"],
+        event["data"]["object"]["discounts"],
         serde_json::json!([di])
     );
     assert_eq!(
+        state(&m, ObjectType::Subscription, &sub)["discounts"],
+        serde_json::json!([])
+    );
+    assert_eq!(
         m.get(ObjectType::Discount, &di).unwrap().kind,
-        ChangeKind::Created
+        ChangeKind::Deleted
     );
 }
 
@@ -462,31 +486,43 @@ async fn foreign_currency_amount_off_applies_nothing() {
 }
 
 #[tokio::test]
-async fn deleted_coupon_leaves_its_discounts() {
+async fn deleted_coupon_drops_its_discounts_silently() {
+    // Calibration A.20: deleting a coupon sends only `coupon.deleted`; a live discount
+    // made from it disappears with no event.
     let m = mock_with("seed = 11").await;
     let coupon = percent_coupon(&m, "forever");
-    let (cust, di) = discounted_customer(&m, &coupon);
-    m.run_action(Action::DeleteCoupon { id: coupon.clone() })
+    let cust = m.create_customer(Default::default()).unwrap();
+    let start = m
+        .run_action(Action::StartSubscription {
+            customer: Some(cust.clone()),
+            prices: Some(recurring_prices(&m, 1, "month")),
+        })
         .unwrap();
+    let sub = created_by(&m, &start, ObjectType::Subscription);
+    let cause = m.run_action(add(None, Some(&sub), Some(&coupon))).unwrap();
+    let di = created_by(&m, &cause, ObjectType::Discount);
+    let deletion = m
+        .run_action(Action::DeleteCoupon { id: coupon.clone() })
+        .unwrap();
+    assert_eq!(events_of(&m, &deletion), ["coupon.deleted"]);
     assert_eq!(
         m.get(ObjectType::Coupon, &coupon).unwrap().kind,
         ChangeKind::Deleted
     );
-    let (_, invoice) = paid_invoice(&m, &cust, InvoiceOutcome::Paid).await;
-    let invoice = state(&m, ObjectType::Invoice, &invoice);
-    assert_amounts(&invoice, Some(&di));
-    let r = get(
-        &m,
-        &format!("/v1/customers/{cust}?expand[]=discount.source.coupon"),
-    )
-    .await;
+    assert_eq!(
+        m.get(ObjectType::Discount, &di).unwrap().kind,
+        ChangeKind::Deleted
+    );
+    assert_eq!(
+        state(&m, ObjectType::Subscription, &sub)["discounts"],
+        serde_json::json!([])
+    );
+    let r = get(&m, &format!("/v1/subscriptions/{sub}")).await;
     assert_eq!(r.status().as_u16(), 200);
-    let v: Value = r.json().await.unwrap();
-    assert_eq!(v["discount"]["source"]["coupon"], coupon.as_str());
 }
 
 #[tokio::test]
-async fn discount_thin_event_points_at_the_parent() {
+async fn discount_thin_event_points_at_the_customer_discount() {
     let m = mock_with("seed = 12").await;
     let coupon = percent_coupon(&m, "forever");
     let (cust, cust_di) = discounted_customer(&m, &coupon);
@@ -500,10 +536,11 @@ async fn discount_thin_event_points_at_the_parent() {
     let sub = created_by(&m, &start, ObjectType::Subscription);
     let cause = m.run_action(add(None, Some(&sub), Some(&coupon))).unwrap();
     let sub_di = created_by(&m, &cause, ObjectType::Discount);
-    for (di, url) in [
-        (cust_di, format!("/v1/customers/{cust}")),
-        (sub_di, format!("/v1/subscriptions/{sub}")),
-    ] {
+    // Calibration D.10: the related object is the customer's discount URL, for a
+    // subscription's discount too, and names no ID (Stripe sends `id: null`, which the
+    // pinned schema does not allow, so the key is absent).
+    let url = format!("/v1/customers/{cust}/discount");
+    for di in [cust_di, sub_di] {
         let thin = m
             .event_timeline()
             .into_iter()
@@ -516,7 +553,7 @@ async fn discount_thin_event_points_at_the_parent() {
         let r = get(&m, &format!("/v2/core/events/{}", thin.id)).await;
         assert_eq!(r.status().as_u16(), 200);
         let v: Value = r.json().await.unwrap();
-        assert_eq!(v["related_object"]["id"], di.as_str());
+        assert!(v["related_object"].get("id").is_none(), "{v}");
         assert_eq!(v["related_object"]["type"], "discount");
         assert_eq!(v["related_object"]["url"], url.as_str());
     }
@@ -559,8 +596,15 @@ async fn promotion_code_redemptions_count() {
             promotion_code: Some(promo.object_id.clone()),
         })
         .unwrap();
-    // Redemptions are silent; the discount is announced.
-    assert_eq!(events_of(&m, &cause), ["customer.discount.created"]);
+    // Calibration A.21: the redemption is announced on the coupon and the code.
+    assert_eq!(
+        events_of(&m, &cause),
+        [
+            "coupon.updated",
+            "promotion_code.updated",
+            "customer.discount.created"
+        ]
+    );
     let di = created_by(&m, &cause, ObjectType::Discount);
     let d = state(&m, ObjectType::Discount, &di);
     assert_eq!(d["promotion_code"], promo.object_id.as_str());
@@ -657,7 +701,7 @@ async fn add_discount_errors_name_their_target() {
     assert_eq!(
         m.truth_log()
             .into_iter()
-            .filter(|u| u.object_type == ObjectType::Discount)
+            .filter(|u| u.object_type == ObjectType::Discount && u.kind == ChangeKind::Created)
             .count(),
         1
     );
@@ -718,9 +762,15 @@ delete = 0.5",
                     .iter()
                     .position(|e| e.state["status"] == u.state["status"])
                     .unwrap();
-                assert_eq!(
-                    end,
-                    entries.len() - 1,
+                // Calibration, decision 39: the one silent change after it ended empties
+                // its `discounts`.
+                let after = &entries[end + 1..];
+                assert!(
+                    after.is_empty()
+                        || (after.len() == 1
+                            && after[0].events.snapshot.is_empty()
+                            && after[0].state["discounts"] == serde_json::json!([])
+                            && entries[end].state["discounts"] != serde_json::json!([])),
                     "{} changed after it ended",
                     u.object_id
                 );
@@ -747,7 +797,9 @@ delete = 0.5",
 }
 
 #[tokio::test]
-async fn ended_subscription_discounts_are_deleted_alone() {
+async fn ended_subscription_discounts_go_with_it() {
+    // Calibration, decision 39: canceling a subscription drops its discounts with no
+    // event, so nothing is left to remove or to end later.
     let m = mock_with("seed = 17").await;
     let repeating = coupon_where(&m, |c| {
         c["percent_off"].is_number() && c["duration"] == "repeating" && c["duration_in_months"] == 1
@@ -780,47 +832,34 @@ async fn ended_subscription_discounts_are_deleted_alone() {
             "canceled"
         );
     }
-    let versions = |sub: &str| m.get(ObjectType::Subscription, sub).unwrap().version;
-    let before: Vec<u64> = subs.iter().map(|s| versions(s)).collect();
-    // A random removal skips discounts of ended subscriptions.
-    assert!(matches!(
-        m.run_action(Action::RemoveDiscount { id: None }),
-        Err(MockError::InvalidAction(_))
-    ));
-    // A named removal deletes the discount and leaves the subscription alone.
-    let removal = m
-        .run_action(Action::RemoveDiscount {
-            id: Some(discounts[1].clone()),
-        })
-        .unwrap();
-    assert_eq!(events_of(&m, &removal), ["customer.discount.deleted"]);
-    // The repeating discount ends on time, and its subscription is left alone too.
-    let end = state(&m, ObjectType::Discount, &discounts[0])["end"]
-        .as_i64()
-        .unwrap();
-    m.step(32 * DAY).await.unwrap();
-    let e = m
-        .event_timeline()
-        .into_iter()
-        .find(|e| e.event_type == "customer.discount.deleted" && e.object_id == discounts[0])
-        .expect("the discount ended");
-    assert_eq!(e.created.0, end * 1000);
     for di in &discounts {
         assert_eq!(
             m.get(ObjectType::Discount, di).unwrap().kind,
             ChangeKind::Deleted
         );
+        match m.run_action(Action::RemoveDiscount {
+            id: Some(di.clone()),
+        }) {
+            Err(MockError::InvalidAction(msg)) => assert!(msg.contains(di.as_str()), "{msg}"),
+            other => panic!("{other:?}"),
+        }
     }
-    let after: Vec<u64> = subs.iter().map(|s| versions(s)).collect();
-    assert_eq!(after, before);
+    assert!(matches!(
+        m.run_action(Action::RemoveDiscount { id: None }),
+        Err(MockError::InvalidAction(_))
+    ));
+    // The repeating discount's end passes with no event.
+    m.step(32 * DAY).await.unwrap();
+    assert!(
+        m.event_timeline()
+            .iter()
+            .all(|e| e.event_type != "customer.discount.deleted")
+    );
 }
 
 #[tokio::test]
 async fn deleting_an_item_from_a_discounted_draft_recomputes_the_discount() {
-    // Drafts wait a minute before they are finalized.
-    let m =
-        mock_with("seed = 18\n[actions]\nstep_delay = { distribution = \"fixed\", ms = 60000 }")
-            .await;
+    let m = mock_with("seed = 18").await;
     // A currency with a free monthly price and a paid one-time price.
     let mut found = None;
     for _ in 0..300 {
@@ -859,8 +898,18 @@ async fn deleting_an_item_from_a_discounted_draft_recomputes_the_discount() {
         .as_i64()
         .unwrap();
     let (cust, di) = discounted_customer(&m, &coupon);
-    // Two pending items join the subscription's first invoice: together above the
-    // `amount_off`, the second alone below it.
+    // The subscription's first invoice is finalized at once; its renewal is a draft for an
+    // hour (calibration A.5).
+    let start = m
+        .run_action(Action::StartSubscription {
+            customer: Some(cust.clone()),
+            prices: Some(vec![free]),
+        })
+        .unwrap();
+    let sub = created_by(&m, &start, ObjectType::Subscription);
+    let first = created_by(&m, &start, ObjectType::Invoice);
+    // Two pending items join the renewal: together above the `amount_off`, the second
+    // alone below it.
     let big = (off / unit + 1) as u64;
     let mut items = Vec::new();
     for quantity in [big, 1] {
@@ -873,14 +922,18 @@ async fn deleting_an_item_from_a_discounted_draft_recomputes_the_discount() {
             .unwrap();
         items.push(created_by(&m, &cause, ObjectType::InvoiceItem));
     }
-    let start = m
-        .run_action(Action::StartSubscription {
-            customer: Some(cust.clone()),
-            prices: Some(vec![free]),
-        })
+    let period_end =
+        state(&m, ObjectType::Subscription, &sub)["items"]["data"][0]["current_period_end"]
+            .as_i64()
+            .unwrap();
+    m.advance_to(SimTime(period_end * 1000 + 60_000))
+        .await
         .unwrap();
-    m.step(Duration::from_secs(61)).await.unwrap();
-    let invoice = created_by(&m, &start, ObjectType::Invoice);
+    let invoice = state(&m, ObjectType::Subscription, &sub)["latest_invoice"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(invoice, first);
     let before = state(&m, ObjectType::Invoice, &invoice);
     assert_eq!(before["status"], "draft");
     assert_eq!(before["lines"]["data"].as_array().unwrap().len(), 3);
@@ -914,53 +967,5 @@ async fn deleting_an_item_from_a_discounted_draft_recomputes_the_discount() {
             line["id"].as_str().unwrap(),
         );
         assert_eq!(stored["discount_amounts"], line["discount_amounts"]);
-    }
-}
-
-/// An ended subscription can name a deleted discount. `subscription.discounts` has no
-/// `deleted_discount` alternative in the pinned schema, so expanding it leaves the ID, as a
-/// deleted coupon stays an ID (Task 9 ruling); `invoice.discounts` still expands it.
-#[tokio::test]
-async fn deleted_discount_stays_an_id_on_a_subscription() {
-    let m = mock_with("seed = 17").await;
-    let forever = percent_coupon(&m, "forever");
-    let cust = m.create_customer(Default::default()).unwrap();
-    let start = m
-        .run_action(Action::StartSubscription {
-            customer: Some(cust.clone()),
-            prices: Some(recurring_prices(&m, 1, "month")),
-        })
-        .unwrap();
-    let sub = created_by(&m, &start, ObjectType::Subscription);
-    m.step(DAY).await.unwrap();
-    let cause = m.run_action(add(None, Some(&sub), Some(&forever))).unwrap();
-    let di = created_by(&m, &cause, ObjectType::Discount);
-    m.run_action(Action::CancelSubscription {
-        id: Some(sub.clone()),
-        at_period_end: Some(false),
-    })
-    .unwrap();
-    m.run_action(Action::RemoveDiscount {
-        id: Some(di.clone()),
-    })
-    .unwrap();
-    assert_eq!(
-        state(&m, ObjectType::Subscription, &sub)["discounts"],
-        serde_json::json!([di])
-    );
-    // `get` checks the body against the pinned schema.
-    for path in [
-        format!("/v1/subscriptions/{sub}?expand[]=discounts"),
-        format!("/v1/subscriptions?status=all&customer={cust}&expand[]=data.discounts"),
-    ] {
-        let r = get(&m, &path).await;
-        assert_eq!(r.status().as_u16(), 200, "{path}");
-        let v: Value = r.json().await.unwrap();
-        let s = if v["object"] == "list" {
-            &v["data"][0]
-        } else {
-            &v
-        };
-        assert_eq!(s["discounts"], serde_json::json!([di]), "{path}");
     }
 }

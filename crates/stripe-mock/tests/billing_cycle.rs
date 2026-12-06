@@ -171,7 +171,8 @@ async fn past_due_then_recovers_or_ends() {
         m.get(ObjectType::Invoice, &renewal.object_id)
             .unwrap()
             .state["status"],
-        "uncollectible"
+        // Calibration A.7: the invoice stays open when dunning ends.
+        "open"
     );
     assert!(
         m.update_actions_config(|a| a.payment_failure_probability = 2.0)
@@ -180,7 +181,7 @@ async fn past_due_then_recovers_or_ends() {
 }
 
 #[tokio::test]
-async fn customer_delete_cancels_subscriptions_first() {
+async fn customer_delete_cancels_subscriptions_after() {
     let m = mock_with("").await;
     let sub = start(&m, Some(recurring_prices(&m, 1, "month")));
     let customer = m.get(ObjectType::Subscription, &sub).unwrap().state["customer"]
@@ -198,7 +199,8 @@ async fn customer_delete_cancels_subscriptions_first() {
         .iter()
         .position(|u| u.object_id == customer && u.kind == ChangeKind::Deleted)
         .expect("customer deleted");
-    assert!(canceled < deleted);
+    // Calibration A.3: `customer.deleted` comes first.
+    assert!(deleted < canceled);
     assert!(
         entries.iter().all(|u| u.cause == entries[0].cause),
         "one action"

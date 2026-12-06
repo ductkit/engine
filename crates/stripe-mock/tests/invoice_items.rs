@@ -133,7 +133,7 @@ async fn one_off_lines_have_real_items() {
             assert!(item["date"].as_i64() <= invoice["created"].as_i64());
             checked += 1;
         }
-        // In the one instant: the items, then the lines, then the invoice.
+        // Calibration A.9: the invoice first, then each item with an `invoice.updated`.
         let events = events_of(&m, &cause);
         let created = events.iter().position(|e| e == "invoice.created").unwrap();
         let items: Vec<usize> = events
@@ -143,17 +143,22 @@ async fn one_off_lines_have_real_items() {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(items.len(), lines(&invoice).len(), "{events:?}");
-        assert!(items.iter().all(|i| *i < created), "{events:?}");
+        assert!(
+            items
+                .iter()
+                .all(|i| *i > created && events[*i + 1] == "invoice.updated"),
+            "{events:?}"
+        );
         let log = entries(&m, &cause);
-        let last_item = log
+        let first_item = log
             .iter()
-            .rposition(|u| u.object_type == ObjectType::InvoiceItem)
+            .position(|u| u.object_type == ObjectType::InvoiceItem)
             .unwrap();
-        let first_line = log
+        let invoice_created = log
             .iter()
-            .position(|u| u.object_type == ObjectType::InvoiceLineItem)
+            .position(|u| u.object_type == ObjectType::Invoice)
             .unwrap();
-        assert!(last_item < first_line);
+        assert!(invoice_created < first_item);
     }
     assert!(checked > 0);
 }
@@ -187,7 +192,9 @@ async fn pending_items_join_the_next_subscription_invoice() {
     let first = created_by(&m, &start, ObjectType::Invoice);
     let invoice = state(&m, ObjectType::Invoice, &first);
     let ls = lines(&invoice);
-    let last = ls.last().unwrap();
+    // Calibration K.10: the pending item's line is listed first, before the
+    // subscription's.
+    let last = ls.first().unwrap();
     assert_eq!(line_item(last).as_deref(), Some(ii.as_str()));
     assert_eq!(
         last["parent"]["invoice_item_details"]["subscription"],
@@ -344,7 +351,9 @@ async fn deleting_an_item_on_a_draft_takes_its_line() {
 }
 
 #[tokio::test]
-async fn customer_deletion_deletes_pending_items() {
+async fn customer_deletion_keeps_pending_items() {
+    // Calibration A.3: deleting a customer sends no `invoiceitem.deleted`; its pending
+    // items are left as they are.
     let m = mock_with("seed = 4").await;
     let cust = m.create_customer(Default::default()).unwrap();
     let items: Vec<String> = (0..2)
@@ -357,7 +366,7 @@ async fn customer_deletion_deletes_pending_items() {
     for ii in &items {
         assert_eq!(
             m.get(ObjectType::InvoiceItem, ii).unwrap().kind,
-            ChangeKind::Deleted
+            ChangeKind::Created
         );
     }
     let customer_deleted = m
@@ -366,19 +375,7 @@ async fn customer_deletion_deletes_pending_items() {
         .find(|u| u.object_id == cust && u.kind == ChangeKind::Deleted)
         .unwrap();
     let events = events_of(&m, customer_deleted.cause.as_ref().unwrap());
-    let last_item = events
-        .iter()
-        .rposition(|e| e == "invoiceitem.deleted")
-        .unwrap();
-    let customer = events.iter().position(|e| e == "customer.deleted").unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| *e == "invoiceitem.deleted")
-            .count(),
-        2
-    );
-    assert!(last_item < customer, "{events:?}");
+    assert_eq!(events, ["customer.deleted"]);
     // A deleted customer: a 409 naming it.
     match m.run_action(create_item(&cust, None, None)) {
         Err(MockError::InvalidAction(msg)) => assert!(msg.contains(&cust), "{msg}"),

@@ -91,17 +91,9 @@ pub(crate) fn parse_list_params(
     };
     for (key, value) in pairs {
         match key.as_str() {
-            "limit" => {
-                let n = integer("limit", &value)?;
-                if !(1..=100).contains(&n) {
-                    return Err(ApiError::bad_request(
-                        "This value must be between 1 and 100.",
-                        Some("parameter_invalid_integer"),
-                        Some("limit"),
-                    ));
-                }
-                p.limit = n as usize;
-            }
+            // Calibration H.1: Stripe does not refuse a `limit` outside 1-100. What it
+            // serves then was not recorded; the mock brings the value into the range.
+            "limit" => p.limit = integer("limit", &value)?.clamp(1, 100) as usize,
             "starting_after" => p.starting_after = Some(value),
             "ending_before" => p.ending_before = Some(value),
             "created" => p.created.eq = Some(integer(&key, &value)?),
@@ -135,6 +127,16 @@ pub(crate) fn parse_list_params(
     Ok(p)
 }
 
+/// A cursor that names nothing the list ever held: a 404 `resource_missing` (calibration
+/// E.3, H.4). A cursor naming a deleted object still works.
+pub(crate) fn missing_cursor(param: &str, noun: &str, id: &str) -> ApiError {
+    ApiError {
+        param: Some(param.to_string()),
+        code: Some("resource_missing"),
+        ..ApiError::not_found(format!("No such {noun}: '{id}'"))
+    }
+}
+
 /// `types` for `types[]` or `types[3]`.
 pub(crate) fn array_base(key: &str) -> Option<&str> {
     let (base, rest) = key.split_once('[')?;
@@ -153,13 +155,7 @@ pub(crate) fn paginate<'a, T: Cursorable>(
         ordered
             .iter()
             .position(|o| o.cursor_id() == id)
-            .ok_or_else(|| {
-                ApiError::bad_request(
-                    format!("No such object: '{id}'"),
-                    Some("resource_missing"),
-                    Some(param),
-                )
-            })
+            .ok_or_else(|| missing_cursor(param, "object", id))
     };
     // Evaluate `include` only until the page and one more match are found.
     let take = |items: &mut dyn Iterator<Item = &&'a T>| {

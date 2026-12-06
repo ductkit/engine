@@ -1,13 +1,17 @@
-//! Subscription lifecycle (spec sections 5.2, 6.1): start, first invoice,
-//! activation and expiry of unpaid starts.
+//! Subscription lifecycle (spec sections 5.2, 6.1): the start with its first invoice,
+//! renewals, dunning and the expiry of unpaid starts.
 
+use crate::engine::events::Related;
 use crate::engine::store::StoredObject;
 use crate::engine::{Cause, ChangeKind, Engine};
 use crate::generate::billing::{
-    attempt_payment, create_draft_invoice, delete_draft, draw_tax_rate, finalize,
-    mark_uncollectible, resolve_customer, subscription_tax_rate, void,
+    self, DraftSpec, apply_attempt_failed, apply_finalized, apply_paid, build_draft, delete_draft,
+    draw_tax_rate, finalize, mark_uncollectible, record_draft, resolve_customer,
+    subscription_tax_rate, void,
 };
 use crate::generate::catalog::{active_ids, create_product_now, draw_new_product};
+use crate::generate::connect::AskedRouting;
+use crate::generate::discounts::end_once;
 use crate::generate::schedules::{self, RenewStep};
 use crate::generate::{Continuation, Ctx, payments, pick};
 use crate::model::customer::{deleted_stub, random_metadata_value};
@@ -19,7 +23,8 @@ use crate::model::subscription::{
 };
 use crate::rng::SimRng;
 use crate::stripe::{
-    Expandable, List, Price, Subscription, SubscriptionItem, SubscriptionStatus as Status,
+    Expandable, Invoice, InvoiceStatus, List, Price, Subscription, SubscriptionItem,
+    SubscriptionStatus as Status,
 };
 use crate::{MockError, ObjectType, RenewMode, SimTime};
 
@@ -223,21 +228,29 @@ pub(crate) fn draw_items(
     items
 }
 
-/// Creates the items (unannounced) and the `incomplete` subscription
-/// (`customer.subscription.created`) of `draw` for `customer`, starting now, managed by
-/// `schedule` when given (phase 9 ruling Q9). The subscription takes a tax rate as
-/// [`draw_tax_rate`] draws it (phase 9 ruling Q5).
-pub(crate) fn create_subscription(
+/// How a new subscription's first invoice is settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstInvoice {
+    /// Charged at once with the customer's card (a new one is attached to a customer with
+    /// none); the payment fails with `actions.payment_failure_probability`.
+    ChargeNow,
+    /// Checkout: charged at once with a card typed in for it, which succeeds, is attached
+    /// after the charge and becomes the subscription's `default_payment_method`. No
+    /// pending item joins and no discount or tax applies: the session fixed the amount.
+    Checkout,
+    /// A schedule's subscription: `active` at once, its first invoice a draft that is
+    /// finalized and paid an hour later, like a renewal (calibration A.26).
+    DraftHour,
+}
+
+/// Creates the items of `draw` (unannounced), with periods starting now. Returns them and
+/// their currency.
+fn create_items(
     engine: &mut Engine,
-    ctx: &mut Ctx,
-    customer: &str,
     draw: &SubscriptionDraw,
-    schedule: Option<&str>,
     cause: &Cause,
-) {
-    let sub_id = &draw.id;
+) -> (Vec<SubscriptionItem>, String) {
     let now = engine.now().unix_seconds();
-    let tax_rate = draw_tax_rate(engine, ctx);
     let mut item_states = Vec::new();
     let mut currency = String::new();
     for (price_id, id, quantity) in &draw.items {
@@ -246,7 +259,7 @@ pub(crate) fn create_subscription(
         let end = period_end(now, interval(&price).expect("recurring"));
         let item = new_item(&NewItem {
             id,
-            subscription: sub_id,
+            subscription: &draw.id,
             price: &price,
             quantity: *quantity,
             created: now,
@@ -261,7 +274,55 @@ pub(crate) fn create_subscription(
         );
         item_states.push(item);
     }
-    let sub = new_subscription(&NewSubscription {
+    (item_states, currency)
+}
+
+/// Starts the subscription of `draw` for `customer` in one instant, managed by `schedule`
+/// when given (phase 9 ruling Q9). The subscription takes a tax rate as [`draw_tax_rate`]
+/// draws it (phase 9 ruling Q5). Returns its first invoice.
+///
+/// As calibrated (A.4, D.2), the whole start is one request, so every event's object shows
+/// the state at its end, and `customer.subscription.created` comes last:
+/// - the payment: `payment_method.attached` (a customer with no card), `payment_intent.created`,
+///   `charge.succeeded`, `payment_intent.succeeded` (or `charge.failed`,
+///   `payment_intent.payment_failed`);
+/// - `customer.updated` (the customer's `currency`, its first invoice only);
+/// - the invoice, created already `paid`: `invoice.created`, `invoice.finalized`,
+///   `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded`; after a failed
+///   payment it is `open`: `invoice.created`, `invoice.finalized`, `invoice.payment_failed`;
+/// - `customer.subscription.created`: `active`, or `incomplete` after a failed payment
+///   (it expires 23 hours later unless paid).
+pub(crate) fn start_now(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    customer: &str,
+    draw: &SubscriptionDraw,
+    schedule: Option<&str>,
+    mode: FirstInvoice,
+    cause: &Cause,
+) -> String {
+    let sub_id = &draw.id;
+    let now = engine.now().unix_seconds();
+    let tax_rate = draw_tax_rate(engine, ctx);
+    let (item_states, currency) = create_items(engine, draw, cause);
+    let (lines, period) = item_lines(engine, sub_id);
+    let take_pending = mode != FirstInvoice::Checkout;
+    let mut draft = build_draft(
+        engine,
+        ctx,
+        &DraftSpec {
+            customer,
+            lines: &lines,
+            reason: BillingReason::SubscriptionCreate,
+            subscription: Some(sub_id),
+            period,
+            take_pending,
+            tax_rate: tax_rate.as_ref().filter(|_| take_pending),
+        },
+    );
+    let invoice = draft.id.clone();
+    let amount = draft.invoice.amount_remaining;
+    let mut sub = new_subscription(&NewSubscription {
         id: sub_id,
         customer,
         currency: &currency,
@@ -271,6 +332,105 @@ pub(crate) fn create_subscription(
         tax_rate: tax_rate.as_ref(),
         schedule,
     });
+    sub.latest_invoice = Some(Some(Expandable::Id(invoice.clone())));
+    if mode == FirstInvoice::DraftHour {
+        billing::note_currency(engine, customer, &currency, cause);
+        sub.status = Status::Active;
+        engine.create_obj(
+            ObjectType::Subscription,
+            sub_id.clone(),
+            &sub,
+            cause.clone(),
+            &["customer.subscription.created"],
+        );
+        let mut draft = draft;
+        draft.invoice.automatically_finalizes_at =
+            Some(Some(engine.now().plus_ms(DRAFT_MS).unix_seconds()));
+        record_draft(engine, &draft, &["invoice.created"], cause);
+        ctx.schedule(
+            engine.now().plus_ms(DRAFT_MS),
+            Continuation::FinalizeRenewal {
+                sub: sub_id.clone(),
+                invoice: invoice.clone(),
+            },
+            cause.clone(),
+        );
+        schedule_renewal(engine, ctx, sub_id, cause);
+        return invoice;
+    }
+    let drawn = mode == FirstInvoice::Checkout
+        || !ctx.billing.chance(ctx.config.payment_failure_probability);
+    let succeed = drawn || amount == 0;
+    apply_finalized(
+        &mut draft.invoice,
+        billing::next_number(engine, customer, &invoice),
+        now,
+    );
+    let mut attempt = None;
+    if amount > 0 {
+        let (pm, attach) = match mode {
+            FirstInvoice::Checkout => (
+                payments::unattached_payment_method(engine, ctx, cause),
+                Some(customer),
+            ),
+            _ => (
+                payments::ensure_payment_method(engine, ctx, customer, cause),
+                None,
+            ),
+        };
+        let pi = payments::create_payment_intent(
+            engine,
+            ctx,
+            Some(customer),
+            amount,
+            &currency,
+            &AskedRouting::default(),
+            cause,
+        );
+        payments::confirm(engine, ctx, &pi, &pm, succeed, attach, cause);
+        if mode == FirstInvoice::Checkout {
+            sub.default_payment_method = Some(Some(Expandable::Id(pm)));
+        }
+        attempt = Some(pi);
+    }
+    billing::note_currency(engine, customer, &currency, cause);
+    if succeed {
+        apply_paid(&mut draft.invoice, now);
+    } else {
+        apply_attempt_failed(&mut draft.invoice);
+    }
+    let events: &[&str] = match (succeed, amount > 0) {
+        (true, true) => &["invoice.created", "invoice.finalized"],
+        (true, false) => &[
+            "invoice.created",
+            "invoice.finalized",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+        ],
+        (false, _) => &[
+            "invoice.created",
+            "invoice.finalized",
+            "invoice.payment_failed",
+        ],
+    };
+    record_draft(engine, &draft, events, cause);
+    if let Some(pi) = attempt {
+        let ip =
+            payments::invoice_payment_for(engine, ctx, &invoice, amount, &currency, &pi, cause);
+        if succeed {
+            payments::mark_invoice_payment_paid(engine, &ip, amount, cause);
+            announce_paid(engine, &invoice, cause);
+        }
+    }
+    end_once(engine, &invoice, cause);
+    billing::schedule_webhooks_delivered(engine, ctx, &invoice, cause);
+    sub.status = if succeed {
+        Status::Active
+    } else {
+        Status::Incomplete
+    };
+    // A `once` discount is used up by the first invoice: the new subscription no longer
+    // carries it (calibration A.23).
     engine.create_obj(
         ObjectType::Subscription,
         sub_id.clone(),
@@ -278,38 +438,47 @@ pub(crate) fn create_subscription(
         cause.clone(),
         &["customer.subscription.created"],
     );
-}
-
-/// Starts a subscription for `customer` in one instant, as Checkout does: the subscription
-/// of `draw`, its first invoice, finalized and paid (the payment succeeds), and the
-/// subscription `active` with its renewal queued. Returns the first invoice.
-pub(crate) fn start_paid_now(
-    engine: &mut Engine,
-    ctx: &mut Ctx,
-    customer: &str,
-    draw: &SubscriptionDraw,
-    cause: &Cause,
-) -> String {
-    create_subscription(engine, ctx, customer, draw, None, cause);
-    let sub = &draw.id;
-    // The session fixed the amount, so no pending item joins this invoice.
-    let invoice = invoice_subscription(
-        engine,
-        ctx,
-        sub,
-        BillingReason::SubscriptionCreate,
-        false,
-        cause,
-    );
-    finalize(engine, &invoice, cause);
-    payments::pay_invoice(engine, ctx, &invoice, true, cause);
-    set_status(engine, sub, Status::Active, cause);
-    schedule_renewal(engine, ctx, sub, cause);
+    if succeed {
+        schedule_renewal(engine, ctx, sub_id, cause);
+    } else {
+        let at = engine.now().plus_ms(INCOMPLETE_EXPIRY_MS);
+        ctx.schedule(
+            at,
+            Continuation::ExpireIncomplete {
+                sub: sub_id.clone(),
+                invoice: invoice.clone(),
+            },
+            cause.clone(),
+        );
+    }
     invoice
 }
 
-/// `start_subscription`: items and an `incomplete` subscription now, then the first
-/// invoice, its finalization and the payment attempt, `step_delay` apart.
+/// `invoice.paid` and `invoice.payment_succeeded` for an invoice whose paid state was
+/// recorded earlier in the same request (they come after `invoice_payment.paid`).
+fn announce_paid(engine: &mut Engine, invoice: &str, cause: &Cause) {
+    let state = engine
+        .latest(ObjectType::Invoice, invoice)
+        .expect("the invoice was just recorded")
+        .state
+        .clone();
+    for event in ["invoice.paid", "invoice.payment_succeeded"] {
+        engine.emit_event(
+            event,
+            state.clone(),
+            ObjectType::Invoice,
+            invoice,
+            Some(Related {
+                id: Some(invoice.to_string()),
+                type_: "invoice".to_string(),
+                url: format!("/v1/invoices/{invoice}"),
+            }),
+            cause,
+        );
+    }
+}
+
+/// `start_subscription`: a subscription started in one instant (see [`start_now`]).
 pub(crate) fn start_subscription(
     rng: &mut SimRng,
     engine: &mut Engine,
@@ -327,11 +496,14 @@ pub(crate) fn start_subscription(
         None => choose_prices(rng, engine, &cause),
     };
     let draw = draw_subscription(rng, engine, prices);
-    create_subscription(engine, ctx, &customer, &draw, None, &cause);
-    ctx.then(
+    start_now(
         engine,
-        Continuation::SubscriptionInvoice { sub: draw.id },
-        cause.clone(),
+        ctx,
+        &customer,
+        &draw,
+        None,
+        FirstInvoice::ChargeNow,
+        &cause,
     );
     Ok(cause)
 }
@@ -352,49 +524,18 @@ pub(crate) fn item_lines(engine: &Engine, sub: &str) -> (Vec<LineSpec>, (i64, i6
     (lines, period)
 }
 
-/// Creates a subscription invoice and points `latest_invoice` at it. `take_pending`: whether
-/// the customer's pending invoice items join it (see [`create_draft_invoice`]); only then
-/// does it apply the subscription's discount and tax rate, since otherwise (a Checkout
-/// subscription's first invoice) the session fixed its amount.
-pub(crate) fn invoice_subscription(
+/// The subscription's status changes, with its event: `customer.subscription.deleted` for
+/// a terminal one. A canceled subscription loses its discount: its
+/// `customer.subscription.deleted` still shows it, then `discounts` becomes empty and the
+/// discount is deleted, with no event for either (calibration, decision 39).
+/// `reason` is the `cancellation_details.reason` of a cancellation.
+fn set_status_because(
     engine: &mut Engine,
-    ctx: &mut Ctx,
     sub: &str,
-    reason: BillingReason,
-    take_pending: bool,
+    status: Status,
+    reason: Option<crate::stripe::CancellationDetailsReason>,
     cause: &Cause,
-) -> String {
-    let customer = latest_sub(engine, sub).customer.id().to_string();
-    let (lines, period) = item_lines(engine, sub);
-    let tax_rate = take_pending
-        .then(|| subscription_tax_rate(engine, sub))
-        .flatten();
-    let invoice = create_draft_invoice(
-        engine,
-        ctx,
-        &customer,
-        &lines,
-        reason,
-        Some(sub),
-        period,
-        take_pending,
-        tax_rate.as_ref(),
-        cause,
-    );
-    let id = invoice.clone();
-    update_sub(
-        engine,
-        sub,
-        |s| s.latest_invoice = Some(Some(Expandable::Id(id))),
-        ChangeKind::Updated,
-        &["customer.subscription.updated"],
-        cause,
-    );
-    invoice
-}
-
-/// Sets a subscription's status (`customer.subscription.deleted` for terminal ones).
-pub(crate) fn set_status(engine: &mut Engine, sub: &str, status: Status, cause: &Cause) {
+) {
     let now = engine.now().unix_seconds();
     let terminal = matches!(status, Status::Canceled | Status::IncompleteExpired);
     let event = if terminal {
@@ -410,6 +551,9 @@ pub(crate) fn set_status(engine: &mut Engine, sub: &str, status: Status, cause: 
                 s.ended_at = Some(Some(now));
                 if status == Status::Canceled {
                     s.canceled_at = Some(Some(now));
+                    if let Some(Some(details)) = &mut s.cancellation_details {
+                        details.reason = Some(reason);
+                    }
                 }
             }
             s.status = status;
@@ -418,54 +562,158 @@ pub(crate) fn set_status(engine: &mut Engine, sub: &str, status: Status, cause: 
         &[event],
         cause,
     );
+    if status == Status::Canceled && !latest_sub(engine, sub).discounts.is_empty() {
+        super::discounts::drop_subscription_discount(engine, sub, cause);
+        update_sub(
+            engine,
+            sub,
+            |s| s.discounts = Vec::new(),
+            ChangeKind::Updated,
+            &[],
+            cause,
+        );
+    }
+}
+
+/// Sets a subscription's status (`customer.subscription.deleted` for terminal ones); a
+/// cancellation is recorded as requested.
+pub(crate) fn set_status(engine: &mut Engine, sub: &str, status: Status, cause: &Cause) {
+    let reason = (status == Status::Canceled)
+        .then_some(crate::stripe::CancellationDetailsReason::CancellationRequested);
+    set_status_because(engine, sub, status, reason, cause);
+}
+
+fn customer_of(engine: &Engine, sub: &str) -> String {
+    latest_sub(engine, sub).customer.id().to_string()
+}
+
+/// A renewal's draft, finalized and paid in one request an hour after it was created
+/// (calibration A.5). Every invoice event's object shows the state at the end:
+/// - paid: `invoice.updated`, `invoice.finalized`, `payment_intent.created`,
+///   `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.paid`,
+///   `invoice.payment_succeeded`; a `past_due` subscription becomes `active` again;
+/// - failed (A.6): `charge.failed`, `payment_intent.payment_failed`,
+///   `payment_intent.created`, `invoice.updated`, `invoice.finalized`, `customer.updated`
+///   (`delinquent`), `customer.subscription.updated` (`past_due`), `invoice.updated`
+///   (`next_payment_attempt`), `invoice.payment_failed`; the one retry is queued. Stripe
+///   lists the intent's creation after its failure, so the intent is created with no event
+///   and announced afterwards, its object showing the state at the end of the request.
+fn finalize_and_pay(engine: &mut Engine, ctx: &mut Ctx, sub: &str, invoice: &str, cause: &Cause) {
+    let succeed = !ctx.billing.chance(ctx.config.payment_failure_probability);
+    let Some(inv) = engine
+        .latest_obj::<Invoice>(ObjectType::Invoice, invoice)
+        .filter(|i| i.status == Some(Some(InvoiceStatus::Draft)))
+    else {
+        return;
+    };
+    let amount = inv.amount_remaining;
+    if amount == 0 {
+        finalize(engine, ctx, invoice, cause);
+        recover(engine, sub, cause);
+        return;
+    }
+    let customer = inv.customer.id().to_string();
+    let now = engine.now().unix_seconds();
+    let number = billing::next_number(engine, &customer, invoice);
+    let finalize = |engine: &mut Engine| {
+        engine
+            .update_obj::<Invoice>(
+                ObjectType::Invoice,
+                invoice,
+                |i| {
+                    apply_finalized(i, number.clone(), now);
+                    if succeed {
+                        apply_paid(i, now);
+                    } else {
+                        apply_attempt_failed(i);
+                    }
+                },
+                cause.clone(),
+                ChangeKind::StateChanged,
+                &["invoice.updated", "invoice.finalized"],
+            )
+            .expect("live draft");
+    };
+    if succeed {
+        finalize(engine);
+    }
+    let pm = payments::ensure_payment_method(engine, ctx, &customer, cause);
+    let pi = payments::create_payment_intent_announcing(
+        engine,
+        ctx,
+        Some(&customer),
+        amount,
+        &inv.currency,
+        &AskedRouting::default(),
+        succeed,
+        cause,
+    );
+    payments::confirm(engine, ctx, &pi, &pm, succeed, None, cause);
+    if !succeed {
+        payments::announce_payment_intent_created(engine, &pi, cause);
+        finalize(engine);
+    }
+    let ip = payments::invoice_payment_for(engine, ctx, invoice, amount, &inv.currency, &pi, cause);
+    end_once(engine, invoice, cause);
+    billing::schedule_webhooks_delivered(engine, ctx, invoice, cause);
+    if succeed {
+        payments::mark_invoice_payment_paid(engine, &ip, amount, cause);
+        announce_paid(engine, invoice, cause);
+        recover(engine, sub, cause);
+    } else {
+        billing::set_delinquent(engine, &customer, true, cause);
+        if sub_status(engine, sub) == Some(Status::Active) {
+            set_status(engine, sub, Status::PastDue, cause);
+        }
+        let at = engine.now().plus_ms(DUNNING_RETRY_MS);
+        engine
+            .update_obj::<Invoice>(
+                ObjectType::Invoice,
+                invoice,
+                |i| i.next_payment_attempt = Some(Some(at.unix_seconds())),
+                cause.clone(),
+                ChangeKind::Updated,
+                &["invoice.updated", "invoice.payment_failed"],
+            )
+            .expect("live invoice");
+        ctx.schedule(
+            at,
+            Continuation::DunningRetry {
+                sub: sub.to_string(),
+                invoice: invoice.to_string(),
+            },
+            cause.clone(),
+        );
+    }
+}
+
+/// After a paid renewal: a `past_due` subscription is `active` again.
+fn recover(engine: &mut Engine, sub: &str, cause: &Cause) {
+    if sub_status(engine, sub) == Some(Status::PastDue) {
+        set_status(engine, sub, Status::Active, cause);
+    }
+}
+
+/// The renewal invoice Stripe announces as `invoice.upcoming` before creating it: the
+/// draft without an `id` (calibration A.5). A snapshot-only event, about the subscription.
+fn announce_upcoming(engine: &mut Engine, sub: &str, draft: &billing::Draft, cause: &Cause) {
+    let mut object = serde_json::to_value(&draft.invoice).expect("an invoice serializes");
+    if let Some(map) = object.as_object_mut() {
+        map.remove("id");
+    }
+    engine.emit_event(
+        "invoice.upcoming",
+        object,
+        ObjectType::Subscription,
+        sub,
+        None,
+        cause,
+    );
 }
 
 /// Runs one subscription continuation.
 pub(crate) fn run(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut Ctx) {
     match c {
-        Continuation::SubscriptionInvoice { sub } => {
-            if sub_status(engine, &sub) != Some(Status::Incomplete) {
-                return;
-            }
-            let invoice = invoice_subscription(
-                engine,
-                ctx,
-                &sub,
-                BillingReason::SubscriptionCreate,
-                true,
-                &cause,
-            );
-            ctx.then(
-                engine,
-                Continuation::FinalizeFirstInvoice { sub, invoice },
-                cause,
-            );
-        }
-        Continuation::FinalizeFirstInvoice { sub, invoice } => {
-            if sub_status(engine, &sub) != Some(Status::Incomplete) {
-                delete_draft(engine, &invoice, &cause);
-                return;
-            }
-            if finalize(engine, &invoice, &cause) {
-                ctx.then(
-                    engine,
-                    Continuation::PayFirstInvoice { sub, invoice },
-                    cause,
-                );
-            }
-        }
-        Continuation::PayFirstInvoice { sub, invoice } => {
-            if sub_status(engine, &sub) != Some(Status::Incomplete) {
-                return;
-            }
-            if attempt_payment(engine, ctx, &invoice, &cause) {
-                set_status(engine, &sub, Status::Active, &cause);
-                schedule_renewal(engine, ctx, &sub, &cause);
-            } else {
-                let at = engine.now().plus_ms(INCOMPLETE_EXPIRY_MS);
-                ctx.schedule(at, Continuation::ExpireIncomplete { sub, invoice }, cause);
-            }
-        }
         Continuation::ExpireIncomplete { sub, invoice } => {
             if sub_status(engine, &sub) != Some(Status::Incomplete) {
                 return;
@@ -492,26 +740,46 @@ pub(crate) fn run(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut 
                 return;
             }
             advance_periods(engine, &sub, &cause);
+            let customer = customer_of(engine, &sub);
+            let (lines, period) = item_lines(engine, &sub);
+            let tax_rate = subscription_tax_rate(engine, &sub);
+            let draft = build_draft(
+                engine,
+                ctx,
+                &DraftSpec {
+                    customer: &customer,
+                    lines: &lines,
+                    reason: BillingReason::SubscriptionCycle,
+                    subscription: Some(&sub),
+                    period,
+                    take_pending: true,
+                    tax_rate: tax_rate.as_ref(),
+                },
+            );
+            // Calibration A.5: `invoice.upcoming`, `invoice.created` (a draft), then one
+            // `customer.subscription.updated` with the new periods and `latest_invoice`.
+            let mut draft = draft;
+            draft.invoice.automatically_finalizes_at =
+                Some(Some(engine.now().plus_ms(DRAFT_MS).unix_seconds()));
+            announce_upcoming(engine, &sub, &draft, &cause);
+            record_draft(engine, &draft, &["invoice.created"], &cause);
+            let invoice = draft.id.clone();
             let rendered = rendered_items(engine, &sub, ctx.page_size);
+            let latest = invoice.clone();
             update_sub(
                 engine,
                 &sub,
-                |s| s.items = rendered,
+                |s| {
+                    s.items = rendered;
+                    s.latest_invoice = Some(Some(Expandable::Id(latest)));
+                },
                 ChangeKind::Updated,
                 &["customer.subscription.updated"],
                 &cause,
             );
-            let invoice = invoice_subscription(
-                engine,
-                ctx,
-                &sub,
-                BillingReason::SubscriptionCycle,
-                true,
-                &cause,
-            );
             schedule_renewal(engine, ctx, &sub, &cause);
-            ctx.then(
-                engine,
+            ctx.schedule(
+                engine.now().plus_ms(DRAFT_MS),
                 Continuation::FinalizeRenewal { sub, invoice },
                 cause,
             );
@@ -521,53 +789,45 @@ pub(crate) fn run(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut 
                 delete_draft(engine, &invoice, &cause);
                 return;
             }
-            if finalize(engine, &invoice, &cause) {
-                ctx.then(engine, Continuation::PayRenewal { sub, invoice }, cause);
-            }
-        }
-        Continuation::PayRenewal { sub, invoice } => {
-            if !renewable(engine, &sub) {
-                void(engine, &invoice, &cause);
-                return;
-            }
-            if attempt_payment(engine, ctx, &invoice, &cause) {
-                if sub_status(engine, &sub) == Some(Status::PastDue) {
-                    set_status(engine, &sub, Status::Active, &cause);
-                }
-            } else {
-                if sub_status(engine, &sub) == Some(Status::Active) {
-                    set_status(engine, &sub, Status::PastDue, &cause);
-                }
-                let at = engine.now().plus_ms(DUNNING_RETRY_MS);
-                ctx.schedule(at, Continuation::DunningRetry { sub, invoice }, cause);
-            }
+            finalize_and_pay(engine, ctx, &sub, &invoice, &cause);
         }
         Continuation::DunningRetry { sub, invoice } => {
             let open = engine
                 .latest(ObjectType::Invoice, &invoice)
                 .is_some_and(|u| u.state["status"] == "open");
-            if !open {
+            // A subscription that ended meanwhile leaves its open invoice as it is.
+            if !open || !renewable(engine, &sub) {
                 return;
             }
-            if !renewable(engine, &sub) {
-                void(engine, &invoice, &cause);
-                return;
+            let succeed = !ctx.billing.chance(ctx.config.payment_failure_probability);
+            let customer = customer_of(engine, &sub);
+            if succeed {
+                // Calibration A.7: the customer stops being delinquent first.
+                billing::set_delinquent(engine, &customer, false, &cause);
             }
-            if attempt_payment(engine, ctx, &invoice, &cause) {
-                if sub_status(engine, &sub) == Some(Status::PastDue) {
-                    set_status(engine, &sub, Status::Active, &cause);
-                }
+            payments::pay_invoice(engine, ctx, &invoice, succeed, None, true, &cause);
+            if succeed {
+                recover(engine, &sub, &cause);
             } else {
-                mark_uncollectible(engine, &invoice, &cause);
-                if renewable(engine, &sub) {
-                    set_status(engine, &sub, Status::Canceled, &cause);
-                    schedules::end_early(engine, &sub, true, &cause);
-                }
+                // The end of dunning (calibration A.7): the subscription is canceled for
+                // `payment_failed`; the invoice stays `open` and the customer delinquent.
+                set_status_because(
+                    engine,
+                    &sub,
+                    Status::Canceled,
+                    Some(crate::stripe::CancellationDetailsReason::PaymentFailed),
+                    &cause,
+                );
+                schedules::end_early(engine, &sub, true, &cause);
             }
         }
         other => unreachable!("not a subscription continuation: {other:?}"),
     }
 }
+
+/// How long a renewal's invoice stays a draft before Stripe finalizes it (calibration A.5:
+/// about one hour).
+pub(crate) const DRAFT_MS: i64 = 3_600_000;
 
 /// How long a failed renewal waits for its one retry.
 const DUNNING_RETRY_MS: i64 = 3 * 86_400_000;
@@ -687,9 +947,13 @@ pub(crate) fn cancel_subscription(
     Ok(Some(cause))
 }
 
-/// Deletes a customer after removing its discount, canceling its live subscriptions
-/// (incomplete ones expire), deleting its drafts and voiding its open invoices, deleting its
-/// pending invoice items and detaching its payment methods, all under `cause`.
+/// Deletes a customer, as calibrated (A.3), all under `cause`: `customer.deleted` first;
+/// then, for each of its live subscriptions, its draft invoices become `uncollectible`
+/// (`invoice.updated`, `invoice.marked_uncollectible`) and it is canceled
+/// (`customer.subscription.deleted`; an incomplete one expires), its schedule ending with
+/// no event. Nothing else is touched: its payment methods keep naming it, and its pending
+/// invoice items, open invoices and manually created drafts stay as they are (no later
+/// step finalizes or charges them). Its own discount goes with it, with no event.
 pub(crate) fn delete_customer_cascade(
     engine: &mut Engine,
     id: &str,
@@ -710,8 +974,14 @@ pub(crate) fn delete_customer_cascade(
         }
         Some(_) => {}
     }
-    // Its discount goes first (phase 9 ruling Q2); its subscriptions' discounts stay.
-    super::discounts::remove_customer_discount(engine, id, cause);
+    super::discounts::drop_customer_discount(engine, id, cause);
+    engine.delete(
+        ObjectType::Customer,
+        id,
+        &deleted_stub(id),
+        cause.clone(),
+        &["customer.deleted"],
+    )?;
     let subs: Vec<String> = engine
         .store()
         .children(ObjectType::Subscription, "customer", id)
@@ -724,43 +994,24 @@ pub(crate) fn delete_customer_cascade(
             Some(Status::Incomplete) => Status::IncompleteExpired,
             _ => continue,
         };
-        set_status(engine, &sub, end, cause);
-        // Its schedule goes with it (phase 9 ruling Q9).
-        schedules::end_early(engine, &sub, false, cause);
-    }
-    // Pending drafts are deleted and open invoices voided, so no later step
-    // finalizes or pays an invoice of the deleted customer.
-    let unsettled: Vec<(String, bool)> = engine
-        .store()
-        .children(ObjectType::Invoice, "customer", id)
-        .into_iter()
-        .filter(|o| !o.deleted)
-        .filter_map(|o| match o.latest.state["status"].as_str() {
-            Some("draft") => Some((o.latest.object_id.clone(), true)),
-            Some("open") => Some((o.latest.object_id.clone(), false)),
-            _ => None,
-        })
-        .collect();
-    for (invoice, draft) in unsettled {
-        if draft {
-            delete_draft(engine, &invoice, cause);
-        } else {
-            void(engine, &invoice, cause);
+        let drafts: Vec<String> = engine
+            .store()
+            .children(ObjectType::Invoice, "customer", id)
+            .into_iter()
+            .filter(|o| {
+                !o.deleted
+                    && o.latest.state["status"] == "draft"
+                    && o.latest.state["parent"]["subscription_details"]["subscription"] == sub
+            })
+            .map(|o| o.latest.object_id.clone())
+            .collect();
+        for invoice in drafts {
+            mark_uncollectible(engine, &invoice, true, cause);
         }
+        set_status(engine, &sub, end, cause);
+        // Its schedule ends with it, silently.
+        schedules::end_silently(engine, &sub, cause);
     }
-    // Its pending invoice items go too (phase 9 ruling Q4); items on its drafts went with
-    // them above.
-    super::billing::delete_pending_items(engine, id, cause);
-    // Its cards are detached, as the schema's `payment_method.customer` cannot name a
-    // deleted customer.
-    super::payments::detach_all(engine, id, cause);
-    engine.delete(
-        ObjectType::Customer,
-        id,
-        &deleted_stub(id),
-        cause.clone(),
-        &["customer.deleted"],
-    )?;
     Ok(())
 }
 

@@ -6,8 +6,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::MockError;
+use crate::versions::{ApiVersion, supported_list};
 
-/// The only Stripe API version the mock serves (spec section 7.1).
+/// The newest Stripe API version the mock serves, and the shape of its truth log (spec
+/// section 7.1). The others are in [`SUPPORTED_API_VERSIONS`](crate::SUPPORTED_API_VERSIONS).
 pub const PINNED_API_VERSION: &str = "2026-11-18.endive";
 
 /// Upper bound for every duration in the config: 100 years in milliseconds.
@@ -24,7 +26,10 @@ pub const MAX_SPEED: f64 = 1e6;
 pub struct Config {
     /// Seed for every random decision.
     pub seed: u64,
-    /// Must equal [`PINNED_API_VERSION`].
+    /// The account's default API version: what a request without `Stripe-Version` is
+    /// served at, and what events are rendered at. One of
+    /// [`SUPPORTED_API_VERSIONS`](crate::SUPPORTED_API_VERSIONS); [`PINNED_API_VERSION`]
+    /// by default.
     pub api_version: String,
     pub clock: ClockConfig,
     pub history: HistoryConfig,
@@ -682,10 +687,11 @@ impl Config {
     /// Checks values that the types alone cannot.
     pub fn validate(&self) -> Result<(), MockError> {
         let err = |m: String| Err(MockError::Config(m));
-        if self.api_version != PINNED_API_VERSION {
+        if ApiVersion::parse(&self.api_version).is_none() {
             return err(format!(
-                "api_version `{}` is not supported; the mock only serves `{PINNED_API_VERSION}`",
-                self.api_version
+                "api_version `{}` is not supported; the mock serves {}",
+                self.api_version,
+                supported_list()
             ));
         }
         self.actions.validate()?;
@@ -1055,7 +1061,8 @@ impl Default for WebhooksConfig {
             delivery_delay: Distribution::default(),
             duplicate_probability: 0.0,
             reorder_window: DurationStr(0),
-            response_timeout: DurationStr(10_000),
+            // Calibration F.6: Stripe waited 15 s for a response and gave up before 36 s.
+            response_timeout: DurationStr(30_000),
             retry_schedule: RetrySchedule::StripeLike,
             max_retry_duration: DurationStr(3 * 86_400_000),
             disable_after_failures: DisableAfter::StripeLike,
@@ -1137,6 +1144,10 @@ pub struct DestinationConfig {
     /// `false` creates the destination disabled.
     #[serde(default = "enabled_default", skip_serializing_if = "is_enabled")]
     pub enabled: bool,
+    /// Snapshot destinations: the API version its events are sent at, like a webhook
+    /// endpoint's `api_version`. Absent: the account's default (`api_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
 }
 
 fn enabled_default() -> bool {
@@ -1164,19 +1175,32 @@ impl DestinationConfig {
             ));
         }
         for e in &self.enabled_events {
-            let thin_name = e.starts_with("v1.");
+            let thin_name = e.starts_with("v1.") || e.starts_with("v2.");
             match self.payload {
                 PayloadFormat::Snapshot if thin_name => {
                     return config_err(format!(
-                        "destination `{n}`: snapshot destinations take snapshot event names, not v1.* thin names (`{e}`)"
+                        "destination `{n}`: snapshot destinations take snapshot event names, not v1.* or v2.* thin names (`{e}`)"
                     ));
                 }
                 PayloadFormat::Thin if e != "*" && !thin_name => {
                     return config_err(format!(
-                        "destination `{n}`: thin destinations take v1.* event names (`{e}`)"
+                        "destination `{n}`: thin destinations take v1.* and v2.* event names (`{e}`)"
                     ));
                 }
                 _ => {}
+            }
+        }
+        if let Some(version) = &self.api_version {
+            if self.payload == PayloadFormat::Thin {
+                return config_err(format!(
+                    "destination `{n}`: api_version only applies to snapshot destinations (a thin event has no versioned payload)"
+                ));
+            }
+            if ApiVersion::parse(version).is_none() {
+                return config_err(format!(
+                    "destination `{n}`: api_version `{version}` is not supported; the mock serves {}",
+                    supported_list()
+                ));
             }
         }
         if self.connect && self.payload == PayloadFormat::Thin {
@@ -1262,6 +1286,40 @@ mod tests {
     fn rejects_other_api_version() {
         let e = Config::from_toml_str(r#"api_version = "2025-01-01.acacia""#).unwrap_err();
         assert!(e.to_string().contains("2026-11-18.endive"));
+        assert!(e.to_string().contains("2025-02-24.acacia"));
+    }
+
+    #[test]
+    fn accepts_every_supported_api_version() {
+        for version in crate::SUPPORTED_API_VERSIONS {
+            let c = Config::from_toml_str(&format!("api_version = \"{version}\"")).unwrap();
+            assert_eq!(c.api_version, *version);
+        }
+    }
+
+    #[test]
+    fn destination_api_version_is_validated() {
+        let dest = |extra: &str| {
+            format!(
+                "[[destinations]]\nname = \"d\"\nurl = \"http://localhost:1\"\n\
+                 enabled_events = [\"*\"]\n{extra}"
+            )
+        };
+        let ok = dest("payload = \"snapshot\"\napi_version = \"2025-02-24.acacia\"\n");
+        let c = Config::from_toml_str(&ok).unwrap();
+        assert_eq!(
+            c.destinations[0].api_version.as_deref(),
+            Some("2025-02-24.acacia")
+        );
+        let unknown = dest("payload = \"snapshot\"\napi_version = \"2020-08-27\"\n");
+        let e = Config::from_toml_str(&unknown).unwrap_err().to_string();
+        assert!(
+            e.contains("2020-08-27") && e.contains("not supported"),
+            "{e}"
+        );
+        let thin = dest("payload = \"thin\"\napi_version = \"2025-02-24.acacia\"\n");
+        let e = Config::from_toml_str(&thin).unwrap_err().to_string();
+        assert!(e.contains("only applies to snapshot"), "{e}");
     }
 
     #[test]
@@ -1428,7 +1486,7 @@ scale = 0.5",
         assert_eq!(c.events.visibility_lag, Distribution::Fixed { ms: 0 });
         assert_eq!(c.event_retention.window.ms(), 30 * 86_400_000);
         assert_eq!(c.webhooks.duplicate_probability, 0.0);
-        assert_eq!(c.webhooks.response_timeout.ms(), 10_000);
+        assert_eq!(c.webhooks.response_timeout.ms(), 30_000);
         assert_eq!(c.webhooks.retry_schedule, RetrySchedule::StripeLike);
         assert!(c.destinations.is_empty());
     }

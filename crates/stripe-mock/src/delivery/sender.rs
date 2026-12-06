@@ -7,7 +7,10 @@ use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use crate::delivery::queue::{AttemptOutcome, PreparedAttempt, SignatureFault};
 use crate::delivery::signing::sign;
 
-const USER_AGENT_VALUE: &str = "Stripe/1.0 (+https://stripe.com/docs/webhooks)";
+/// Calibration F.10: snapshot deliveries come from `Stripe/1.0`, thin ones from
+/// `Stripe/2.0`.
+const USER_AGENT_SNAPSHOT: &str = "Stripe/1.0 (+https://stripe.com/docs/webhooks)";
+const USER_AGENT_THIN: &str = "Stripe/2.0 (+https://stripe.com/docs/webhooks)";
 
 fn real_unix_now() -> i64 {
     SystemTime::now()
@@ -32,7 +35,14 @@ pub(crate) async fn send(client: &reqwest::Client, a: &PreparedAttempt) -> (Atte
     let result = client
         .post(&a.url)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(USER_AGENT, USER_AGENT_VALUE)
+        .header(
+            USER_AGENT,
+            if a.thin {
+                USER_AGENT_THIN
+            } else {
+                USER_AGENT_SNAPSHOT
+            },
+        )
         .header("Stripe-Signature", signature)
         .body(a.body.clone())
         .timeout(Duration::from_millis(a.timeout_ms))

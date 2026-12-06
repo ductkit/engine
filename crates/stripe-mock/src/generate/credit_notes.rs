@@ -137,20 +137,31 @@ fn creditable_lines(engine: &Engine, invoice: &str) -> Vec<(String, Option<Strin
 /// `cause`. Draws the reason, the note's ID and one line item ID per creditable line from
 /// `rng`.
 ///
-/// Order: a post-payment note's refund first (`refund.created`, `charge.refunded`), so the
-/// note's `refunds` names a refund that exists; then the line items (no event), the note
-/// (`credit_note.created`) and the invoice (`invoice.updated`).
+/// Order (calibration A.25): a post-payment note's refund first (`refund.created`,
+/// `charge.refunded`), so the note's `refunds` names a refund that exists; then the invoice
+/// (`invoice.updated`), the line items (no event) and the note (`credit_note.created`). An
+/// open invoice's payment intent and invoice payment follow its new `amount_remaining` at
+/// once, with no event (calibration B.16).
+///
+/// `by_lines` (drawn 50/50 when `None`): whether the note credits the invoice's lines, one
+/// credit note line each; a note made by amount has no line items (calibration A.25).
 fn issue(
     rng: &mut SimRng,
     engine: &mut Engine,
     ctx: &mut Ctx,
     invoice: &str,
     amount: i64,
+    by_lines: Option<bool>,
     cause: &Cause,
 ) -> String {
     let reason = *pick(rng, &REASONS);
     let id = rng.id(ObjectType::CreditNote.id_prefix());
-    let lines = creditable_lines(engine, invoice);
+    let by_lines = by_lines.unwrap_or_else(|| rng.chance(0.5));
+    let lines = if by_lines {
+        creditable_lines(engine, invoice)
+    } else {
+        Vec::new()
+    };
     let line_ids: Vec<String> = lines
         .iter()
         .map(|_| rng.id(ObjectType::CreditNoteLineItem.id_prefix()))
@@ -177,6 +188,24 @@ fn issue(
         .zip(shares)
         .map(|(((il, description, _), cnli), s)| line_item(cnli, il, description.clone(), s))
         .collect();
+    engine
+        .update_obj::<Invoice>(
+            ObjectType::Invoice,
+            invoice,
+            |i| match credit {
+                Credit::Pre { .. } => {
+                    i.amount_due -= amount;
+                    i.amount_remaining -= amount;
+                    i.pre_payment_credit_notes_amount += amount;
+                }
+                Credit::Post { .. } => i.post_payment_credit_notes_amount += amount,
+            },
+            cause.clone(),
+            ChangeKind::Updated,
+            &["invoice.updated"],
+        )
+        .expect("live invoice");
+    payments::reprice_open_attempt(engine, ctx, invoice, cause);
     for item in &items {
         engine.create_obj(
             ObjectType::CreditNoteLineItem,
@@ -224,46 +253,17 @@ fn issue(
         cause.clone(),
         &["credit_note.created"],
     );
-    engine
-        .update_obj::<Invoice>(
-            ObjectType::Invoice,
-            invoice,
-            |i| match credit {
-                Credit::Pre { .. } => {
-                    i.amount_due -= amount;
-                    i.amount_remaining -= amount;
-                    i.pre_payment_credit_notes_amount += amount;
-                }
-                Credit::Post { .. } => i.post_payment_credit_notes_amount += amount,
-            },
-            cause.clone(),
-            ChangeKind::Updated,
-            &["invoice.updated"],
-        )
-        .expect("live invoice");
     id
 }
 
-/// Voids the voidable `note` (ruling Q8): the note `void` with `voided_at`
-/// (`credit_note.voided`), then its invoice's pre-payment changes reversed
-/// (`invoice.updated`).
-fn void(engine: &mut Engine, note: &str, cause: &Cause) {
+/// Voids the voidable `note` (ruling Q8; order as calibrated, A.25): its invoice's
+/// pre-payment changes reversed (`invoice.updated`), then the note `void` with `voided_at`
+/// (`credit_note.voided`). The invoice's payment intent and invoice payment follow its
+/// `amount_remaining` at once, with no event.
+fn void(engine: &mut Engine, ctx: &Ctx, note: &str, cause: &Cause) {
     let now = engine.now().unix_seconds();
     let n: CreditNote = engine
         .latest_obj(ObjectType::CreditNote, note)
-        .expect("checked note");
-    engine
-        .update_obj::<CreditNote>(
-            ObjectType::CreditNote,
-            note,
-            |n| {
-                n.status = CreditNoteStatus::Void;
-                n.voided_at = Some(Some(now));
-            },
-            cause.clone(),
-            ChangeKind::StateChanged,
-            &["credit_note.voided"],
-        )
         .expect("checked note");
     let amount = n.amount;
     engine
@@ -280,6 +280,20 @@ fn void(engine: &mut Engine, note: &str, cause: &Cause) {
             &["invoice.updated"],
         )
         .expect("open invoice");
+    payments::reprice_open_attempt(engine, ctx, n.invoice.id(), cause);
+    engine
+        .update_obj::<CreditNote>(
+            ObjectType::CreditNote,
+            note,
+            |n| {
+                n.status = CreditNoteStatus::Void;
+                n.voided_at = Some(Some(now));
+            },
+            cause.clone(),
+            ChangeKind::StateChanged,
+            &["credit_note.voided"],
+        )
+        .expect("checked note");
 }
 
 /// `credit_note` (ruling Q8): with probability 0.25, when a note is voidable, voids a
@@ -290,7 +304,7 @@ pub(crate) fn credit_note_action(rng: &mut SimRng, engine: &mut Engine, ctx: &mu
     if !notes.is_empty() && rng.chance(VOID_PROBABILITY) {
         let note = pick(rng, &notes).clone();
         let cause = engine.begin_action("credit_note");
-        void(engine, &note, &cause);
+        void(engine, ctx, &note, &cause);
         return;
     }
     let invoices = eligible(engine);
@@ -300,7 +314,7 @@ pub(crate) fn credit_note_action(rng: &mut SimRng, engine: &mut Engine, ctx: &mu
     let (invoice, credit) = pick(rng, &invoices).clone();
     let amount = credit.draw(rng);
     let cause = engine.begin_action("credit_note");
-    issue(rng, engine, ctx, &invoice, amount, &cause);
+    issue(rng, engine, ctx, &invoice, amount, None, &cause);
 }
 
 fn invalid(msg: String) -> MockError {
@@ -318,6 +332,7 @@ pub(crate) fn credit_note_hook(
     ctx: &mut Ctx,
     invoice: Option<String>,
     amount: Option<i64>,
+    by_lines: Option<bool>,
 ) -> Result<Cause, MockError> {
     let fits = |c: Credit| amount.is_none_or(|a| (1..=c.max()).contains(&a));
     let (invoice, credit) = match invoice {
@@ -360,7 +375,7 @@ pub(crate) fn credit_note_hook(
         None => credit.draw(rng),
     };
     let cause = engine.begin_action("credit_note");
-    issue(rng, engine, ctx, &invoice, amount, &cause);
+    issue(rng, engine, ctx, &invoice, amount, by_lines, &cause);
     Ok(cause)
 }
 
@@ -370,6 +385,7 @@ pub(crate) fn credit_note_hook(
 pub(crate) fn void_credit_note(
     rng: &mut SimRng,
     engine: &mut Engine,
+    ctx: &Ctx,
     id: Option<String>,
 ) -> Result<Cause, MockError> {
     let note = match id {
@@ -403,7 +419,7 @@ pub(crate) fn void_credit_note(
         }
     };
     let cause = engine.begin_action("void_credit_note");
-    void(engine, &note, &cause);
+    void(engine, ctx, &note, &cause);
     Ok(cause)
 }
 

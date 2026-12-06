@@ -70,6 +70,7 @@ fn unreachable_snapshot() -> DestinationConfig {
         events_from: None,
         secret: None,
         enabled: true,
+        api_version: None,
     }
 }
 
@@ -556,10 +557,12 @@ fn phase_8_projection(log: &[StateUpdate]) -> String {
 }
 
 /// SHA-256 (hex) of [`phase_8_projection`] of the truth log for [`PHASE_7_FULL`] stepped two
-/// days. Recorded on the phase 9 base commit 6676626, before any phase 9 change, by printing
-/// the digest. With every phase 9 key at its default, nothing else may change.
+/// days: a guard that a change which is not meant to alter what the mock generates does not.
+/// First recorded on the phase 9 base commit 6676626. Recorded again, by printing the
+/// digest, after the 2026-12-05 sandbox calibration (`docs/stripe-mock-calibration.md`),
+/// which changes the generated behaviour on purpose.
 const PHASE_8_TRUTH_SHA256: &str =
-    "7a7e5ae55fbb25021222415bf10aa85036803b3126c6ad239c0a64e4d4ba4da4";
+    "35b00fd2293388ece1a6378577ad74d009602d32315f88bfe29de896eacd6978";
 
 #[tokio::test]
 async fn default_config_replays_phase_8_run() {

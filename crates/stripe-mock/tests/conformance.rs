@@ -211,12 +211,13 @@ async fn v2_error_bodies_conform() {
     let v = error_body(get(&m, "/v2/core/accounts?bogus=1").await, 400).await;
     assert_eq!(v2_error(&v).error.code, "parameter_unknown");
     // Errors from the request gate on a v2 path use the v2 envelope too.
-    let v = error_body(get_as(&m, "/v2/core/events", "acct_x").await, 400).await;
-    assert_eq!(v2_error(&v).error.code, "bad_request");
+    // (Calibration G.1: `Stripe-Account` on a v2 path is ignored, not refused.)
+    assert_eq!(get_as(&m, "/v2/core/events", "acct_x").await.status(), 200);
     let v = error_body(get_ctx(&m, "/v2/core/events", "acct_nope").await, 403).await;
     assert_eq!(v2_error(&v).error.code, "account_invalid");
     // v1 paths keep the v1 envelope, `param` included.
-    let v = error_body(get(&m, "/v1/customers?limit=0").await, 400).await;
+    // (Calibration H.1: an out-of-range `limit` is not refused; a malformed one is.)
+    let v = error_body(get(&m, "/v1/customers?limit=x").await, 400).await;
     assert_eq!(v["error"]["param"], "limit");
 }
 
@@ -243,12 +244,12 @@ async fn check_connect_views(m: &MockStripe) {
     for id in ids(&v1) {
         get(m, &format!("/v1/accounts/{id}")).await;
     }
-    let mut v2 = ids(&get(m, "/v2/core/accounts?limit=100")
+    let mut v2 = ids(&get(m, "/v2/core/accounts?limit=20")
         .await
         .json()
         .await
         .unwrap());
-    let closed: Value = get(m, "/v2/core/accounts?limit=100&closed=true")
+    let closed: Value = get(m, "/v2/core/accounts?limit=20&closed=true")
         .await
         .json()
         .await

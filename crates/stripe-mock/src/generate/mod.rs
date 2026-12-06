@@ -196,6 +196,10 @@ pub enum Action {
     CreditNote {
         invoice: Option<String>,
         amount: Option<i64>,
+        /// Whether the note credits the invoice's lines (one credit note line each) or is
+        /// made by amount, with no line items; drawn 50/50 when `None`.
+        #[serde(default)]
+        lines: Option<bool>,
     },
     /// Void the named or a random issued pre-payment credit note whose invoice is still
     /// open, giving the credit back. A named note that is missing, void, post-payment or
@@ -287,18 +291,11 @@ pub(crate) enum Continuation {
     VoidInvoice {
         id: String,
     },
-    /// Create the first invoice of a new subscription.
-    SubscriptionInvoice {
-        sub: String,
+    /// A schedule's last phase ends in seven days.
+    ScheduleExpiring {
+        id: String,
     },
-    FinalizeFirstInvoice {
-        sub: String,
-        invoice: String,
-    },
-    PayFirstInvoice {
-        sub: String,
-        invoice: String,
-    },
+    /// An unpaid first invoice's subscription expires.
     ExpireIncomplete {
         sub: String,
         invoice: String,
@@ -307,11 +304,8 @@ pub(crate) enum Continuation {
     Renew {
         sub: String,
     },
+    /// An hour after a renewal's draft: it is finalized and paid.
     FinalizeRenewal {
-        sub: String,
-        invoice: String,
-    },
-    PayRenewal {
         sub: String,
         invoice: String,
     },
@@ -396,6 +390,29 @@ struct Scheduled {
     next_due: Option<SimTime>,
 }
 
+/// Work Stripe does by itself some time after a request, with no API request behind it; its
+/// events name no request. A settlement runs while generation is off too. The others are
+/// held back while it is off, like continuations, so that a quiesced mock changes nothing a
+/// consumer could see, and run when it is turned on again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Background {
+    /// A balance transaction becomes `available` at its `available_on`.
+    Settle(String),
+    /// About 3 s after a charge succeeded: its `balance_transaction`, and its
+    /// `application_fee` and `transfer` where it has them, are filled in (`charge.updated`).
+    ChargeUpdate {
+        charge: String,
+        balance_transaction: String,
+        application_fee: Option<String>,
+        transfer: Option<String>,
+    },
+    /// About 1 s after a refund: its card reference arrives (`refund.updated`,
+    /// `charge.refund.updated`).
+    RefundUpdate { refund: String, reference: String },
+    /// About 5 s after an invoice's events: `webhooks_delivered_at` is set, with no event.
+    WebhooksDelivered(String),
+}
+
 /// State shared by actions and continuations.
 #[derive(Debug)]
 pub(crate) struct Ctx {
@@ -403,9 +420,10 @@ pub(crate) struct Ctx {
     /// `payloads.nested_list_page_size`.
     pub page_size: usize,
     queue: BTreeMap<(SimTime, u64), (Continuation, Cause)>,
-    /// Balance transactions to make available, at their `available_on`. Stripe's
-    /// settlement clock, not a business action: it runs while generation is off too.
-    settlements: BTreeMap<(SimTime, u64), (Option<Scope>, String, Cause)>,
+    /// Stripe's own delayed work (see [`Background`]), such as balance transactions to make
+    /// available at their `available_on`. Not a business action: it runs while generation
+    /// is off too.
+    settlements: BTreeMap<(SimTime, u64), (Option<Scope>, Background, Cause)>,
     next_seq: u64,
     lifecycle: SimRng,
     /// Draws made inside billing flows and continuations: invoice and line IDs,
@@ -456,8 +474,19 @@ impl Ctx {
         id: String,
         cause: Cause,
     ) {
+        self.schedule_background(at, scope, Background::Settle(id), cause);
+    }
+
+    /// Queues `work` at `at`, in `scope` (as for [`Ctx::schedule_settlement`]).
+    pub(crate) fn schedule_background(
+        &mut self,
+        at: SimTime,
+        scope: Option<Scope>,
+        work: Background,
+        cause: Cause,
+    ) {
         self.settlements
-            .insert((at, self.next_seq), (scope, id, cause));
+            .insert((at, self.next_seq), (scope, work, cause));
         self.next_seq += 1;
     }
 
@@ -473,8 +502,13 @@ impl Ctx {
         });
     }
 
-    fn next_settlement(&self) -> Option<SimTime> {
-        self.settlements.keys().next().map(|(t, _)| *t)
+    /// The key of the earliest background work; with `only_settle`, of the earliest
+    /// settlement.
+    fn next_settlement(&self, only_settle: bool) -> Option<(SimTime, u64)> {
+        self.settlements
+            .iter()
+            .find(|(_, (_, work, _))| !only_settle || matches!(work, Background::Settle(_)))
+            .map(|(key, _)| *key)
     }
 
     /// One `actions.step_delay` draw from stream `"generate.lifecycle"`.
@@ -747,7 +781,10 @@ impl Generator {
     /// Removes the queued settlements, in due order: `(available_on, balance
     /// transaction, cause)`, each scope resolved (`own` is this generator's scope). A
     /// disconnected account's generator hands them on so they still settle.
-    pub(crate) fn take_settlements(&mut self, own: &Scope) -> Vec<(SimTime, Scope, String, Cause)> {
+    pub(crate) fn take_settlements(
+        &mut self,
+        own: &Scope,
+    ) -> Vec<(SimTime, Scope, Background, Cause)> {
         std::mem::take(&mut self.ctx.settlements)
             .into_iter()
             .map(|((at, _), (scope, id, cause))| {
@@ -760,13 +797,13 @@ impl Generator {
     /// disabled).
     pub(crate) fn next_due(&self) -> Option<SimTime> {
         if !self.enabled {
-            return self.ctx.next_settlement();
+            return self.ctx.next_settlement(true).map(|(t, _)| t);
         }
         self.actions
             .iter()
             .filter_map(|a| a.next_due)
             .chain(self.ctx.next_due())
-            .chain(self.ctx.next_settlement())
+            .chain(self.ctx.next_settlement(false).map(|(t, _)| t))
             .min()
     }
 
@@ -879,6 +916,13 @@ impl Generator {
             for ((_, seq), entry) in overdue {
                 self.ctx.queue.insert((now, seq), entry);
             }
+            // So does the background work that was held back (never a settlement: those
+            // ran on time).
+            let later = self.ctx.settlements.split_off(&(now, 0));
+            let overdue = std::mem::replace(&mut self.ctx.settlements, later);
+            for ((_, seq), entry) in overdue {
+                self.ctx.settlements.insert((now, seq), entry);
+            }
         }
         self.enabled = on;
     }
@@ -888,7 +932,9 @@ impl Generator {
     /// Settlements run even while generation is off, and go first on ties.
     pub(crate) fn run_until(&mut self, engine: &mut Engine, target: SimTime) {
         loop {
-            if let Some(at) = self.ctx.next_settlement().filter(|t| *t <= target) {
+            let due = self.ctx.next_settlement(!self.enabled);
+            if let Some(key) = due.filter(|(t, _)| *t <= target) {
+                let at = key.0;
                 let before_others = !self.enabled
                     || self
                         .actions
@@ -897,14 +943,13 @@ impl Generator {
                         .all(|d| at <= d)
                         && self.ctx.next_due().is_none_or(|c| at <= c);
                 if before_others {
-                    let Some(((at, _), (scope, id, cause))) = self.ctx.settlements.pop_first()
-                    else {
+                    let Some((scope, id, cause)) = self.ctx.settlements.remove(&key) else {
                         unreachable!("a settlement is due");
                     };
                     engine.set_now(at);
                     match scope {
-                        None => payments::make_available(engine, &id, &cause),
-                        Some(s) => engine.in_scope(s, |e| payments::make_available(e, &id, &cause)),
+                        None => payments::run_background(engine, &id, &cause),
+                        Some(s) => engine.in_scope(s, |e| payments::run_background(e, &id, &cause)),
                     }
                     continue;
                 }
@@ -988,15 +1033,20 @@ impl Generator {
             Action::RemoveDiscount { id } => {
                 discounts::remove_discount(&mut self.control, engine, id)?
             }
-            Action::CreditNote { invoice, amount } => credit_notes::credit_note_hook(
+            Action::CreditNote {
+                invoice,
+                amount,
+                lines,
+            } => credit_notes::credit_note_hook(
                 &mut self.control,
                 engine,
                 &mut self.ctx,
                 invoice,
                 amount,
+                lines,
             )?,
             Action::VoidCreditNote { id } => {
-                credit_notes::void_credit_note(&mut self.control, engine, id)?
+                credit_notes::void_credit_note(&mut self.control, engine, &self.ctx, id)?
             }
             Action::ScheduleSubscription {
                 customer,
@@ -1259,6 +1309,32 @@ impl Generator {
 }
 
 fn run_continuation(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut Ctx) {
+    // Calibration D.5: what Stripe does by itself as time passes (a renewal, a dunning
+    // retry, an automatic payout, a hosted Checkout page) has no API request behind it, so
+    // its events name none. The other steps stand for the merchant's own API calls.
+    let time_driven = matches!(
+        c,
+        Continuation::ExpireIncomplete { .. }
+            | Continuation::Renew { .. }
+            | Continuation::FinalizeRenewal { .. }
+            | Continuation::DunningRetry { .. }
+            | Continuation::ScheduleExpiring { .. }
+            | Continuation::DisputeClose { .. }
+            | Continuation::CheckoutComplete { .. }
+            | Continuation::CheckoutExpire { .. }
+            | Continuation::PayoutDue
+            | Continuation::PayoutInTransit { .. }
+            | Continuation::PayoutArrive { .. }
+            | Continuation::DiscountEnd { .. }
+    );
+    if time_driven {
+        engine.automatically(|engine| run_step(c, cause, engine, ctx));
+    } else {
+        run_step(c, cause, engine, ctx);
+    }
+}
+
+fn run_step(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut Ctx) {
     match c {
         Continuation::CreatePrices {
             product,
@@ -1280,14 +1356,11 @@ fn run_continuation(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mu
         Continuation::SetDefaultPrice { product, price } => {
             catalog::set_default_price(engine, &product, &price, &cause);
         }
-        c @ (Continuation::SubscriptionInvoice { .. }
-        | Continuation::FinalizeFirstInvoice { .. }
-        | Continuation::PayFirstInvoice { .. }
-        | Continuation::ExpireIncomplete { .. }
+        c @ (Continuation::ExpireIncomplete { .. }
         | Continuation::Renew { .. }
         | Continuation::FinalizeRenewal { .. }
-        | Continuation::PayRenewal { .. }
         | Continuation::DunningRetry { .. }) => subscriptions::run(c, cause, engine, ctx),
+        Continuation::ScheduleExpiring { id } => schedules::run_expiring(engine, &id, &cause),
         Continuation::DisputeUpdate { id } => payments::dispute_update(engine, &id, &cause),
         Continuation::DisputeClose { id, outcome } => {
             payments::dispute_close(engine, ctx, &id, outcome, &cause);

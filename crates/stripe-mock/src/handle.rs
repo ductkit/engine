@@ -985,6 +985,7 @@ impl MockStripe {
                     events_from: thin.then(|| i.events_from.clone()),
                     secret: Some(i.secret.clone()),
                     enabled: i.enabled,
+                    api_version: i.api_version.clone(),
                 }
             })
             .collect();

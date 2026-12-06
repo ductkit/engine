@@ -64,6 +64,8 @@ mod credit_note;
 mod credit_note_line_item;
 mod tax_rate;
 mod subscription_schedule;
+mod balance;
+mod capability;
 pub use customer::*;
 pub use deleted_customer::*;
 pub use product::*;
@@ -117,6 +119,8 @@ pub use credit_note::*;
 pub use credit_note_line_item::*;
 pub use tax_rate::*;
 pub use subscription_schedule::*;
+pub use balance::*;
+pub use capability::*;
 /// `(object value, schema)` for every generated component schema with a one-value
 /// `object` field. Several schemas can share a value (`customer`, `deleted_customer`).
 pub const SCHEMA_OBJECTS: &[(&str, &str)] = &[
@@ -124,9 +128,11 @@ pub const SCHEMA_OBJECTS: &[(&str, &str)] = &[
     ("account", "deleted_account"),
     ("application", "application"),
     ("application_fee", "application_fee"),
+    ("balance", "balance"),
     ("balance_transaction", "balance_transaction"),
     ("bank_account", "bank_account"),
     ("bank_account", "deleted_bank_account"),
+    ("capability", "capability"),
     ("card", "card"),
     ("card", "deleted_card"),
     ("cash_balance", "cash_balance"),
@@ -309,6 +315,30 @@ pub fn schema_fields(schema: &str) -> Option<&'static [&'static str]> {
                     "zip_payments",
                 ]
             }
+            "account_capability_future_requirements" => {
+                &[
+                    "alternatives",
+                    "current_deadline",
+                    "currently_due",
+                    "disabled_reason",
+                    "errors",
+                    "eventually_due",
+                    "past_due",
+                    "pending_verification",
+                ]
+            }
+            "account_capability_requirements" => {
+                &[
+                    "alternatives",
+                    "current_deadline",
+                    "currently_due",
+                    "disabled_reason",
+                    "errors",
+                    "eventually_due",
+                    "past_due",
+                    "pending_verification",
+                ]
+            }
             "account_card_issuing_settings" => &["tos_acceptance"],
             "account_card_payments_settings" => {
                 &[
@@ -453,6 +483,27 @@ pub fn schema_fields(schema: &str) -> Option<&'static [&'static str]> {
             "automatic_tax" => {
                 &["disabled_reason", "enabled", "liability", "provider", "status"]
             }
+            "balance" => {
+                &[
+                    "available",
+                    "connect_reserved",
+                    "instant_available",
+                    "issuing",
+                    "livemode",
+                    "object",
+                    "pending",
+                    "refund_and_dispute_prefunding",
+                ]
+            }
+            "balance_amount" => &["amount", "currency", "source_types"],
+            "balance_amount_available" => &["amount", "currency", "source_types"],
+            "balance_amount_by_source_type" => &["bank_account", "card", "fpx"],
+            "balance_amount_net" => {
+                &["amount", "currency", "net_available", "source_types"]
+            }
+            "balance_detail" => &["available"],
+            "balance_detail_ungated" => &["available", "pending"],
+            "balance_net_available" => &["amount", "destination", "source_types"],
             "balance_transaction" => {
                 &[
                     "amount",
@@ -550,6 +601,18 @@ pub fn schema_fields(schema: &str) -> Option<&'static [&'static str]> {
             "billing_details" => &["address", "email", "name", "phone", "tax_id"],
             "cancellation_details" => {
                 &["comment", "feedback", "feedback_option", "reason"]
+            }
+            "capability" => {
+                &[
+                    "account",
+                    "future_requirements",
+                    "id",
+                    "object",
+                    "requested",
+                    "requested_at",
+                    "requirements",
+                    "status",
+                ]
             }
             "card" => {
                 &[
@@ -4611,6 +4674,7 @@ pub fn expandable_fields(schema: &str) -> &'static [&'static str] {
         }
         "billing_bill_resource_invoicing_pricing_pricing_price_details" => &["price"],
         "billing_bill_resource_invoicing_taxes_tax_rate_details" => &["tax_rate"],
+        "capability" => &["account"],
         "card" => &["account", "customer"],
         "charge" => {
             &[
@@ -4789,6 +4853,9 @@ pub(crate) fn check_by_object(
                     &[("application_fee", super::check::<ApplicationFee>)],
                 )
             }
+            "balance" => {
+                super::check_candidates(v, &[("balance", super::check::<Balance>)])
+            }
             "balance_transaction" => {
                 super::check_candidates(
                     v,
@@ -4803,6 +4870,9 @@ pub(crate) fn check_by_object(
                         ("deleted_bank_account", super::check::<DeletedBankAccount>),
                     ],
                 )
+            }
+            "capability" => {
+                super::check_candidates(v, &[("capability", super::check::<Capability>)])
             }
             "card" => {
                 super::check_candidates(

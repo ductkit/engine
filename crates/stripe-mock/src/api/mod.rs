@@ -9,13 +9,14 @@ mod list;
 mod resources;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::PINNED_API_VERSION;
 use crate::engine::{Engine, Scope};
 use crate::faults::api::Fault;
 use crate::handle::Shared;
 use crate::stripe;
+use crate::versions::{self, ApiVersion, supported_list};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -74,11 +75,12 @@ impl ApiError {
         }
     }
 
-    /// The scope header names an account that is unknown or no longer connected.
+    /// An account that is unknown or no longer connected, named by a scope header or by
+    /// `/v1/accounts/{id}`: `account_invalid`, an `api_error` (calibration G.2, I.5).
     pub(crate) fn account_invalid(acct: &str) -> Self {
         ApiError {
             status: StatusCode::FORBIDDEN,
-            error_type: INVALID_REQUEST,
+            error_type: ErrorType::V1(stripe::ApiErrorsType::ApiError),
             message: format!(
                 "The provided key does not have access to account '{acct}' (or that account does not exist). Application access may have been revoked."
             ),
@@ -200,6 +202,55 @@ impl IntoResponse for ApiError {
 #[derive(Debug, Clone)]
 pub(crate) struct RequestScope(pub Scope);
 
+/// What the gate tells the handler of a request, and the handler the gate.
+struct RequestContext {
+    /// The API version the response is served at.
+    version: ApiVersion,
+    /// Set by a handler that rendered its payload at `version` itself.
+    rendered: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    static REQUEST: RequestContext;
+}
+
+/// The API version of the request being handled; the pinned version outside a request.
+pub(crate) fn request_version() -> ApiVersion {
+    REQUEST
+        .try_with(|r| r.version)
+        .unwrap_or(ApiVersion::LATEST)
+}
+
+/// Tells the gate that the handler's payload is already in the shape of
+/// [`request_version`], so the gate must not render it again.
+pub(crate) fn mark_rendered() {
+    let _ = REQUEST.try_with(|r| r.rendered.store(true, Ordering::Relaxed));
+}
+
+/// `response`, the JSON a handler answered in the pinned version's shape, in the shape of
+/// `version` (spec section 7.5). Related objects are read as they are now.
+async fn at_version(
+    shared: &Shared,
+    scope: Scope,
+    version: ApiVersion,
+    response: Response,
+) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return fault_response(Fault::Reset);
+    };
+    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    {
+        let sim = shared.lock();
+        versions::render(&mut payload, version, &sim.engine.lookup(scope, None));
+    }
+    let body = serde_json::to_vec(&payload).expect("JSON serializes");
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
+}
+
 /// The router with every route and the request gate.
 pub(crate) fn router(shared: Arc<Shared>) -> Router {
     let mut router = Router::new();
@@ -269,6 +320,20 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/accounts/{id}/persons", get(resources::persons))
         .route("/v1/accounts/{id}/persons/{pid}", get(resources::person))
         .route("/v1/account", get(accounts::retrieve_self))
+        .route("/v1/balance", get(accounts::balance))
+        .route("/v1/account/capabilities", get(accounts::own_capabilities))
+        .route(
+            "/v1/account/capabilities/{cid}",
+            get(accounts::own_capability),
+        )
+        .route(
+            "/v1/accounts/{id}/capabilities",
+            get(accounts::capabilities),
+        )
+        .route(
+            "/v1/accounts/{id}/capabilities/{cid}",
+            get(accounts::capability),
+        )
         .route("/v2/core/accounts", get(accounts::list_v2))
         .route("/v2/core/accounts/{id}", get(accounts::retrieve_v2))
         .route("/v1/events", get(events_v1::list))
@@ -298,7 +363,7 @@ async fn gate(State(shared): State<Arc<Shared>>, mut req: Request, next: Next) -
         let mut sim = shared.lock();
         let request_id = sim.api_rng.id("req");
         let decision = check(&sim.api.config().keys, &shared, &sim.engine, &req)
-            .map(|scope| (scope, sim.api.decide(Instant::now())));
+            .map(|found| (found, sim.api.decide(Instant::now())));
         (request_id, decision)
     };
     let mut response = match decision {
@@ -314,12 +379,22 @@ async fn gate(State(shared): State<Arc<Shared>>, mut req: Request, next: Next) -
             fault_response(Fault::Reset)
         }
         Ok((_, (Some(fault), _))) => fault_response(fault),
-        Ok((scope, (None, latency_ms))) => {
+        Ok(((scope, version), (None, latency_ms))) => {
             if latency_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(latency_ms)).await;
             }
-            req.extensions_mut().insert(RequestScope(scope));
-            next.run(req).await
+            req.extensions_mut().insert(RequestScope(scope.clone()));
+            let rendered = Arc::new(AtomicBool::new(false));
+            let context = RequestContext {
+                version,
+                rendered: rendered.clone(),
+            };
+            let response = REQUEST.scope(context, next.run(req)).await;
+            if version.is_latest() || rendered.load(Ordering::Relaxed) {
+                response
+            } else {
+                at_version(&shared, scope, version, response).await
+            }
         }
     };
     // Every error on a `/v2/` path, from the gate, a fault or a handler, uses the v2 envelope.
@@ -391,14 +466,15 @@ fn fault_response(fault: Fault) -> Response {
     }
 }
 
-/// The request's checks, in spec order: auth, version, scope, method. Returns the
-/// scope the request acts in.
+/// The request's checks, in spec order: auth, version, scope, method, and whether the
+/// version has the path. Returns the scope the request acts in and the API version it is
+/// served at: the one `Stripe-Version` names, else the account's default.
 fn check(
     keys: &[String],
     shared: &Shared,
     engine: &Engine,
     req: &Request,
-) -> Result<Scope, ApiError> {
+) -> Result<(Scope, ApiVersion), ApiError> {
     let headers = req.headers();
     let key = headers
         .get(header::AUTHORIZATION)
@@ -408,18 +484,20 @@ fn check(
     if !keys.iter().any(|k| k == key) {
         return Err(ApiError::unauthorized());
     }
-    if let Some(v) = headers.get("stripe-version")
-        && v.as_bytes() != PINNED_API_VERSION.as_bytes()
-    {
-        return Err(ApiError::bad_request(
-            format!(
-                "Invalid Stripe API version: {}. This mock only serves {PINNED_API_VERSION}.",
-                v.to_str().unwrap_or("<non-ascii>")
-            ),
-            None,
-            None,
-        ));
-    }
+    let version = match headers.get("stripe-version") {
+        None => engine.default_version(),
+        Some(v) => v.to_str().ok().and_then(ApiVersion::parse).ok_or_else(|| {
+            ApiError::bad_request(
+                format!(
+                    "Invalid Stripe API version: {}. This mock serves {}.",
+                    v.to_str().unwrap_or("<non-ascii>"),
+                    supported_list()
+                ),
+                None,
+                None,
+            )
+        })?,
+    };
     let scope = resolve_scope(shared.config.accounts.connect, engine, req)?;
     if req.method() != Method::GET {
         return Err(ApiError::bad_request(
@@ -432,7 +510,15 @@ fn check(
             None,
         ));
     }
-    Ok(scope)
+    // A path the version does not have yet is as unknown as any other.
+    if !version.has_path(req.uri().path()) {
+        return Err(ApiError::not_found(format!(
+            "Unrecognized request URL ({}: {}).",
+            req.method(),
+            req.uri().path()
+        )));
+    }
+    Ok((scope, version))
 }
 
 /// Whether `path` is `base` or below it.
@@ -461,30 +547,25 @@ fn resolve_scope(connect: bool, engine: &Engine, req: &Request) -> Result<Scope,
             .filter(|v| !v.is_empty())
     };
     let (account, context) = (value("stripe-account"), value("stripe-context"));
-    if let (Some(a), Some(c)) = (&account, &context)
-        && a != c
-    {
-        return Err(ApiError::bad_request(
-            "Stripe-Account and Stripe-Context name different accounts.",
-            None,
-            None,
-        ));
-    }
     let path = req.uri().path();
-    if account.is_some() && path.starts_with("/v2/") {
-        return Err(ApiError::bad_request(
-            "Use the Stripe-Context header with v2 endpoints.",
-            None,
-            None,
-        ));
-    }
-    let Some(id) = account.or(context) else {
+    // Calibration G.1: Stripe refuses neither two headers naming different accounts nor
+    // `Stripe-Account` on `/v2/`. On `/v2/` only `Stripe-Context` selects an account
+    // (`Stripe-Account` is ignored). On `/v1/`, which header wins when both are sent was
+    // not recorded; the mock takes `Stripe-Account`.
+    let id = if path.starts_with("/v2/") {
+        context
+    } else {
+        account.or(context)
+    };
+    let Some(id) = id else {
         return Ok(None);
     };
     if !engine.account_meta(&id).is_some_and(|m| m.connected) {
         return Err(ApiError::account_invalid(&id));
     }
-    if is_under(path, "/v1/accounts") || is_under(path, "/v2/core/accounts") {
+    // Calibration G.3: `/v1/accounts` is refused under a header; `/v2/core/accounts`
+    // answers with an empty list.
+    if is_under(path, "/v1/accounts") {
         return Err(ApiError::bad_request(
             "Accounts endpoints must be called by the platform.",
             None,

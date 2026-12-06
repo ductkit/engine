@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
-Regenerate the Stripe types in `crates/stripe-mock/src/stripe/generated/` from the vendored OpenAPI spec (`crates/stripe-mock/openapi/spec3.json`):
+Regenerate the Stripe types in `crates/stripe-mock/src/stripe/generated/` from the vendored OpenAPI spec (`crates/stripe-mock/openapi/spec3.json`), and the older API versions' schema tables in `crates/stripe-mock/src/versions/shapes/` from their specs (`crates/stripe-mock/openapi/README.md`):
 
 ```sh
 DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-mock --test openapi_codegen

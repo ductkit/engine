@@ -97,13 +97,20 @@ async fn unknown_ids_404() {
         "/v1/application_fees/fee_nope/refunds/fr_nope".to_string(),
         format!("/v1/accounts/{a}/persons/person_nope"),
         format!("/v1/accounts/{a}/external_accounts/ba_nope"),
-        "/v1/accounts/acct_nope/external_accounts".to_string(),
-        "/v1/accounts/acct_nope/persons".to_string(),
-        "/v1/accounts/acct_nope/persons/person_nope".to_string(),
     ] {
         let (s, v) = json_of(get(&m, &path).await).await;
         assert_eq!(s, 404, "{path}");
         assert_eq!(v["error"]["code"], "resource_missing", "{path}");
+    }
+    // Calibration G.2: an unknown account is `account_invalid`, not `resource_missing`.
+    for path in [
+        "/v1/accounts/acct_nope/external_accounts",
+        "/v1/accounts/acct_nope/persons",
+        "/v1/accounts/acct_nope/persons/person_nope",
+    ] {
+        let (s, v) = json_of(get(&m, path).await).await;
+        assert_eq!(s, 403, "{path}");
+        assert_eq!(v["error"]["code"], "account_invalid", "{path}");
     }
     let (_, v) = json_of(get(&m, "/v1/accounts/acct_nope/persons").await).await;
     assert!(
@@ -117,7 +124,7 @@ async fn unknown_ids_404() {
     let (s, v) = json_of(get(&m, &format!("/v1/accounts/{a}/persons")).await).await;
     assert_eq!(
         (s, v["error"]["code"].as_str()),
-        (404, Some("resource_missing"))
+        (403, Some("account_invalid"))
     );
 }
 

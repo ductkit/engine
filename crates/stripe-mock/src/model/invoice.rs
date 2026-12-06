@@ -95,7 +95,7 @@ fn tax_entry(rate: &AppliedTax, amount: i64, taxable: i64) -> TaxEntry {
             },
         )),
         taxability_reason:
-            stripe::BillingBillResourceInvoicingTaxesTaxTaxabilityReason::StandardRated,
+            stripe::BillingBillResourceInvoicingTaxesTaxTaxabilityReason::NotAvailable,
         taxable_amount: Some(Some(taxable)),
         type_: stripe::BillingBillResourceInvoicingTaxesTaxType::TaxRateDetails,
     }
@@ -343,9 +343,9 @@ pub(crate) struct NewInvoice<'a> {
     pub discount: Option<&'a str>,
     /// The tax rate the invoice applies, if any.
     pub tax: Option<&'a AppliedTax>,
-    /// A one-off invoice's own tax rate (ruling Q5), stored in `default_tax_rates` even when
-    /// its tax was dropped over the maximum charge. A subscription invoice's rate stays on
-    /// its subscription.
+    /// The invoice's tax rate (ruling Q5), stored in `default_tax_rates` even when its tax
+    /// was dropped over the maximum charge. A subscription's invoice carries its
+    /// subscription's rate (calibration K.8).
     pub default_tax_rate: Option<&'a stripe::TaxRate>,
 }
 
@@ -497,7 +497,7 @@ mod tests {
     use crate::model::amounts::{AppliedDiscount, LineAmount, compute};
     use crate::model::catalog::{PriceSpec, new_price};
     use crate::model::customer::{NewCustomer, new_customer};
-    use crate::model::discounts::{TaxRateSpec, tax_bp, tax_rate};
+    use crate::model::discounts::{TaxRateSpec, tax_ppm, tax_rate};
 
     #[test]
     fn discounted_and_taxed_invoices_conform() {
@@ -525,7 +525,7 @@ mod tests {
             1,
         );
         let tax = AppliedTax {
-            bp: tax_bp(&rate),
+            ppm: tax_ppm(&rate),
             rate,
         };
         let discount = AppliedDiscount {
@@ -605,7 +605,7 @@ mod tests {
                 "amount": 360,
                 "tax_behavior": "exclusive",
                 "tax_rate_details": {"tax_rate": "txr_1"},
-                "taxability_reason": "standard_rated",
+                "taxability_reason": "not_available",
                 "taxable_amount": 1800,
                 "type": "tax_rate_details",
             }])

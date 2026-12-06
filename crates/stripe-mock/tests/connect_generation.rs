@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use common::{Receiver, dest, get, get_as, get_ctx, mock_with};
 use ductkit_stripe_mock::{
-    AccountApi, Action, ChangeKind, CustomerUpdate, DeliveryRecordKind, EventFormat, EventInfo,
-    MockError, MockStripe, NewCustomer, ObjectType, SimTime,
+    AccountApi, AccountKind, Action, ChangeKind, CustomerUpdate, DeliveryRecordKind, EventFormat,
+    EventInfo, MockError, MockStripe, NewCustomer, ObjectType, SimTime,
 };
 use serde_json::Value;
 
@@ -34,18 +34,36 @@ async fn payload(r: reqwest::Response) -> Value {
 #[tokio::test]
 async fn connect_v1_emits_authorized() {
     let m = mock_with(CONNECT).await;
-    let id = m.connect_account(AccountApi::V1).unwrap();
-    assert!(id.starts_with("acct_"), "{id}");
+    // Calibration A.35: every kind sends `account.application.authorized` (snapshot only,
+    // D.7); Express and Custom also send `capability.updated` twice, Standard nothing else.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut id = String::new();
+    for _ in 0..30 {
+        id = m.connect_account(AccountApi::V1).unwrap();
+        // Calibration J.8: `acct_` plus 16 characters.
+        assert!(id.starts_with("acct_") && id.len() == 21, "{id}");
+        let kind = m.accounts().last().unwrap().kind;
+        seen.insert(format!("{kind:?}"));
+        let evs = events_of(&m, &id);
+        let (snapshot, thin) = if kind == AccountKind::Standard {
+            (vec!["account.application.authorized"], vec![])
+        } else {
+            (
+                vec![
+                    "account.application.authorized",
+                    "capability.updated",
+                    "capability.updated",
+                ],
+                vec!["v1.capability.updated", "v1.capability.updated"],
+            )
+        };
+        assert_eq!(types(&evs, EventFormat::Snapshot), snapshot, "{kind:?}");
+        assert_eq!(types(&evs, EventFormat::Thin), thin, "{kind:?}");
+        assert!(evs.iter().all(|e| e.account.as_deref() == Some(&*id)));
+    }
+    assert_eq!(seen.len(), 3, "{seen:?}");
     let evs = events_of(&m, &id);
-    assert_eq!(
-        types(&evs, EventFormat::Snapshot),
-        ["account.application.authorized"]
-    );
-    assert_eq!(
-        types(&evs, EventFormat::Thin),
-        ["v1.account.application.authorized"]
-    );
-    assert!(evs.iter().all(|e| e.account.as_deref() == Some(&*id)));
+    let platform = m.effective_config().api.platform_account;
     let snap = evs
         .iter()
         .find(|e| e.format == EventFormat::Snapshot)
@@ -53,18 +71,27 @@ async fn connect_v1_emits_authorized() {
     let body = payload(get_as(&m, &format!("/v1/events/{}", snap.id), &id).await).await;
     assert_eq!(body["data"]["object"]["object"], "application");
     assert_eq!(body["account"], id.as_str());
-    assert_eq!(body["context"], id.as_str());
-    let thin = evs.iter().find(|e| e.format == EventFormat::Thin).unwrap();
-    let body = payload(get_ctx(&m, &format!("/v2/core/events/{}", thin.id), &id).await).await;
-    assert_eq!(body["related_object"]["id"], id.as_str());
-    assert_eq!(body["related_object"]["type"], "account");
-    assert_eq!(body["context"], id.as_str());
+    // Calibration D.6: in `/v1/events` the context is a path.
+    assert_eq!(body["context"], format!("{platform}/{id}").as_str());
+    if let Some(thin) = evs.iter().find(|e| e.format == EventFormat::Thin) {
+        let body = payload(get_ctx(&m, &format!("/v2/core/events/{}", thin.id), &id).await).await;
+        assert_eq!(body["type"], "v1.capability.updated");
+        assert_eq!(body["related_object"]["type"], "capability");
+        let url = body["related_object"]["url"].as_str().unwrap().to_string();
+        assert!(url.starts_with("/v1/account/capabilities/"), "{url}");
+        assert_eq!(body["context"], format!("{platform}/{id}").as_str());
+        // The related object can be fetched in the account's scope.
+        let cap = payload(get_as(&m, &url, &id).await).await;
+        assert_eq!(cap["object"], "capability");
+        assert_eq!(cap["account"], id.as_str());
+        assert_eq!(cap["status"], "active");
+    }
     let created: Vec<_> = m
         .truth_log()
         .into_iter()
-        .filter(|u| u.object_type == ObjectType::Account)
+        .filter(|u| u.object_type == ObjectType::Account && u.kind == ChangeKind::Created)
         .collect();
-    assert_eq!(created.len(), 1);
+    assert_eq!(created.len(), 30);
     assert_eq!(created[0].kind, ChangeKind::Created);
     assert_eq!(created[0].account, None);
 }
@@ -74,16 +101,43 @@ async fn connect_v2_also_emits_thin_created() {
     let m = mock_with(CONNECT).await;
     let id = m.connect_account(AccountApi::V2).unwrap();
     let evs = events_of(&m, &id);
+    // Calibration A.35, D.7, D.11: `account.application.authorized` (no thin twin),
+    // `capability.updated` twice, and the thin-only v2 events, one per part.
     assert_eq!(
         types(&evs, EventFormat::Snapshot),
-        ["account.application.authorized"]
+        [
+            "account.application.authorized",
+            "capability.updated",
+            "capability.updated"
+        ]
+    );
+    let thin = types(&evs, EventFormat::Thin);
+    assert!(
+        !thin.contains(&"v1.account.application.authorized"),
+        "{thin:?}"
+    );
+    assert!(!thin.contains(&"v2.core.account.updated"), "{thin:?}");
+    for want in [
+        "v2.core.account.created",
+        "v2.core.account[identity].updated",
+        "v2.core.account[defaults].updated",
+    ] {
+        assert_eq!(thin.iter().filter(|t| **t == want).count(), 1, "{want}");
+    }
+    let configured = thin
+        .iter()
+        .filter(|t| t.starts_with("v2.core.account[configuration."))
+        .count();
+    assert_eq!(
+        configured,
+        m.accounts().last().unwrap().configurations.len(),
+        "{thin:?}"
     );
     assert_eq!(
-        types(&evs, EventFormat::Thin),
-        [
-            "v1.account.application.authorized",
-            "v2.core.account.created"
-        ]
+        thin.iter()
+            .filter(|t| **t == "v1.capability.updated")
+            .count(),
+        2
     );
     let created = evs
         .iter()
@@ -93,7 +147,7 @@ async fn connect_v2_also_emits_thin_created() {
     assert_eq!(created.pair_id, "");
     // Schema wins: none of these is nullable, so a platform thin-only event omits them.
     let body = payload(get(&m, &format!("/v2/core/events/{}", created.id)).await).await;
-    for absent in ["context", "snapshot_event", "reason", "changes", "data"] {
+    for absent in ["context", "snapshot_event", "changes", "data"] {
         assert!(body.get(absent).is_none(), "{absent}: {body}");
     }
 }
@@ -107,7 +161,10 @@ async fn disconnect_emits_deauthorized_and_closed() {
     m.disconnect_account(&v2).unwrap();
     let e1 = events_of(&m, &v1);
     assert_eq!(
-        types(&e1, EventFormat::Snapshot),
+        types(&e1, EventFormat::Snapshot)
+            .into_iter()
+            .filter(|t| *t != "capability.updated")
+            .collect::<Vec<_>>(),
         [
             "account.application.authorized",
             "account.application.deauthorized"
@@ -119,6 +176,8 @@ async fn disconnect_emits_deauthorized_and_closed() {
         types(&e2, EventFormat::Snapshot),
         [
             "account.application.authorized",
+            "capability.updated",
+            "capability.updated",
             "account.application.deauthorized"
         ]
     );
@@ -335,7 +394,13 @@ async fn disconnect_stops_continuations() {
         .into_iter()
         .filter(|u| u.account.as_deref() == Some(&*id) && u.at > at)
         .collect();
-    assert!(late.is_empty(), "{late:?}");
+    // Only the settlement of what was already paid still runs, silently.
+    assert!(
+        late.iter().all(|u| {
+            u.object_type == ObjectType::BalanceTransaction && u.events.snapshot.is_empty()
+        }),
+        "{late:?}"
+    );
     assert!(
         m.truth_log().len() > before,
         "the disconnect itself is logged"
@@ -436,16 +501,16 @@ async fn account_handle_scopes_writes() {
 async fn v2_account_events_point_at_the_v2_resource() {
     let m = mock_with(CONNECT).await;
     let id = m.connect_account(AccountApi::V2).unwrap();
-    // v1-prefixed account events keep the v1 resource (fetched while connected).
-    let auth = events_of(&m, &id)
+    // Calibration D.11: a bracketed type names the part of the account it is about.
+    let identity = events_of(&m, &id)
         .into_iter()
-        .find(|e| e.event_type == "v1.account.application.authorized")
+        .find(|e| e.event_type == "v2.core.account[identity].updated")
         .unwrap();
-    let body = payload(get_ctx(&m, &format!("/v2/core/events/{}", auth.id), &id).await).await;
-    assert_eq!(body["related_object"]["type"], "account");
+    let body = payload(common::get(&m, &format!("/v2/core/events/{}", identity.id)).await).await;
+    assert_eq!(body["related_object"]["type"], "v2.core.account");
     assert_eq!(
         body["related_object"]["url"],
-        format!("/v1/accounts/{id}").as_str()
+        format!("/v2/core/accounts/{id}?include=identity").as_str()
     );
     m.disconnect_account(&id).unwrap();
     let evs = events_of(&m, &id);

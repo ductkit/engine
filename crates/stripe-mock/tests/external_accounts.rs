@@ -95,8 +95,11 @@ async fn controlled_account_starts_with_bank_account_and_persons() {
     assert_eq!(account["external_accounts"]["data"][0], *bank);
     assert_eq!(account["external_accounts"]["has_more"], false);
     // The events are labelled with the account, in order.
+    // Calibration A.35: a controlled account also announces its two capabilities.
     let mut want = vec![
         "account.application.authorized".to_string(),
+        "capability.updated".to_string(),
+        "capability.updated".to_string(),
         "account.external_account.created".to_string(),
     ];
     want.extend(people.iter().map(|_| "person.created".to_string()));
@@ -131,8 +134,9 @@ async fn standard_account_has_none() {
         assert_eq!(list["data"], serde_json::json!([]), "{sub}");
     }
     assert_eq!(snapshot_types(&m, &a), ["account.application.authorized"]);
+    // Calibration J.4: the `external_accounts` key is present on every kind.
     let account = json(&m, &format!("/v1/accounts/{a}")).await;
-    assert!(account.get("external_accounts").is_none());
+    assert_eq!(account["external_accounts"]["data"], serde_json::json!([]));
 }
 
 fn scripted_account(m: &MockStripe, a: &str) {
@@ -342,11 +346,11 @@ async fn new_default_bank_account_updates_old_default() {
         }
     }
     let entries = found.expect("a new default within 60 creates");
-    // The old default is demoted first, then the new one is created.
-    assert_eq!(entries[0].kind, ChangeKind::Updated);
-    assert_eq!(entries[0].state["default_for_currency"], false);
-    assert_eq!(entries[1].kind, ChangeKind::Created);
-    assert_eq!(entries[1].state["default_for_currency"], true);
+    // Calibration A.37: the new one is created first, then the old default is demoted.
+    assert_eq!(entries[0].kind, ChangeKind::Created);
+    assert_eq!(entries[0].state["default_for_currency"], true);
+    assert_eq!(entries[1].kind, ChangeKind::Updated);
+    assert_eq!(entries[1].state["default_for_currency"], false);
     assert_eq!(
         entries[0].events.snapshot.len() + entries[1].events.snapshot.len(),
         2
@@ -361,8 +365,8 @@ async fn new_default_bank_account_updates_old_default() {
     assert_eq!(
         types,
         [
-            "account.external_account.updated",
-            "account.external_account.created"
+            "account.external_account.created",
+            "account.external_account.updated"
         ]
     );
     // Exactly one default is live.
@@ -374,7 +378,7 @@ async fn new_default_bank_account_updates_old_default() {
         .filter(|o| o["default_for_currency"] == true)
         .map(|o| o["id"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(defaults, [entries[1].object_id.clone()]);
+    assert_eq!(defaults, [entries[0].object_id.clone()]);
     // The embedded list leads with it.
     let account = json(&m, &format!("/v1/accounts/{a}")).await;
     assert_eq!(
@@ -519,14 +523,15 @@ async fn pagination_writes_validate_the_account_first_and_write_in_its_scope() {
     .await;
     let a = m.connect_account(AccountApi::V1).unwrap();
     let before = m.truth_log().len();
-    // An unknown account is a 404 and writes nothing, whatever the cursor.
+    // An unknown account is `account_invalid` (calibration G.2) and writes nothing,
+    // whatever the cursor.
     for sub in ["external_accounts", "persons"] {
         let r = get(
             &m,
             &format!("/v1/accounts/acct_nope/{sub}?starting_after=x"),
         )
         .await;
-        assert_eq!(r.status(), 404, "{sub}");
+        assert_eq!(r.status(), 403, "{sub}");
     }
     let r = get(&m, "/v1/transfers/tr_nope/reversals?starting_after=x").await;
     assert_eq!(r.status(), 404);
@@ -623,8 +628,14 @@ async fn v2_account_losing_representative_emits_both_events() {
         .map(|e| e.event_type.clone())
         .collect();
     assert!(types.contains(&"account.updated".to_string()), "{types:?}");
+    // Calibration D.11: the v2 event names the part that changed; there is no plain
+    // `v2.core.account.updated`.
     assert!(
-        types.contains(&"v2.core.account.updated".to_string()),
+        types.contains(&"v2.core.account[requirements].updated".to_string()),
+        "{types:?}"
+    );
+    assert!(
+        !types.contains(&"v2.core.account.updated".to_string()),
         "{types:?}"
     );
 }

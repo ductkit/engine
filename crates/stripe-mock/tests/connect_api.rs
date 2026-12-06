@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use common::{get, get_as, get_ctx, get_with, mock_with};
 use ductkit_stripe_mock::{
-    AccountApi, AccountKind, Action, Configuration, EventFormat, MockStripe, NewCustomer,
+    AccountApi, Action, Configuration, EventFormat, MockStripe, NewCustomer,
 };
 use serde_json::Value;
 
@@ -82,8 +82,12 @@ async fn scopes_do_not_leak() {
         let (s, v2) = json_of(get_with(&m, "/v2/core/events?limit=100", &headers).await).await;
         assert_eq!(s, 200);
         assert!(!ids(&v2).is_empty(), "{scope:?}");
+        // Calibration D.9, E.6: a platform event's context is the platform's own account;
+        // an account's is the path `{platform}/{account}`.
+        let platform = m.effective_config().api.platform_account;
+        let want = scope.map_or(platform.clone(), |a| format!("{platform}/{a}"));
         for e in v2["data"].as_array().unwrap() {
-            assert_eq!(e["context"], scope.map_or(Value::Null, Value::from), "{e}");
+            assert_eq!(e["context"], want.as_str(), "{e}");
         }
     }
     // Another scope's event is not found, in either API.
@@ -117,7 +121,8 @@ async fn unknown_account_is_403() {
     assert!(r.headers().contains_key("request-id"));
     let (s, v) = json_of(r).await;
     assert_eq!(s, 403);
-    assert_eq!(v["error"]["type"], "invalid_request_error");
+    // Calibration G.2: `account_invalid` is an `api_error`.
+    assert_eq!(v["error"]["type"], "api_error");
     assert_eq!(v["error"]["code"], "account_invalid");
     assert_eq!(
         v["error"]["message"],
@@ -154,7 +159,9 @@ async fn header_rules() {
     let m = mock_with(CONNECT).await;
     let a = m.connect_account(AccountApi::V1).unwrap();
     let b = m.connect_account(AccountApi::V1).unwrap();
-    // Different values.
+    let c = customer(&m, &a);
+    // Calibration G.1: different values are not refused; on v1 the mock takes
+    // `Stripe-Account`.
     let r = get_with(
         &m,
         "/v1/customers",
@@ -162,12 +169,7 @@ async fn header_rules() {
     )
     .await;
     let (s, v) = json_of(r).await;
-    assert_eq!(s, 400);
-    assert_eq!(v["error"]["type"], "invalid_request_error");
-    assert_eq!(
-        v["error"]["message"],
-        "Stripe-Account and Stripe-Context name different accounts."
-    );
+    assert_eq!((s, ids(&v)), (200, vec![c.clone()]));
     // The same value.
     let r = get_with(
         &m,
@@ -176,23 +178,25 @@ async fn header_rules() {
     )
     .await;
     assert_eq!(r.status(), 200);
-    // Stripe-Account on a v2 endpoint.
+    // Stripe-Account on a v2 endpoint is not refused and selects nothing: the platform's
+    // events are served.
     let (s, v) = json_of(get_as(&m, "/v2/core/events", &a).await).await;
-    assert_eq!(s, 400);
-    assert_eq!(
-        v["error"]["message"],
-        "Use the Stripe-Context header with v2 endpoints."
-    );
+    assert_eq!(s, 200);
+    let platform = m.effective_config().api.platform_account;
+    for e in v["data"].as_array().unwrap() {
+        assert_eq!(e["context"], platform.as_str(), "{e}");
+    }
     // Stripe-Context scopes a v1 endpoint like Stripe-Account.
-    let c = customer(&m, &a);
     let (s, v) = json_of(get_ctx(&m, "/v1/customers", &a).await).await;
     assert_eq!((s, ids(&v)), (200, vec![c]));
-    // Accounts endpoints belong to the platform.
+    // Calibration G.3: `/v2/core/accounts` under an account's context is an empty list.
+    let (s, v) = json_of(get_ctx(&m, "/v2/core/accounts", &a).await).await;
+    assert_eq!((s, ids(&v)), (200, vec![]));
+    // The v1 accounts endpoints belong to the platform.
     let one = format!("/v1/accounts/{a}");
     for (path, header) in [
         ("/v1/accounts", "Stripe-Account"),
         ("/v1/accounts", "Stripe-Context"),
-        ("/v2/core/accounts", "Stripe-Context"),
         (one.as_str(), "Stripe-Account"),
     ] {
         let (s, v) = json_of(get_with(&m, path, &[(header, &a)]).await).await;
@@ -230,26 +234,22 @@ async fn v1_accounts_list_both_kinds() {
     m.disconnect_account(&v1).unwrap();
     let (_, v) = json_of(get(&m, "/v1/accounts").await).await;
     assert_eq!(ids(&v), vec![v2.clone()]);
-    let (s, e) = json_of(get(&m, &format!("/v1/accounts/{v1}")).await).await;
-    assert_eq!(s, 404);
-    assert_eq!(e["error"]["code"], "resource_missing");
+    // Calibration I.5, G.2: a removed or unknown account is `account_invalid`.
+    for id in [v1.as_str(), "acct_bogus"] {
+        let (s, e) = json_of(get(&m, &format!("/v1/accounts/{id}")).await).await;
+        assert_eq!(s, 403);
+        assert_eq!(e["error"]["code"], "account_invalid");
+        assert_eq!(e["error"]["type"], "api_error");
+    }
 }
 
 #[tokio::test]
 async fn v2_accounts_view() {
     let m = mock_with(CONNECT).await;
-    let id = loop {
-        // Standard is one of three v1 types; draw until one is.
-        let id = m.connect_account(AccountApi::V1).unwrap();
-        if m.accounts().last().unwrap().kind == AccountKind::Standard {
-            break id;
-        }
-    };
+    let id = m.connect_account(AccountApi::V2).unwrap();
     let (s, v) = json_of(get(&m, &format!("/v2/core/accounts/{id}")).await).await;
     assert_eq!(s, 200);
     assert_eq!(v["object"], "v2.core.account");
-    assert_eq!(v["applied_configurations"], serde_json::json!(["merchant"]));
-    assert_eq!(v["dashboard"], "full");
     assert_eq!(v["closed"], false);
     // Includable-only fields are absent: the mock serves no `include`.
     for absent in [
@@ -261,15 +261,50 @@ async fn v2_accounts_view() {
     ] {
         assert!(v.get(absent).is_none(), "{absent}: {v}");
     }
+    // Calibration J.4: the application controls a v2 account.
     let (_, one) = json_of(get(&m, &format!("/v1/accounts/{id}")).await).await;
-    assert_eq!(one["controller"], serde_json::json!({"type": "account"}));
-    assert!(one.get("external_accounts").is_none(), "{one}");
+    assert_eq!(
+        one["controller"],
+        serde_json::json!({
+            "type": "application",
+            "is_controller": true,
+            "fees": {"payer": "application"},
+            "losses": {"payments": "application"},
+            "requirement_collection": "application",
+            "stripe_dashboard": {"type": "none"},
+        })
+    );
+    assert!(one.get("external_accounts").is_some(), "{one}");
     let created = v["created"].as_str().unwrap();
     let b = created.as_bytes();
     assert_eq!(created.len(), 24, "{created}");
     assert!(created.ends_with('Z') && b[4] == b'-' && b[10] == b'T' && b[19] == b'.');
     let (s, e) = json_of(get(&m, "/v2/core/accounts/acct_nope").await).await;
     assert_eq!((s, e["error"]["code"].as_str()), (404, Some("not_found")));
+    // Calibration J.1: `limit` goes up to 20.
+    let (s, _) = json_of(get(&m, "/v2/core/accounts?limit=20").await).await;
+    assert_eq!(s, 200);
+    let (s, _) = json_of(get(&m, "/v2/core/accounts?limit=21").await).await;
+    assert_eq!(s, 400);
+}
+
+#[tokio::test]
+async fn v1_made_accounts_are_not_in_the_v2_api() {
+    // Calibration J.1, I.5.
+    let m = mock_with(CONNECT).await;
+    let v1 = m.connect_account(AccountApi::V1).unwrap();
+    let v2 = m.connect_account(AccountApi::V2).unwrap();
+    let (s, v) = json_of(get(&m, "/v2/core/accounts").await).await;
+    assert_eq!((s, ids(&v)), (200, vec![v2]));
+    let (s, e) = json_of(get(&m, &format!("/v2/core/accounts/{v1}")).await).await;
+    assert_eq!(s, 400);
+    assert_eq!(e["error"]["code"], "account_not_yet_compatible_with_v2");
+    m.disconnect_account(&v1).unwrap();
+    let (s, e) = json_of(get(&m, &format!("/v2/core/accounts/{v1}")).await).await;
+    assert_eq!(s, 403);
+    assert_eq!(e["error"]["message"], "Permission denied.");
+    let (_, v) = json_of(get(&m, "/v2/core/accounts?closed=true").await).await;
+    assert!(ids(&v).is_empty());
 }
 
 #[tokio::test]
@@ -294,7 +329,7 @@ async fn v2_accounts_closed_filter() {
 #[tokio::test]
 async fn v2_accounts_configuration_filter() {
     let m = mock_with(CONNECT).await;
-    for _ in 0..25 {
+    for _ in 0..20 {
         m.connect_account(AccountApi::V2).unwrap();
     }
     let all = m.accounts();
@@ -308,7 +343,7 @@ async fn v2_accounts_configuration_filter() {
     let (s, v) = json_of(
         get(
             &m,
-            "/v2/core/accounts?applied_configurations=recipient&limit=100",
+            "/v2/core/accounts?applied_configurations=recipient&limit=20",
         )
         .await,
     )
@@ -336,7 +371,7 @@ async fn v2_accounts_configuration_filter() {
     let (_, v) = json_of(
         get(
             &m,
-            "/v2/core/accounts?applied_configurations=recipient,customer&limit=100",
+            "/v2/core/accounts?applied_configurations=recipient,customer&limit=20",
         )
         .await,
     )
@@ -364,7 +399,7 @@ async fn stale_reads_respect_scope() {
     )
     .await;
     m.step(Duration::from_secs(60)).await.unwrap();
-    let a = m.connect_account(AccountApi::V1).unwrap();
+    let a = m.connect_account(AccountApi::V2).unwrap();
     let c = customer(&m, &a);
     for _ in 0..10 {
         let (s, v) = json_of(get(&m, "/v1/accounts").await).await;
@@ -440,13 +475,12 @@ async fn destinations_are_platform_only() {
     let a = m.connect_account(AccountApi::V1).unwrap();
     let (_, v) = json_of(get(&m, "/v1/webhook_endpoints").await).await;
     assert_eq!(ids(&v).len(), 1, "the platform sees its destination");
+    // Calibration G.3: refused in a connected account's scope.
     for header in ["Stripe-Account", "Stripe-Context"] {
         let r = get_with(&m, "/v1/webhook_endpoints", &[(header, &a)]).await;
         let (s, v) = json_of(r).await;
-        assert_eq!(s, 200);
-        assert_eq!(v["object"], "list");
-        assert_eq!(v["has_more"], false);
-        assert!(ids(&v).is_empty(), "{header}: {v}");
+        assert_eq!(s, 403, "{header}");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
     }
     let (s, v) = json_of(get_ctx(&m, "/v2/core/event_destinations", &a).await).await;
     assert_eq!(s, 200);

@@ -130,7 +130,8 @@ pub(crate) static PAYMENT_METHODS: Resource = Resource {
     path: "/v1/payment_methods",
     filters: &["customer", "type"],
     order: Order::CreatedDesc,
-    required: Some("customer"),
+    // Calibration H.9: `customer` is not required.
+    required: None,
 };
 pub(crate) static SETUP_INTENTS: Resource = Resource {
     t: ObjectType::SetupIntent,
@@ -263,6 +264,12 @@ impl<'a> View<'a> {
                     .as_of_in(&self.scope, o.latest.object_type, &o.latest.object_id, at)
             }
         }
+    }
+
+    /// Reads this view's objects for a version change: at the view's own time.
+    pub(crate) fn lookup(&self) -> crate::versions::Lookup<'a> {
+        let upto = self.at.map(|at| self.engine.seq_at(at));
+        self.engine.lookup(self.scope.clone(), upto)
     }
 
     /// The version a list shows: existing in this view and not deleted.
@@ -488,6 +495,20 @@ async fn list(
     }
     let mut sim = shared.lock();
     ensure_connected(&sim.engine, &scope)?;
+    // Calibration H.8: `refunds?charge=` naming no charge is a 404, not an empty list.
+    if r.t == ObjectType::Refund
+        && let Some(charge) = p.extra.get("charge")
+        && sim
+            .engine
+            .scope_store(&scope)
+            .get(ObjectType::Charge, charge)
+            .is_none()
+    {
+        return Err(ApiError {
+            param: Some("charge".to_string()),
+            ..no_such(ObjectType::Charge, charge)
+        });
+    }
     pagination_write(&mut sim, &scope, &p, r.t);
     let at = stale_at(&mut sim);
     let view = View {
@@ -619,9 +640,20 @@ async fn retrieve(
         scope,
         page_size: sim.generators.nested_list_page_size(),
     };
-    let mut obj = view.visible(r.t, &id).ok_or_else(|| no_such(r.t, &id))?;
+    let mut obj = view.visible(r.t, &id).ok_or_else(|| missing(r.t, &id))?;
     expand(&view, r.t, &mut obj, &paths)?;
     Ok(Json(obj))
+}
+
+/// The error for an `id` of type `t` that a retrieve does not find: an account that is
+/// unknown or no longer connected is `account_invalid` (calibration G.2, I.5), anything
+/// else `resource_missing`.
+pub(crate) fn missing(t: ObjectType, id: &str) -> ApiError {
+    if t == ObjectType::Account {
+        ApiError::account_invalid(id)
+    } else {
+        no_such(t, id)
+    }
 }
 
 /// `GET /v1/invoices/{id}/lines`.
@@ -644,9 +676,11 @@ pub(crate) async fn invoice_lines(
     if view.visible(ObjectType::Invoice, &id).is_none() {
         return Err(no_such(ObjectType::Invoice, &id));
     }
-    let lines = view
+    // Newest first, like the embedded list (calibration H.11).
+    let mut lines = view
         .store()
         .children(ObjectType::InvoiceLineItem, "invoice", &id);
+    lines.reverse();
     let (page, has_more) = paginate(&lines, |o| view.listed(o).is_some(), &p)?;
     let mut out = v1_list(
         format!("/v1/invoices/{id}/lines"),
@@ -900,7 +934,7 @@ fn account_view<'a>(sim: &'a mut Sim, acct: &str) -> Result<View<'a>, ApiError> 
         page_size: sim.generators.nested_list_page_size(),
     };
     if platform.visible(ObjectType::Account, acct).is_none() {
-        return Err(no_such(ObjectType::Account, acct));
+        return Err(ApiError::account_invalid(acct));
     }
     Ok(View {
         scope: Some(acct.to_string()),
@@ -930,7 +964,7 @@ pub(crate) async fn external_accounts(
     ensure_connected(&sim.engine, &scope)?;
     // Validate before writing: an unknown account must not trigger a write.
     if !exists_now(&sim, &None, ObjectType::Account, &acct) {
-        return Err(no_such(ObjectType::Account, &acct));
+        return Err(ApiError::account_invalid(&acct));
     }
     pagination_write(&mut sim, &Some(acct.clone()), &p, ObjectType::BankAccount);
     let view = account_view(&mut sim, &acct)?;
@@ -972,6 +1006,18 @@ pub(crate) async fn external_account(
     let mut sim = shared.lock();
     ensure_connected(&sim.engine, &scope)?;
     let view = account_view(&mut sim, &acct)?;
+    // Calibration I.2: a deleted external account is neither a 404 nor a stub.
+    if [ObjectType::BankAccount, ObjectType::Card]
+        .into_iter()
+        .filter_map(|t| view.store().get(t, &id))
+        .any(|o| view.state(o).is_some_and(|u| u.kind == ChangeKind::Deleted))
+    {
+        return Err(ApiError::bad_request(
+            format!("The external account {id} has been deleted and can no longer be used."),
+            None,
+            None,
+        ));
+    }
     let (t, mut obj) = [ObjectType::BankAccount, ObjectType::Card]
         .into_iter()
         .find_map(|t| view.visible(t, &id).map(|o| (t, o)))
@@ -993,7 +1039,7 @@ pub(crate) async fn persons(
     ensure_connected(&sim.engine, &scope)?;
     // Validate before writing: an unknown account must not trigger a write.
     if !exists_now(&sim, &None, ObjectType::Account, &acct) {
-        return Err(no_such(ObjectType::Account, &acct));
+        return Err(ApiError::account_invalid(&acct));
     }
     pagination_write(&mut sim, &Some(acct.clone()), &p, ObjectType::Person);
     let view = account_view(&mut sim, &acct)?;

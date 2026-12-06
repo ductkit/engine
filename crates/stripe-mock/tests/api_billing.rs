@@ -182,7 +182,7 @@ async fn thin_related_object_fetch() {
     );
     let updated = got
         .iter()
-        .find(|n| n["type"] == "v1.customer.subscription.updated")
+        .find(|n| n["type"] == "v1.customer.subscription.created")
         .unwrap();
     assert_eq!(updated["related_object"]["id"], sub.as_str());
     let (s, v) = json(&m, updated["related_object"]["url"].as_str().unwrap()).await;

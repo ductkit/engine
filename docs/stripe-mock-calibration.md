@@ -324,6 +324,12 @@ Sections A to M check claims someone thought to write down. This run looks for w
 
 Findings from this run that are not already a row above get a new row in the section they belong to.
 
+## Applied to the mock
+
+The results above were applied to `crates/stripe-mock` after the run. What the mock does now, what was left out and why, and the choices made where a row does not record enough, are in `docs/stripe-mock-spec.md` section 19 (19.6 "Not applied", 19.7 "Assumptions"). The tests that pin the calibrated behaviour are `crates/stripe-mock/tests/calibration.rs` and the per-area test files, whose changed assertions name their row.
+
+So a row marked **Differs** describes the mock as it was on the day of the run, not as it is now.
+
 ## N. Cannot be checked in a sandbox
 
 These stay assumptions. Each row says what the assumption rests on.

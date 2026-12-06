@@ -76,19 +76,14 @@ async fn finalize_numbers_from_customer() {
             Value::from(format!("{prefix}-0002"))
         ]
     );
+    // Calibration B.1: the customer carries no `next_invoice_sequence`, so numbering
+    // an invoice does not touch it.
     let c = m.get(ObjectType::Customer, &cust).unwrap();
-    assert_eq!(c.state["next_invoice_sequence"], 3);
-    let bumps: Vec<_> = m
-        .truth_log()
-        .into_iter()
-        .filter(|u| u.object_id == cust && u.version > 1)
-        .collect();
-    assert_eq!(bumps.len(), 2);
-    assert!(bumps.iter().all(|u| u.events.snapshot.is_empty()));
+    assert!(c.state.get("next_invoice_sequence").is_none());
 }
 
 #[tokio::test]
-async fn paid_announces_two_events() {
+async fn paid_announces_its_events() {
     let m = mock_with("").await;
     m.run_action(one_off(None, Some(InvoiceOutcome::Paid)))
         .unwrap();
@@ -110,7 +105,28 @@ async fn paid_announces_two_events() {
                 .event_type
         })
         .collect();
-    assert_eq!(types, ["invoice.paid", "invoice.payment_succeeded"]);
+    // A zero-amount invoice is paid as it is finalized; otherwise paying announces
+    // `invoice.updated` first (calibration A.9).
+    if types.contains(&"invoice.finalized".to_string()) {
+        assert_eq!(
+            types,
+            [
+                "invoice.updated",
+                "invoice.finalized",
+                "invoice.paid",
+                "invoice.payment_succeeded"
+            ]
+        );
+    } else {
+        assert_eq!(
+            types,
+            [
+                "invoice.updated",
+                "invoice.paid",
+                "invoice.payment_succeeded"
+            ]
+        );
+    }
 }
 
 #[tokio::test]

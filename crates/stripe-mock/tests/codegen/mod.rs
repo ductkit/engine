@@ -9,6 +9,7 @@ use serde_json::Value;
 pub mod emit;
 pub mod ir;
 pub mod names;
+pub mod shape;
 
 /// Generates every file of `src/stripe/generated`, keyed by path relative to it.
 pub fn generate(spec: &Value) -> Result<BTreeMap<String, String>, String> {
@@ -72,4 +73,6 @@ pub const ROOTS: &[&str] = &[
     "credit_note_line_item",
     "tax_rate",
     "subscription_schedule",
+    "balance",
+    "capability",
 ];

@@ -7,7 +7,8 @@ use std::time::Duration;
 use common::{mock_with, recurring_prices};
 use ductkit_stripe_mock::stripe::check_payload;
 use ductkit_stripe_mock::{
-    Action, Cause, ChangeKind, CheckoutMode, InvoiceOutcome, MockStripe, ObjectType, StateUpdate,
+    Action, Cause, ChangeKind, CheckoutMode, InvoiceOutcome, MockStripe, ObjectType, SimTime,
+    StateUpdate,
 };
 use serde_json::{Value, json};
 
@@ -65,8 +66,10 @@ fn ensure_rate(m: &MockStripe) {
 }
 
 /// The rate's basis points (ruling Q3): `8.875` is 888.
-fn bp(rate: &Value) -> i64 {
-    (rate["percentage"].as_f64().unwrap() * 100.0).round() as i64
+/// A rate's percentage in millionths: Stripe applies the exact percentage (calibration
+/// K.6), not one rounded to basis points.
+fn ppm(rate: &Value) -> i64 {
+    (rate["percentage"].as_f64().unwrap() * 10_000.0).round() as i64
 }
 
 /// The invoices of `sub`, in creation order.
@@ -104,7 +107,7 @@ fn paying_charge(m: &MockStripe, invoice: &str) -> Option<Value> {
 /// Checks ruling Q3's tax arithmetic on an invoice taxed with `rate`.
 fn assert_taxed(invoice: &Value, rate: &Value) {
     check_payload(invoice).unwrap();
-    let bp = bp(rate);
+    let ppm = ppm(rate);
     let mut tax = 0;
     for line in invoice["lines"]["data"].as_array().unwrap() {
         let discount: i64 = line["discount_amounts"]
@@ -117,10 +120,15 @@ fn assert_taxed(invoice: &Value, rate: &Value) {
         let entry = &line["taxes"][0];
         assert_eq!(line["taxes"].as_array().unwrap().len(), 1, "{line}");
         assert_eq!(entry["taxable_amount"], taxable, "{line}");
-        assert_eq!(entry["amount"], (taxable * bp + 5_000) / 10_000, "{line}");
+        assert_eq!(
+            entry["amount"],
+            (taxable * ppm + 500_000) / 1_000_000,
+            "{line}"
+        );
         assert_eq!(entry["tax_rate_details"]["tax_rate"], rate["id"]);
         assert_eq!(entry["tax_behavior"], "exclusive");
-        assert_eq!(entry["taxability_reason"], "standard_rated");
+        // Calibration K.7.
+        assert_eq!(entry["taxability_reason"], "not_available");
         assert_eq!(entry["type"], "tax_rate_details");
         tax += entry["amount"].as_i64().unwrap();
     }
@@ -180,8 +188,9 @@ async fn taxed_subscription_invoices() {
     let mut charged = 0;
     for invoice in &invoices {
         assert_taxed(invoice, &rate);
-        // A subscription invoice's rate comes from its subscription.
-        assert_eq!(invoice["default_tax_rates"], json!([]));
+        // Calibration, decision 40: a subscription invoice carries its rate too.
+        assert_eq!(invoice["default_tax_rates"][0]["id"], rate["id"]);
+        assert_eq!(invoice["default_tax_rates"].as_array().unwrap().len(), 1);
         if invoice["status"] == "paid" && invoice["amount_due"].as_i64() > Some(0) {
             let charge = paying_charge(&m, invoice["id"].as_str().unwrap())
                 .unwrap_or_else(|| panic!("no charge for {invoice}"));
@@ -194,7 +203,7 @@ async fn taxed_subscription_invoices() {
 }
 
 #[tokio::test]
-async fn archived_rate_stays_embedded_and_is_not_reused() {
+async fn archived_rate_stays_named_and_is_not_reused() {
     let m = mock_with("seed = 5").await;
     ensure_rate(&m);
     let (sub, rate) = taxed_subscription(&m).await;
@@ -206,10 +215,18 @@ async fn archived_rate_stays_embedded_and_is_not_reused() {
         m.run_action(Action::Archive { id: other }).unwrap();
     }
     assert_eq!(state(&m, ObjectType::TaxRate, &id)["active"], false);
-    // The subscription keeps its snapshot (ruling Q5).
+    // The subscription still names the rate; its embedded copy follows the live rate,
+    // with no event (calibration K.8).
     let s = state(&m, ObjectType::Subscription, &sub);
     assert_eq!(s["default_tax_rates"][0]["id"], id.as_str());
-    assert_eq!(s["default_tax_rates"][0]["active"], true);
+    assert_eq!(s["default_tax_rates"][0]["active"], false);
+    assert!(
+        m.get(ObjectType::Subscription, &sub)
+            .unwrap()
+            .events
+            .snapshot
+            .is_empty()
+    );
     // Its next invoice is still taxed.
     let before = sub_invoices(&m, &sub).len();
     m.step(32 * DAY).await.unwrap();
@@ -366,9 +383,7 @@ async fn tax_dropped_over_the_charge_limit() {
 
 #[tokio::test]
 async fn deleting_an_item_from_a_taxed_draft_keeps_its_snapshot_rate() {
-    // Drafts wait a minute before they are finalized.
-    let m = mock_with("seed = 8\n[actions]\nstep_delay = { distribution = \"fixed\", ms = 60000 }")
-        .await;
+    let m = mock_with("seed = 8").await;
     ensure_rate(&m);
     // A monthly price and a paid one-time price in the same currency.
     let mut found = None;
@@ -399,17 +414,8 @@ async fn deleting_an_item_from_a_taxed_draft_keeps_its_snapshot_rate() {
     let (recurring, one_time) = found.expect("a monthly and a paid one-time price");
     for _ in 0..40 {
         let cust = m.create_customer(Default::default()).unwrap();
-        let mut items = Vec::new();
-        for quantity in [3, 1] {
-            let cause = m
-                .run_action(Action::CreateInvoiceItem {
-                    customer: Some(cust.clone()),
-                    price: Some(one_time.clone()),
-                    quantity: Some(quantity),
-                })
-                .unwrap();
-            items.push(created_by(&m, &cause, ObjectType::InvoiceItem));
-        }
+        // The first invoice is finalized at once; the renewal is a draft for an hour
+        // (calibration A.5), and the pending items join it.
         let start = m
             .run_action(Action::StartSubscription {
                 customer: Some(cust.clone()),
@@ -425,13 +431,34 @@ async fn deleting_an_item_from_a_taxed_draft_keeps_its_snapshot_rate() {
         else {
             continue;
         };
-        m.step(Duration::from_secs(61)).await.unwrap();
-        let invoice = created_by(&m, &start, ObjectType::Invoice);
+        let mut items = Vec::new();
+        for quantity in [3, 1] {
+            let cause = m
+                .run_action(Action::CreateInvoiceItem {
+                    customer: Some(cust.clone()),
+                    price: Some(one_time.clone()),
+                    quantity: Some(quantity),
+                })
+                .unwrap();
+            items.push(created_by(&m, &cause, ObjectType::InvoiceItem));
+        }
+        let period_end =
+            state(&m, ObjectType::Subscription, &sub)["items"]["data"][0]["current_period_end"]
+                .as_i64()
+                .unwrap();
+        m.advance_to(SimTime(period_end * 1000 + 60_000))
+            .await
+            .unwrap();
+        let invoice = state(&m, ObjectType::Subscription, &sub)["latest_invoice"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let before = state(&m, ObjectType::Invoice, &invoice);
         assert_eq!(before["status"], "draft");
         assert_eq!(before["lines"]["data"].as_array().unwrap().len(), 3);
         assert_taxed(&before, &rate);
-        // Archiving the rate does not untax the draft.
+        // Archiving the rate does not untax the draft: its amounts stay, though the
+        // embedded copy of the rate now reads `active: false` (calibration K.8).
         let id = rate["id"].as_str().unwrap().to_string();
         m.run_action(Action::Archive { id }).unwrap();
         m.run_action(Action::DeleteInvoiceItem {

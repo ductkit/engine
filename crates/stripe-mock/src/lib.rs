@@ -17,6 +17,7 @@ mod rng;
 mod stream;
 pub mod stripe;
 mod time;
+mod versions;
 
 pub use config::{
     AccountApiMix, AccountTypeMix, AccountsConfig, ActionsConfig, ApiConfig, ApiErrors,
@@ -48,6 +49,7 @@ pub use model::customer::{CustomerUpdate, NewCustomer};
 pub use model::schedule::ScheduleEndBehavior;
 pub use stream::{SubscribeFilter, SubscribeOptions, Subscription, SubscriptionItem};
 pub use time::SimTime;
+pub use versions::{ApiVersionChange, SUPPORTED_API_VERSIONS, api_version_changes};
 
 /// The `expand[]` paths a retrieve of `t` allows (lists take them after `data.`). For tests
 /// that cover every path; not a stable API.

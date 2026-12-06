@@ -57,7 +57,7 @@ async fn filters_are_accepted() {
     for q in [
         "/v1/payment_intents?customer=cus_1",
         "/v1/charges?customer=cus_1&payment_intent=pi_1",
-        "/v1/refunds?charge=ch_1&payment_intent=pi_1",
+        "/v1/refunds?payment_intent=pi_1",
         "/v1/disputes?charge=ch_1&payment_intent=pi_1",
         "/v1/balance_transactions?type=charge&source=ch_1&payout=po_1",
         "/v1/payment_methods?customer=cus_1&type=card",
@@ -71,12 +71,22 @@ async fn filters_are_accepted() {
 }
 
 #[tokio::test]
-async fn payment_methods_list_requires_customer() {
+async fn payment_methods_list_needs_no_customer() {
+    // Calibration H.9: `customer` is optional.
     let m = mock_with("").await;
     let (s, v) = json(&m, "/v1/payment_methods").await;
-    assert_eq!(s, 400);
-    assert_eq!(v["error"]["code"], "parameter_missing");
-    assert_eq!(v["error"]["param"], "customer");
+    assert_eq!(s, 200);
+    assert_eq!(v["data"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn refunds_of_an_unknown_charge_are_404() {
+    // Calibration H.8.
+    let m = mock_with("").await;
+    let (s, v) = json(&m, "/v1/refunds?charge=ch_1").await;
+    assert_eq!(s, 404);
+    assert_eq!(v["error"]["code"], "resource_missing");
+    assert_eq!(v["error"]["param"], "charge");
 }
 
 #[tokio::test]

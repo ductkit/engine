@@ -76,57 +76,87 @@ impl AccountKind {
         }
     }
 
-    /// Who controls the account. A Standard account controls itself; the platform controls
-    /// the others, with the fee, loss, requirement and dashboard split of each kind.
+    /// Who controls the account, as calibrated (J.4): the platform's application controls
+    /// every kind, Standard included; the kinds differ in who pays fees, who bears losses,
+    /// who collects requirements and which dashboard the account has.
     fn controller(self) -> stripe::AccountUnificationAccountController {
         use stripe::AccountUnificationAccountControllerFeesPayer as Payer;
         use stripe::AccountUnificationAccountControllerLossesPayments as Losses;
         use stripe::AccountUnificationAccountControllerRequirementCollection as Collection;
         use stripe::AccountUnificationAccountControllerStripeDashboardType as Dashboard;
-        let platform =
-            |payer, payments, collection, dashboard| stripe::AccountUnificationAccountController {
-                fees: Some(stripe::AccountUnificationAccountControllerFees { payer }),
-                is_controller: Some(true),
-                losses: Some(stripe::AccountUnificationAccountControllerLosses { payments }),
-                requirement_collection: Some(collection),
-                stripe_dashboard: Some(
-                    stripe::AccountUnificationAccountControllerStripeDashboard { type_: dashboard },
-                ),
-                type_: stripe::AccountUnificationAccountControllerType::Application,
-            };
-        match self {
-            // An account that controls itself shows only its controller type. Per the
-            // schema, `is_controller` is "`true` if the Connect application retrieving the
-            // resource controls the account ... Otherwise, this field is null", and it is
-            // not nullable, so it is absent; `requirement_collection` is "only returned when
-            // the Connect application retrieving the resource controls the account".
-            AccountKind::Standard => stripe::AccountUnificationAccountController {
-                fees: None,
-                is_controller: None,
-                losses: None,
-                requirement_collection: None,
-                stripe_dashboard: None,
-                type_: stripe::AccountUnificationAccountControllerType::Account,
-            },
-            AccountKind::Express => platform(
-                Payer::ApplicationExpress,
-                Losses::Application,
-                Collection::Stripe,
-                Dashboard::Express,
-            ),
-            AccountKind::Custom => platform(
-                Payer::ApplicationCustom,
-                Losses::Application,
-                Collection::Application,
-                Dashboard::None,
-            ),
-            AccountKind::V2 => platform(
+        let (payer, payments, collection, dashboard) = match self {
+            AccountKind::Standard => (
                 Payer::Account,
                 Losses::Stripe,
                 Collection::Stripe,
                 Dashboard::Full,
             ),
+            AccountKind::Express => (
+                Payer::ApplicationExpress,
+                Losses::Application,
+                Collection::Stripe,
+                Dashboard::Express,
+            ),
+            AccountKind::Custom => (
+                Payer::ApplicationCustom,
+                Losses::Application,
+                Collection::Application,
+                Dashboard::None,
+            ),
+            AccountKind::V2 => (
+                Payer::Application,
+                Losses::Application,
+                Collection::Application,
+                Dashboard::None,
+            ),
+        };
+        stripe::AccountUnificationAccountController {
+            fees: Some(stripe::AccountUnificationAccountControllerFees { payer }),
+            is_controller: Some(true),
+            losses: Some(stripe::AccountUnificationAccountControllerLosses { payments }),
+            requirement_collection: Some(collection),
+            stripe_dashboard: Some(stripe::AccountUnificationAccountControllerStripeDashboard {
+                type_: dashboard,
+            }),
+            type_: stripe::AccountUnificationAccountControllerType::Application,
         }
+    }
+}
+
+/// The IDs of the capabilities every mock account has, in the order their
+/// `capability.updated` events are sent.
+pub(crate) const CAPABILITIES: [&str; 2] = ["card_payments", "transfers"];
+
+/// One `active` capability of `account`, as `/v1/accounts/{id}/capabilities/{capability}`
+/// serves it and `capability.updated` carries it.
+pub(crate) fn capability(account: &str, id: &str, requested_at: i64) -> stripe::Capability {
+    stripe::Capability {
+        account: stripe::Expandable::Id(account.to_string()),
+        future_requirements: Some(stripe::AccountCapabilityFutureRequirements {
+            alternatives: Some(None),
+            current_deadline: Some(None),
+            currently_due: Vec::new(),
+            disabled_reason: Some(None),
+            errors: Vec::new(),
+            eventually_due: Vec::new(),
+            past_due: Vec::new(),
+            pending_verification: Vec::new(),
+        }),
+        id: id.to_string(),
+        object: stripe::CapabilityObject::Capability,
+        requested: true,
+        requested_at: Some(Some(requested_at)),
+        requirements: Some(stripe::AccountCapabilityRequirements {
+            alternatives: Some(None),
+            current_deadline: Some(None),
+            currently_due: Vec::new(),
+            disabled_reason: Some(None),
+            errors: Vec::new(),
+            eventually_due: Vec::new(),
+            past_due: Vec::new(),
+            pending_verification: Vec::new(),
+        }),
+        status: stripe::CapabilityStatus::Active,
     }
 }
 
@@ -339,8 +369,8 @@ fn settings() -> stripe::AccountSettings {
 
 /// The account's truth state: the v1 object. Presence follows ruling R1: every field is
 /// present (`null` when unset) except `company` and `individual`, which Stripe returns only
-/// for a matching `business_type` (always `null` here), and `external_accounts` on a
-/// Standard account, which the platform does not control.
+/// for a matching `business_type` (always `null` here). `external_accounts` is present on
+/// every kind (calibration J.4).
 pub(crate) fn v1_account(
     id: &str,
     kind: AccountKind,
@@ -359,9 +389,7 @@ pub(crate) fn v1_account(
         default_currency: Some("usd".to_string()),
         details_submitted: Some(true),
         email: Some(Some(c.email.clone())),
-        // "External accounts are only returned for requests where `controller[is_controller]`
-        // is true": the platform controls every kind but Standard.
-        external_accounts: (kind != AccountKind::Standard).then(|| stripe::List {
+        external_accounts: Some(stripe::List {
             object: stripe::ListObject::List,
             data: Vec::new(),
             has_more: false,
@@ -505,10 +533,35 @@ mod tests {
         for absent in ["company", "individual"] {
             assert!(s.get(absent).is_none(), "{absent}");
         }
+        // Calibration J.4: the application controls every kind, Standard included.
         let standard = v1(AccountKind::Standard);
-        assert_eq!(standard["controller"], json!({"type": "account"}));
-        assert!(standard.get("external_accounts").is_none());
-        assert_eq!(v1(AccountKind::Custom)["controller"]["is_controller"], true);
+        assert_eq!(
+            standard["controller"],
+            json!({
+                "type": "application",
+                "is_controller": true,
+                "fees": {"payer": "account"},
+                "losses": {"payments": "stripe"},
+                "requirement_collection": "stripe",
+                "stripe_dashboard": {"type": "full"},
+            })
+        );
+        assert!(standard.get("external_accounts").is_some());
+        let custom = v1(AccountKind::Custom);
+        assert_eq!(custom["controller"]["is_controller"], true);
+        assert_eq!(custom["controller"]["fees"]["payer"], "application_custom");
+        assert_eq!(
+            custom["controller"]["requirement_collection"],
+            "application"
+        );
+        assert_eq!(custom["controller"]["stripe_dashboard"]["type"], "none");
+        assert_eq!(s["controller"]["fees"]["payer"], "application_express");
+        let cap = serde_json::to_value(capability("acct_1", "transfers", 5)).unwrap();
+        crate::stripe::check_payload(&cap).unwrap();
+        assert_eq!(
+            (cap["status"].as_str(), cap["id"].as_str()),
+            (Some("active"), Some("transfers"))
+        );
         let v = v1(AccountKind::V2);
         assert_eq!(
             (v["type"].as_str(), v["controller"]["type"].as_str()),

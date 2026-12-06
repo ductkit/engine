@@ -99,7 +99,7 @@ pub(crate) fn new_card_payment_method(
             checks: Some(Some(stripe::PaymentMethodCardChecks {
                 address_line1_check: Some(None),
                 address_postal_code_check: Some(None),
-                cvc_check: Some(None),
+                cvc_check: Some(Some("pass".to_string())),
             })),
             country: Some(Some(CARD_COUNTRY.to_string())),
             display_brand: Some(Some(display_brand(&card.brand).to_string())),
@@ -181,7 +181,6 @@ pub(crate) struct NewPaymentIntent<'a> {
     pub amount: i64,
     pub currency: &'a str,
     pub customer: Option<&'a str>,
-    pub payment_method: &'a str,
     pub client_secret: &'a str,
     /// The fee a connected account's direct charge pays the platform.
     pub application_fee_amount: Option<i64>,
@@ -289,7 +288,8 @@ fn card_options() -> stripe::PaymentIntentPaymentMethodOptions {
     }
 }
 
-/// A new payment intent, `requires_confirmation`, with its payment method set.
+/// A new payment intent as `payment_intent.created` shows it when it is created and
+/// confirmed in one call (calibration L.1): `requires_payment_method`, no payment method.
 pub(crate) fn new_payment_intent(p: &NewPaymentIntent) -> stripe::PaymentIntent {
     stripe::PaymentIntent {
         allowed_payment_method_types: Some(None),
@@ -333,7 +333,7 @@ pub(crate) fn new_payment_intent(p: &NewPaymentIntent) -> stripe::PaymentIntent 
         object: stripe::PaymentIntentObject::PaymentIntent,
         on_behalf_of: Some(None),
         payment_details: None,
-        payment_method: Some(Some(Expandable::Id(p.payment_method.to_string()))),
+        payment_method: Some(None),
         payment_method_configuration_details: Some(None),
         payment_method_options: Some(Some(card_options())),
         payment_method_types: Some(vec!["card".to_string()]),
@@ -346,7 +346,7 @@ pub(crate) fn new_payment_intent(p: &NewPaymentIntent) -> stripe::PaymentIntent 
         shipping: Some(None),
         statement_descriptor: Some(None),
         statement_descriptor_suffix: Some(None),
-        status: stripe::PaymentIntentStatus::RequiresConfirmation,
+        status: stripe::PaymentIntentStatus::RequiresPaymentMethod,
         // The schema's `transfer_data.amount` is not nullable, so the full-amount transfer
         // leaves it out.
         transfer_data: Some(
@@ -396,8 +396,6 @@ pub(crate) struct NewCharge<'a> {
     pub payment_intent: &'a str,
     pub payment_method: &'a stripe::PaymentMethod,
     pub succeeded: bool,
-    /// The charge's balance transaction (succeeded charges only).
-    pub balance_transaction: Option<&'a str>,
     pub risk_score: i64,
     pub network_transaction_id: &'a str,
     /// The platform's application fee on a succeeded direct charge: its ID and amount.
@@ -450,7 +448,7 @@ fn card_details(c: &NewCharge) -> stripe::PaymentMethodDetails {
         checks: Some(Some(stripe::PaymentMethodDetailsCardChecks {
             address_line1_check: Some(None),
             address_postal_code_check: Some(None),
-            cvc_check: Some(None),
+            cvc_check: Some(Some("pass".to_string())),
         })),
         country: Some(pm_card.country.clone().flatten()),
         electronic_commerce_indicator: Some(None),
@@ -585,12 +583,12 @@ pub(crate) fn new_charge(c: &NewCharge) -> stripe::Charge {
         amount_captured: if c.succeeded { c.amount } else { 0 },
         amount_refunded: 0,
         application: Some(None),
-        application_fee: Some(
-            c.application_fee
-                .map(|(id, _)| Expandable::Id(id.to_string())),
-        ),
+        // Like `balance_transaction`, filled in by the later `charge.updated`.
+        application_fee: Some(None),
         application_fee_amount: Some(c.application_fee.map(|(_, amount)| amount)),
-        balance_transaction: Some(c.balance_transaction.map(|t| Expandable::Id(t.to_string()))),
+        // Calibration B.6: a new charge has no balance transaction yet; Stripe fills it in
+        // about 3 s later (`charge.updated`).
+        balance_transaction: Some(None),
         billing_details: c.payment_method.billing_details.clone(),
         calculated_statement_descriptor: Some(Some("DUCTKIT MOCK".to_string())),
         captured: c.succeeded,
@@ -810,10 +808,11 @@ pub(crate) fn new_refund_balance_transaction(
     amount: i64,
     currency: &str,
     refund: &str,
+    available_on: Option<i64>,
 ) -> stripe::BalanceTransaction {
     stripe::BalanceTransaction {
         amount: -amount,
-        available_on: created,
+        available_on: available_on.unwrap_or(created),
         balance_type: stripe::BalanceTransactionBalanceType::Payments,
         created,
         currency: currency.to_string(),
@@ -826,7 +825,12 @@ pub(crate) fn new_refund_balance_transaction(
         object: stripe::BalanceTransactionObject::BalanceTransaction,
         reporting_category: "refund".to_string(),
         source: Some(Some(Expandable::Id(refund.to_string()))),
-        status: "available".to_string(),
+        status: if available_on.is_some() {
+            "pending"
+        } else {
+            "available"
+        }
+        .to_string(),
         type_: stripe::BalanceTransactionType::Refund,
     }
 }
@@ -865,29 +869,40 @@ pub(crate) fn new_dispute_balance_transaction(
             "Dispute fee",
         )
     };
-    let fee = -sign * DISPUTE_FEE;
+    // Calibration K.2: the dispute fee is not returned; a reinstatement has fee 0 and is
+    // `pending` like a charge.
+    let fee = if reinstate { 0 } else { DISPUTE_FEE };
+    let available_on = if reinstate {
+        created + AVAILABLE_AFTER_SECS
+    } else {
+        created
+    };
     stripe::BalanceTransaction {
         amount: sign * amount,
-        available_on: created,
+        available_on,
         balance_type: stripe::BalanceTransactionBalanceType::Payments,
         created,
         currency: currency.to_string(),
         description: Some(Some(description)),
         exchange_rate: Some(None),
         fee,
-        fee_details: vec![stripe::Fee {
-            amount: fee,
-            application: Some(None),
-            currency: currency.to_string(),
-            description: Some(Some(fee_description.to_string())),
-            type_: "stripe_fee".to_string(),
-        }],
+        fee_details: if reinstate {
+            Vec::new()
+        } else {
+            vec![stripe::Fee {
+                amount: fee,
+                application: Some(None),
+                currency: currency.to_string(),
+                description: Some(Some(fee_description.to_string())),
+                type_: "stripe_fee".to_string(),
+            }]
+        },
         id: id.to_string(),
         net: sign * amount - fee,
         object: stripe::BalanceTransactionObject::BalanceTransaction,
         reporting_category: category.to_string(),
         source: Some(Some(Expandable::Id(dispute.to_string()))),
-        status: "available".to_string(),
+        status: if reinstate { "pending" } else { "available" }.to_string(),
         type_: stripe::BalanceTransactionType::Adjustment,
     }
 }
@@ -1215,13 +1230,14 @@ mod tests {
             amount: 1000,
             currency: "usd",
             customer: Some("cus_1"),
-            payment_method: "pm_1",
             client_secret: "pi_1_secret_x",
             application_fee_amount: None,
             routing: None,
         });
         let v = conforms(&pi);
-        assert_eq!(v["status"], "requires_confirmation");
+        // Calibration L.1: created without a payment method.
+        assert_eq!(v["status"], "requires_payment_method");
+        assert_eq!(v["payment_method"], Value::Null);
         assert!(v.get("payment_details").is_none());
         assert_eq!(v["latest_charge"], Value::Null);
 
@@ -1235,7 +1251,6 @@ mod tests {
                 payment_intent: "pi_1",
                 payment_method: &pm,
                 succeeded,
-                balance_transaction: succeeded.then_some("txn_1"),
                 risk_score: 20,
                 network_transaction_id: "123456789012345",
                 application_fee: None,
@@ -1243,6 +1258,12 @@ mod tests {
             });
             let v = conforms(&ch);
             assert_eq!(v["paid"], succeeded);
+            // Calibration B.6: filled in by the later `charge.updated`.
+            assert_eq!(v["balance_transaction"], Value::Null);
+            assert_eq!(
+                v["payment_method_details"]["card"]["checks"]["cvc_check"],
+                "pass"
+            );
             assert!(v.get("refunds").is_none());
         }
         let mut pi = pi;
@@ -1279,7 +1300,6 @@ mod tests {
             payment_intent: "pi_1",
             payment_method: &pm,
             succeeded: true,
-            balance_transaction: Some("txn_1"),
             risk_score: 20,
             network_transaction_id: "123456789012345",
             application_fee: None,
@@ -1298,13 +1318,27 @@ mod tests {
         assert_eq!(v["payment_method"], "pm_1");
         assert_eq!(v["destination_details"]["card"]["type"], "refund");
         let txn = conforms(&new_refund_balance_transaction(
-            "txn_3", 2, 400, "usd", "re_1",
+            "txn_3", 2, 400, "usd", "re_1", None,
         ));
         assert_eq!(
             (txn["amount"].clone(), txn["net"].clone()),
             ((-400).into(), (-400).into())
         );
         assert_eq!(txn["type"], "refund");
+        assert_eq!(txn["status"], "available");
+        // A refund of a charge that has not settled is pending until the charge settles.
+        let pending = conforms(&new_refund_balance_transaction(
+            "txn_3",
+            2,
+            400,
+            "usd",
+            "re_1",
+            Some(90),
+        ));
+        assert_eq!(
+            (pending["status"].clone(), pending["available_on"].clone()),
+            ("pending".into(), 90.into())
+        );
 
         let withdrawal =
             new_dispute_balance_transaction("txn_4", 3, 1000, "usd", "du_1", "ch_1", false);
@@ -1317,10 +1351,14 @@ mod tests {
         let v = conforms(&new_dispute_balance_transaction(
             "txn_5", 4, 1000, "usd", "du_1", "ch_1", true,
         ));
+        // Calibration K.2: the dispute fee is not returned, and the money is pending.
         assert_eq!(
             (v["amount"].clone(), v["fee"].clone(), v["net"].clone()),
-            (1000.into(), (-1500).into(), 2500.into())
+            (1000.into(), 0.into(), 1000.into())
         );
+        assert_eq!(v["fee_details"], serde_json::json!([]));
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["available_on"], 4 + AVAILABLE_AFTER_SECS);
         for inquiry in [false, true] {
             let mut du = new_dispute(&NewDispute {
                 id: "du_1",

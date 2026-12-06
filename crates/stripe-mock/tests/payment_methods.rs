@@ -155,7 +155,9 @@ async fn detached_payment_method_is_retrievable_but_unlisted() {
 
     // Detaching again, or an unknown ID, is rejected and writes nothing.
     let before = m.truth_log().len();
-    let again = m.run_action(Action::DetachPaymentMethod { id: Some(pm) });
+    let again = m.run_action(Action::DetachPaymentMethod {
+        id: Some(pm.clone()),
+    });
     assert!(
         matches!(again, Err(MockError::InvalidAction(_))),
         "{again:?}"
@@ -175,7 +177,8 @@ async fn detached_payment_method_is_retrievable_but_unlisted() {
     );
     assert_eq!(m.truth_log().len(), before);
 
-    // The next payment does not use the detached card: it attaches a new one.
+    // The next payment does not use the detached card, and its own card is not attached
+    // (calibration A.13).
     let pay = m
         .run_action(Action::OneOffPayment {
             customer: Some(cus.clone()),
@@ -186,8 +189,13 @@ async fn detached_payment_method_is_retrievable_but_unlisted() {
         })
         .unwrap();
     let fresh = only_id(&caused(&m, &pay), ObjectType::PaymentMethod);
+    assert_ne!(fresh, pm);
+    assert_eq!(
+        m.get(ObjectType::PaymentMethod, &fresh).unwrap().state["customer"],
+        Value::Null
+    );
     let sub = json(&m, &format!("/v1/customers/{cus}/payment_methods")).await;
-    assert_eq!(listed_ids(&sub), [fresh]);
+    assert!(listed_ids(&sub).is_empty());
 }
 
 #[tokio::test]
@@ -334,45 +342,32 @@ async fn writes_fire_on_payment_method_lists() {
 }
 
 #[tokio::test]
-async fn deleting_a_customer_detaches_its_payment_methods() {
-    // Regression (Task 13): a deleted customer's card kept `customer`, so expanding
-    // `payment_method.customer` served the deleted stub, which the schema does not allow.
+async fn deleting_a_customer_keeps_its_payment_methods_attached() {
+    // Calibration A.3: deleting a customer does not detach its payment methods. They keep
+    // naming the deleted customer and no `payment_method.detached` is sent.
     let m = mock_with("seed = 7").await;
     let cus = m.create_customer(NewCustomer::default()).unwrap();
     let pm = only_id(
         &caused(&m, &save(&m, &cus).unwrap()),
         ObjectType::PaymentMethod,
     );
+    let before = m.get(ObjectType::PaymentMethod, &pm).unwrap().version;
     m.delete_customer(&cus).unwrap();
-    let detached: Vec<String> = m
+    let types: Vec<String> = m
         .event_timeline()
         .into_iter()
         .filter(|e| e.object_id == pm)
         .map(|e| e.event_type)
         .collect();
-    assert!(
-        detached.iter().any(|t| t == "payment_method.detached"),
-        "{detached:?}"
+    assert!(!types.iter().any(|t| t.contains("detached")), "{types:?}");
+    assert_eq!(
+        m.get(ObjectType::PaymentMethod, &pm).unwrap().version,
+        before
     );
-    let deleted_at = m
-        .truth_log()
-        .into_iter()
-        .rfind(|u| u.object_type == ObjectType::Customer && u.object_id == cus)
-        .unwrap()
-        .seq;
-    let detached_at = m
-        .truth_log()
-        .into_iter()
-        .rfind(|u| u.object_type == ObjectType::PaymentMethod && u.object_id == pm)
-        .unwrap()
-        .seq;
-    assert!(
-        detached_at < deleted_at,
-        "detached before the customer is deleted"
-    );
-    // `get` checks the body against the schema.
+    let p = json(&m, &format!("/v1/payment_methods/{pm}")).await;
+    assert_eq!(p["customer"], cus.as_str());
+    // `payment_method.customer` allows no deleted stub, so the ID stays when expanded
+    // (`get` checks the body against the schema).
     let p = json(&m, &format!("/v1/payment_methods/{pm}?expand[]=customer")).await;
-    assert_eq!(p["customer"], Value::Null);
-    let sub = json(&m, &format!("/v1/customers/{cus}/payment_methods")).await;
-    assert!(listed_ids(&sub).is_empty());
+    assert_eq!(p["customer"], cus.as_str());
 }

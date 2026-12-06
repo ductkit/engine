@@ -6,13 +6,13 @@ use std::sync::Arc;
 use axum::extract::{RawQuery, State};
 use axum::{Extension, Json};
 
+use crate::PayloadFormat;
 use crate::api::list::decode;
 use crate::api::list::{Cursorable, paginate, parse_list_params};
 use crate::api::{ApiError, RequestScope};
 use crate::delivery::Destination;
 use crate::handle::Shared;
 use crate::stripe;
-use crate::{PINNED_API_VERSION, PayloadFormat};
 
 impl Cursorable for Destination {
     fn cursor_id(&self) -> &str {
@@ -21,10 +21,11 @@ impl Cursorable for Destination {
 }
 
 /// A snapshot destination as a v1 webhook endpoint. `secret` is absent: Stripe returns it
-/// only when the endpoint is created.
+/// only when the endpoint is created. `api_version` is the version the endpoint was given;
+/// `null` for one that takes the account's default.
 fn v1_object(d: &Destination) -> stripe::WebhookEndpoint {
     stripe::WebhookEndpoint {
-        api_version: Some(Some(PINNED_API_VERSION.to_string())),
+        api_version: Some(d.info.api_version.clone()),
         application: Some(None),
         created: d.info.created.unix_seconds(),
         description: Some(Some(d.info.name.clone())),
@@ -79,12 +80,23 @@ fn v2_object(d: &Destination) -> stripe::V2CoreEventDestination {
     }
 }
 
-/// Destinations belong to the platform; a connected account has none of its own.
+/// Destinations belong to the platform. In a connected account's scope the endpoint is
+/// refused (calibration G.3).
 pub(crate) async fn list_v1(
     State(shared): State<Arc<Shared>>,
     Extension(RequestScope(scope)): Extension<RequestScope>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<stripe::List<stripe::WebhookEndpoint>>, ApiError> {
+    if scope.is_some() {
+        return Err(ApiError {
+            status: axum::http::StatusCode::FORBIDDEN,
+            ..ApiError::bad_request(
+                "This request is not permitted for a connected account.",
+                None,
+                None,
+            )
+        });
+    }
     let p = parse_list_params(decode(query), &[], &[])?;
     let sim = shared.lock();
     // Newest first, like other v1 lists.

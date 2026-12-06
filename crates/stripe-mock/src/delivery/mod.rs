@@ -11,6 +11,7 @@ pub(crate) use queue::{Deliveries, PreparedAttempt};
 
 use crate::engine::events::EventFormat;
 use crate::rng::{RngStreams, SimRng};
+use crate::versions::ApiVersion;
 use crate::{DestinationConfig, MockError, PayloadFormat, RetrySchedule, SimTime};
 
 /// Public view of a destination, including its current signing secret.
@@ -28,6 +29,10 @@ pub struct DestinationInfo {
     pub enabled: bool,
     pub secret: String,
     pub created: SimTime,
+    /// Snapshot destinations: the API version events are sent at; `None` is the account's
+    /// default (`api_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
 }
 
 /// One delivery target with its runtime state.
@@ -70,6 +75,15 @@ impl Destination {
             PayloadFormat::Snapshot => EventFormat::Snapshot,
             PayloadFormat::Thin => EventFormat::Thin,
         }
+    }
+
+    /// The API version this destination's events are sent at.
+    pub(crate) fn version(&self, default: ApiVersion) -> ApiVersion {
+        self.info
+            .api_version
+            .as_deref()
+            .and_then(ApiVersion::parse)
+            .unwrap_or(default)
     }
 }
 
@@ -150,6 +164,7 @@ impl Destinations {
             enabled: d.enabled,
             secret,
             created: now,
+            api_version: d.api_version,
         };
         self.list.push(Destination {
             info: info.clone(),
@@ -196,12 +211,14 @@ impl Destinations {
     }
 
     /// IDs of enabled destinations of `format` subscribed to `event_type` from `account`
-    /// (`None` is the platform itself).
+    /// (`None` is the platform itself). A snapshot destination gets only the event types
+    /// its API version has (`default` for one that names none).
     pub(crate) fn matching(
         &self,
         format: EventFormat,
         event_type: &str,
         account: Option<&str>,
+        default: ApiVersion,
     ) -> Vec<String> {
         self.list
             .iter()
@@ -209,6 +226,7 @@ impl Destinations {
                 d.info.enabled
                     && d.format() == format
                     && d.covers_scope(account.is_some())
+                    && (format == EventFormat::Thin || d.version(default).has_event(event_type))
                     && d.info
                         .enabled_events
                         .iter()

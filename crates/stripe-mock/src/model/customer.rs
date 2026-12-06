@@ -73,7 +73,8 @@ pub(crate) fn new_customer(
         livemode: false,
         metadata: Some(p.metadata.clone()),
         name: Some(p.name.clone()),
-        next_invoice_sequence: Some(1),
+        // Absent from every real customer at the pinned version (calibration B.1).
+        next_invoice_sequence: None,
         object: stripe::CustomerObject::Customer,
         phone: Some(None),
         preferred_locales: Some(Some(Vec::new())),
@@ -192,10 +193,12 @@ mod tests {
             "tax",
             "tax_ids",
             "business_name",
+            // Calibration B.1: absent from every real customer at the pinned version.
+            "next_invoice_sequence",
         ] {
             assert!(v.get(absent).is_none(), "{absent}");
         }
-        assert_eq!(v.as_object().unwrap().len(), 23);
+        assert_eq!(v.as_object().unwrap().len(), 22);
     }
 
     #[test]

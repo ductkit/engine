@@ -117,18 +117,16 @@ async fn checkout_payment_mode_completes() {
     let after = h[1].at.0 - h[0].at.0;
     assert!((MINUTE_MS..=30 * MINUTE_MS).contains(&after), "{after}");
     let types = event_types(&m, &cause);
-    let payment: Vec<&str> = types
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !t.starts_with("payment_method."))
-        .collect();
+    // Calibration A.15: the card typed into Checkout is not attached (no
+    // `payment_method.attached`), and `charge.updated` follows about 3 s later.
     assert_eq!(
-        payment,
+        types,
         [
             "payment_intent.created",
             "charge.succeeded",
             "payment_intent.succeeded",
-            "checkout.session.completed"
+            "checkout.session.completed",
+            "charge.updated"
         ]
     );
     fetch_events(&m, &cause).await;
@@ -195,9 +193,16 @@ async fn checkout_subscription_mode_starts_subscription() {
             .position(|x| x == t)
             .unwrap_or_else(|| panic!("{t} in {types:?}"))
     };
-    assert!(pos("customer.subscription.created") < pos("invoice.finalized"));
+    // Calibration A.15: the payment first, then the invoice, then the subscription
+    // (already `active`), then the session.
+    assert!(pos("payment_intent.succeeded") < pos("invoice.created"));
+    assert!(pos("charge.succeeded") < pos("payment_method.attached"));
     assert!(pos("invoice.finalized") < pos("invoice.paid"));
-    assert_eq!(types.last().unwrap(), "checkout.session.completed");
+    assert!(pos("invoice.payment_succeeded") < pos("customer.subscription.created"));
+    assert!(pos("customer.subscription.created") < pos("checkout.session.completed"));
+    // The new card is attached and is the subscription's default payment method.
+    let pm = only_id(&mine, ObjectType::PaymentMethod);
+    assert_eq!(s["default_payment_method"], pm.as_str());
     fetch_events(&m, &cause).await;
 }
 

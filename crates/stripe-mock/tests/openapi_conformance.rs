@@ -483,6 +483,16 @@ async fn check_scope(
             continue;
         }
         for path in expand_paths(*t) {
+            // Calibration H.14: a `py_` payment's `source_transfer` does not expand; it
+            // stays an ID.
+            if (*t, *path) == (ObjectType::Charge, "source_transfer")
+                && id_at(&u.state, path).is_some()
+            {
+                let (base, at) = retrieve_at(*t, id, &u.state, scope).unwrap();
+                let v = fetch(m, served, &format!("{base}?expand[]={path}"), at.as_deref()).await;
+                assert!(at_path(&v, path).is_string(), "{base} expand {path}");
+                continue;
+            }
             if !expands(ctx, &owner, *t, &u.state, path) || expanded.contains(&(*t, *path)) {
                 continue;
             }
@@ -615,6 +625,10 @@ fn expands(ctx: &Ctx, scope: &Option<String>, t: ObjectType, state: &Value, path
     if id.starts_with("acct_") && !ctx.connected.contains(id) {
         return false;
     }
+    // Calibration H.14: a `py_` payment's `source_transfer` stays an ID.
+    if (t, path) == (ObjectType::Charge, "source_transfer") {
+        return false;
+    }
     let target = target_scope(ctx.truth, scope, t, state, path);
     if let Some(acct) = &target
         && !ctx.connected.contains(acct)
@@ -673,12 +687,12 @@ async fn busy_connect_run_conforms() {
     for a in &v1_accounts {
         fetch(&m, &mut served, &format!("/v1/accounts/{}", id_of(a)), None).await;
     }
-    let mut v2_accounts = walk_v2(&m, &mut served, "/v2/core/accounts?limit=100", None).await;
+    let mut v2_accounts = walk_v2(&m, &mut served, "/v2/core/accounts?limit=20", None).await;
     v2_accounts.extend(
         walk_v2(
             &m,
             &mut served,
-            "/v2/core/accounts?limit=100&closed=true",
+            "/v2/core/accounts?limit=20&closed=true",
             None,
         )
         .await,
@@ -736,7 +750,7 @@ async fn busy_connect_run_conforms() {
         );
     }
     let want = [
-        ("payment_intent", "requires_confirmation"),
+        // (Calibration L.1: no intent is served `requires_confirmation`.)
         ("payment_intent", "requires_payment_method"),
         ("payment_intent", "succeeded"),
         ("payment_intent", "canceled"),
@@ -814,9 +828,9 @@ async fn busy_connect_run_conforms() {
         assert!(!expanded[scope].is_empty(), "{scope:?} expanded nothing");
     }
     let never_set = [
-        // The mock sets no default payment method on subscriptions, invoices or customers:
-        // payments use the customer's newest attached card.
-        (ObjectType::Subscription, "default_payment_method"),
+        // The mock sets no default payment method on invoices or customers: payments use
+        // the customer's newest attached card. (A subscription made by a checkout session
+        // does name its card; calibration A.15.)
         (ObjectType::Invoice, "default_payment_method"),
         (
             ObjectType::Customer,
@@ -868,13 +882,14 @@ async fn busy_connect_run_conforms() {
         (ObjectType::Subscription, "default_source"),
         (ObjectType::Invoice, "default_source"),
         (ObjectType::Invoice, "latest_revision"),
+        // Set on a `py_` payment, but it never expands (calibration H.14).
+        (ObjectType::Charge, "source_transfer"),
     ];
     // Paths whose objects live only in connected accounts: direct charges' fees, `py_`
     // payments and `pyr_` refunds, external accounts, and the controlled accounts' payout
     // destinations (the platform's name a bank account no store holds, P4).
     let accounts_only = [
         (ObjectType::Charge, "application_fee"),
-        (ObjectType::Charge, "source_transfer"),
         (ObjectType::Refund, "source_transfer_reversal"),
         (ObjectType::BankAccount, "account"),
         (ObjectType::Card, "account"),
@@ -950,6 +965,8 @@ fn excluded(t: ObjectType, o: &Value) -> Vec<&'static str> {
             // sources, subscriptions, tax and tax IDs (Ruling R1).
             "cash_balance",
             "invoice_credit_balance",
+            // Calibration B.1: absent from every real customer at the pinned version.
+            "next_invoice_sequence",
             "sources",
             "subscriptions",
             "tax",
@@ -1701,9 +1718,19 @@ async fn billing_money_moves_consistently() {
         let mut refunded: BTreeMap<String, i64> = BTreeMap::new();
         for (id, note) in &notes {
             let invoice = note["invoice"].as_str().unwrap();
+            // Calibration B.14, K.9: a note given as an amount has no line items; one that
+            // credits lines adds up to them.
             let items = &note_lines[&(scope.clone(), id.to_string())];
-            assert!(!items.is_empty(), "{id}: no line items");
-            let mut sum = 0;
+            if items.is_empty() {
+                *n.entry("by-amount notes").or_default() += 1;
+            } else {
+                *n.entry("by-line notes").or_default() += 1;
+            }
+            let mut sum = if items.is_empty() {
+                note["amount"].as_i64().unwrap()
+            } else {
+                0
+            };
             for li in items {
                 let li = state(scope, ObjectType::CreditNoteLineItem, li);
                 sum += li["amount"].as_i64().unwrap();
@@ -1756,6 +1783,8 @@ async fn billing_money_moves_consistently() {
         "checkout subscription invoices",
         "post-payment notes",
         "pre-payment notes",
+        "by-amount notes",
+        "by-line notes",
     ] {
         let got = n.get(what).copied().unwrap_or(0);
         assert!(got >= 1, "no {what}: {n:?}");

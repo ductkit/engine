@@ -138,18 +138,18 @@ async fn account_lifecycle_delivered() {
     let deauth = find("account.application.deauthorized");
     assert_eq!(deauth["data"]["object"]["object"], "application");
 
+    // Calibration F.1: a delivered snapshot's context is the bare account ID.
+    assert_eq!(deauth["context"], id.as_str());
+    // Calibration D.7: `account.application.authorized` has no thin twin. The mock assumes
+    // the same of `deauthorized` (spec 19.7).
     let thins = bodies(&thin);
-    for t in [
-        "v1.account.application.authorized",
-        "v1.account.application.deauthorized",
-    ] {
-        assert!(
-            thins
-                .iter()
-                .any(|b| b["type"] == t && b["context"] == id.as_str()),
-            "no {t} for {id}"
-        );
-    }
+    assert!(
+        thins.iter().all(|b| !b["type"]
+            .as_str()
+            .unwrap()
+            .starts_with("v1.account.application.")),
+        "{thins:?}"
+    );
 }
 
 #[tokio::test]

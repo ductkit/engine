@@ -144,7 +144,8 @@ pub(super) fn setup(rng: &mut SimRng, engine: &mut Engine, cause: &Cause, page_s
             &["person.created"],
         );
     }
-    sync_embedded(engine, page_size);
+    // No `account.updated` at creation (calibration A.35).
+    sync_embedded(engine, page_size, false);
 }
 
 /// The scope's live external accounts in creation order: type, ID and whether it is the
@@ -166,9 +167,10 @@ fn live_external(engine: &Engine) -> Vec<(ObjectType, String, bool)> {
 }
 
 /// Brings the account's embedded `external_accounts` in step with its live external
-/// accounts (P9): the default first, then the rest by creation, cut to the page size. A
-/// silent account mutation: only `account.external_account.*` announces the change.
-fn sync_embedded(engine: &mut Engine, page_size: usize) {
+/// accounts (P9): the default first, then the rest by creation, cut to the page size.
+/// With `announce`, the account's change is announced too (`account.updated`; calibration
+/// B.15), after the `account.external_account.*` event.
+fn sync_embedded(engine: &mut Engine, page_size: usize, announce: bool) {
     let Some(acct) = engine.scope().clone() else {
         return;
     };
@@ -196,13 +198,15 @@ fn sync_embedded(engine: &mut Engine, page_size: usize) {
         url: format!("/v1/accounts/{acct}/external_accounts"),
         total_count: None,
     };
+    let events: &[&str] = if announce { &["account.updated"] } else { &[] };
     engine
-        .update_account_with(&acct, |a| a.external_accounts = Some(list), &[])
+        .update_account_with(&acct, |a| a.external_accounts = Some(list), events)
         .expect("the account is connected");
 }
 
 /// Adds a bank account or debit card (`kind`, drawn when `None`): a new bank account
-/// becomes the default with p = 0.3, and the old default is demoted first.
+/// becomes the default with p = 0.3: the new account is created first, then the old
+/// default is demoted (calibration A.37).
 pub(super) fn create_external_account(
     rng: &mut SimRng,
     engine: &mut Engine,
@@ -227,23 +231,9 @@ pub(super) fn create_external_account(
     } else {
         let default = rng.chance(NEW_DEFAULT_PROBABILITY);
         let d = draw_bank(rng);
-        if default {
-            let old = live_external(engine)
-                .into_iter()
-                .find(|(t, _, default)| *t == ObjectType::BankAccount && *default);
-            if let Some((_, old, _)) = old {
-                engine
-                    .update_obj::<stripe::BankAccount>(
-                        ObjectType::BankAccount,
-                        &old,
-                        |b| b.default_for_currency = Some(Some(false)),
-                        cause.clone(),
-                        ChangeKind::Updated,
-                        &["account.external_account.updated"],
-                    )
-                    .expect("live bank account");
-            }
-        }
+        let old = live_external(engine)
+            .into_iter()
+            .find(|(t, _, default)| *t == ObjectType::BankAccount && *default);
         engine.create_obj(
             ObjectType::BankAccount,
             d.id.clone(),
@@ -251,8 +241,20 @@ pub(super) fn create_external_account(
             cause.clone(),
             &["account.external_account.created"],
         );
+        if default && let Some((_, old, _)) = old {
+            engine
+                .update_obj::<stripe::BankAccount>(
+                    ObjectType::BankAccount,
+                    &old,
+                    |b| b.default_for_currency = Some(Some(false)),
+                    cause.clone(),
+                    ChangeKind::Updated,
+                    &["account.external_account.updated"],
+                )
+                .expect("live bank account");
+        }
     }
-    sync_embedded(engine, page_size);
+    sync_embedded(engine, page_size, true);
     Ok(cause)
 }
 
@@ -301,7 +303,7 @@ pub(super) fn delete_external_account(
         _ => engine.delete(t, &id, &deleted_card(&id), cause.clone(), events),
     }
     .expect("live external account");
-    sync_embedded(engine, page_size);
+    sync_embedded(engine, page_size, true);
     Ok(Some(cause))
 }
 
@@ -392,7 +394,7 @@ pub(super) fn delete_person(
     // Only the deletion of the last representative changes the requirements.
     if was_representative && !representative_left {
         let events = engine
-            .account_updated_events(&acct)
+            .account_requirements_events(&acct)
             .expect("the account is connected");
         engine
             .update_account_with(&acct, representative_due, events)
@@ -767,8 +769,9 @@ pub(super) fn draw_routing(
 const SEPARATE_DELAY_MS: (i64, i64) = (3_600_000, 72 * 3_600_000);
 
 /// After a platform payment's success (`payment_intent.succeeded`), its Connect charge
-/// pattern moves the money: a destination charge transfers the full amount now and sets
-/// the charge's `transfer` (a silent update); a separate charge queues its transfer 1-72
+/// pattern moves the money: a destination charge transfers the full amount now and returns
+/// the transfer, which the charge's later `charge.updated` names as its `transfer`
+/// (calibration B.5); a separate charge queues its transfer 1-72
 /// hours later (drawn now from `generate.platform_payments`). A destination account that
 /// has disconnected since the intent was created gets nothing.
 pub(super) fn route_succeeded_payment(
@@ -777,39 +780,25 @@ pub(super) fn route_succeeded_payment(
     intent: &stripe::PaymentIntent,
     charge: &str,
     cause: &Cause,
-) {
+) -> Option<String> {
     if engine.scope().is_some() {
-        return;
+        return None;
     }
-    let Some(group) = intent.transfer_group.clone().flatten() else {
-        return;
-    };
+    let group = intent.transfer_group.clone().flatten()?;
     match intent.transfer_data.clone().flatten() {
         Some(data) => {
             let account = data.destination.id().to_string();
             if !connected(engine, &account) {
-                return;
+                return None;
             }
             let amount = intent.amount.unwrap_or(0);
             let currency = intent.currency.clone().unwrap_or_default();
-            let tr = transfer_to(
+            Some(transfer_to(
                 engine, ctx, &account, charge, amount, &currency, &group, cause,
-            );
-            engine
-                .update_obj::<stripe::Charge>(
-                    ObjectType::Charge,
-                    charge,
-                    |c| c.transfer = Some(stripe::Expandable::Id(tr)),
-                    cause.clone(),
-                    ChangeKind::Updated,
-                    &[],
-                )
-                .expect("live charge");
+            ))
         }
         None => {
-            let Some(account) = ctx.separate_recipients.remove(&intent.id) else {
-                return;
-            };
+            let account = ctx.separate_recipients.remove(&intent.id)?;
             let delay = ctx
                 .pattern_rng
                 .uniform_ms(SEPARATE_DELAY_MS.0, SEPARATE_DELAY_MS.1);
@@ -823,6 +812,7 @@ pub(super) fn route_succeeded_payment(
                 },
                 cause.clone(),
             );
+            None
         }
     }
 }
@@ -924,7 +914,14 @@ pub(crate) fn transfer_to(
             cause.clone(),
             &[],
         );
-        e.create_obj(ObjectType::Charge, py, &payment, cause.clone(), &[]);
+        // Calibration B.13: the account hears of its `py_` payment (snapshot only).
+        e.create_obj(
+            ObjectType::Charge,
+            py,
+            &payment,
+            cause.clone(),
+            &["payment.created"],
+        );
     });
     ctx.schedule_settlement(
         SimTime(py_bt.available_on * 1000),
@@ -1277,7 +1274,8 @@ pub(super) fn payout_in_transit(engine: &mut Engine, id: &str, cause: &Cause) {
 /// The payout arrives at its `arrival_date`: `paid` with reconciliation `completed`
 /// (`payout.paid`, `payout.updated`, `payout.reconciliation_completed`), or, when `fail` was
 /// drawn, `failed` with the balance transaction that returns its funds (`type:
-/// payout_failure`, `+amount`, `available` at once; `payout.failed`, `payout.updated`).
+/// payout_failure`, `+amount`, `available` at once; `payout.failed`, `payout.updated`) and
+/// its bank account `errored` (`account.external_account.updated`).
 pub(super) fn payout_arrive(
     engine: &mut Engine,
     ctx: &mut Ctx,
@@ -1325,4 +1323,26 @@ pub(super) fn payout_arrive(
             &["payout.failed", "payout.updated"],
         )
         .expect("live payout");
+    // Calibration A.29: the bank account the payout bounced from is `errored`.
+    if let Some(bank) = payout
+        .destination
+        .clone()
+        .flatten()
+        .map(|d| d.id().to_string())
+        && engine
+            .latest(ObjectType::BankAccount, &bank)
+            .is_some_and(|u| u.kind != ChangeKind::Deleted && u.state["status"] != "errored")
+    {
+        engine
+            .update_obj::<stripe::BankAccount>(
+                ObjectType::BankAccount,
+                &bank,
+                |b| b.status = "errored".to_string(),
+                cause.clone(),
+                ChangeKind::Updated,
+                &["account.external_account.updated"],
+            )
+            .expect("live bank account");
+        sync_embedded(engine, ctx.page_size, false);
+    }
 }

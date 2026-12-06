@@ -154,6 +154,19 @@ fn removable(engine: &Engine) -> Vec<String> {
 /// (`customer.discount.deleted`, tombstone `deleted_discount`). A subscription that has
 /// ended is left as it is: only the discount is deleted.
 fn remove(engine: &mut Engine, di: &str, cause: &Cause) {
+    remove_with(engine, di, true, true, cause);
+}
+
+/// [`remove`], with the subscription's change announced only when `announce_parent`
+/// (`customer.subscription.updated`) and the discount's deletion only when
+/// `announce_discount` (`customer.discount.deleted`).
+fn remove_with(
+    engine: &mut Engine,
+    di: &str,
+    announce_parent: bool,
+    announce_discount: bool,
+    cause: &Cause,
+) {
     let d: Discount = engine
         .latest_obj(ObjectType::Discount, di)
         .expect("removing a live discount");
@@ -165,7 +178,11 @@ fn remove(engine: &mut Engine, di: &str, cause: &Cause) {
                     &sub,
                     |s| s.discounts.retain(|x| x.id() != di),
                     ChangeKind::Updated,
-                    &["customer.subscription.updated"],
+                    if announce_parent {
+                        &["customer.subscription.updated"]
+                    } else {
+                        &[]
+                    },
                     cause,
                 );
             }
@@ -197,9 +214,47 @@ fn remove(engine: &mut Engine, di: &str, cause: &Cause) {
             di,
             &deleted_discount(&d),
             cause.clone(),
-            &["customer.discount.deleted"],
+            if announce_discount {
+                &["customer.discount.deleted"]
+            } else {
+                &[]
+            },
         )
         .expect("live discount");
+}
+
+/// A canceled subscription loses its discount with no event (calibration A.23): the
+/// discount is deleted silently; the caller empties `subscription.discounts`.
+pub(crate) fn drop_subscription_discount(engine: &mut Engine, sub: &str, cause: &Cause) {
+    if let Some(di) = subscription_discount(engine, sub) {
+        let d: Discount = engine
+            .latest_obj(ObjectType::Discount, &di)
+            .expect("a live discount");
+        engine
+            .delete(
+                ObjectType::Discount,
+                &di,
+                &deleted_discount(&d),
+                cause.clone(),
+                &[],
+            )
+            .expect("live discount");
+    }
+}
+
+/// A deleted customer's own discount goes with it, with no event (calibration A.3).
+pub(crate) fn drop_customer_discount(engine: &mut Engine, customer: &str, cause: &Cause) {
+    if let Some(di) = customer_discount(engine, customer) {
+        remove_with(engine, &di, false, false, cause);
+    }
+}
+
+/// A deleted coupon's discount disappears with no event at all (calibration A.20): not
+/// `customer.discount.deleted`, and not `customer.subscription.updated` either.
+pub(crate) fn drop_silently(engine: &mut Engine, di: &str, cause: &Cause) {
+    if is_live(engine, ObjectType::Discount, di) {
+        remove_with(engine, di, false, false, cause);
+    }
 }
 
 /// At the finalization of `invoice`: a `once` discount it carries is removed in the same
@@ -223,24 +278,19 @@ pub(crate) fn end_once(engine: &mut Engine, invoice: &str, cause: &Cause) {
     }
 }
 
-/// Removes the customer's discount, if any: the first step of deleting a customer (ruling
-/// Q2). Its subscriptions' discounts stay.
-pub(crate) fn remove_customer_discount(engine: &mut Engine, customer: &str, cause: &Cause) {
-    if let Some(di) = customer_discount(engine, customer) {
-        remove(engine, &di, cause);
-    }
-}
-
-/// `DiscountEnd`: a `repeating` discount ends at its `end`, unless it was removed earlier.
+/// `DiscountEnd`: a `repeating` discount ends at its `end`, unless it was removed earlier:
+/// `customer.discount.deleted`. Its subscription's `discounts` becomes empty with no
+/// `customer.subscription.updated` (calibration A.23).
 pub(crate) fn run_end(engine: &mut Engine, di: &str, cause: &Cause) {
     if is_live(engine, ObjectType::Discount, di) {
-        remove(engine, di, cause);
+        remove_with(engine, di, false, true, cause);
     }
 }
 
 /// Creates a discount on `target` redeeming `redeem`, all under `cause` (ruling Q2): the
-/// coupon's `times_redeemed` +1 (silent; `valid: false` once `max_redemptions` is reached),
-/// the promotion code's +1 (silent), the discount (`customer.discount.created`), then the
+/// coupon's `times_redeemed` +1 (`coupon.updated`; `valid: false` once `max_redemptions` is
+/// reached), the promotion code's +1 (`promotion_code.updated`; calibration B.3), the
+/// discount (`customer.discount.created`), then the
 /// parent (silent for a customer; `customer.subscription.updated`). A `repeating` discount
 /// queues its [`Continuation::DiscountEnd`].
 fn create(
@@ -282,7 +332,7 @@ fn create(
             },
             cause.clone(),
             ChangeKind::Updated,
-            &[],
+            &["coupon.updated"],
         )
         .expect("checked coupon");
     let terms: Coupon = engine
@@ -296,7 +346,7 @@ fn create(
                 |c| c.times_redeemed += 1,
                 cause.clone(),
                 ChangeKind::Updated,
-                &[],
+                &["promotion_code.updated"],
             )
             .expect("checked promotion code");
     }
@@ -451,6 +501,11 @@ pub(crate) fn discount_change(rng: &mut SimRng, engine: &mut Engine, ctx: &mut C
     let cause = engine.begin_action("discount_change");
     let redeem = draw_redeem(rng, engine, &cause);
     let id = rng.id(ObjectType::Discount.id_prefix());
+    // Stripe rejects an `amount_off` coupon in another currency (calibration K.5), so the
+    // drawn discount is not made.
+    if wrong_currency(engine, &target, &redeem) {
+        return;
+    }
     create(engine, ctx, &id, &target, &redeem, &cause);
 }
 
@@ -511,6 +566,36 @@ fn check_redeem(engine: &Engine, redeem: &Redeem) -> Result<(), MockError> {
     Ok(())
 }
 
+/// Whether `redeem` is an `amount_off` coupon in another currency than the subscription
+/// `target` bills in: Stripe rejects such a discount (calibration K.5).
+fn wrong_currency(engine: &Engine, target: &Target, redeem: &Redeem) -> bool {
+    let coupon = match redeem {
+        Redeem::Coupon(c) => Some(c.clone()),
+        Redeem::PromotionCode(p) => engine
+            .latest(ObjectType::PromotionCode, p)
+            .and_then(|u| u.state["promotion"]["coupon"].as_str().map(str::to_string)),
+    };
+    let Some(terms) = coupon.and_then(|c| coupon_terms(engine, &c)) else {
+        return false;
+    };
+    // A customer has a currency only once it has been invoiced; until then any coupon fits.
+    let currency = match target {
+        Target::Subscription(sub) => engine
+            .latest(ObjectType::Subscription, sub)
+            .and_then(|u| u.state["currency"].as_str().map(str::to_string)),
+        Target::Customer(cus) => {
+            let Some(currency) = engine
+                .latest(ObjectType::Customer, cus)
+                .and_then(|u| u.state["currency"].as_str().map(str::to_string))
+            else {
+                return false;
+            };
+            Some(currency)
+        }
+    };
+    terms.amount_off.flatten().is_some() && terms.currency.flatten() != currency
+}
+
 /// The `AddDiscount` control hook: a discount on the named customer or subscription (drawn
 /// as in Q7 when neither is named), redeeming the named coupon or promotion code (drawn as
 /// in Q7 when neither is named). Naming both targets or both a coupon and a code, a target
@@ -557,12 +642,22 @@ pub(crate) fn add_discount(
             invalid("no customer or active subscription without a discount".to_string())
         })?,
     };
+    if let Some(r) = &redeem
+        && wrong_currency(engine, &target, r)
+    {
+        return Err(invalid(
+            "the coupon's amount_off is in another currency than the subscription".to_string(),
+        ));
+    }
     let cause = engine.begin_action("add_discount");
     let redeem = match redeem {
         Some(r) => r,
         None => draw_redeem(rng, engine, &cause),
     };
     let id = rng.id(ObjectType::Discount.id_prefix());
+    if wrong_currency(engine, &target, &redeem) {
+        return Ok(cause);
+    }
     create(engine, ctx, &id, &target, &redeem, &cause);
     Ok(cause)
 }

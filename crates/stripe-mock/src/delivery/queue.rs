@@ -6,9 +6,10 @@ use serde::Serialize;
 
 use crate::delivery::{Destinations, retry_delays};
 use crate::engine::events::{
-    EventFormat, EventRecord, EventStore, thin_notification, with_pending_webhooks,
+    EventFormat, EventRecord, EventStore, delivered_snapshot, thin_notification,
 };
 use crate::rng::{RngStreams, SimRng};
+use crate::versions::ApiVersion;
 use crate::{SimTime, WebhooksConfig};
 
 /// One delivery-log entry.
@@ -130,6 +131,8 @@ pub(crate) struct PreparedAttempt {
     pub scheduled_at: SimTime,
     pub timeout_ms: u64,
     pub object_version: u64,
+    /// A thin notification rather than a snapshot event.
+    pub thin: bool,
     /// The destination is in a simulated outage: record `Outage` without sending.
     pub outage: bool,
 }
@@ -181,8 +184,15 @@ impl Deliveries {
     }
 
     /// Queues a delivery of `ev` to every matching enabled destination, plus random duplicates.
-    pub(crate) fn schedule_for_event(&mut self, ev: &EventRecord, dests: &Destinations) {
-        for destination_id in dests.matching(ev.format, &ev.event_type, ev.account.as_deref()) {
+    pub(crate) fn schedule_for_event(
+        &mut self,
+        ev: &EventRecord,
+        dests: &Destinations,
+        default: ApiVersion,
+    ) {
+        for destination_id in
+            dests.matching(ev.format, &ev.event_type, ev.account.as_deref(), default)
+        {
             self.schedule_one(ev, &destination_id, false);
             if self.duplicate.chance(self.config.duplicate_probability) {
                 self.schedule_one(ev, &destination_id, true);
@@ -265,9 +275,9 @@ impl Deliveries {
                 .expect("delivered events are stored");
             let body = match ev.format {
                 EventFormat::Snapshot => {
-                    with_pending_webhooks(&ev.payload, self.pending_for_event(&d.event_id))
+                    delivered_snapshot(&ev.payload, self.pending_for_event(&d.event_id))
                 }
-                EventFormat::Thin => thin_notification(&ev.payload),
+                EventFormat::Thin => thin_notification(&ev.payload, ev.account.as_deref()),
             };
             batch.push(PreparedAttempt {
                 index,
@@ -281,6 +291,7 @@ impl Deliveries {
                 scheduled_at: d.timeline_at,
                 timeout_ms: self.config.response_timeout.ms().max(0) as u64,
                 object_version: d.object_version,
+                thin: ev.format == EventFormat::Thin,
                 outage: dest.outage_until.is_some_and(|until| until > due),
             });
         }

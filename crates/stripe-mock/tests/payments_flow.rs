@@ -105,17 +105,29 @@ async fn paid_invoice_creates_payment_objects() {
     let mine = caused(&m, &cause);
     assert_eq!(
         after_finalize(&event_types(&m, &mine)),
+        // Calibration A.9: paying announces `invoice.updated` before `invoice.paid`.
         [
             "payment_method.attached",
-            "payment_intent.created",
             "charge.succeeded",
             "payment_intent.succeeded",
             "invoice_payment.paid",
+            "invoice.updated",
             "invoice.paid",
             "invoice.payment_succeeded",
         ]
     );
     let types = event_types(&m, &mine);
+    // Calibration A.9: the intent is made at finalization: `payment_intent.created`, then
+    // `invoice.updated` and `invoice.finalized`.
+    let at = types.iter().position(|t| t == "invoice.finalized").unwrap();
+    assert_eq!(
+        types[at - 2..=at],
+        [
+            "payment_intent.created",
+            "invoice.updated",
+            "invoice.finalized"
+        ]
+    );
     let created = types.iter().position(|t| t == "invoice.created").unwrap();
     let finalized = types.iter().position(|t| t == "invoice.finalized").unwrap();
     assert!(created < finalized);
@@ -142,6 +154,11 @@ async fn paid_invoice_creates_payment_objects() {
     let ch_id = pi["latest_charge"].as_str().unwrap();
     let pm_id = pi["payment_method"].as_str().unwrap();
 
+    // Calibration B.5: `charge.succeeded` shows no balance transaction; `charge.updated`
+    // names it a few seconds later.
+    let ch = json(&m, &format!("/v1/charges/{ch_id}")).await;
+    assert_eq!(ch["balance_transaction"], Value::Null);
+    m.step(Duration::from_secs(4)).await.unwrap();
     let ch = json(&m, &format!("/v1/charges/{ch_id}")).await;
     assert_eq!(ch["status"], "succeeded");
     assert_eq!(
@@ -213,9 +230,9 @@ async fn failed_payment_creates_failed_charge() {
         &types[..5],
         [
             "payment_method.attached",
-            "payment_intent.created",
             "charge.failed",
             "payment_intent.payment_failed",
+            "invoice.updated",
             "invoice.payment_failed",
         ]
     );
@@ -255,7 +272,11 @@ async fn failed_payment_creates_failed_charge() {
     let pi_id = only_id(&mine, ObjectType::PaymentIntent);
     let failed = mine
         .iter()
-        .find(|u| u.object_id == pi_id && u.state["status"] == "requires_payment_method")
+        .find(|u| {
+            u.object_id == pi_id
+                && u.state["status"] == "requires_payment_method"
+                && !u.state["last_payment_error"].is_null()
+        })
         .unwrap();
     assert_eq!(failed.state["last_payment_error"]["code"], "card_declined");
     assert_eq!(failed.state["last_payment_error"]["charge"], ch_id.as_str());
@@ -341,9 +362,11 @@ async fn voided_after_failure_cancels_payment_intent() {
     let mine = caused(&m, &cause);
     let types = after_finalize(&event_types(&m, &mine));
     assert_eq!(
-        &types[4..],
+        &types[3..],
         [
+            "invoice.updated",
             "invoice.payment_failed",
+            "invoice.updated",
             "invoice.voided",
             "payment_intent.canceled"
         ]
@@ -355,17 +378,18 @@ async fn voided_after_failure_cancels_payment_intent() {
     assert!(pi["canceled_at"].is_i64());
     let ip_id = only_id(&mine, ObjectType::InvoicePayment);
     let ip = json(&m, &format!("/v1/invoice_payments/{ip_id}")).await;
-    assert_eq!(ip["status"], "canceled");
-    assert_eq!(ip["status_transitions"]["canceled_at"], pi["canceled_at"]);
+    // Calibration A.9: the invoice payment of a voided invoice stays `open`.
+    assert_eq!(ip["status"], "open");
+    assert_eq!(ip["status_transitions"]["canceled_at"], Value::Null);
     assert_eq!(ip["status_transitions"]["paid_at"], Value::Null);
     let inv_id = only_id(&mine, ObjectType::Invoice);
     let inv = json(&m, &format!("/v1/invoices/{inv_id}?expand[]=payments")).await;
     assert_eq!(inv["status"], "void");
-    assert_eq!(inv["payments"]["data"][0]["status"], "canceled");
+    assert_eq!(inv["payments"]["data"][0]["status"], "open");
 }
 
 #[tokio::test]
-async fn uncollectible_after_failure_keeps_payment_intent() {
+async fn invoice_stays_open_after_dunning_ends() {
     let m = mock_with("").await;
     m.run_action(Action::StartSubscription {
         customer: None,
@@ -386,8 +410,11 @@ async fn uncollectible_after_failure_keeps_payment_intent() {
         .unwrap()
         .object_id;
     let inv = m.get(ObjectType::Invoice, &renewal).unwrap();
-    assert_eq!(inv.state["status"], "uncollectible");
-    // Stripe keeps an uncollectible invoice payable: its payment and intent stay open.
+    // Calibration A.7: when dunning ends the invoice stays `open`, no longer advanced
+    // automatically, and its payment and intent stay open.
+    assert_eq!(inv.state["status"], "open");
+    assert_eq!(inv.state["auto_advance"], false);
+    assert_eq!(inv.state["next_payment_attempt"], Value::Null);
     let expanded = json(&m, &format!("/v1/invoices/{renewal}?expand[]=payments")).await;
     let ip = &expanded["payments"]["data"][0];
     assert_eq!(ip["status"], "open");
@@ -437,7 +464,14 @@ async fn balance_transaction_becomes_available_silently() {
     assert_eq!(after.state["status"], "available");
     assert_eq!(after.kind, ChangeKind::StateChanged);
     assert!(after.events.snapshot.is_empty() && after.events.thin.is_empty());
-    assert!(m.event_timeline().iter().all(|e| e.object_id != txn));
+    // Calibration C.4: the only event is the balance's own.
+    let types: Vec<String> = m
+        .event_timeline()
+        .into_iter()
+        .filter(|e| e.object_id == txn)
+        .map(|e| e.event_type)
+        .collect();
+    assert_eq!(types, ["balance.available", "v1.balance.available"]);
 }
 
 #[tokio::test]
@@ -559,7 +593,7 @@ async fn zero_amount_invoice_is_paid_without_payment_objects() {
         [
             "invoice.paid",
             "invoice.payment_succeeded",
-            "customer.subscription.updated"
+            "customer.subscription.created"
         ]
     );
     let inv_id = only_id(&mine, ObjectType::Invoice);

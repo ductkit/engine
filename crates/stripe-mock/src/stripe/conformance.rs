@@ -92,7 +92,19 @@ fn check_event(v: &Value, base: &str) -> Result<(), ConformanceError> {
     let Some(obj) = v.pointer("/data/object") else {
         return Err(fail("event", &data_path, "missing `data.object`"));
     };
-    check_at(obj, &join(&data_path, "object"))?;
+    // The one payload the pinned schema cannot describe: `invoice.upcoming` carries the
+    // invoice Stripe is about to create, which has no `id` yet (calibration A.5). The rest
+    // of it is checked as an invoice.
+    if v.get("type").and_then(Value::as_str) == Some("invoice.upcoming") && obj.get("id").is_none()
+    {
+        let mut with_id = obj.clone();
+        if let Some(map) = with_id.as_object_mut() {
+            map.insert("id".into(), Value::from("in_upcoming"));
+        }
+        check_at(&with_id, &join(&data_path, "object"))?;
+    } else {
+        check_at(obj, &join(&data_path, "object"))?;
+    }
     if let Some(prev) = v
         .pointer("/data/previous_attributes")
         .and_then(Value::as_object)

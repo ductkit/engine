@@ -3,9 +3,10 @@
 
 use crate::engine::{Cause, ChangeKind, Engine};
 use crate::generate::connect::AskedRouting;
-use crate::generate::payments::{charge_once, draw_amount, named_or_random_customer};
+use crate::generate::payments::{charge_new_card, draw_amount, named_or_random_customer};
 use crate::generate::subscriptions::{
-    SubscriptionDraw, active_recurring_prices, draw_subscription, pick_prices, start_paid_now,
+    FirstInvoice, SubscriptionDraw, active_recurring_prices, draw_subscription, pick_prices,
+    start_now,
 };
 use crate::generate::{Continuation, Ctx};
 use crate::model::checkout::{Completion, NewSession, complete, expire, new_checkout_session};
@@ -124,8 +125,10 @@ fn open_session(engine: &Engine, id: &str) -> Option<CheckoutSession> {
 }
 
 /// Completes the open session `id`: in payment mode a succeeding payment for its amount
-/// (see [`charge_once`]); in subscription mode the subscription of `plan`, started and its
-/// first invoice paid. Then the session is `complete` and `paid` with its links
+/// with a card typed in for it, which is not attached to the customer (see
+/// [`charge_new_card`]; calibration A.15); in subscription mode the subscription of `plan`,
+/// started and its first invoice paid with a new card that is attached and becomes the
+/// subscription's `default_payment_method`. Then the session is `complete` and `paid` with its links
 /// (`checkout.session.completed`). If its customer was deleted meanwhile, nothing is
 /// bought and the session waits to expire.
 pub(crate) fn run_complete(
@@ -160,7 +163,15 @@ pub(crate) fn run_complete(
     let (sub, invoice, pi);
     let done = match &plan {
         Some(draw) => {
-            invoice = start_paid_now(engine, ctx, &customer_id, draw, cause);
+            invoice = start_now(
+                engine,
+                ctx,
+                &customer_id,
+                draw,
+                None,
+                FirstInvoice::Checkout,
+                cause,
+            );
             sub = draw.id.clone();
             Completion::Subscription {
                 subscription: &sub,
@@ -170,7 +181,7 @@ pub(crate) fn run_complete(
         None => {
             let amount = session.amount_total.flatten().unwrap_or(0);
             let currency = session.currency.clone().flatten().unwrap_or_default();
-            pi = charge_once(
+            pi = charge_new_card(
                 engine,
                 ctx,
                 Some(&customer_id),

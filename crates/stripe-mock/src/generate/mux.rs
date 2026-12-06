@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use crate::engine::{Cause, Engine, Scope};
-use crate::generate::{AccountChange, AccountsGenerator, Action, Generator};
+use crate::generate::{AccountChange, AccountsGenerator, Action, Background, Generator};
 use crate::rng::RngStreams;
 use crate::{AccountApi, ActionsConfig, Config, MockError, ObjectType, SimTime};
 
@@ -22,7 +22,7 @@ pub(crate) struct Generators {
     connected: Vec<(String, Generator)>,
     /// Settlements of disconnected accounts: `(available_on, seq)` to `(scope,
     /// balance transaction, cause)`. Ties run in hand-over order.
-    orphaned: BTreeMap<(SimTime, u64), (Scope, String, Cause)>,
+    orphaned: BTreeMap<(SimTime, u64), (Scope, Background, Cause)>,
     orphaned_seq: u64,
     /// Builds the generators of accounts connected later.
     config: Config,
@@ -168,7 +168,7 @@ impl Generators {
                         unreachable!("an orphaned settlement is due");
                     };
                     engine.set_now(due);
-                    engine.in_scope(scope, |e| super::payments::make_available(e, &txn, &cause));
+                    engine.in_scope(scope, |e| super::payments::run_background(e, &txn, &cause));
                 }
                 i => {
                     let (id, g) = &mut self.connected[i - 2];
@@ -310,10 +310,8 @@ connect = true
         assert_eq!(status(&mut engine, &acct, "txn_foreign"), "pending");
         gens.run_until(&mut engine, at);
         assert_eq!(status(&mut engine, &acct, "txn_foreign"), "available");
-        assert_eq!(
-            engine.events().all().len(),
-            events,
-            "settlement emits no event"
-        );
+        // Settling a live account announces `balance.available` (calibration C.4); a
+        // disconnected one settles silently, as the platform hears nothing more from it.
+        assert_eq!(engine.events().all().len(), events);
     }
 }

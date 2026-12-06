@@ -7,9 +7,9 @@
 use crate::engine::{Cause, ChangeKind, Engine};
 use crate::generate::catalog::{active_ids, create_product_now, draw_new_product};
 use crate::generate::discounts::{applied_by_id, applied_discount, end_once};
-use crate::generate::{Continuation, Ctx, create_random_customer, payments, pick};
+use crate::generate::{Background, Continuation, Ctx, create_random_customer, payments, pick};
 use crate::model::amounts::{AppliedDiscount, AppliedTax, InvoiceAmounts, LineAmount, compute};
-use crate::model::discounts::tax_bp;
+use crate::model::discounts::tax_ppm;
 use crate::model::embedded::embedded_list;
 use crate::model::invoice::{
     BillingReason, LineSpec, NewInvoice, NewInvoiceItem, NewLine, deleted_invoice,
@@ -106,15 +106,6 @@ fn item_price(item: &Invoiceitem) -> String {
         .to_string()
 }
 
-/// The pending invoice items of `customer` (on no invoice yet), oldest first.
-pub(crate) fn pending_items(engine: &Engine, customer: &str) -> Vec<String> {
-    customer_items(engine, customer)
-        .into_iter()
-        .filter(|i| item_invoice(i).is_none())
-        .map(|i| i.id)
-        .collect()
-}
-
 /// The live items on `invoice`, by their current `invoice` (the store's index holds only
 /// the invoice an item was created on).
 fn invoice_items(engine: &Engine, invoice: &str) -> Vec<String> {
@@ -162,7 +153,7 @@ pub(crate) fn draw_tax_rate(engine: &Engine, ctx: &mut Ctx) -> Option<TaxRate> {
 fn applied_tax(rate: &TaxRate) -> AppliedTax {
     AppliedTax {
         rate: rate.clone(),
-        bp: tax_bp(rate),
+        ppm: tax_ppm(rate),
     }
 }
 
@@ -172,70 +163,89 @@ pub(crate) fn subscription_tax_rate(engine: &Engine, sub: &str) -> Option<TaxRat
     sub.default_tax_rates.flatten()?.into_iter().next()
 }
 
-/// Creates a draft invoice in one instant (phase 9 ruling Q4): a one-off invoice's own
-/// items (`invoiceitem.created`) and the customer's pending items that join it (oldest
-/// first, after its own lines; a silent update of their `invoice`), then the lines
-/// (unannounced), then the draft (`invoice.created`). A pending item joins when it is in
-/// the invoice's currency and keeps the subtotal within [`payments::MAX_CHARGE_AMOUNT`];
-/// otherwise it stays pending. Invoice, line and one-off item IDs come from the
-/// `"generate.billing"` stream, drawn as before items existed; joining draws nothing.
-/// With `take_pending` false (a Checkout subscription's first invoice, whose amount the
-/// session fixed), no pending item joins and no discount applies. Otherwise the invoice
-/// applies [`applied_discount`] (ruling Q2), and every amount comes from
-/// [`compute`] (ruling Q3). Every line is taxed with `tax_rate` (ruling Q5), unless the
-/// total with tax would exceed the maximum charge; a one-off invoice (no `subscription`)
-/// also stores the rate in its own `default_tax_rates`, even when its tax was dropped.
-/// Returns the invoice ID.
-#[allow(clippy::too_many_arguments)] // each argument is part of the invoice
-pub(crate) fn create_draft_invoice(
-    engine: &mut Engine,
+/// A draft invoice that is built but not recorded yet: the invoice, its lines in creation
+/// order, and the pending items that join it.
+pub(crate) struct Draft {
+    pub id: String,
+    /// The invoice as it will be created; the caller may still set
+    /// `automatically_finalizes_at`.
+    pub invoice: Invoice,
+    lines: Vec<LineItem>,
+    joined: Vec<String>,
+}
+
+/// What a draft is built from.
+pub(crate) struct DraftSpec<'a> {
+    pub customer: &'a str,
+    pub lines: &'a [LineSpec],
+    pub reason: BillingReason,
+    pub subscription: Option<&'a str>,
+    pub period: (i64, i64),
+    /// Whether the customer's pending invoice items join, and the discount applies. False
+    /// for a Checkout subscription's first invoice, whose amount the session fixed.
+    pub take_pending: bool,
+    pub tax_rate: Option<&'a TaxRate>,
+}
+
+/// The embedded `lines` of an invoice: newest first, as Stripe lists them (calibration
+/// H.11).
+fn rendered_lines(
+    lines: &[LineItem],
+    page_size: usize,
+    invoice: &str,
+) -> crate::stripe::List<LineItem> {
+    let newest_first: Vec<LineItem> = lines.iter().rev().cloned().collect();
+    embedded_list(&newest_first, page_size, &lines_url(invoice))
+}
+
+/// Plans the lines of a draft: the pending items of the customer that join it (oldest
+/// first; an item joins when it is in the invoice's currency and keeps the subtotal within
+/// [`payments::MAX_CHARGE_AMOUNT`]), then its own lines. Invoice, line and one-off item IDs
+/// come from the `"generate.billing"` stream; joining draws nothing.
+fn plan_lines(
+    engine: &Engine,
     ctx: &mut Ctx,
-    customer: &str,
-    lines: &[LineSpec],
-    reason: BillingReason,
-    subscription: Option<&str>,
-    period: (i64, i64),
-    take_pending: bool,
-    tax_rate: Option<&TaxRate>,
-    cause: &Cause,
-) -> String {
+    spec: &DraftSpec,
+) -> (String, Vec<PlannedLine>, Vec<PlannedLine>, String) {
     let id = ctx.billing.id(ObjectType::Invoice.id_prefix());
-    let now = engine.now().unix_seconds();
-    let mut planned = Vec::new();
-    for spec in lines {
+    let mut own = Vec::new();
+    for line in spec.lines {
         let line_id = ctx.billing.id(ObjectType::InvoiceLineItem.id_prefix());
-        let item = subscription
+        let item = spec
+            .subscription
             .is_none()
             .then(|| ctx.billing.id(ObjectType::InvoiceItem.id_prefix()));
-        let price = billed_price(engine, &spec.price);
-        planned.push(PlannedLine {
+        let price = billed_price(engine, &line.price);
+        own.push(PlannedLine {
             id: line_id,
-            spec: spec.clone(),
+            spec: line.clone(),
             product_name: product_name(engine, &price),
             price,
             item,
         });
     }
-    let own_lines = planned.len();
-    let currency = planned.first().map(|l| l.price.currency.clone());
-    let mut subtotal: i64 = planned
+    let currency = own
+        .first()
+        .map(|l| l.price.currency.clone())
+        .unwrap_or_default();
+    let mut subtotal: i64 = own
         .iter()
         .map(|l| line_amount(&l.price, l.spec.quantity))
         .sum();
     let mut joined = Vec::new();
-    let candidates = if take_pending {
-        customer_items(engine, customer)
+    let candidates = if spec.take_pending {
+        customer_items(engine, spec.customer)
     } else {
         Vec::new()
     };
     for item in candidates {
         let fits = subtotal + item.amount <= payments::MAX_CHARGE_AMOUNT;
-        if item_invoice(&item).is_some() || Some(&item.currency) != currency.as_ref() || !fits {
+        if item_invoice(&item).is_some() || item.currency != currency || !fits {
             continue;
         }
         subtotal += item.amount;
         let price = billed_price(engine, &item_price(&item));
-        planned.push(PlannedLine {
+        joined.push(PlannedLine {
             id: joined_line_id(&item.id),
             spec: LineSpec {
                 price: price.id.clone(),
@@ -247,15 +257,226 @@ pub(crate) fn create_draft_invoice(
             price,
             item: Some(item.id.clone()),
         });
-        joined.push(item.id);
     }
-    for l in &planned[..own_lines] {
-        let Some(item_id) = l.item.as_deref() else {
-            continue;
-        };
+    (id, joined, own, currency)
+}
+
+/// Builds the draft `id` with `planned` lines: every amount comes from [`compute`]
+/// (ruling Q3). Every line is taxed with the rate, unless the total with tax would exceed
+/// the maximum charge; the invoice carries the rate in `default_tax_rates` either way
+/// (calibration K.8: a subscription's invoice too).
+fn build(
+    engine: &Engine,
+    ctx: &Ctx,
+    id: &str,
+    spec: &DraftSpec,
+    currency: &str,
+    planned: &[&PlannedLine],
+    discount: Option<&AppliedDiscount>,
+) -> (Invoice, Vec<LineItem>) {
+    let now = engine.now().unix_seconds();
+    let inputs: Vec<LineAmount> = planned
+        .iter()
+        .map(|l| LineAmount {
+            amount: line_amount(&l.price, l.spec.quantity),
+        })
+        .collect();
+    let applied = spec.tax_rate.map(applied_tax);
+    let (amounts, tax) = invoice_amounts(&inputs, discount, applied.as_ref());
+    let di = discount.map(|d| d.id.as_str());
+    let lines: Vec<LineItem> = planned
+        .iter()
+        .zip(&amounts.lines)
+        .map(|(l, la)| {
+            new_line(&NewLine {
+                id: &l.id,
+                invoice: id,
+                spec: &l.spec,
+                price: &l.price,
+                product_name: &l.product_name,
+                subscription: spec.subscription,
+                invoice_item: l.item.as_deref(),
+                amounts: la,
+                discount: di,
+                tax,
+            })
+        })
+        .collect();
+    let customer: Customer = engine
+        .latest_obj(ObjectType::Customer, spec.customer)
+        .expect("billed customer exists");
+    let mut invoice = new_invoice(&NewInvoice {
+        id,
+        customer: &customer,
+        currency,
+        lines: &lines,
+        reason: spec.reason,
+        subscription: spec.subscription,
+        period: spec.period,
+        created: now,
+        page_size: ctx.page_size,
+        amounts: &amounts,
+        discount: di,
+        tax,
+        default_tax_rate: spec.tax_rate,
+    });
+    invoice.lines = rendered_lines(&lines, ctx.page_size, id);
+    (invoice, lines)
+}
+
+/// The discount a draft applies (ruling Q2); none for a Checkout subscription's first
+/// invoice, whose amount the session fixed.
+fn draft_discount(engine: &Engine, spec: &DraftSpec, currency: &str) -> Option<AppliedDiscount> {
+    spec.take_pending
+        .then(|| applied_discount(engine, spec.customer, spec.subscription, currency))
+        .flatten()
+}
+
+/// Builds a subscription's draft invoice without recording anything: its own lines, then
+/// the customer's joining pending items. Lines are served newest first (calibration H.11),
+/// so a pending item's line is listed before the subscription's (K.10). [`record_draft`]
+/// records it.
+pub(crate) fn build_draft(engine: &Engine, ctx: &mut Ctx, spec: &DraftSpec) -> Draft {
+    let (id, joined, own, currency) = plan_lines(engine, ctx, spec);
+    let discount = draft_discount(engine, spec, &currency);
+    let planned: Vec<&PlannedLine> = own.iter().chain(&joined).collect();
+    let (invoice, lines) = build(
+        engine,
+        ctx,
+        &id,
+        spec,
+        &currency,
+        &planned,
+        discount.as_ref(),
+    );
+    Draft {
+        id,
+        invoice,
+        lines,
+        joined: joined.iter().filter_map(|l| l.item.clone()).collect(),
+    }
+}
+
+/// The customer's `currency` is set by its first invoice (`customer.updated`; calibration
+/// A.4).
+pub(crate) fn note_currency(engine: &mut Engine, customer: &str, currency: &str, cause: &Cause) {
+    let unset = engine
+        .latest(ObjectType::Customer, customer)
+        .is_some_and(|u| u.kind != ChangeKind::Deleted && u.state["currency"].is_null());
+    if unset && !currency.is_empty() {
+        engine
+            .update_obj::<Customer>(
+                ObjectType::Customer,
+                customer,
+                |c| c.currency = Some(Some(currency.to_string())),
+                cause.clone(),
+                ChangeKind::Updated,
+                &["customer.updated"],
+            )
+            .expect("live customer");
+    }
+}
+
+/// Sets the customer's `delinquent` (`customer.updated`) when it differs.
+pub(crate) fn set_delinquent(engine: &mut Engine, customer: &str, delinquent: bool, cause: &Cause) {
+    let differs = engine
+        .latest(ObjectType::Customer, customer)
+        .is_some_and(|u| u.kind != ChangeKind::Deleted && u.state["delinquent"] != delinquent);
+    if differs {
+        engine
+            .update_obj::<Customer>(
+                ObjectType::Customer,
+                customer,
+                |c| c.delinquent = Some(Some(delinquent)),
+                cause.clone(),
+                ChangeKind::Updated,
+                &["customer.updated"],
+            )
+            .expect("live customer");
+    }
+}
+
+fn join_items(engine: &mut Engine, invoice: &str, items: &[String], cause: &Cause) {
+    for item in items {
+        let invoice = invoice.to_string();
+        engine
+            .update_obj::<Invoiceitem>(
+                ObjectType::InvoiceItem,
+                item,
+                |i| i.invoice = Some(Some(Expandable::Id(invoice))),
+                cause.clone(),
+                ChangeKind::Updated,
+                &[],
+            )
+            .expect("pending item is live");
+    }
+}
+
+/// Records a built draft: its joining pending items (a silent update of their `invoice`),
+/// its lines (unannounced), then the invoice, announcing `events` (`invoice.created`
+/// first). `draft.invoice` may already carry a later state: an event's object is the state
+/// at the end of its request (calibration D.2).
+pub(crate) fn record_draft(engine: &mut Engine, draft: &Draft, events: &[&str], cause: &Cause) {
+    join_items(engine, &draft.id, &draft.joined, cause);
+    for line in &draft.lines {
+        engine.create_obj(
+            ObjectType::InvoiceLineItem,
+            line.id.clone(),
+            line,
+            cause.clone(),
+            &[],
+        );
+    }
+    engine.create_obj(
+        ObjectType::Invoice,
+        draft.id.clone(),
+        &draft.invoice,
+        cause.clone(),
+        events,
+    );
+}
+
+/// Creates a one-off draft invoice in one instant, as calibrated (A.9): the customer's
+/// `currency` (`customer.updated`, its first invoice only), then the draft with the
+/// customer's joining pending items as its lines (`invoice.created`), then each of its own
+/// lines: the invoice item (`invoiceitem.created`), its line (unannounced) and the draft's
+/// new lines and totals (`invoice.updated`, and the thin-only
+/// `v1.invoice.line_item_added`). Returns the invoice ID.
+pub(crate) fn create_draft_invoice(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    spec: &DraftSpec,
+    cause: &Cause,
+) -> String {
+    let (id, joined, own, currency) = plan_lines(engine, ctx, spec);
+    let now = engine.now().unix_seconds();
+    let discount = draft_discount(engine, spec, &currency);
+    note_currency(engine, spec.customer, &currency, cause);
+    let mut planned: Vec<&PlannedLine> = joined.iter().collect();
+    let (invoice, lines) = build(
+        engine,
+        ctx,
+        &id,
+        spec,
+        &currency,
+        &planned,
+        discount.as_ref(),
+    );
+    let first = Draft {
+        id: id.clone(),
+        invoice,
+        lines,
+        joined: joined.iter().filter_map(|l| l.item.clone()).collect(),
+    };
+    record_draft(engine, &first, &["invoice.created"], cause);
+    for l in &own {
+        let item_id = l
+            .item
+            .as_deref()
+            .expect("a one-off line bills its own item");
         let item = new_invoice_item(&NewInvoiceItem {
             id: item_id,
-            customer,
+            customer: spec.customer,
             invoice: Some(&id),
             price: &l.price,
             product_name: &l.product_name,
@@ -270,83 +491,46 @@ pub(crate) fn create_draft_invoice(
             cause.clone(),
             &["invoiceitem.created"],
         );
-    }
-    for item in &joined {
-        let invoice = id.clone();
-        engine
-            .update_obj::<Invoiceitem>(
-                ObjectType::InvoiceItem,
-                item,
-                |i| i.invoice = Some(Some(Expandable::Id(invoice))),
+        planned.push(l);
+        let (invoice, lines) = build(
+            engine,
+            ctx,
+            &id,
+            spec,
+            &currency,
+            &planned,
+            discount.as_ref(),
+        );
+        let (new_line, earlier) = lines.split_last().expect("the line just added");
+        // The discount and tax shares of the earlier lines follow the new subtotal.
+        for line in earlier {
+            let _ = engine.update_obj::<LineItem>(
+                ObjectType::InvoiceLineItem,
+                &line.id,
+                |l| *l = line.clone(),
                 cause.clone(),
                 ChangeKind::Updated,
                 &[],
-            )
-            .expect("pending item is live");
-    }
-    let currency = currency.unwrap_or_default();
-    // The session of a Checkout subscription fixed its first invoice's amount, so no
-    // discount applies to it either.
-    let discount = take_pending
-        .then(|| applied_discount(engine, customer, subscription, &currency))
-        .flatten();
-    let inputs: Vec<LineAmount> = planned
-        .iter()
-        .map(|l| LineAmount {
-            amount: line_amount(&l.price, l.spec.quantity),
-        })
-        .collect();
-    let applied = tax_rate.map(applied_tax);
-    let (amounts, tax) = invoice_amounts(&inputs, discount.as_ref(), applied.as_ref());
-    let di = discount.as_ref().map(|d| d.id.as_str());
-    let mut lines_out = Vec::new();
-    for (l, la) in planned.iter().zip(&amounts.lines) {
-        let line = new_line(&NewLine {
-            id: &l.id,
-            invoice: &id,
-            spec: &l.spec,
-            price: &l.price,
-            product_name: &l.product_name,
-            subscription,
-            invoice_item: l.item.as_deref(),
-            amounts: la,
-            discount: di,
-            tax,
-        });
+            );
+        }
         engine.create_obj(
             ObjectType::InvoiceLineItem,
-            l.id.clone(),
-            &line,
+            new_line.id.clone(),
+            new_line,
             cause.clone(),
             &[],
         );
-        lines_out.push(line);
+        engine
+            .update_obj::<Invoice>(
+                ObjectType::Invoice,
+                &id,
+                |i| *i = invoice,
+                cause.clone(),
+                ChangeKind::Updated,
+                &["invoice.updated", "v1.invoice.line_item_added"],
+            )
+            .expect("live draft");
     }
-    let customer: Customer = engine
-        .latest_obj(ObjectType::Customer, customer)
-        .expect("billed customer exists");
-    let invoice = new_invoice(&NewInvoice {
-        id: &id,
-        customer: &customer,
-        currency: &currency,
-        lines: &lines_out,
-        reason,
-        subscription,
-        period,
-        created: now,
-        page_size: ctx.page_size,
-        amounts: &amounts,
-        discount: di,
-        tax,
-        default_tax_rate: subscription.is_none().then_some(tax_rate).flatten(),
-    });
-    engine.create_obj(
-        ObjectType::Invoice,
-        id.clone(),
-        &invoice,
-        cause.clone(),
-        &["invoice.created"],
-    );
     id
 }
 
@@ -368,114 +552,217 @@ fn transition(
         .is_some()
 }
 
-/// `draft → open`: numbers the invoice from its customer, then bumps the customer's
-/// `next_invoice_sequence` in an unannounced mutation. A `once` discount the invoice
-/// carries ends in the same instant (phase 9 ruling Q2).
-pub(crate) fn finalize(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
-    let now = engine.now().unix_seconds();
-    let customer = engine
-        .latest(ObjectType::Invoice, id)
-        .and_then(|u| u.state["customer"].as_str().map(str::to_string));
-    let (number, live_customer) = match customer
-        .as_deref()
-        .and_then(|c| engine.latest(ObjectType::Customer, c))
-    {
+/// Whether the invoice's customer is live: a deleted customer's invoices are left as they
+/// are (calibration A.3).
+fn customer_live(engine: &Engine, invoice: &str) -> bool {
+    engine
+        .latest(ObjectType::Invoice, invoice)
+        .and_then(|u| u.state["customer"].as_str().map(str::to_string))
+        .and_then(|c| engine.latest(ObjectType::Customer, &c))
+        .is_some_and(|c| c.kind != ChangeKind::Deleted)
+}
+
+/// The number the next finalized invoice of `customer` gets: its prefix and one more than
+/// the invoices it has numbered so far. (The pinned API has no
+/// `customer.next_invoice_sequence`; calibration B.1.)
+pub(crate) fn next_number(engine: &Engine, customer: &str, invoice: &str) -> String {
+    match engine.latest(ObjectType::Customer, customer) {
         Some(c) if c.kind != ChangeKind::Deleted => {
-            let seq = c.state["next_invoice_sequence"].as_i64().unwrap_or(1);
+            let numbered = engine
+                .store()
+                .children(ObjectType::Invoice, "customer", customer)
+                .into_iter()
+                .filter(|o| o.latest.state["number"].is_string())
+                .count();
             let prefix = c.state["invoice_prefix"].as_str().unwrap_or("MOCK");
-            (format!("{prefix}-{seq:04}"), customer.clone())
+            format!("{prefix}-{:04}", numbered + 1)
         }
-        _ => (format!("MOCK-{}", &id[3..]), None),
+        _ => format!("MOCK-{}", &invoice[3..]),
+    }
+}
+
+/// The fields finalization sets: `draft → open`.
+pub(crate) fn apply_finalized(i: &mut Invoice, number: String, now: i64) {
+    i.status = Some(Some(InvoiceStatus::Open));
+    i.number = Some(Some(number));
+    i.effective_at = Some(Some(now));
+    i.ending_balance = Some(Some(i.starting_balance));
+    i.status_transitions.finalized_at = Some(Some(now));
+    i.automatically_finalizes_at = Some(None);
+}
+
+/// The fields a successful payment sets: `open → paid`. `amount_paid` is the
+/// `amount_remaining` the payment charged (phase 9 ruling Q3).
+pub(crate) fn apply_paid(i: &mut Invoice, now: i64) {
+    i.status = Some(Some(InvoiceStatus::Paid));
+    i.amount_paid = i.amount_remaining;
+    i.amount_remaining = 0;
+    i.attempted = true;
+    i.attempt_count += 1;
+    i.next_payment_attempt = Some(None);
+    i.status_transitions.paid_at = Some(Some(now));
+}
+
+/// The fields a failed attempt sets.
+pub(crate) fn apply_attempt_failed(i: &mut Invoice) {
+    i.attempted = true;
+    i.attempt_count += 1;
+}
+
+/// Queues the silent `webhooks_delivered_at` of a finalized invoice.
+pub(crate) fn schedule_webhooks_delivered(engine: &Engine, ctx: &mut Ctx, id: &str, cause: &Cause) {
+    ctx.schedule_background(
+        engine.now().plus_ms(payments::WEBHOOKS_DELIVERED_AFTER_MS),
+        None,
+        Background::WebhooksDelivered(id.to_string()),
+        cause.clone(),
+    );
+}
+
+/// `draft → open` (`invoice.updated`, `invoice.finalized`): numbers the invoice from its
+/// customer. An invoice with something to pay then gets its payment intent
+/// (`payment_intent.created`) and its `open` invoice payment (no event), as Stripe creates
+/// them at finalization (calibration A.9); one with nothing to pay is paid in the same
+/// mutation (`invoice.paid`, `invoice.payment_succeeded` too; calibration A.12). A `once`
+/// discount the invoice carries ends in the same instant (phase 9 ruling Q2). A deleted
+/// customer's draft stays a draft.
+pub(crate) fn finalize(engine: &mut Engine, ctx: &mut Ctx, id: &str, cause: &Cause) -> bool {
+    if status(engine, id).as_deref() != Some("draft") || !customer_live(engine, id) {
+        return false;
+    }
+    let now = engine.now().unix_seconds();
+    let inv: Invoice = engine
+        .latest_obj(ObjectType::Invoice, id)
+        .expect("live draft");
+    let customer = inv.customer.id().to_string();
+    let number = next_number(engine, &customer, id);
+    let free = inv.amount_remaining == 0;
+    let events: &[&str] = if free {
+        &[
+            "invoice.updated",
+            "invoice.finalized",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+        ]
+    } else {
+        &["invoice.updated", "invoice.finalized"]
     };
+    // Calibration A.9: the payment intent is created at finalization, and its
+    // `payment_intent.created` comes before `invoice.updated` and `invoice.finalized`.
+    let draft = engine
+        .latest(ObjectType::Invoice, id)
+        .is_some_and(|u| u.kind != ChangeKind::Deleted && u.state["status"] == "draft");
+    if draft && !free {
+        payments::open_attempt(engine, ctx, id, cause);
+    }
     let done = transition(
         engine,
         id,
         &["draft"],
         |i| {
-            i.status = Some(Some(InvoiceStatus::Open));
-            i.number = Some(Some(number));
-            i.effective_at = Some(Some(now));
-            i.ending_balance = Some(Some(i.starting_balance));
-            i.status_transitions.finalized_at = Some(Some(now));
+            apply_finalized(i, number, now);
+            if free {
+                apply_paid(i, now);
+            }
         },
         ChangeKind::StateChanged,
-        &["invoice.finalized"],
+        events,
         cause,
     );
-    if done && let Some(c) = live_customer {
-        engine
-            .update_obj::<crate::stripe::Customer>(
-                ObjectType::Customer,
-                &c,
-                |c| c.next_invoice_sequence = Some(c.next_invoice_sequence.unwrap_or(1) + 1),
-                cause.clone(),
-                ChangeKind::Updated,
-                &[],
-            )
-            .expect("live customer");
-    }
     if done {
         end_once(engine, id, cause);
+        schedule_webhooks_delivered(engine, ctx, id, cause);
     }
     done
 }
 
-/// `open → paid`. `amount_paid` is the `amount_remaining` the payment charged (phase 9
-/// ruling Q3).
+/// `open → paid` (`invoice.updated`, `invoice.paid`, `invoice.payment_succeeded`).
 pub(crate) fn pay(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
     let now = engine.now().unix_seconds();
     transition(
         engine,
         id,
         &["open"],
-        |i| {
-            i.status = Some(Some(InvoiceStatus::Paid));
-            i.amount_paid = i.amount_remaining;
-            i.amount_remaining = 0;
-            i.attempted = true;
-            i.attempt_count += 1;
-            i.status_transitions.paid_at = Some(Some(now));
-        },
+        |i| apply_paid(i, now),
         ChangeKind::StateChanged,
-        &["invoice.paid", "invoice.payment_succeeded"],
+        &[
+            "invoice.updated",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+        ],
         cause,
     )
 }
 
-/// A failed payment attempt on an open invoice (its invoice payment stays `open`).
-pub(crate) fn fail_payment(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
-    transition(
+/// A failed payment attempt on an open invoice (its invoice payment stays `open`):
+/// `invoice.updated` (the attempt count), then `invoice.updated` again with the time of the
+/// next attempt (`next`; a subscription invoice in dunning) or, when no attempt follows
+/// (`final_attempt`), `auto_advance: false`; `invoice.payment_failed` comes last
+/// (calibration A.6, A.7).
+pub(crate) fn fail_payment(
+    engine: &mut Engine,
+    id: &str,
+    next: Option<i64>,
+    final_attempt: bool,
+    cause: &Cause,
+) -> bool {
+    if next.is_none() && !final_attempt {
+        return transition(
+            engine,
+            id,
+            &["open"],
+            apply_attempt_failed,
+            ChangeKind::Updated,
+            &["invoice.updated", "invoice.payment_failed"],
+            cause,
+        );
+    }
+    let counted = transition(
         engine,
         id,
         &["open"],
-        |i| {
-            i.attempted = true;
-            i.attempt_count += 1;
-        },
+        apply_attempt_failed,
         ChangeKind::Updated,
-        &["invoice.payment_failed"],
+        &["invoice.updated"],
         cause,
-    )
+    );
+    counted
+        && transition(
+            engine,
+            id,
+            &["open"],
+            |i| {
+                i.next_payment_attempt = Some(next);
+                if final_attempt {
+                    i.auto_advance = false;
+                }
+            },
+            ChangeKind::Updated,
+            &["invoice.updated", "invoice.payment_failed"],
+            cause,
+        )
 }
 
-/// `open → void`. An open invoice payment (left by a failed attempt) is canceled first,
-/// and its payment intent after.
+/// `open → void` (`invoice.updated`, `invoice.voided`), then its payment intent is canceled
+/// (`payment_intent.canceled`, `cancellation_reason: void_invoice`). The invoice payment
+/// stays `open` (calibration A.11).
 pub(crate) fn void(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
     if status(engine, id).as_deref() != Some("open") {
         return false;
     }
     let now = engine.now().unix_seconds();
-    let payment = payments::cancel_invoice_payment(engine, id, cause);
+    let payment = payments::open_invoice_payment(engine, id);
     let done = transition(
         engine,
         id,
         &["open"],
         |i| {
             i.status = Some(Some(InvoiceStatus::Void));
+            i.next_payment_attempt = Some(None);
             i.status_transitions.voided_at = Some(Some(now));
         },
         ChangeKind::StateChanged,
-        &["invoice.voided"],
+        &["invoice.updated", "invoice.voided"],
         cause,
     );
     if let Some(p) = &payment {
@@ -484,23 +771,33 @@ pub(crate) fn void(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
     done
 }
 
-/// `open → uncollectible`. Unlike [`void`], the invoice stays payable, so an open invoice
-/// payment (left by a failed attempt) and its payment intent are left as they are.
-pub(crate) fn mark_uncollectible(engine: &mut Engine, id: &str, cause: &Cause) -> bool {
-    if status(engine, id).as_deref() != Some("open") {
-        return false;
-    }
+/// `open → uncollectible` (`invoice.updated`, `invoice.marked_uncollectible`). Unlike
+/// [`void`], the invoice stays payable, so its open invoice payment and payment intent are
+/// left as they are. With `drafts`, a draft is marked too: what Stripe does to a deleted
+/// customer's subscription drafts (calibration A.3).
+pub(crate) fn mark_uncollectible(
+    engine: &mut Engine,
+    id: &str,
+    drafts: bool,
+    cause: &Cause,
+) -> bool {
+    let from: &[&str] = if drafts {
+        &["open", "draft"]
+    } else {
+        &["open"]
+    };
     let now = engine.now().unix_seconds();
     transition(
         engine,
         id,
-        &["open"],
+        from,
         |i| {
             i.status = Some(Some(InvoiceStatus::Uncollectible));
+            i.next_payment_attempt = Some(None);
             i.status_transitions.marked_uncollectible_at = Some(Some(now));
         },
         ChangeKind::StateChanged,
-        &["invoice.marked_uncollectible"],
+        &["invoice.updated", "invoice.marked_uncollectible"],
         cause,
     )
 }
@@ -550,13 +847,13 @@ pub(crate) fn delete_draft(engine: &mut Engine, id: &str, cause: &Cause) -> bool
 /// payment objects existed), and creates its payment objects (see
 /// [`payments::pay_invoice`]). A zero-amount invoice charges nothing, so it is paid
 /// whatever the draw. Returns whether it was paid; an invoice that is no longer open is
-/// left alone.
+/// left alone, and so is a deleted customer's.
 pub(crate) fn attempt_payment(engine: &mut Engine, ctx: &mut Ctx, id: &str, cause: &Cause) -> bool {
     let succeed = !ctx.billing.chance(ctx.config.payment_failure_probability);
-    if status(engine, id).as_deref() != Some("open") {
+    if status(engine, id).as_deref() != Some("open") || !customer_live(engine, id) {
         return false;
     }
-    match payments::pay_invoice(engine, ctx, id, succeed, cause) {
+    match payments::pay_invoice(engine, ctx, id, succeed, None, false, cause) {
         Some(_) => succeed,
         None => true,
     }
@@ -657,13 +954,15 @@ pub(crate) fn one_off_invoice(
     let id = create_draft_invoice(
         engine,
         ctx,
-        &customer,
-        &lines,
-        BillingReason::Manual,
-        None,
-        (now, now),
-        true,
-        tax_rate.as_ref(),
+        &DraftSpec {
+            customer: &customer,
+            lines: &lines,
+            reason: BillingReason::Manual,
+            subscription: None,
+            period: (now, now),
+            take_pending: true,
+            tax_rate: tax_rate.as_ref(),
+        },
         &cause,
     );
     let next = if outcome == InvoiceOutcome::DeleteDraft {
@@ -682,7 +981,7 @@ pub(crate) fn run(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut 
             delete_draft(engine, &id, &cause);
         }
         Continuation::FinalizeOneOff { id, outcome } => {
-            if finalize(engine, &id, &cause) {
+            if finalize(engine, ctx, &id, &cause) {
                 ctx.then(engine, Continuation::SettleOneOff { id, outcome }, cause);
             }
         }
@@ -696,7 +995,7 @@ pub(crate) fn run(c: Continuation, cause: Cause, engine: &mut Engine, ctx: &mut 
                 void(engine, &id, &cause);
             }
             InvoiceOutcome::Uncollectible => {
-                mark_uncollectible(engine, &id, &cause);
+                mark_uncollectible(engine, &id, false, &cause);
             }
             InvoiceOutcome::DeleteDraft => unreachable!("drafts are deleted before finalizing"),
         },
@@ -743,13 +1042,6 @@ fn delete_item(engine: &mut Engine, id: &str, cause: &Cause) {
             &["invoiceitem.deleted"],
         )
         .expect("live item");
-}
-
-/// Deletes the pending items of `customer`, oldest first (`invoiceitem.deleted` each).
-pub(crate) fn delete_pending_items(engine: &mut Engine, customer: &str, cause: &Cause) {
-    for item in pending_items(engine, customer) {
-        delete_item(engine, &item, cause);
-    }
 }
 
 /// Every pending invoice item, in creation order.
@@ -1011,7 +1303,7 @@ fn remove_from_draft(
             .expect("live line");
     }
     let lines = live_lines(engine, invoice);
-    let rendered = embedded_list(&lines, page_size, &lines_url(invoice));
+    let rendered = rendered_lines(&lines, page_size, invoice);
     engine
         .update_obj::<Invoice>(
             ObjectType::Invoice,

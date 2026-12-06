@@ -9,7 +9,7 @@
 use crate::engine::{Cause, ChangeKind, Engine};
 use crate::generate::catalog::active_ids;
 use crate::generate::connect::AskedRouting;
-use crate::generate::{Continuation, Ctx, billing, connect, pick};
+use crate::generate::{Background, Continuation, Ctx, billing, connect, pick};
 use crate::model::catalog::{random_currency, random_nonzero_amount};
 use crate::model::payments::{
     AVAILABLE_AFTER_SECS, BRAND, CardDraw, LAST4, NewCharge, NewDispute, NewPaymentIntent,
@@ -22,7 +22,7 @@ use crate::rng::SimRng;
 use crate::stripe::{
     BalanceTransaction, Charge, Dispute, DisputeStatus, Expandable, Invoice, InvoicePayment,
     PaymentIntent, PaymentIntentCancellationReason, PaymentIntentStatus, PaymentMethod,
-    SetupIntent, SetupIntentStatus,
+    SetupIntentStatus,
 };
 use crate::{ChargePattern, MockError, ObjectType, SimTime};
 
@@ -101,41 +101,93 @@ fn create_payment_method(
     id
 }
 
-/// The customer's newest attached card payment method, or a new one created and attached
-/// (`payment_method.attached`).
-pub(crate) fn ensure_payment_method(
-    engine: &mut Engine,
-    ctx: &mut Ctx,
-    customer: &str,
-    cause: &Cause,
-) -> String {
-    let newest = engine
+/// The customer's newest attached card payment method, if it has one.
+pub(crate) fn attached_card(engine: &Engine, customer: &str) -> Option<String> {
+    engine
         .store()
         .children(ObjectType::PaymentMethod, "customer", customer)
         .into_iter()
         .rev()
         .filter(|o| !o.deleted)
         .find(|o| o.latest.state["type"] == "card" && o.latest.state["customer"] == customer)
-        .map(|o| o.latest.object_id.clone());
-    match newest {
+        .map(|o| o.latest.object_id.clone())
+}
+
+/// The customer's newest attached card payment method, or a new one created and attached
+/// (`payment_method.attached`): what a subscription or invoice is collected with.
+pub(crate) fn ensure_payment_method(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    customer: &str,
+    cause: &Cause,
+) -> String {
+    match attached_card(engine, customer) {
         Some(id) => id,
         None => create_payment_method(engine, ctx, Some(customer), cause),
     }
 }
 
-/// Creates a payment intent (`payment_intent.created`), `requires_confirmation`. A
+/// A new card that is not attached to anyone (no event): what a payment made with a card
+/// typed in for it uses (calibration A.13: paying does not attach the card).
+pub(crate) fn unattached_payment_method(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    cause: &Cause,
+) -> String {
+    create_payment_method(engine, ctx, None, cause)
+}
+
+/// Creates a payment intent (`payment_intent.created`), `requires_payment_method` with no
+/// payment method yet (calibration L.1). A
 /// platform payment intent draws its Connect charge pattern now (see
 /// [`connect::draw_routing`]); a destination charge stores its recipient as
 /// `transfer_data.destination`, a separate one in `ctx` until it succeeds.
-#[allow(clippy::too_many_arguments)] // each argument is part of the payment
-fn create_payment_intent(
+pub(crate) fn create_payment_intent(
     engine: &mut Engine,
     ctx: &mut Ctx,
     customer: Option<&str>,
-    payment_method: &str,
     amount: i64,
     currency: &str,
     asked: &AskedRouting,
+    cause: &Cause,
+) -> String {
+    create_payment_intent_announcing(engine, ctx, customer, amount, currency, asked, true, cause)
+}
+
+/// Announces `payment_intent.created` for an intent created with no event
+/// ([`create_payment_intent_announcing`] with `announce: false`), showing its current state.
+pub(crate) fn announce_payment_intent_created(engine: &mut Engine, pi: &str, cause: &Cause) {
+    let Some(state) = engine
+        .latest(ObjectType::PaymentIntent, pi)
+        .map(|u| u.state.clone())
+    else {
+        return;
+    };
+    engine.emit_event(
+        "payment_intent.created",
+        state,
+        ObjectType::PaymentIntent,
+        pi,
+        Some(crate::engine::events::Related {
+            id: Some(pi.to_string()),
+            type_: "payment_intent".to_string(),
+            url: format!("/v1/payment_intents/{pi}"),
+        }),
+        cause,
+    );
+}
+
+/// [`create_payment_intent`]; with `announce: false` the intent is created with no event,
+/// for a caller that announces it later ([`announce_payment_intent_created`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_payment_intent_announcing(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    customer: Option<&str>,
+    amount: i64,
+    currency: &str,
+    asked: &AskedRouting,
+    announce: bool,
     cause: &Cause,
 ) -> String {
     let id = ctx.payments.id(ObjectType::PaymentIntent.id_prefix());
@@ -153,7 +205,6 @@ fn create_payment_intent(
         amount,
         currency,
         customer,
-        payment_method,
         client_secret: &secret,
         application_fee_amount,
         routing,
@@ -163,7 +214,11 @@ fn create_payment_intent(
         id.clone(),
         &pi,
         cause.clone(),
-        &["payment_intent.created"],
+        if announce {
+            &["payment_intent.created"]
+        } else {
+            &[]
+        },
     );
     if let Some((ChargePattern::Separate, recipient)) = routed {
         ctx.separate_recipients.insert(id.clone(), recipient);
@@ -175,16 +230,19 @@ fn create_payment_intent(
 /// charge, then the intent's new status.
 ///
 /// Success: the `pending` balance transaction (no event, available after two days), the
-/// `succeeded` charge (`charge.succeeded`), and the intent `succeeded`
-/// (`payment_intent.succeeded`). Failure: a `failed` charge (`charge.failed`) and the
+/// `succeeded` charge (`charge.succeeded`, its `balance_transaction` still `null`), and the
+/// intent `succeeded` (`payment_intent.succeeded`). About 3 s later Stripe fills in the
+/// charge's `balance_transaction` (and `application_fee` and `transfer`) and sends
+/// `charge.updated` (calibration B.6, B.5). Failure: a `failed` charge (`charge.failed`) and the
 /// intent back to `requires_payment_method`, its `payment_method` cleared and the card
 /// named in `last_payment_error` (`payment_intent.payment_failed`).
-fn confirm(
+pub(crate) fn confirm(
     engine: &mut Engine,
     ctx: &mut Ctx,
     pi: &str,
     pm_id: &str,
     succeed: bool,
+    attach_to: Option<&str>,
     cause: &Cause,
 ) -> PaymentOutcome {
     let intent: PaymentIntent = engine
@@ -259,7 +317,6 @@ fn confirm(
         payment_intent: pi,
         payment_method: &pm,
         succeeded: succeed,
-        balance_transaction: balance_transaction.as_deref(),
         risk_score,
         network_transaction_id: &network_transaction_id,
         application_fee: fee_id.as_deref().zip(fee_amount),
@@ -277,6 +334,20 @@ fn confirm(
         cause.clone(),
         &[charge_event],
     );
+    // A Checkout subscription saves its card: it is attached once the charge succeeded
+    // (calibration A.15).
+    if let Some(customer) = attach_to.filter(|_| succeed) {
+        engine
+            .update_obj::<PaymentMethod>(
+                ObjectType::PaymentMethod,
+                pm_id,
+                |p| p.customer = Some(Some(Expandable::Id(customer.to_string()))),
+                cause.clone(),
+                ChangeKind::Updated,
+                &["payment_method.attached"],
+            )
+            .expect("live payment method");
+    }
     let latest = Some(Some(Expandable::Id(charge.clone())));
     let error = (!succeed).then(|| Box::new(decline_error(&charge, &pm)));
     let event = if succeed {
@@ -308,8 +379,23 @@ fn confirm(
             &[event],
         )
         .expect("live payment intent");
-    if succeed {
-        connect::route_succeeded_payment(engine, ctx, &intent, &charge, cause);
+    let transfer = if succeed {
+        connect::route_succeeded_payment(engine, ctx, &intent, &charge, cause)
+    } else {
+        None
+    };
+    if let Some(txn) = &balance_transaction {
+        ctx.schedule_background(
+            now.plus_ms(CHARGE_UPDATE_AFTER_MS),
+            None,
+            Background::ChargeUpdate {
+                charge: charge.clone(),
+                balance_transaction: txn.clone(),
+                application_fee: fee_id.clone(),
+                transfer,
+            },
+            cause.clone(),
+        );
     }
     if let (Some(fee), Some(fee_amount), Some(application)) = (&fee_id, fee_amount, &application) {
         connect::collect_application_fee(
@@ -334,8 +420,8 @@ fn confirm(
     }
 }
 
-/// The shared core of a payment: the payment method (the customer's card, or a new
-/// unattached one without a customer), a new payment intent (with the charge pattern
+/// The shared core of a payment: the payment method (the customer's attached card, or a
+/// new unattached one; paying never attaches a card), a new payment intent (with the charge pattern
 /// `asked`, drawn where `None`), and one confirmation.
 #[allow(clippy::too_many_arguments)] // each argument is part of the payment
 pub(crate) fn charge_once(
@@ -348,12 +434,30 @@ pub(crate) fn charge_once(
     asked: &AskedRouting,
     cause: &Cause,
 ) -> PaymentOutcome {
-    let pm = match customer {
-        Some(c) => ensure_payment_method(engine, ctx, c, cause),
-        None => create_payment_method(engine, ctx, None, cause),
+    let pm = match customer.and_then(|c| attached_card(engine, c)) {
+        Some(id) => id,
+        None => unattached_payment_method(engine, ctx, cause),
     };
-    let pi = create_payment_intent(engine, ctx, customer, &pm, amount, currency, asked, cause);
-    confirm(engine, ctx, &pi, &pm, succeed, cause)
+    let pi = create_payment_intent(engine, ctx, customer, amount, currency, asked, cause);
+    confirm(engine, ctx, &pi, &pm, succeed, None, cause)
+}
+
+/// A payment like [`charge_once`], always with a new card that stays unattached: what a
+/// Checkout payment does.
+#[allow(clippy::too_many_arguments)] // each argument is part of the payment
+pub(crate) fn charge_new_card(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    customer: Option<&str>,
+    amount: i64,
+    currency: &str,
+    succeed: bool,
+    asked: &AskedRouting,
+    cause: &Cause,
+) -> PaymentOutcome {
+    let pm = unattached_payment_method(engine, ctx, cause);
+    let pi = create_payment_intent(engine, ctx, customer, amount, currency, asked, cause);
+    confirm(engine, ctx, &pi, &pm, succeed, None, cause)
 }
 
 /// The invoice's `open` invoice payment (left by a failed attempt), if any.
@@ -376,21 +480,118 @@ fn intent_of(ip: &InvoicePayment) -> String {
         .expect("invoice payments pay through a payment intent")
 }
 
+/// What Stripe creates when an invoice with something to pay is finalized: its payment
+/// intent (`payment_intent.created`) and the `open` invoice payment linked to it (no
+/// event). Returns `(payment intent, invoice payment)`.
+pub(crate) fn open_attempt(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    invoice: &str,
+    cause: &Cause,
+) -> (String, String) {
+    let inv: Invoice = engine
+        .latest_obj(ObjectType::Invoice, invoice)
+        .expect("finalized invoice exists");
+    let customer = inv.customer.id().to_string();
+    // What is left to pay; for an invoice already recorded as paid, what it charged.
+    let amount = if inv.amount_remaining > 0 {
+        inv.amount_remaining
+    } else {
+        inv.amount_paid
+    };
+    let pi = create_payment_intent(
+        engine,
+        ctx,
+        Some(&customer),
+        amount,
+        &inv.currency,
+        &AskedRouting::default(),
+        cause,
+    );
+    let id = ctx.payments.id(ObjectType::InvoicePayment.id_prefix());
+    let ip = new_invoice_payment(
+        &id,
+        engine.now().unix_seconds(),
+        invoice,
+        amount,
+        &inv.currency,
+        &pi,
+    );
+    engine.create_obj(
+        ObjectType::InvoicePayment,
+        id.clone(),
+        &ip,
+        cause.clone(),
+        &[],
+    );
+    (pi, id)
+}
+
+/// The `open` invoice payment (no event) of `invoice` for the payment intent `pi`, when the
+/// intent was created by the caller. Returns its ID.
+pub(crate) fn invoice_payment_for(
+    engine: &mut Engine,
+    ctx: &mut Ctx,
+    invoice: &str,
+    amount: i64,
+    currency: &str,
+    pi: &str,
+    cause: &Cause,
+) -> String {
+    let id = ctx.payments.id(ObjectType::InvoicePayment.id_prefix());
+    let ip = new_invoice_payment(
+        &id,
+        engine.now().unix_seconds(),
+        invoice,
+        amount,
+        currency,
+        pi,
+    );
+    engine.create_obj(
+        ObjectType::InvoicePayment,
+        id.clone(),
+        &ip,
+        cause.clone(),
+        &[],
+    );
+    id
+}
+
+/// The open invoice payment `ip` becomes `paid` (`invoice_payment.paid`).
+pub(crate) fn mark_invoice_payment_paid(engine: &mut Engine, ip: &str, amount: i64, cause: &Cause) {
+    let now = engine.now().unix_seconds();
+    engine
+        .update_obj::<InvoicePayment>(
+            ObjectType::InvoicePayment,
+            ip,
+            |p| {
+                p.status = "paid".to_string();
+                p.amount_paid = Some(Some(amount));
+                p.status_transitions.paid_at = Some(Some(now));
+            },
+            cause.clone(),
+            ChangeKind::StateChanged,
+            &["invoice_payment.paid"],
+        )
+        .expect("live invoice payment");
+}
+
 /// One payment attempt on the open invoice `invoice`; `None` for a zero-amount invoice,
 /// which is paid directly with no payment objects.
 ///
-/// The first attempt creates the payment intent (after the customer's payment method)
-/// and the `open` invoice payment linked to it (no event). A retry finds the intent
-/// through that open invoice payment and pays with the customer's card again. On
-/// success, the invoice payment becomes `paid` (`invoice_payment.paid`), then the paid
-/// invoice (`invoice.paid`, `invoice.payment_succeeded`); on failure,
-/// `invoice.payment_failed`. Either invoice mutation carries the invoice payment in
-/// `invoice.payments`.
+/// The attempt confirms the payment intent the invoice got at finalization, found through
+/// its `open` invoice payment, with the customer's card (a new one is attached to a
+/// customer that has none). On success, the invoice payment becomes `paid`
+/// (`invoice_payment.paid`), then the paid invoice (`invoice.updated`, `invoice.paid`,
+/// `invoice.payment_succeeded`); on failure, see [`billing::fail_payment`], which `next` and
+/// `final_attempt` go to.
 pub(crate) fn pay_invoice(
     engine: &mut Engine,
     ctx: &mut Ctx,
     invoice: &str,
     succeed: bool,
+    next: Option<i64>,
+    final_attempt: bool,
     cause: &Cause,
 ) -> Option<PaymentOutcome> {
     let inv: Invoice = engine
@@ -411,63 +612,21 @@ pub(crate) fn pay_invoice(
             }
             (pi, ip.id)
         }
-        None => {
-            let pi = create_payment_intent(
-                engine,
-                ctx,
-                Some(&customer),
-                &pm,
-                amount,
-                &inv.currency,
-                &AskedRouting::default(),
-                cause,
-            );
-            let id = ctx.payments.id(ObjectType::InvoicePayment.id_prefix());
-            let ip = new_invoice_payment(
-                &id,
-                engine.now().unix_seconds(),
-                invoice,
-                amount,
-                &inv.currency,
-                &pi,
-            );
-            engine.create_obj(
-                ObjectType::InvoicePayment,
-                id.clone(),
-                &ip,
-                cause.clone(),
-                &[],
-            );
-            (pi, id)
-        }
+        None => open_attempt(engine, ctx, invoice, cause),
     };
-    let mut outcome = confirm(engine, ctx, &pi, &pm, succeed, cause);
+    let mut outcome = confirm(engine, ctx, &pi, &pm, succeed, None, cause);
     if succeed {
-        let now = engine.now().unix_seconds();
-        engine
-            .update_obj::<InvoicePayment>(
-                ObjectType::InvoicePayment,
-                &ip_id,
-                |p| {
-                    p.status = "paid".to_string();
-                    p.amount_paid = Some(Some(amount));
-                    p.status_transitions.paid_at = Some(Some(now));
-                },
-                cause.clone(),
-                ChangeKind::StateChanged,
-                &["invoice_payment.paid"],
-            )
-            .expect("live invoice payment");
+        mark_invoice_payment_paid(engine, &ip_id, amount, cause);
         billing::pay(engine, invoice, cause);
     } else {
-        billing::fail_payment(engine, invoice, cause);
+        billing::fail_payment(engine, invoice, next, final_attempt, cause);
     }
     outcome.invoice_payment = Some(ip_id);
     Some(outcome)
 }
 
-/// Before a retry of an invoice whose `amount_remaining` changed since its first attempt (a
-/// pre-payment credit note issued or voided, phase 9 ruling Q8): the open invoice payment's
+/// When an open invoice's `amount_remaining` changed (a pre-payment credit note issued or
+/// voided, phase 9 ruling Q8): the open invoice payment's
 /// `amount_requested` and its payment intent's `amount` become `amount`, silently (Stripe
 /// announces no payment intent amount change). An intent that carries an application fee
 /// gets it recomputed on the new amount, without a draw.
@@ -500,6 +659,25 @@ fn reprice_attempt(engine: &mut Engine, ctx: &Ctx, ip: &str, pi: &str, amount: i
         .expect("live payment intent");
 }
 
+/// After an open invoice's `amount_remaining` changed (a credit note issued or voided):
+/// its open invoice payment and payment intent follow at once, with no event (calibration
+/// B.16).
+pub(crate) fn reprice_open_attempt(engine: &mut Engine, ctx: &Ctx, invoice: &str, cause: &Cause) {
+    let Some(amount) = engine
+        .latest(ObjectType::Invoice, invoice)
+        .filter(|u| u.state["status"] == "open")
+        .and_then(|u| u.state["amount_remaining"].as_i64())
+    else {
+        return;
+    };
+    if let Some(ip) = open_invoice_payment(engine, invoice)
+        && ip.amount_requested != amount
+    {
+        let pi = intent_of(&ip);
+        reprice_attempt(engine, ctx, &ip.id, &pi, amount, cause);
+    }
+}
+
 /// The charge that paid the invoice: its `paid` invoice payment's intent's `latest_charge`.
 /// `None` for an invoice paid with no payment (a zero amount) or not paid.
 pub(crate) fn invoice_charge(engine: &Engine, invoice: &str) -> Option<String> {
@@ -514,35 +692,10 @@ pub(crate) fn invoice_charge(engine: &Engine, invoice: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Before an open invoice is voided: its open invoice payment
-/// becomes `canceled` (no event; the pinned API has no `invoice_payment.canceled`).
-/// Returns the canceled payment, for the invoice mutation to carry.
-pub(crate) fn cancel_invoice_payment(
-    engine: &mut Engine,
-    invoice: &str,
-    cause: &Cause,
-) -> Option<InvoicePayment> {
-    let ip = open_invoice_payment(engine, invoice)?;
-    let now = engine.now().unix_seconds();
-    engine
-        .update_obj::<InvoicePayment>(
-            ObjectType::InvoicePayment,
-            &ip.id,
-            |p| {
-                p.status = "canceled".to_string();
-                p.status_transitions.canceled_at = Some(Some(now));
-            },
-            cause.clone(),
-            ChangeKind::StateChanged,
-            &[],
-        )
-        .expect("live invoice payment");
-    engine.latest_obj(ObjectType::InvoicePayment, &ip.id)
-}
-
-/// After the invoice was voided: cancels the payment intent of
-/// its canceled invoice payment (`payment_intent.canceled`, `cancellation_reason:
-/// void_invoice`) when it waits for a payment method (after a failed attempt).
+/// After the invoice was voided: cancels the payment intent of its open invoice payment
+/// (`payment_intent.canceled`, `cancellation_reason: void_invoice`) when it waits for a
+/// payment method (never attempted, or after a failed attempt). The invoice payment itself
+/// stays `open` (calibration A.11).
 pub(crate) fn cancel_intent(engine: &mut Engine, ip: &InvoicePayment, cause: &Cause) {
     let pi = intent_of(ip);
     let waiting = engine
@@ -568,7 +721,117 @@ pub(crate) fn cancel_intent(engine: &mut Engine, ip: &InvoicePayment, cause: &Ca
         .expect("live payment intent");
 }
 
-/// `pending → available` at `available_on`, silently (balance transactions have no events).
+/// How long after a charge succeeds Stripe fills in its balance transaction (calibration
+/// B.6: about 3 s).
+pub(crate) const CHARGE_UPDATE_AFTER_MS: i64 = 3_000;
+/// How long after a refund its card reference arrives (calibration A.14: about 1 s).
+pub(crate) const REFUND_UPDATE_AFTER_MS: i64 = 1_000;
+/// How long after an invoice's events `webhooks_delivered_at` is set.
+pub(crate) const WEBHOOKS_DELIVERED_AFTER_MS: i64 = 5_000;
+
+/// A dispute embeds its balance transactions: when one of them settles, the copy follows,
+/// with no event.
+fn sync_dispute_copy(engine: &mut Engine, txn: &str, cause: &Cause) {
+    let Some(bt) =
+        engine.latest_obj::<crate::stripe::BalanceTransaction>(ObjectType::BalanceTransaction, txn)
+    else {
+        return;
+    };
+    let Some(dispute) = engine
+        .latest(ObjectType::BalanceTransaction, txn)
+        .and_then(|u| u.state["source"].as_str().map(str::to_string))
+        .filter(|s| s.starts_with("du_"))
+    else {
+        return;
+    };
+    let _ = engine.update_obj::<Dispute>(
+        ObjectType::Dispute,
+        &dispute,
+        |d| {
+            for copy in &mut d.balance_transactions {
+                if copy.id == bt.id {
+                    *copy = bt.clone();
+                }
+            }
+        },
+        cause.clone(),
+        ChangeKind::Updated,
+        &[],
+    );
+}
+
+/// Runs one piece of Stripe's own delayed work, as time-driven: its events name no
+/// request.
+pub(crate) fn run_background(engine: &mut Engine, work: &Background, cause: &Cause) {
+    // An account that has disconnected still settles its balance, but nothing is announced
+    // or delivered for it any more.
+    let gone = engine
+        .scope()
+        .as_ref()
+        .is_some_and(|id| !engine.account_meta(id).is_some_and(|m| m.connected));
+    if gone && !matches!(work, Background::Settle(_)) {
+        return;
+    }
+    engine.automatically(|engine| match work {
+        Background::Settle(id) => {
+            make_available(engine, id, cause);
+            sync_dispute_copy(engine, id, cause);
+        }
+        Background::ChargeUpdate {
+            charge,
+            balance_transaction,
+            application_fee,
+            transfer,
+        } => {
+            let _ = engine.update_obj::<Charge>(
+                ObjectType::Charge,
+                charge,
+                |c| {
+                    c.balance_transaction = Some(Some(Expandable::Id(balance_transaction.clone())));
+                    if let Some(fee) = application_fee {
+                        c.application_fee = Some(Some(Expandable::Id(fee.clone())));
+                    }
+                    if let Some(tr) = transfer {
+                        c.transfer = Some(Expandable::Id(tr.clone()));
+                    }
+                },
+                cause.clone(),
+                ChangeKind::Updated,
+                &["charge.updated"],
+            );
+        }
+        Background::RefundUpdate { refund, reference } => {
+            let _ = engine.update_obj::<crate::stripe::Refund>(
+                ObjectType::Refund,
+                refund,
+                |r| {
+                    if let Some(card) = r.destination_details.as_mut().and_then(|d| d.card.as_mut())
+                    {
+                        card.reference = Some(reference.clone());
+                        card.reference_status = Some("available".to_string());
+                    }
+                },
+                cause.clone(),
+                ChangeKind::Updated,
+                &["refund.updated", "charge.refund.updated"],
+            );
+        }
+        Background::WebhooksDelivered(invoice) => {
+            let at = engine.now().unix_seconds();
+            let _ = engine.update_obj::<Invoice>(
+                ObjectType::Invoice,
+                invoice,
+                |i| i.webhooks_delivered_at = Some(Some(at)),
+                cause.clone(),
+                ChangeKind::Updated,
+                &[],
+            );
+        }
+    });
+}
+
+/// `pending → available` at `available_on`. The balance transaction has no event of its
+/// own; the scope's balance announces `balance.available` (calibration C.4).
 pub(crate) fn make_available(engine: &mut Engine, id: &str, cause: &Cause) {
     let pending = engine
         .latest(ObjectType::BalanceTransaction, id)
@@ -618,9 +881,11 @@ fn refundable(engine: &Engine, charge: &str) -> Option<i64> {
 }
 
 /// Refunds `amount` of `charge`: the refund's balance transaction (`type: refund`,
-/// `-amount`, `available` at once, no event), the refund, `succeeded`
-/// (`refund.created`), then the charge with `amount_refunded`, `refunded` and the refund
-/// first in `charge.refunds` (`charge.refunded`). Returns the refund, or `None` if the
+/// `-amount`, no event; `pending` until the charge's own balance transaction settles,
+/// `available` at once after that), the refund, `succeeded` (`refund.created`), then the
+/// charge with `amount_refunded`, `refunded` and the refund first in `charge.refunds`
+/// (`charge.refunded`). About 1 s later the refund's card reference arrives
+/// (`refund.updated`, `charge.refund.updated`; calibration A.14). Returns the refund, or `None` if the
 /// charge has not succeeded or has less than `amount` (or nothing) left to refund.
 pub(crate) fn refund(
     engine: &mut Engine,
@@ -637,13 +902,29 @@ pub(crate) fn refund(
     let created = engine.now().unix_seconds();
     let id = ctx.payments.id(ObjectType::Refund.id_prefix());
     let txn = ctx.payments.id(ObjectType::BalanceTransaction.id_prefix());
-    let bt = new_refund_balance_transaction(&txn, created, amount, &ch.currency, &id);
+    // The refund's money is pending for as long as the charge's is.
+    let pending_until = charge_pending_until(engine, &ch);
+    let bt =
+        new_refund_balance_transaction(&txn, created, amount, &ch.currency, &id, pending_until);
     engine.create_obj(
         ObjectType::BalanceTransaction,
         txn.clone(),
         &bt,
         cause.clone(),
         &[],
+    );
+    if let Some(at) = pending_until {
+        ctx.schedule_settlement(SimTime(at * 1000), None, txn.clone(), cause.clone());
+    }
+    let reference = format!("{:023}", ctx.payments.below(u64::MAX) as u128);
+    ctx.schedule_background(
+        engine.now().plus_ms(REFUND_UPDATE_AFTER_MS),
+        None,
+        Background::RefundUpdate {
+            refund: id.clone(),
+            reference,
+        },
+        cause.clone(),
     );
     let re = new_refund(&NewRefund {
         id: &id,
@@ -673,6 +954,22 @@ pub(crate) fn refund(
         )
         .expect("live charge");
     Some(id)
+}
+
+/// When the money of `charge` stops being pending, in Unix seconds: `None` once its balance
+/// transaction is `available`. A charge whose balance transaction is not filled in yet
+/// settles [`AVAILABLE_AFTER_SECS`] after it was created.
+fn charge_pending_until(engine: &Engine, charge: &Charge) -> Option<i64> {
+    let txn = charge
+        .balance_transaction
+        .clone()
+        .flatten()
+        .map(|t| t.id().to_string());
+    match txn.and_then(|t| engine.latest(ObjectType::BalanceTransaction, &t)) {
+        Some(t) if t.state["status"] == "available" => None,
+        Some(t) => t.state["available_on"].as_i64(),
+        None => Some(charge.created + AVAILABLE_AFTER_SECS),
+    }
 }
 
 /// The amount and currency of a one-off payment, drawn like a one-off invoice line: an
@@ -988,8 +1285,22 @@ fn open_dispute(
 }
 
 /// Evidence submitted: `under_review` (`warning_under_review` for an inquiry),
-/// `charge.dispute.updated`.
+/// `charge.dispute.updated`. A chargeback going under review also sends the thin-only
+/// `v1.charge.dispute.under_review`, which has no snapshot twin (calibration A.18).
 pub(crate) fn dispute_update(engine: &mut Engine, id: &str, cause: &Cause) {
+    let inquiry = engine
+        .latest(ObjectType::Dispute, id)
+        .and_then(|u| {
+            u.state["status"]
+                .as_str()
+                .map(|s| s.starts_with("warning_"))
+        })
+        .unwrap_or(false);
+    let events: &[&str] = if inquiry {
+        &["charge.dispute.updated"]
+    } else {
+        &["charge.dispute.updated", "v1.charge.dispute.under_review"]
+    };
     engine
         .update_obj::<Dispute>(
             ObjectType::Dispute,
@@ -997,15 +1308,16 @@ pub(crate) fn dispute_update(engine: &mut Engine, id: &str, cause: &Cause) {
             submit_evidence,
             cause.clone(),
             ChangeKind::StateChanged,
-            &["charge.dispute.updated"],
+            events,
         )
         .expect("live dispute");
 }
 
 /// Closes the dispute with `outcome` (`charge.dispute.closed`). A won dispute first gets
-/// its reinstating balance transaction (`+amount`, the fee returned, `available` at once,
-/// no event), announces `charge.dispute.funds_reinstated` too, and becomes
-/// `is_charge_refundable: true`, so the charge can be refunded again.
+/// its reinstating balance transaction (`+amount`, fee 0: the dispute fee is not returned;
+/// `pending` like a charge, no event), announces `charge.dispute.funds_reinstated` before
+/// `charge.dispute.closed`, and becomes `is_charge_refundable: true`, so the charge can be
+/// refunded again (calibration A.18, K.2).
 pub(crate) fn dispute_close(
     engine: &mut Engine,
     ctx: &mut Ctx,
@@ -1027,13 +1339,20 @@ pub(crate) fn dispute_close(
             du.charge.id(),
             true,
         );
-        engine.create_obj(ObjectType::BalanceTransaction, txn, &bt, cause.clone(), &[]);
+        engine.create_obj(
+            ObjectType::BalanceTransaction,
+            txn.clone(),
+            &bt,
+            cause.clone(),
+            &[],
+        );
+        ctx.schedule_settlement(SimTime(bt.available_on * 1000), None, txn, cause.clone());
         bt
     });
     let (status, events): (DisputeStatus, &[&str]) = match outcome {
         DisputeOutcome::Won => (
             DisputeStatus::Won,
-            &["charge.dispute.closed", "charge.dispute.funds_reinstated"],
+            &["charge.dispute.funds_reinstated", "charge.dispute.closed"],
         ),
         DisputeOutcome::Lost => (DisputeStatus::Lost, &["charge.dispute.closed"]),
         DisputeOutcome::WarningClosed => (DisputeStatus::WarningClosed, &["charge.dispute.closed"]),
@@ -1159,49 +1478,62 @@ pub(crate) fn save_payment_method(
     let now = engine.now();
     let id = ctx.payments.id(ObjectType::SetupIntent.id_prefix());
     let secret = format!("{id}_{}", ctx.payments.id_len("secret", 25));
-    let si = new_setup_intent(&id, now.unix_seconds(), &customer, &secret);
-    engine.create_obj(
-        ObjectType::SetupIntent,
-        id.clone(),
-        &si,
-        cause.clone(),
-        &["setup_intent.created"],
-    );
+    let mut si = new_setup_intent(&id, now.unix_seconds(), &customer, &secret);
+    // Calibration D.2: an event's object is the state at the end of its request, so
+    // `setup_intent.created` already shows the outcome.
     if succeed {
         let pm = ctx.payments.id(ObjectType::PaymentMethod.id_prefix());
         let card = draw_saved_card(&mut ctx.payments, now);
         let obj = new_card_payment_method(&pm, now.unix_seconds(), Some(&customer), &card);
+        si.status = SetupIntentStatus::Succeeded;
+        si.payment_method = Some(Some(Expandable::Id(pm.clone())));
+        engine.create_obj(
+            ObjectType::SetupIntent,
+            id,
+            &si,
+            cause.clone(),
+            &["setup_intent.created"],
+        );
         engine.create_obj(
             ObjectType::PaymentMethod,
-            pm.clone(),
+            pm,
             &obj,
             cause.clone(),
             &["payment_method.attached"],
         );
-        engine
-            .update_obj::<SetupIntent>(
-                ObjectType::SetupIntent,
-                &id,
-                |s| {
-                    s.status = SetupIntentStatus::Succeeded;
-                    s.payment_method = Some(Some(Expandable::Id(pm)));
-                },
-                cause.clone(),
-                ChangeKind::StateChanged,
-                &["setup_intent.succeeded"],
-            )
-            .expect("live setup intent");
+        engine.emit_event(
+            "setup_intent.succeeded",
+            serde_json::to_value(&si).expect("a setup intent serializes"),
+            ObjectType::SetupIntent,
+            &si.id,
+            Some(crate::engine::events::Related {
+                id: Some(si.id.clone()),
+                type_: "setup_intent".to_string(),
+                url: format!("/v1/setup_intents/{}", si.id),
+            }),
+            &cause,
+        );
     } else {
-        engine
-            .update_obj::<SetupIntent>(
-                ObjectType::SetupIntent,
-                &id,
-                |s| s.last_setup_error = Some(Some(Box::new(setup_decline_error()))),
-                cause.clone(),
-                ChangeKind::Updated,
-                &["setup_intent.setup_failed"],
-            )
-            .expect("live setup intent");
+        si.last_setup_error = Some(Some(Box::new(setup_decline_error())));
+        engine.create_obj(
+            ObjectType::SetupIntent,
+            id,
+            &si,
+            cause.clone(),
+            &["setup_intent.created"],
+        );
+        engine.emit_event(
+            "setup_intent.setup_failed",
+            serde_json::to_value(&si).expect("a setup intent serializes"),
+            ObjectType::SetupIntent,
+            &si.id,
+            Some(crate::engine::events::Related {
+                id: Some(si.id.clone()),
+                type_: "setup_intent".to_string(),
+                url: format!("/v1/setup_intents/{}", si.id),
+            }),
+            &cause,
+        );
     }
     Ok(Some(cause))
 }
@@ -1267,23 +1599,4 @@ fn detach(engine: &mut Engine, id: &str, cause: &Cause) {
             &["payment_method.detached"],
         )
         .expect("live payment method");
-}
-
-/// Detaches every payment method still attached to `customer`, before the customer is
-/// deleted: the schema's `payment_method.customer` cannot name a deleted customer.
-pub(crate) fn detach_all(engine: &mut Engine, customer: &str, cause: &Cause) {
-    let ids: Vec<String> = engine
-        .store()
-        .children(ObjectType::PaymentMethod, "customer", customer)
-        .into_iter()
-        .map(|o| o.latest.object_id.clone())
-        .collect();
-    for id in ids {
-        if engine
-            .latest(ObjectType::PaymentMethod, &id)
-            .is_some_and(|u| u.state["customer"].as_str() == Some(customer))
-        {
-            detach(engine, &id, cause);
-        }
-    }
 }

@@ -142,13 +142,8 @@ async fn deleting_a_coupon_deactivates_its_codes() {
     assert!(first_deactivation < deletion);
     assert_eq!(mine[first_deactivation].state["active"], false);
     assert_eq!(mine[deletion].kind, ChangeKind::Deleted);
-    let events = events_of(&m, &cause);
-    let updated = events.iter().position(|e| e == "promotion_code.updated");
-    let deleted = events.iter().position(|e| e == "coupon.deleted");
-    assert!(
-        updated.is_some() && deleted.is_some() && updated < deleted,
-        "{events:?}"
-    );
+    // Calibration A.20: only `coupon.deleted` is sent; the code is deactivated silently.
+    assert_eq!(events_of(&m, &cause), ["coupon.deleted"]);
 
     // The pinned schema allows only `coupon` on retrieve, so a deleted coupon is missing
     // (its tombstone stays in the store for discounts that name it).

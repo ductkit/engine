@@ -2,12 +2,13 @@
 
 use serde_json::Value;
 
-use crate::api::ApiError;
 use crate::api::resources::View;
+use crate::api::{ApiError, mark_rendered, request_version};
 use crate::engine::Scope;
 use crate::model::embedded::embedded_list;
 use crate::model::invoice::payments_url;
 use crate::model::payments::refunds_url;
+use crate::versions::{self, ApiVersion, Lookup};
 use crate::{ChangeKind, ObjectType};
 
 /// Deepest expansion, counting the segments other than `data`.
@@ -148,14 +149,22 @@ fn invalid(message: String) -> ApiError {
     ApiError::bad_request(message, None, Some("expand"))
 }
 
-/// Checks every path against what `t` (or a list of `t`) can expand.
-fn validate(t: ObjectType, paths: &[String], list: bool) -> Result<(), ApiError> {
+/// Checks that no path is deeper than Stripe expands.
+fn validate_depth(paths: &[String]) -> Result<(), ApiError> {
     for path in paths {
         if path.split('.').filter(|s| *s != "data").count() > MAX_DEPTH {
             return Err(invalid(
                 "You cannot expand more than 4 levels of a property.".to_string(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Checks every path against what `t` (or a list of `t`) can expand.
+fn validate(t: ObjectType, paths: &[String], list: bool) -> Result<(), ApiError> {
+    validate_depth(paths)?;
+    for path in paths {
         let inner = if list {
             path.strip_prefix("data.")
         } else {
@@ -241,6 +250,14 @@ fn lookup(
     if u.kind == ChangeKind::Deleted && t == ObjectType::Discount {
         return (parent == Some(ObjectType::Invoice)).then(|| u.state.clone());
     }
+    // A deleted customer's payment methods still name it (calibration A.3), and
+    // `payment_method.customer` allows no `deleted_customer`: the ID stays.
+    if u.kind == ChangeKind::Deleted
+        && t == ObjectType::Customer
+        && parent == Some(ObjectType::PaymentMethod)
+    {
+        return None;
+    }
     if u.kind == ChangeKind::Deleted && t != ObjectType::Customer {
         return Some(Value::Null);
     }
@@ -295,7 +312,9 @@ pub(crate) fn foreign_scope(view: &View, t: ObjectType, obj: &Value, path: &str)
             id_of(&u.state["destination"]).map(|a| Some(a.to_string()))
         }
         (ObjectType::ApplicationFee, "charge") => account("account"),
-        (ObjectType::Charge, "application_fee" | "source_transfer")
+        // (Calibration H.14: a `py_` payment's `source_transfer` does not expand from the
+        // account; it stays an ID.)
+        (ObjectType::Charge, "application_fee")
         | (ObjectType::Refund, "source_transfer_reversal")
         // An external account names its account, which lives on the platform.
         | (ObjectType::BankAccount | ObjectType::Card, "account") => Some(None),
@@ -361,19 +380,92 @@ fn apply(view: &View, v: &mut Value, segs: &[&str]) {
     apply(view, child, rest);
 }
 
-/// Expands `paths` in `obj`, an object of type `t` or a list of them.
+/// Expands `paths` in `obj`, an object of type `t` or a list of them, and renders the
+/// result at the request's API version (spec section 7.5).
+///
+/// At an older version, a path the mock expands at the pinned version is expanded there,
+/// before rendering. A path only the older version has (`invoice.charge`, say) names a
+/// field that exists after rendering, so it is expanded then: each ID on the path becomes
+/// its object, rendered at the version. Any other path is refused as at the pinned version.
 pub(crate) fn expand(
     view: &View,
     t: ObjectType,
     obj: &mut Value,
     paths: &[String],
 ) -> Result<(), ApiError> {
-    validate(t, paths, obj["object"] == "list")?;
-    for path in paths {
+    let list = obj["object"] == "list";
+    let version = request_version();
+    let Some(shape) = version.shape() else {
+        validate(t, paths, list)?;
+        for path in paths {
+            let segs: Vec<&str> = path.split('.').collect();
+            apply(view, obj, &segs);
+        }
+        return Ok(());
+    };
+    let older_only = |path: &String| {
+        let inner = if list {
+            path.strip_prefix("data.")
+        } else {
+            Some(path.as_str())
+        };
+        inner.is_some_and(|p| {
+            !allowed(t).contains(&p)
+                && shape.expandable(t.as_str(), &p.split('.').collect::<Vec<_>>())
+        })
+    };
+    let (late, early): (Vec<String>, Vec<String>) = paths.iter().cloned().partition(older_only);
+    validate(t, &early, list)?;
+    validate_depth(&late)?;
+    for path in &early {
         let segs: Vec<&str> = path.split('.').collect();
         apply(view, obj, &segs);
     }
+    let reader = view.lookup();
+    versions::render(obj, version, &reader);
+    for path in &late {
+        let segs: Vec<&str> = path.split('.').collect();
+        apply_late(view, version, &reader, obj, &segs);
+    }
+    mark_rendered();
     Ok(())
+}
+
+/// Expands `segs` in `v`, which is already in the shape of `version`: each ID on the path
+/// becomes its object, rendered at `version`.
+fn apply_late(view: &View, version: ApiVersion, reader: &Lookup, v: &mut Value, segs: &[&str]) {
+    let Some((first, rest)) = segs.split_first() else {
+        return;
+    };
+    if *first == "data"
+        && let Some(items) = v.get_mut("data").and_then(Value::as_array_mut)
+    {
+        for item in items {
+            apply_late(view, version, reader, item, rest);
+        }
+        return;
+    }
+    let parent = type_of_object(v);
+    let Some(child) = v.get_mut(*first) else {
+        return;
+    };
+    let resolve = |item: &mut Value| {
+        if let Some(id) = item.as_str()
+            && let Some(mut found) = lookup(view, id, first, parent, None)
+        {
+            versions::render(&mut found, version, reader);
+            *item = found;
+        }
+    };
+    if let Some(items) = child.as_array_mut() {
+        for item in items {
+            resolve(item);
+            apply_late(view, version, reader, item, rest);
+        }
+        return;
+    }
+    resolve(child);
+    apply_late(view, version, reader, child, rest);
 }
 
 #[cfg(test)]

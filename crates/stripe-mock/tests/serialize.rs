@@ -184,6 +184,7 @@ fn actions_round_trip() {
         Action::CreditNote {
             invoice: Some("in_1".into()),
             amount: Some(100),
+            lines: Some(false),
         },
         Action::VoidCreditNote {
             id: Some("cn_1".into()),
@@ -246,6 +247,7 @@ fn actions_round_trip() {
         Action::CreditNote {
             invoice: None,
             amount: None,
+            lines: None,
         }
     );
     assert_eq!(
@@ -382,6 +384,7 @@ async fn effective_config_reflects_updates() {
             events_from: None,
             secret: None,
             enabled: true,
+            api_version: None,
         })
         .unwrap();
     let off = m
@@ -394,6 +397,7 @@ async fn effective_config_reflects_updates() {
             events_from: None,
             secret: None,
             enabled: false,
+            api_version: None,
         })
         .unwrap();
     assert!(!off.enabled, "created disabled");

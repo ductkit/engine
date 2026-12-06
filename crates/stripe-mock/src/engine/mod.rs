@@ -3,7 +3,7 @@
 pub(crate) mod events;
 pub(crate) mod store;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use serde::Serialize;
@@ -17,6 +17,7 @@ use crate::model::account::{self, AccountContent, AccountMeta};
 use crate::rng::{RngStreams, SimRng};
 use crate::stream::{self, SubscribeFilter, SubscribeOptions, Subscriber, Subscription};
 use crate::stripe;
+use crate::versions::{self, ApiVersion, Lookup};
 use crate::{AccountApi, AccountKind, Config, Configuration, MockError, ObjectType, SimTime};
 
 pub(crate) use events::{EventStore, Projector};
@@ -104,6 +105,20 @@ pub(crate) struct Engine {
     /// Per scope, each credit note's line items, in creation order (phase 9 ruling Q8): a
     /// line item has no parent field. Derived truth, like `payouts`.
     credit_note_lines: BTreeMap<Scope, BTreeMap<String, Vec<String>>>,
+    /// Whether the mutations being recorded are time-driven (a renewal, a settlement), not
+    /// caused by an API request: their events name no request (calibration D.5).
+    automatic: bool,
+    /// Per scope and currency, the sums of `net` over its `available` and its `pending`
+    /// balance transactions: the scope's balance (`GET /v1/balance`). Derived truth.
+    balances: BTreeMap<Scope, BTreeMap<String, (i64, i64)>>,
+    /// Per scope, the instant and snapshot event of its last `balance.available`.
+    last_balance_event: BTreeMap<Scope, (SimTime, String)>,
+    /// Per scope and payment intent, the invoice it pays and the `seq` of the invoice payment
+    /// that says so. Derived truth; older API versions name the invoice on the intent and
+    /// on its charges (spec section 7.5).
+    intent_invoices: BTreeMap<Scope, HashMap<String, String>>,
+    /// The account's default API version (`api_version`): what events are rendered at.
+    default_version: ApiVersion,
 }
 
 impl Engine {
@@ -131,7 +146,180 @@ impl Engine {
             payouts: BTreeMap::new(),
             swept: BTreeMap::new(),
             credit_note_lines: BTreeMap::new(),
+            automatic: false,
+            balances: BTreeMap::new(),
+            last_balance_event: BTreeMap::new(),
+            intent_invoices: BTreeMap::new(),
+            default_version: ApiVersion::parse(&config.api_version).unwrap_or(ApiVersion::LATEST),
         }
+    }
+
+    /// The balance of `scope`, as `GET /v1/balance` serves it: per currency, the sum of
+    /// `net` over its `available` balance transactions (payouts included, so what a payout
+    /// swept is gone) and over its `pending` ones.
+    pub(crate) fn balance(&self, scope: &Scope) -> stripe::Balance {
+        let amounts = self.balances.get(scope);
+        let side = |pick: fn(&(i64, i64)) -> i64| -> Vec<(String, i64)> {
+            amounts
+                .into_iter()
+                .flatten()
+                .map(|(currency, sums)| (currency.clone(), pick(sums)))
+                .collect()
+        };
+        let source_types = |amount: i64| {
+            Some(stripe::BalanceAmountBySourceType {
+                bank_account: None,
+                card: Some(amount),
+                fpx: None,
+            })
+        };
+        stripe::Balance {
+            available: side(|s| s.0)
+                .into_iter()
+                .map(|(currency, amount)| stripe::BalanceAmountAvailable {
+                    amount,
+                    currency,
+                    source_types: source_types(amount),
+                })
+                .collect(),
+            connect_reserved: None,
+            instant_available: None,
+            issuing: None,
+            livemode: false,
+            object: stripe::BalanceObject::Balance,
+            pending: side(|s| s.1)
+                .into_iter()
+                .map(|(currency, amount)| stripe::BalanceAmount {
+                    amount,
+                    currency,
+                    source_types: source_types(amount),
+                })
+                .collect(),
+            refund_and_dispute_prefunding: None,
+        }
+    }
+
+    /// Keeps the scope's balance in step with a balance transaction's creation or change,
+    /// and announces `balance.available` when the available side moved (calibration C.4):
+    /// one event per scope and instant, whose object is the balance at the end of it.
+    fn track_balance(&mut self, previous: Option<&Value>, update: &StateUpdate) {
+        if update.object_type != ObjectType::BalanceTransaction {
+            return;
+        }
+        let part = |v: &Value| -> Option<(String, bool, i64)> {
+            Some((
+                v["currency"].as_str()?.to_string(),
+                v["status"] == "available",
+                v["net"].as_i64()?,
+            ))
+        };
+        let mut moved = false;
+        let sums = self.balances.entry(self.scope.clone()).or_default();
+        for (v, sign) in [(previous, -1), (Some(&update.state), 1)] {
+            let Some((currency, available, net)) = v.and_then(part) else {
+                continue;
+            };
+            let entry = sums.entry(currency).or_default();
+            if available {
+                entry.0 += sign * net;
+                moved |= net != 0;
+            } else {
+                entry.1 += sign * net;
+            }
+        }
+        // An account that has disconnected sends the platform nothing more.
+        let gone = self
+            .scope
+            .as_ref()
+            .is_some_and(|id| !self.account_meta(id).is_some_and(|m| m.connected));
+        if !moved || gone {
+            return;
+        }
+        let object =
+            serde_json::to_value(self.balance(&self.scope.clone())).expect("a balance serializes");
+        if let Some((at, event)) = self.last_balance_event.get(&self.scope)
+            && *at == self.now
+        {
+            self.events.set_object(event, object);
+            return;
+        }
+        let cause = update.cause.clone().expect("mutations have a cause");
+        let related = events::Related {
+            id: None,
+            type_: "balance".to_string(),
+            url: "/v1/balance".to_string(),
+        };
+        let id = self.automatically(|e| {
+            e.emit_event(
+                "balance.available",
+                object,
+                ObjectType::BalanceTransaction,
+                &update.object_id,
+                Some(related),
+                &cause,
+            )
+        });
+        self.last_balance_event
+            .insert(self.scope.clone(), (self.now, id));
+    }
+
+    /// Runs `f` as time-driven work: the events it produces name no API request.
+    pub(crate) fn automatically<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
+        let previous = std::mem::replace(&mut self.automatic, true);
+        let result = f(self);
+        self.automatic = previous;
+        result
+    }
+
+    /// Announces an event that has no mutation of its own (`invoice.upcoming`,
+    /// `capability.updated`, `subscription_schedule.expiring`, ...), in the current scope.
+    /// `object` is its `data.object`; the event is anchored to the stored object
+    /// `(anchor_type, anchor_id)`, which must exist in the current scope. `related` is the
+    /// thin twin's `related_object` (`None` for a snapshot-only event). Returns the snapshot
+    /// event's ID.
+    pub(crate) fn emit_event(
+        &mut self,
+        event_type: &str,
+        object: Value,
+        anchor_type: ObjectType,
+        anchor_id: &str,
+        related: Option<events::Related>,
+        cause: &Cause,
+    ) -> String {
+        let anchor = self
+            .latest(anchor_type, anchor_id)
+            .unwrap_or_else(|| panic!("{event_type}: no {anchor_type:?} {anchor_id} to anchor to"));
+        let label = if anchor_type == ObjectType::Account {
+            Some(anchor_id.to_string())
+        } else {
+            self.scope.clone()
+        };
+        let event = events::AdhocEvent {
+            event_type: event_type.to_string(),
+            object,
+            related,
+            anchor_type,
+            anchor_id: anchor_id.to_string(),
+            anchor_version: anchor.version,
+            anchor_seq: anchor.seq,
+            scope: self.scope.clone(),
+            label,
+        };
+        let request =
+            (!self.automatic).then(|| self.projector.request_for(&cause.action_id, self.now));
+        let (snapshot, thin) = self
+            .projector
+            .project_adhoc(self.now, event, request.as_ref());
+        let mut id = String::new();
+        for record in [snapshot, thin].into_iter().flatten() {
+            if id.is_empty() {
+                id = record.id.clone();
+            }
+            self.deliveries
+                .schedule_for_event(&record, &self.destinations, self.default_version);
+            self.events.push(record);
+        }
+        id
     }
 
     /// Records, in the current scope, that `payout` swept the balance transactions `swept`.
@@ -209,15 +397,53 @@ impl Engine {
         configurations: Vec<Configuration>,
         content: AccountContent,
     ) -> String {
-        let id = self.account_ids.id(ObjectType::Account.id_prefix());
-        let acct = account::v1_account(&id, kind, self.now.unix_seconds(), &content);
-        let events: &[&str] = match api {
-            AccountApi::V1 => &["account.application.authorized"],
-            AccountApi::V2 => &["account.application.authorized", "v2.core.account.created"],
-        };
+        // Calibration J.8: `acct_` plus 16 characters, for every kind.
+        let id = self.account_ids.id_len(ObjectType::Account.id_prefix(), 16);
+        let now = self.now.unix_seconds();
+        let acct = account::v1_account(&id, kind, now, &content);
+        // Calibration A.35, D.11: every kind sends `account.application.authorized` (no thin
+        // twin); a v2 account also sends its thin-only events, one per part that was set.
+        let mut events = vec!["account.application.authorized".to_string()];
+        if api == AccountApi::V2 {
+            events.push("v2.core.account.created".to_string());
+            events.push("v2.core.account[identity].updated".to_string());
+            events.push("v2.core.account[defaults].updated".to_string());
+            for c in &configurations {
+                events.push(format!(
+                    "v2.core.account[configuration.{}].updated",
+                    c.as_str()
+                ));
+            }
+        }
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
         let cause = self.begin_action("connect_account");
         self.in_scope(None, |e| {
-            e.create_obj(ObjectType::Account, id.clone(), &acct, cause, events);
+            e.create_obj(
+                ObjectType::Account,
+                id.clone(),
+                &acct,
+                cause.clone(),
+                &events,
+            );
+            // Every kind but Standard also announces its capabilities becoming active.
+            if kind != AccountKind::Standard {
+                for capability in account::CAPABILITIES {
+                    let object = serde_json::to_value(account::capability(&id, capability, now))
+                        .expect("a capability serializes");
+                    e.emit_event(
+                        "capability.updated",
+                        object,
+                        ObjectType::Account,
+                        &id,
+                        Some(events::Related {
+                            id: Some(capability.to_string()),
+                            type_: "capability".to_string(),
+                            url: format!("/v1/account/capabilities/{capability}"),
+                        }),
+                        &cause,
+                    );
+                }
+            }
         });
         self.accounts.push(AccountMeta {
             id: id.clone(),
@@ -258,14 +484,27 @@ impl Engine {
         self.update_account_with(id, |a| account::apply_content(a, &content), events)
     }
 
-    /// The events announcing a change to a connected account: V2 accounts add the thin one.
+    /// The events announcing a change to a connected account's identity (name, email): V2
+    /// accounts add the thin-only event of that part (calibration D.11: Stripe sends no
+    /// plain `v2.core.account.updated`).
     pub(crate) fn account_updated_events(
         &self,
         id: &str,
     ) -> Result<&'static [&'static str], MockError> {
         Ok(match self.connected_api(id)? {
             AccountApi::V1 => &["account.updated"],
-            AccountApi::V2 => &["account.updated", "v2.core.account.updated"],
+            AccountApi::V2 => &["account.updated", "v2.core.account[identity].updated"],
+        })
+    }
+
+    /// The events announcing a change to a connected account's requirements.
+    pub(crate) fn account_requirements_events(
+        &self,
+        id: &str,
+    ) -> Result<&'static [&'static str], MockError> {
+        Ok(match self.connected_api(id)? {
+            AccountApi::V1 => &["account.updated"],
+            AccountApi::V2 => &["account.updated", "v2.core.account[requirements].updated"],
         })
     }
 
@@ -331,10 +570,69 @@ impl Engine {
         self.deliveries.next_due()
     }
 
-    /// Attempts due at the earliest due time `<= upto`, marked in flight.
+    /// Attempts due at the earliest due time `<= upto`, marked in flight. A snapshot event
+    /// is sent in the shape of its destination's API version.
     pub(crate) fn due_batch(&mut self, upto: SimTime) -> Option<(SimTime, Vec<PreparedAttempt>)> {
-        self.deliveries
-            .due_batch(upto, &self.events, &self.destinations)
+        let (due, mut batch) = self
+            .deliveries
+            .due_batch(upto, &self.events, &self.destinations)?;
+        for attempt in &mut batch {
+            let version = self.destination_version(&attempt.destination_id);
+            if attempt.thin || version.is_latest() {
+                continue;
+            }
+            let record = self
+                .events
+                .get(&attempt.event_id)
+                .expect("delivered events are stored");
+            let stored: Value =
+                serde_json::from_slice(&attempt.body).expect("a delivery body is JSON");
+            let body = versions::event_at(self, record, stored, version);
+            attempt.body = serde_json::to_vec(&body).expect("JSON serializes");
+        }
+        Some((due, batch))
+    }
+
+    /// The account's default API version.
+    pub(crate) fn default_version(&self) -> ApiVersion {
+        self.default_version
+    }
+
+    /// The API version the snapshot destination `id` is sent events at: its own, else the
+    /// account's default.
+    pub(crate) fn destination_version(&self, id: &str) -> ApiVersion {
+        self.destinations
+            .get(id)
+            .and_then(|d| d.info.api_version.as_deref())
+            .and_then(ApiVersion::parse)
+            .unwrap_or(self.default_version)
+    }
+
+    /// Reads objects of `scope` for a version change: as they are now, or (`upto`) as they
+    /// were after the truth-log entry of that `seq`.
+    pub(crate) fn lookup(&self, scope: Scope, upto: Option<u64>) -> Lookup<'_> {
+        Lookup::new(self, scope, upto)
+    }
+
+    /// The invoice the payment intent `intent` of `scope` pays.
+    pub(crate) fn invoice_of_intent(&self, scope: &Scope, intent: &str) -> Option<&str> {
+        self.intent_invoices
+            .get(scope)?
+            .get(intent)
+            .map(String::as_str)
+    }
+
+    /// The truth-log entry of the event's object before the mutation the event announces;
+    /// `None` for an event of a creation, or one with no mutation of its own.
+    pub(crate) fn state_before(&self, r: &events::EventRecord) -> Option<&StateUpdate> {
+        let stored = self.store_in(&r.scope)?.get(r.object_type, &r.object_id)?;
+        let before = usize::try_from(r.object_version).ok()?.checked_sub(2)?;
+        stored.versions.get(before).map(|&pos| &self.log[pos])
+    }
+
+    /// The `seq` of the last truth-log entry at or before `at` (0 if there is none).
+    pub(crate) fn seq_at(&self, at: SimTime) -> u64 {
+        self.log.partition_point(|u| u.at <= at) as u64
     }
 
     /// Logs a finished attempt at `now`.
@@ -479,6 +777,16 @@ impl Engine {
         let pos = self.log.len() - 1;
         self.store_mut().insert(update.clone(), created, pos);
         self.notify(&update);
+        self.track_balance(None, &update);
+        if t == ObjectType::InvoicePayment
+            && let Some(intent) = update.state["payment"]["payment_intent"].as_str()
+            && let Some(invoice) = update.state["invoice"].as_str()
+        {
+            self.intent_invoices
+                .entry(self.scope.clone())
+                .or_default()
+                .insert(intent.to_string(), invoice.to_string());
+        }
         update
     }
 
@@ -514,12 +822,13 @@ impl Engine {
             kind,
             state,
             cause,
-            Some(previous),
+            Some(previous.clone()),
             events,
         );
         let pos = self.log.len() - 1;
         self.store_mut().replace(update.clone(), pos);
         self.notify(&update);
+        self.track_balance(Some(&previous), &update);
         Ok(Some(update))
     }
 
@@ -729,17 +1038,31 @@ impl Engine {
             cause: Some(cause),
         };
         self.next_seq += 1;
-        for (snapshot, thin) in self.projector.project(&update, previous.as_ref(), events) {
+        // Events are attributed to the API request of their action instant, unless the
+        // change is time-driven (calibration D.5).
+        let request = (!events.is_empty() && !self.automatic).then(|| {
+            let action = update.cause.as_ref().map_or("", |c| c.action_id.as_str());
+            self.projector.request_for(action, self.now)
+        });
+        let pairs = self
+            .projector
+            .project(&update, previous.as_ref(), events, request.as_ref());
+        for (snapshot, thin) in pairs {
             if let Some(snapshot) = snapshot {
                 update.events.snapshot.push(snapshot.id.clone());
-                self.deliveries
-                    .schedule_for_event(&snapshot, &self.destinations);
+                self.deliveries.schedule_for_event(
+                    &snapshot,
+                    &self.destinations,
+                    self.default_version,
+                );
                 self.events.push(snapshot);
             }
-            update.events.thin.push(thin.id.clone());
-            self.deliveries
-                .schedule_for_event(&thin, &self.destinations);
-            self.events.push(thin);
+            if let Some(thin) = thin {
+                update.events.thin.push(thin.id.clone());
+                self.deliveries
+                    .schedule_for_event(&thin, &self.destinations, self.default_version);
+                self.events.push(thin);
+            }
         }
         self.log.push(update.clone());
         update
@@ -1114,12 +1437,16 @@ mod tests {
         };
         let snap = payload("cus_c", events::EventFormat::Snapshot);
         assert_eq!(snap["account"], "acct_1");
+        // Calibration D.6: stored events carry the path `{platform}/{account}`.
+        let platform = e.projector.platform_account.clone();
+        assert_eq!(snap["context"], format!("{platform}/acct_1"));
         let thin = payload("cus_c", events::EventFormat::Thin);
-        assert_eq!(thin["context"], "acct_1");
+        assert_eq!(thin["context"], format!("{platform}/acct_1"));
         let snap = payload("cus_p", events::EventFormat::Snapshot);
         assert!(snap.get("account").is_none());
+        assert!(snap.get("context").is_none());
         let thin = payload("cus_p", events::EventFormat::Thin);
-        assert_eq!(thin["context"], Value::Null);
+        assert_eq!(thin["context"], platform.as_str());
         let rec = e
             .events()
             .all()

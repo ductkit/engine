@@ -46,17 +46,15 @@ async fn start_subscription_fans_out_in_order() {
         .collect();
     assert!(mine.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
     let timeline = m.event_timeline();
-    let types: Vec<String> = mine
+    // From the timeline, so events that announce no state change of their own
+    // (`invoice.paid` after `invoice_payment.paid`) are included.
+    let seqs: Vec<u64> = mine.iter().map(|u| u.seq).collect();
+    let types: Vec<String> = timeline
         .iter()
-        .flat_map(|u| u.events.snapshot.clone())
-        .map(|id| {
-            timeline
-                .iter()
-                .find(|e| e.id == id)
-                .unwrap()
-                .event_type
-                .clone()
+        .filter(|e| {
+            e.format == ductkit_stripe_mock::EventFormat::Snapshot && seqs.contains(&e.truth_seq)
         })
+        .map(|e| e.event_type.clone())
         .collect();
     let prerequisites = [
         "customer.created",
@@ -64,23 +62,24 @@ async fn start_subscription_fans_out_in_order() {
         "price.created",
         "product.updated",
     ];
+    // Calibration A.4: the payment comes first, then the invoice (already `paid`), and
+    // the subscription is created last, already `active`.
     let core = [
-        "customer.subscription.created",
-        "invoice.created",
-        "customer.subscription.updated",
-        "invoice.finalized",
         "payment_method.attached",
         "payment_intent.created",
         "charge.succeeded",
         "payment_intent.succeeded",
+        "customer.updated",
+        "invoice.created",
+        "invoice.finalized",
         "invoice_payment.paid",
         "invoice.paid",
         "invoice.payment_succeeded",
-        "customer.subscription.updated",
+        "customer.subscription.created",
     ];
     let start_at = types
         .iter()
-        .position(|t| t == "customer.subscription.created")
+        .position(|t| t == "payment_method.attached")
         .unwrap();
     assert_eq!(&types[start_at..], &core);
     assert!(

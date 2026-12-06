@@ -278,7 +278,7 @@ fn customer_details(c: &stripe::Customer) -> stripe::PaymentPagesCheckoutSession
     }
 }
 
-/// `open → complete`: paid (`no_payment_required` for a zero total), the links of `done`
+/// `open → complete`: `paid` (also for a zero total), the links of `done`
 /// set, the customer's details collected and the hosted page gone.
 pub(crate) fn complete(
     s: &mut stripe::CheckoutSession,
@@ -286,11 +286,8 @@ pub(crate) fn complete(
     done: &Completion,
 ) {
     s.status = Some(Some(stripe::CheckoutSessionStatus::Complete));
-    s.payment_status = if s.amount_total.flatten().unwrap_or(0) == 0 {
-        stripe::CheckoutSessionPaymentStatus::NoPaymentRequired
-    } else {
-        stripe::CheckoutSessionPaymentStatus::Paid
-    };
+    // Calibration A.15: `paid` also for a zero total.
+    s.payment_status = stripe::CheckoutSessionPaymentStatus::Paid;
     s.customer_details = Some(Some(customer_details(customer)));
     s.url = Some(None);
     match done {

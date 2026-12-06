@@ -151,15 +151,30 @@ async fn quiesce_pauses_continuations() {
     let status = |m: &ductkit_stripe_mock::MockStripe| {
         m.get(ObjectType::Subscription, &sub).unwrap().state["status"].clone()
     };
-    assert_eq!(status(&m), "incomplete");
-    assert!(
+    // Calibration A.4: a subscription starts, pays and is `active` in one instant, so the
+    // start leaves no continuation behind; the renewal is what quiesce holds back.
+    assert_eq!(status(&m), "active");
+    assert_eq!(
         log.iter()
-            .filter(|u| u.object_type == ObjectType::Invoice)
-            .all(|u| u.state["status"] == "draft")
+            .filter(|u| u.object_type == ObjectType::Invoice
+                && u.kind == ductkit_stripe_mock::ChangeKind::Created)
+            .count(),
+        1
     );
     m.step(Duration::from_secs(3600)).await.unwrap();
+    // Nothing runs while paused: not the renewal, and not the delayed follow-ups of the
+    // payment already made (`charge.updated`, `webhooks_delivered_at`).
     assert_eq!(m.truth_log().len(), log.len());
     m.resume_generation();
     m.step(Duration::from_secs(600)).await.unwrap();
     assert_eq!(status(&m), "active");
+    // The follow-ups that were held back ran once generation resumed (calibration B.6).
+    let later = m.truth_log();
+    let held: Vec<_> = later[log.len()..]
+        .iter()
+        .map(|u| (u.object_type, u.at))
+        .collect();
+    assert!(!held.is_empty());
+    let resumed = log.last().unwrap().at.0 + 3_600_000;
+    assert!(held.iter().all(|(_, at)| at.0 >= resumed), "{held:?}");
 }

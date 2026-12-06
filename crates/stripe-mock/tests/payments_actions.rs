@@ -89,8 +89,8 @@ async fn one_off_payment_without_invoice() {
     );
     assert_eq!(
         event_types(&m, &mine),
+        // Calibration A.13: the card of a one-off payment is not attached.
         [
-            "payment_method.attached",
             "payment_intent.created",
             "charge.succeeded",
             "payment_intent.succeeded",
@@ -187,7 +187,8 @@ async fn generated_one_off_payments_sometimes_have_no_customer() {
         .iter()
         .find(|u| u.state["customer"].is_null())
         .unwrap();
-    let pm = anon.state["payment_method"].as_str().unwrap();
+    let latest = m.get(ObjectType::PaymentIntent, &anon.object_id).unwrap();
+    let pm = latest.state["payment_method"].as_str().unwrap();
     let pm = json(&m, &format!("/v1/payment_methods/{pm}")).await;
     assert_eq!(pm["customer"], Value::Null);
 }
@@ -270,6 +271,8 @@ async fn refund_balance_transaction_is_negative() {
     assert_eq!(re["status"], "succeeded");
     assert_eq!(re["amount"], 450);
     assert_eq!(re["charge"], ch.as_str());
+    // The charge names its balance transaction a few seconds after it succeeds.
+    m.step(Duration::from_secs(4)).await.unwrap();
     let charge = json(&m, &format!("/v1/charges/{ch}")).await;
     assert_eq!(re["payment_intent"], charge["payment_intent"]);
     assert_eq!(re["currency"], charge["currency"]);
@@ -281,13 +284,23 @@ async fn refund_balance_transaction_is_negative() {
     assert_eq!(txn["amount"], -450);
     assert_eq!(txn["net"], -450);
     assert_eq!(txn["fee"], 0);
-    assert_eq!(txn["status"], "available");
-    assert_eq!(txn["available_on"], txn["created"]);
+    // Calibration A.14: a refund's balance transaction is `pending` while its charge's
+    // funds are, and settles with them.
+    assert_eq!(txn["status"], "pending");
+    let charge_txn = json(
+        &m,
+        &format!(
+            "/v1/balance_transactions/{}",
+            charge["balance_transaction"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(txn["available_on"], charge_txn["available_on"]);
     assert_eq!(txn["source"], re_id.as_str());
-    // Expanding the refund's balance transaction works, and nothing changes later.
     m.step(Duration::from_secs(3 * 86_400)).await.unwrap();
     let after = m.get(ObjectType::BalanceTransaction, txn_id).unwrap();
-    assert_eq!(after.version, 1);
+    assert_eq!(after.state["status"], "available");
+    assert_eq!(after.version, 2);
 }
 
 #[tokio::test]

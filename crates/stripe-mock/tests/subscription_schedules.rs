@@ -146,8 +146,10 @@ fn invoices_of(m: &MockStripe, sub: &str) -> Vec<Value> {
 /// The price IDs an invoice's lines bill and its first line's period start.
 fn billed(invoice: &Value) -> (Vec<String>, i64) {
     let lines = invoice["lines"]["data"].as_array().unwrap();
+    // The embedded lines are newest first (calibration H.11).
     let prices = lines
         .iter()
+        .rev()
         .map(|l| {
             l["pricing"]["price_details"]["price"]
                 .as_str()
@@ -212,11 +214,20 @@ async fn release_walks_every_phase() {
     );
     step_past(&m, last_end(&s), 70).await;
 
-    // One update per boundary, then the release.
-    let mut expected = vec!["created".to_string()];
-    expected.extend((1..phases.len()).map(|_| "updated".to_string()));
-    expected.push("released".to_string());
-    assert_eq!(schedule_events(&m, &cause), expected);
+    // Calibration A.27, A.28: a phase change is silent on the schedule; the release
+    // announces `subscription_schedule.updated` and `.released`, and
+    // `subscription_schedule.expiring` comes seven days before the last phase ends.
+    assert_eq!(
+        schedule_events(&m, &cause),
+        ["created", "updated", "released"]
+    );
+    let expiring: Vec<_> = m
+        .event_timeline()
+        .into_iter()
+        .filter(|e| e.event_type == "subscription_schedule.expiring" && e.object_id == sched)
+        .collect();
+    assert_eq!(expiring.len(), 1);
+    assert_eq!(expiring[0].created.0, (last_end(&s) - 7 * 86_400) * 1000);
 
     // At each boundary the schedule moves to the next phase, and the subscription's items
     // then carry that phase's prices.
@@ -447,34 +458,38 @@ fn paying_monthly_catalog(m: &MockStripe) {
 }
 
 #[tokio::test]
-async fn incomplete_expiry_cancels_the_schedule() {
-    let m = mock_with("seed = 90\n[actions]\npayment_failure_probability = 1.0").await;
+async fn failed_first_payment_leaves_the_scheduled_subscription_past_due() {
+    // Calibration A.26: a schedule's subscription starts `active` with a draft first
+    // invoice, charged an hour later; a failure there is an ordinary failed payment.
+    let m = mock_with(
+        "seed = 90
+[actions]
+payment_failure_probability = 1.0",
+    )
+    .await;
     paying_monthly_catalog(&m);
     let cause = m.run_action(schedule(None, None)).unwrap();
     let sub = created_by(&m, &cause, ObjectType::Subscription);
     let sched = created_by(&m, &cause, ObjectType::SubscriptionSchedule);
-    m.step(DAY / 2).await.unwrap();
+    let first = created_by(&m, &cause, ObjectType::Invoice);
     assert_eq!(
         state(&m, ObjectType::Subscription, &sub)["status"],
-        "incomplete"
+        "active"
     );
-    m.step(DAY).await.unwrap();
-    assert_eq!(
-        state(&m, ObjectType::Subscription, &sub)["status"],
-        "incomplete_expired"
-    );
+    assert_eq!(state(&m, ObjectType::Invoice, &first)["status"], "draft");
     let events = events_of(&m, &cause);
-    let deleted = events
-        .iter()
-        .position(|e| e == "customer.subscription.deleted")
-        .unwrap();
-    assert_eq!(events[deleted + 1], "subscription_schedule.canceled");
-    assert_eq!(schedule_events(&m, &cause), ["created", "canceled"]);
+    let pos = |t: &str| events.iter().position(|e| e == t).unwrap();
+    assert!(pos("customer.subscription.created") < pos("invoice.created"));
+    assert!(pos("invoice.created") < pos("subscription_schedule.created"));
+    m.step(DAY / 2).await.unwrap();
+    assert_eq!(state(&m, ObjectType::Invoice, &first)["status"], "open");
+    assert_eq!(
+        state(&m, ObjectType::Subscription, &sub)["status"],
+        "past_due"
+    );
     let s = state(&m, ObjectType::SubscriptionSchedule, &sched);
     check_payload(&s).unwrap();
-    assert_eq!(s["status"], "canceled");
-    assert!(s["canceled_at"].is_i64(), "{s}");
-    assert!(s["current_phase"].is_null(), "{s}");
+    assert_eq!(s["status"], "active");
 }
 
 /// A renewal while `past_due`: with on-time continuations the 3-day dunning retry settles
@@ -626,16 +641,13 @@ async fn customer_deletion_cancels_schedules() {
     let c = m.run_action(Action::NewCustomer).unwrap();
     let customer = created_by(&m, &c, ObjectType::Customer);
     let (_, sub1, sched1) = active_schedule(&m, Some(&customer), None).await;
-    // With generation off, the second's first invoice never runs, so it is still
-    // incomplete: it expires.
+    // The second's first invoice is still a draft.
     m.quiesce().await.unwrap();
     let cause = m.run_action(schedule(Some(&customer), None)).unwrap();
     let sub2 = created_by(&m, &cause, ObjectType::Subscription);
     let sched2 = created_by(&m, &cause, ObjectType::SubscriptionSchedule);
-    assert_eq!(
-        state(&m, ObjectType::Subscription, &sub2)["status"],
-        "incomplete"
-    );
+    let draft2 = created_by(&m, &cause, ObjectType::Invoice);
+    assert_eq!(state(&m, ObjectType::Invoice, &draft2)["status"], "draft");
     let listed = get(
         &m,
         &format!("/v1/subscription_schedules?customer={customer}"),
@@ -663,12 +675,17 @@ async fn customer_deletion_cancels_schedules() {
         .collect();
     assert_eq!(
         sub_events,
+        // Calibration A.3: no schedule event.
         [
             "customer.subscription.deleted",
-            "subscription_schedule.canceled",
-            "customer.subscription.deleted",
-            "subscription_schedule.canceled",
+            "customer.subscription.deleted"
         ]
+    );
+    assert_eq!(events[0], "customer.deleted");
+    // The subscription's draft invoice is marked uncollectible.
+    assert_eq!(
+        state(&m, ObjectType::Invoice, &draft2)["status"],
+        "uncollectible"
     );
     assert_eq!(
         state(&m, ObjectType::Subscription, &sub1)["status"],
@@ -676,7 +693,7 @@ async fn customer_deletion_cancels_schedules() {
     );
     assert_eq!(
         state(&m, ObjectType::Subscription, &sub2)["status"],
-        "incomplete_expired"
+        "canceled"
     );
     for sched in [&sched1, &sched2] {
         let s = state(&m, ObjectType::SubscriptionSchedule, sched);
@@ -711,8 +728,9 @@ async fn cancel_schedule_action() {
     assert_eq!(
         events_of(&m, &cause),
         [
-            "subscription_schedule.canceled",
-            "customer.subscription.deleted"
+            // Calibration A.28: the subscription's event comes first.
+            "customer.subscription.deleted",
+            "subscription_schedule.canceled"
         ]
     );
     let s = state(&m, ObjectType::SubscriptionSchedule, &sched);

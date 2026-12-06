@@ -13,6 +13,7 @@ use crate::engine::Engine;
 use crate::engine::events::{EventFormat, EventRecord, with_pending_webhooks};
 use crate::handle::Shared;
 use crate::stripe;
+use crate::versions;
 
 /// `pattern` matches `event_type` exactly, as `*`, or as a `prefix.*` wildcard.
 pub(crate) fn type_matches(pattern: &str, event_type: &str) -> bool {
@@ -22,17 +23,22 @@ pub(crate) fn type_matches(pattern: &str, event_type: &str) -> bool {
     }
 }
 
-/// The served form of a snapshot event: its payload with the current `pending_webhooks`.
+/// The served form of a snapshot event: its payload with the current `pending_webhooks`,
+/// its `data` in the shape of the account's default API version. The version a request
+/// asks for does not change an event's `data` (spec section 7.5).
 pub(crate) fn served(engine: &Engine, r: &EventRecord) -> Value {
-    with_pending_webhooks(&r.payload, engine.pending_webhooks(&r.id))
+    let payload = with_pending_webhooks(&r.payload, engine.pending_webhooks(&r.id));
+    versions::event_at(engine, r, payload, engine.default_version())
+}
+
+/// Whether the account's default API version has the event's type: an event of a type the
+/// version does not have is not served.
+fn in_version(engine: &Engine, r: &EventRecord) -> bool {
+    engine.default_version().has_event(&r.event_type)
 }
 
 fn missing_cursor(param: &str, id: &str) -> ApiError {
-    ApiError::bad_request(
-        format!("No such event: '{id}'"),
-        Some("resource_missing"),
-        Some(param),
-    )
+    crate::api::list::missing_cursor(param, "notification", id)
 }
 
 pub(crate) async fn list(
@@ -83,6 +89,7 @@ pub(crate) async fn list(
                 r.format == EventFormat::Snapshot
                     && r.account == scope
                     && store.is_listed(r, now, retention)
+                    && in_version(engine, r)
             });
             if !listed {
                 return Err(missing_cursor(param, id));
@@ -90,7 +97,7 @@ pub(crate) async fn list(
         }
     }
     let ordered = store.list_order(EventFormat::Snapshot, |r| {
-        r.account == scope && store.is_listed(r, now, retention)
+        r.account == scope && store.is_listed(r, now, retention) && in_version(engine, r)
     });
     let (page, has_more) = paginate(
         &ordered,
@@ -129,7 +136,8 @@ pub(crate) async fn retrieve(
         Some(r)
             if r.format == EventFormat::Snapshot
                 && r.account == scope
-                && store.is_listed(r, engine.now(), engine.retention_ms()) =>
+                && store.is_listed(r, engine.now(), engine.retention_ms())
+                && in_version(engine, r) =>
         {
             Ok(Json(served(engine, r)))
         }

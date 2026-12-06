@@ -266,9 +266,10 @@ pub(crate) fn deleted_discount(d: &stripe::Discount) -> stripe::DeletedDiscount 
     }
 }
 
-/// The rate's percentage in basis points (ruling Q3): `8.875` is `888`.
-pub(crate) fn tax_bp(rate: &stripe::TaxRate) -> i64 {
-    (rate.percentage * 100.0).round() as i64
+/// The rate's percentage in millionths, exact for up to four decimals (calibration K.6):
+/// `8.875` is `88_750`.
+pub(crate) fn tax_ppm(rate: &stripe::TaxRate) -> i64 {
+    (rate.percentage * 10_000.0).round() as i64
 }
 
 #[cfg(test)]
@@ -355,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn tax_rates_conform_and_have_basis_points() {
+    fn tax_rates_conform_and_have_exact_percentages() {
         let mut rng = rng();
         let mut bps = std::collections::BTreeSet::new();
         for i in 0..200 {
@@ -363,11 +364,11 @@ mod tests {
             let t = tax_rate(&spec, 1_700_000_000);
             crate::stripe::check_payload(&to_value(&t).unwrap()).unwrap();
             assert!(!t.inclusive);
-            bps.insert(tax_bp(&t));
+            bps.insert(tax_ppm(&t));
         }
         assert_eq!(
             bps.into_iter().collect::<Vec<_>>(),
-            [500, 725, 888, 1000, 2000]
+            [50_000, 72_500, 88_750, 100_000, 200_000]
         );
     }
 }

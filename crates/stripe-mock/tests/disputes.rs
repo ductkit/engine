@@ -150,7 +150,11 @@ async fn dispute_lives_for_weeks() {
         }
         seen = ids.len();
     }
-    let h = history(&m, &du);
+    // The announced versions: a later silent one follows its settled balance transaction.
+    let h: Vec<_> = history(&m, &du)
+        .into_iter()
+        .filter(|u| !u.events.snapshot.is_empty())
+        .collect();
     let statuses: Vec<&str> = h
         .iter()
         .map(|u| u.state["status"].as_str().unwrap())
@@ -170,19 +174,31 @@ async fn dispute_lives_for_weeks() {
             "charge.dispute.created",
             "charge.dispute.funds_withdrawn",
             "charge.dispute.updated",
-            "charge.dispute.closed",
+            // Calibration A.18: the funds come back before the dispute closes.
             "charge.dispute.funds_reinstated",
+            "charge.dispute.closed",
         ]
     );
-    // Won: the reinstatement returns the amount and the fee.
+    // Won (calibration K.2): the reinstatement returns the amount but not the dispute fee,
+    // and is `pending` before it is available.
+    let reinstated = m
+        .truth_log()
+        .into_iter()
+        .find(|u| {
+            u.object_type == ObjectType::BalanceTransaction
+                && u.state["reporting_category"] == "dispute_reversal"
+        })
+        .unwrap();
+    assert_eq!(reinstated.state["status"], "pending");
+    m.step(Duration::from_secs(3 * 86_400)).await.unwrap();
     let d = json(&m, &format!("/v1/disputes/{du}?expand[]=charge")).await;
     assert_eq!(d["status"], "won");
     assert_eq!(d["charge"]["disputed"], true);
     let txns = d["balance_transactions"].as_array().unwrap();
     assert_eq!(txns.len(), 2);
     assert_eq!(txns[1]["amount"], 5000);
-    assert_eq!(txns[1]["fee"], -DISPUTE_FEE);
-    assert_eq!(net_sum(&m, &du), 0);
+    assert_eq!(txns[1]["fee"], 0);
+    assert_eq!(net_sum(&m, &du), -DISPUTE_FEE);
     for t in txns {
         let id = t["id"].as_str().unwrap();
         let fetched = json(&m, &format!("/v1/balance_transactions/{id}")).await;

@@ -10,7 +10,7 @@
 use crate::engine::{Cause, ChangeKind, Engine};
 use crate::generate::billing::{resolve_customer, void};
 use crate::generate::subscriptions::{
-    create_subscription, draw_items, draw_subscription, items, recurring_pool, set_status,
+    FirstInvoice, draw_items, draw_subscription, items, recurring_pool, set_status, start_now,
     sub_status, update_sub,
 };
 use crate::generate::{Continuation, Ctx, pick};
@@ -24,7 +24,7 @@ use crate::stripe::{
     Price, Subscription, SubscriptionSchedule, SubscriptionScheduleStatus as ScheduleStatus,
     SubscriptionStatus as Status,
 };
-use crate::{MockError, ObjectType};
+use crate::{MockError, ObjectType, SimTime};
 
 /// Chance that a drawn end behavior is `release` (else `cancel`).
 const RELEASE_PROBABILITY: f64 = 0.7;
@@ -85,10 +85,11 @@ fn invalid(msg: String) -> MockError {
 /// managed by a new schedule ending in `end_behavior` (drawn 70% `release`, 30% `cancel`
 /// when `None`). A named customer that does not exist or is deleted is a 409 naming it.
 ///
-/// In one instant: the subscription, as `start_subscription` creates it (tax rate included)
-/// with `schedule` set, then the `active` schedule in its first phase
-/// (`subscription_schedule.created`). Its first invoice, payment and activation then run as
-/// for any subscription. Every draw is made here: the customer, the phases, the end
+/// In one instant (calibration A.26): the subscription, `active` at once with `schedule`
+/// set (`customer.subscription.created`), its first invoice as a draft (`invoice.created`),
+/// then the `active` schedule in its first phase (`subscription_schedule.created`). The
+/// draft is finalized and paid an hour later, like a renewal's. Seven days before its last
+/// phase ends the schedule announces `subscription_schedule.expiring`. Every draw is made here: the customer, the phases, the end
 /// behavior, then the subscription and each phase's item IDs and quantities, then the
 /// schedule's ID.
 pub(crate) fn schedule_subscription(
@@ -125,7 +126,15 @@ pub(crate) fn schedule_subscription(
         phase_items.push(draw_items(rng, engine, prices.clone()));
     }
     let id = rng.id(ObjectType::SubscriptionSchedule.id_prefix());
-    create_subscription(engine, ctx, &customer, &draw, Some(&id), &cause);
+    start_now(
+        engine,
+        ctx,
+        &customer,
+        &draw,
+        Some(&id),
+        FirstInvoice::DraftHour,
+        &cause,
+    );
     let sub: Subscription = engine
         .latest_obj(ObjectType::Subscription, &draw.id)
         .expect("just created");
@@ -178,9 +187,12 @@ pub(crate) fn schedule_subscription(
             .map(|items| items.iter().map(|(_, item, _)| item.clone()).collect())
             .collect(),
     );
-    ctx.then(
-        engine,
-        Continuation::SubscriptionInvoice { sub: draw.id },
+    let last_end = new_phases.last().map_or(anchor, |p| p.end);
+    ctx.schedule(
+        SimTime(last_end * 1000 - EXPIRING_BEFORE_MS).max(engine.now()),
+        Continuation::ScheduleExpiring {
+            id: schedule.id.clone(),
+        },
         cause.clone(),
     );
     Ok(cause)
@@ -200,7 +212,7 @@ fn update_schedule(
     id: &str,
     f: impl FnOnce(&mut SubscriptionSchedule),
     kind: ChangeKind,
-    event: &str,
+    events: &[&str],
     cause: &Cause,
 ) {
     engine
@@ -210,14 +222,14 @@ fn update_schedule(
             f,
             cause.clone(),
             kind,
-            &[event],
+            events,
         )
         .expect("schedules are never deleted");
 }
 
 /// Ends the schedule `id` early: `canceled`, with `canceled_at`, announced as `event`
-/// (`subscription_schedule.canceled` or `.aborted`).
-fn cancel_schedule(engine: &mut Engine, id: &str, event: &str, cause: &Cause) {
+/// (`subscription_schedule.canceled` or `.aborted`), or as nothing.
+fn cancel_schedule(engine: &mut Engine, id: &str, events: &[&str], cause: &Cause) {
     let now = engine.now().unix_seconds();
     update_schedule(
         engine,
@@ -228,7 +240,35 @@ fn cancel_schedule(engine: &mut Engine, id: &str, event: &str, cause: &Cause) {
             s.current_phase = Some(None);
         },
         ChangeKind::StateChanged,
-        event,
+        events,
+        cause,
+    );
+}
+
+/// How long before its last phase ends a schedule announces
+/// `subscription_schedule.expiring` (calibration A.28).
+const EXPIRING_BEFORE_MS: i64 = 7 * 86_400_000;
+
+/// `ScheduleExpiring`: an `active` schedule announces that it ends soon
+/// (`subscription_schedule.expiring`; the schedule itself does not change).
+pub(crate) fn run_expiring(engine: &mut Engine, id: &str, cause: &Cause) {
+    let Some(u) = engine.latest(ObjectType::SubscriptionSchedule, id) else {
+        return;
+    };
+    if u.state["status"] != "active" {
+        return;
+    }
+    let state = u.state.clone();
+    engine.emit_event(
+        "subscription_schedule.expiring",
+        state,
+        ObjectType::SubscriptionSchedule,
+        id,
+        Some(crate::engine::events::Related {
+            id: Some(id.to_string()),
+            type_: "subscription_schedule".to_string(),
+            url: format!("/v1/subscription_schedules/{id}"),
+        }),
         cause,
     );
 }
@@ -239,9 +279,11 @@ fn cancel_schedule(engine: &mut Engine, id: &str, event: &str, cause: &Cause) {
 ///
 /// - **A next phase exists:** the old items are deleted and the next phase's created (both
 ///   unannounced), with the closing period, which the renewal then advances as for any
-///   item; `current_phase` moves on (`subscription_schedule.updated`). The renewal goes on
-///   and bills the new items.
-/// - **Last phase, `release`:** the schedule is `released` (`subscription_schedule.released`),
+///   item; `current_phase` moves on with no event (calibration A.27: the renewal's
+///   `customer.subscription.updated` announces the swap). The renewal goes on and bills the
+///   new items.
+/// - **Last phase, `release`:** the schedule is `released`
+///   (`subscription_schedule.updated`, `subscription_schedule.released`),
 ///   then the subscription's `schedule` is cleared (`customer.subscription.updated`). The
 ///   renewal goes on.
 /// - **Last phase, `cancel`:** the subscription is canceled (`customer.subscription.deleted`),
@@ -320,7 +362,7 @@ pub(crate) fn on_renew(engine: &mut Engine, ctx: &mut Ctx, sub: &str, cause: &Ca
             &schedule.id,
             |s| s.current_phase = Some(Some(phase)),
             ChangeKind::Updated,
-            "subscription_schedule.updated",
+            &[],
             cause,
         );
         return RenewStep::Continue;
@@ -339,7 +381,10 @@ pub(crate) fn on_renew(engine: &mut Engine, ctx: &mut Ctx, sub: &str, cause: &Ca
                     s.current_phase = Some(None);
                 },
                 ChangeKind::StateChanged,
-                "subscription_schedule.released",
+                &[
+                    "subscription_schedule.updated",
+                    "subscription_schedule.released",
+                ],
                 cause,
             );
             update_sub(
@@ -363,7 +408,7 @@ pub(crate) fn on_renew(engine: &mut Engine, ctx: &mut Ctx, sub: &str, cause: &Ca
                     s.current_phase = Some(None);
                 },
                 ChangeKind::StateChanged,
-                "subscription_schedule.completed",
+                &["subscription_schedule.completed"],
                 cause,
             );
             RenewStep::Stop
@@ -384,7 +429,15 @@ pub(crate) fn end_early(engine: &mut Engine, sub: &str, aborted: bool, cause: &C
     } else {
         "subscription_schedule.canceled"
     };
-    cancel_schedule(engine, &schedule.id, event, cause);
+    cancel_schedule(engine, &schedule.id, &[event], cause);
+}
+
+/// After `sub` ended because its customer was deleted: its `active` schedule is `canceled`
+/// with no event (calibration A.3).
+pub(crate) fn end_silently(engine: &mut Engine, sub: &str, cause: &Cause) {
+    if let Some(schedule) = active_schedule(engine, sub) {
+        cancel_schedule(engine, &schedule.id, &[], cause);
+    }
 }
 
 /// Active schedules, in creation order.
@@ -403,8 +456,8 @@ fn active_ids(engine: &Engine) -> Vec<String> {
 }
 
 /// The `CancelSubscriptionSchedule` control hook (ruling Q11): cancels the named or a random
-/// `active` schedule (`subscription_schedule.canceled`), then its subscription now
-/// (`customer.subscription.deleted`). An `incomplete` subscription is canceled too, and its
+/// `active` schedule: its subscription now (`customer.subscription.deleted`), then the
+/// schedule (`subscription_schedule.canceled`; calibration A.28). An `incomplete` subscription is canceled too, and its
 /// open first invoice voided (a draft is deleted by its own finalize step). A named schedule
 /// that does not exist or is not `active`, or none active, is a 409 naming it.
 pub(crate) fn cancel_subscription_schedule(
@@ -447,7 +500,6 @@ pub(crate) fn cancel_subscription_schedule(
         .id()
         .to_string();
     let cause = engine.begin_action("cancel_subscription_schedule");
-    cancel_schedule(engine, &id, "subscription_schedule.canceled", &cause);
     match sub_status(engine, &sub) {
         Some(Status::Active | Status::PastDue) => {
             set_status(engine, &sub, Status::Canceled, &cause);
@@ -469,6 +521,7 @@ pub(crate) fn cancel_subscription_schedule(
         }
         _ => {}
     }
+    cancel_schedule(engine, &id, &["subscription_schedule.canceled"], &cause);
     Ok(cause)
 }
 
@@ -492,7 +545,7 @@ pub(crate) fn pagination_update(rng: &mut SimRng, engine: &mut Engine) {
                 .insert("note".to_string(), note);
         },
         ChangeKind::Updated,
-        "subscription_schedule.updated",
+        &["subscription_schedule.updated"],
         &cause,
     );
 }

@@ -81,8 +81,9 @@ async fn expired_cursor_is_resource_missing() {
     m.create_customer(NewCustomer::default()).unwrap();
     let id = ids(&events(&m, "").await.1)[0].clone();
     m.step(Duration::from_secs(3600)).await.unwrap();
+    // Calibration E.3: a 404.
     let (s, v) = events(&m, &format!("starting_after={id}")).await;
-    assert_eq!(s, 400);
+    assert_eq!(s, 404);
     assert_eq!(v["error"]["code"], "resource_missing");
     assert_eq!(v["error"]["param"], "starting_after");
     assert_eq!(get(&m, &format!("/v1/events/{id}")).await.status(), 404);

@@ -137,22 +137,33 @@ async fn filters() {
 async fn bad_params() {
     let m = mock_with("").await;
     make(&m, 1);
-    for (q, code, param) in [
-        ("limit=0", "parameter_invalid_integer", "limit"),
-        ("limit=101", "parameter_invalid_integer", "limit"),
-        ("limit=abc", "parameter_invalid_integer", "limit"),
-        ("created[gt]=x", "parameter_invalid_integer", "created[gt]"),
-        ("colour=red", "parameter_unknown", "colour"),
+    for (q, status, code, param) in [
+        ("limit=abc", 400, "parameter_invalid_integer", "limit"),
+        (
+            "created[gt]=x",
+            400,
+            "parameter_invalid_integer",
+            "created[gt]",
+        ),
+        ("colour=red", 400, "parameter_unknown", "colour"),
+        // Calibration H.4: a cursor naming nothing is a 404.
         (
             "starting_after=cus_nope",
+            404,
             "resource_missing",
             "starting_after",
         ),
     ] {
         let (s, v) = list(&m, q).await;
-        assert_eq!(s, 400, "{q}");
+        assert_eq!(s, status, "{q}");
         assert_eq!(v["error"]["code"], code, "{q}");
         assert_eq!(v["error"]["param"], param, "{q}");
+    }
+    // Calibration H.1: a `limit` outside 1-100 is not refused.
+    for q in ["limit=0", "limit=101"] {
+        let (s, v) = list(&m, q).await;
+        assert_eq!(s, 200, "{q}");
+        assert_eq!(v["object"], "list", "{q}");
     }
     assert_eq!(list(&m, "starting_after=a&ending_before=b").await.0, 400);
 }

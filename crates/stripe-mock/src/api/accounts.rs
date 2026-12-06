@@ -19,7 +19,8 @@ use crate::engine::{ChangeKind, StateUpdate};
 use crate::handle::{Shared, Sim};
 use crate::model::account::{self, AccountMeta};
 use crate::stripe;
-use crate::{Configuration, ObjectType};
+use crate::{AccountApi, Configuration, ObjectType};
+use serde_json::Value;
 
 /// Filters and cursor, carried inside the opaque page token.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -54,13 +55,14 @@ fn parse_query(pairs: Vec<(String, String)>) -> Result<Query, ApiError> {
     for (key, value) in pairs {
         match key.as_str() {
             "limit" => {
+                // Calibration J.1: `/v2/core/accounts` allows a `limit` up to 20.
                 q.limit = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|n| (1..=100).contains(n))
+                    .filter(|n| (1..=20).contains(n))
                     .ok_or_else(|| {
                         bad(
-                            "limit must be an integer between 1 and 100.",
+                            "limit must be an integer between 1 and 20.",
                             "parameter_invalid_integer",
                             "limit",
                         )
@@ -175,6 +177,9 @@ pub(crate) async fn list_v2(
     for o in view.store().list_order(ObjectType::Account) {
         let id = o.latest.object_id.as_str();
         let item = match (live_version(&view, o), view.engine.account_meta(id)) {
+            // Calibration J.1, G.3: an account made through the v1 API is not in the v2
+            // list, and under an account's context the list is empty.
+            (Some(_), Some(meta)) if meta.api == AccountApi::V1 || view.scope.is_some() => None,
             (Some((u, closed)), Some(meta)) => {
                 let configured = q.applied_configurations.is_empty()
                     || meta
@@ -244,12 +249,33 @@ pub(crate) async fn retrieve_v2(
         scope,
         page_size: sim.generators.nested_list_page_size(),
     };
+    if view.scope.is_some() {
+        return Err(no_such(&id));
+    }
     let (u, closed) = view
         .store()
         .get(ObjectType::Account, &id)
         .and_then(|o| live_version(&view, o))
         .ok_or_else(|| no_such(&id))?;
     let meta = view.engine.account_meta(&id).ok_or_else(|| no_such(&id))?;
+    // Calibration J.1, I.5: an account made through the v1 API is not readable through
+    // v2: while connected it is "not yet compatible", once removed permission is denied.
+    if meta.api == AccountApi::V1 {
+        return Err(if closed {
+            ApiError {
+                status: axum::http::StatusCode::FORBIDDEN,
+                ..ApiError::bad_request("Permission denied.", Some("permission_denied"), None)
+            }
+        } else {
+            ApiError::bad_request(
+                format!(
+                    "We are in progress of making account '{id}' available in the v2 API. Please try again shortly."
+                ),
+                Some("account_not_yet_compatible_with_v2"),
+                None,
+            )
+        });
+    }
     Ok(Json(account::v2_view(
         &account::from_state(&u.state),
         meta,
@@ -294,5 +320,123 @@ pub(crate) async fn retrieve_self(
     };
     view.visible(ObjectType::Account, &id)
         .map(Json)
-        .ok_or_else(|| crate::api::resources::no_such(ObjectType::Account, &id))
+        .ok_or_else(|| ApiError::account_invalid(&id))
+}
+
+/// `GET /v1/balance`: the balance of the request's scope (the platform's without a scope
+/// header), per currency. Always current: it is computed, not a stored object.
+pub(crate) async fn balance(
+    State(shared): State<Arc<Shared>>,
+    Extension(RequestScope(scope)): Extension<RequestScope>,
+) -> Result<Json<stripe::Balance>, ApiError> {
+    let sim = shared.lock();
+    crate::api::ensure_connected(&sim.engine, &scope)?;
+    Ok(Json(sim.engine.balance(&scope)))
+}
+
+/// The capabilities of the connected account `id`, from its `capabilities` map, in name
+/// order. `requested_at` is the account's creation.
+fn capabilities_of(sim: &Sim, id: &str) -> Result<Vec<stripe::Capability>, ApiError> {
+    let state = sim
+        .engine
+        .scope_store(&None)
+        .get(ObjectType::Account, id)
+        .filter(|o| !o.deleted)
+        .map(|o| &o.latest.state)
+        .ok_or_else(|| ApiError::account_invalid(id))?;
+    let created = state["created"].as_i64().unwrap_or_default();
+    Ok(state["capabilities"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, _)| account::capability(id, name, created))
+        .collect())
+}
+
+fn capability_list(account: &str, url: String, data: Vec<stripe::Capability>) -> Json<Value> {
+    let _ = account;
+    Json(crate::api::resources::v1_list(
+        url,
+        false,
+        data.into_iter()
+            .map(|c| serde_json::to_value(c).expect("a capability serializes"))
+            .collect(),
+    ))
+}
+
+fn one_capability(
+    data: Vec<stripe::Capability>,
+    cid: &str,
+) -> Result<Json<stripe::Capability>, ApiError> {
+    data.into_iter()
+        .find(|c| c.id == cid)
+        .map(Json)
+        .ok_or_else(|| ApiError {
+            param: Some("capability".to_string()),
+            code: Some("resource_missing"),
+            ..ApiError::not_found(format!("No such capability: '{cid}'"))
+        })
+}
+
+/// `GET /v1/accounts/{id}/capabilities`.
+pub(crate) async fn capabilities(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let sim = shared.lock();
+    let data = capabilities_of(&sim, &id)?;
+    Ok(capability_list(
+        &id,
+        format!("/v1/accounts/{id}/capabilities"),
+        data,
+    ))
+}
+
+/// `GET /v1/accounts/{id}/capabilities/{capability}`.
+pub(crate) async fn capability(
+    State(shared): State<Arc<Shared>>,
+    Path((id, cid)): Path<(String, String)>,
+) -> Result<Json<stripe::Capability>, ApiError> {
+    let sim = shared.lock();
+    one_capability(capabilities_of(&sim, &id)?, &cid)
+}
+
+/// The capabilities of the calling account: the connected account of the scope header,
+/// or the platform itself, which has the same two as every mock account.
+fn own(sim: &Sim, scope: &Option<String>) -> Result<(String, Vec<stripe::Capability>), ApiError> {
+    match scope {
+        Some(id) => Ok((id.clone(), capabilities_of(sim, id)?)),
+        None => {
+            let id = sim.api.config().platform_account.clone();
+            let data = account::CAPABILITIES
+                .iter()
+                .map(|c| account::capability(&id, c, PLATFORM_CREATED))
+                .collect();
+            Ok((id, data))
+        }
+    }
+}
+
+/// `GET /v1/account/capabilities`, the URL a `v1.capability.updated` thin event names.
+pub(crate) async fn own_capabilities(
+    State(shared): State<Arc<Shared>>,
+    Extension(RequestScope(scope)): Extension<RequestScope>,
+) -> Result<Json<Value>, ApiError> {
+    let sim = shared.lock();
+    let (id, data) = own(&sim, &scope)?;
+    Ok(capability_list(
+        &id,
+        "/v1/account/capabilities".to_string(),
+        data,
+    ))
+}
+
+/// `GET /v1/account/capabilities/{capability}`.
+pub(crate) async fn own_capability(
+    State(shared): State<Arc<Shared>>,
+    Extension(RequestScope(scope)): Extension<RequestScope>,
+    Path(cid): Path<String>,
+) -> Result<Json<stripe::Capability>, ApiError> {
+    let sim = shared.lock();
+    one_capability(own(&sim, &scope)?.1, &cid)
 }

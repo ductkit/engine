@@ -381,7 +381,8 @@ pub(crate) fn new_application_fee(f: &NewApplicationFee) -> stripe::ApplicationF
 }
 
 /// A balance transaction of an application fee refund, `available` at once with no fee:
-/// the platform's is `-amount`, the account's `+amount`.
+/// the platform's is `-amount` (`application_fee_refund` / `platform_earning_refund`), the
+/// account's `+amount`, an `adjustment` in the `fee` category (calibration K.2).
 pub(crate) fn new_fee_refund_balance_transaction(
     id: &str,
     created: i64,
@@ -389,6 +390,14 @@ pub(crate) fn new_fee_refund_balance_transaction(
     currency: &str,
     refund: &str,
 ) -> stripe::BalanceTransaction {
+    let (type_, category) = if amount < 0 {
+        (
+            stripe::BalanceTransactionType::ApplicationFeeRefund,
+            "platform_earning_refund",
+        )
+    } else {
+        (stripe::BalanceTransactionType::Adjustment, "fee")
+    };
     stripe::BalanceTransaction {
         amount,
         available_on: created,
@@ -402,10 +411,10 @@ pub(crate) fn new_fee_refund_balance_transaction(
         id: id.to_string(),
         net: amount,
         object: stripe::BalanceTransactionObject::BalanceTransaction,
-        reporting_category: "platform_earning_refund".to_string(),
+        reporting_category: category.to_string(),
         source: Some(Some(Expandable::Id(refund.to_string()))),
         status: "available".to_string(),
-        type_: stripe::BalanceTransactionType::ApplicationFeeRefund,
+        type_,
     }
 }
 
@@ -707,6 +716,8 @@ pub(crate) fn new_payment_refund(r: &NewPaymentRefund) -> stripe::Refund {
         customer: Some(None),
         customer_account: Some(None),
         description: None,
+        // Stripe sends `null` here (calibration A.34); the pinned schema does not allow
+        // it, so the key is absent.
         destination_details: None,
         failure_balance_transaction: None,
         failure_reason: None,

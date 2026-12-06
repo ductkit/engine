@@ -127,6 +127,8 @@ async fn destination_charge_moves_money() {
             ("charge.succeeded".to_string(), None),
             ("payment_intent.succeeded".to_string(), None),
             ("transfer.created".to_string(), None),
+            // Calibration B.13: the account hears of its `py_` payment.
+            ("payment.created".to_string(), Some(acct.clone())),
         ]
     );
 
@@ -138,16 +140,23 @@ async fn destination_charge_moves_money() {
     assert_eq!(ch["transfer_data"]["destination"], acct.as_str());
     assert!(ch["transfer_data"]["amount"].is_null(), "{ch:#}");
     assert_eq!(ch["transfer_group"], group.as_str());
-    assert_eq!(ch["transfer"], tr.as_str());
     assert!(ch["source_transfer"].is_null());
-    // The charge's `transfer` is a silent update, in the same instant.
-    let charge_updates: Vec<_> = mine
-        .iter()
-        .filter(|u| u.object_type == ObjectType::Charge && u.object_id == charge)
-        .collect();
-    assert_eq!(charge_updates.len(), 2);
-    assert!(charge_updates[1].events.snapshot.is_empty());
+    // Calibration B.5: `charge.succeeded` shows no transfer; `charge.updated` names it
+    // (with the balance transaction) a few seconds later.
+    assert_eq!(ch["transfer"], Value::Null);
     assert!(mine.iter().all(|u| u.at == mine[0].at));
+    m.step(Duration::from_secs(4)).await.unwrap();
+    let ch = json(&m, &format!("/v1/charges/{charge}")).await;
+    assert_eq!(ch["transfer"], tr.as_str());
+    let update = m.get(ObjectType::Charge, &charge).unwrap();
+    assert_eq!(update.version, 2);
+    let updated = m
+        .event_timeline()
+        .into_iter()
+        .find(|e| e.id == update.events.snapshot[0])
+        .unwrap();
+    assert_eq!(updated.event_type, "charge.updated");
+    assert_eq!(updated.created.0 - mine[0].at.0, 3000);
 
     // The transfer.
     let t = json(&m, &format!("/v1/transfers/{tr}")).await;
@@ -232,7 +241,14 @@ async fn destination_charge_moves_money() {
         pbt["created"].as_i64().unwrap() + 2 * DAY as i64
     );
     let pbt_path = format!("/v1/balance_transactions/{}", pbt["id"].as_str().unwrap());
-    assert!(m.event_timeline().iter().all(|e| e.object_id != py));
+    // Calibration B.13: the payment's one event is `payment.created`, snapshot only.
+    let py_events: Vec<String> = m
+        .event_timeline()
+        .into_iter()
+        .filter(|e| e.object_id == py)
+        .map(|e| e.event_type)
+        .collect();
+    assert_eq!(py_events, ["payment.created"]);
     for u in &mine {
         let in_account = u.object_id == py || u.object_id == pbt["id"].as_str().unwrap();
         assert_eq!(
@@ -259,8 +275,8 @@ async fn destination_charge_moves_money() {
         &acct,
     )
     .await;
-    assert_eq!(e["source_transfer"]["object"], "transfer");
-    assert_eq!(e["source_transfer"]["id"], tr.as_str());
+    // Calibration H.14: from the account, the payment's `source_transfer` stays an ID.
+    assert_eq!(e["source_transfer"], tr.as_str());
     // `destination` expanded first still finds the payment in its account.
     let e = json(
         &m,
@@ -307,7 +323,7 @@ async fn cross_scope_expansion_under_stale_reads() {
             &acct,
         )
         .await;
-        assert_eq!(p["source_transfer"]["id"], tr.as_str());
+        assert_eq!(p["source_transfer"], tr.as_str());
     }
 }
 
@@ -690,7 +706,11 @@ delete = 0.1
     let by_seq: std::collections::BTreeMap<u64, &StateUpdate> =
         log.iter().map(|u| (u.seq, u)).collect();
     for e in m.event_timeline() {
-        assert!(!e.object_id.starts_with("py_"), "{e:?}");
+        // Calibration B.13: a `py_` payment has `payment.created` only, with no thin twin.
+        assert!(
+            !e.object_id.starts_with("py_") || e.event_type == "payment.created",
+            "{e:?}"
+        );
         let u = by_seq[&e.truth_seq];
         if u.object_type == ObjectType::Account {
             continue;

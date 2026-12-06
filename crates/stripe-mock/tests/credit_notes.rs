@@ -77,6 +77,7 @@ fn credit(invoice: &str, amount: Option<i64>) -> Action {
     Action::CreditNote {
         invoice: Some(invoice.to_string()),
         amount,
+        lines: Some(true),
     }
 }
 
@@ -148,6 +149,8 @@ async fn open_invoice(m: &MockStripe) -> (String, String) {
             .unwrap()
             .to_string();
         if renewal != first {
+            // The renewal is a draft for an hour before it is finalized and charged.
+            m.step(Duration::from_secs(2 * 3600)).await.unwrap();
             let inv = state(m, ObjectType::Invoice, &renewal);
             assert_eq!(inv["status"], "open", "{inv}");
             assert!(inv["amount_remaining"].as_i64().unwrap() > 300, "{inv}");
@@ -215,7 +218,7 @@ async fn pre_payment_note_reduces_amount_due() {
     assert_eq!(after["total"], total);
     assert_eq!(
         events_of(&m, &cause),
-        ["credit_note.created", "invoice.updated"]
+        ["invoice.updated", "credit_note.created"]
     );
     // The line items come before the note, without events.
     let kinds: Vec<ObjectType> = entries(&m, &cause).iter().map(|u| u.object_type).collect();
@@ -223,12 +226,18 @@ async fn pre_payment_note_reduces_amount_due() {
         .iter()
         .position(|t| *t == ObjectType::CreditNote)
         .unwrap();
-    assert!(
-        kinds[..note_at]
-            .iter()
-            .all(|t| *t == ObjectType::CreditNoteLineItem)
-    );
-    assert!(note_at >= 1);
+    let last_line = kinds
+        .iter()
+        .rposition(|t| *t == ObjectType::CreditNoteLineItem)
+        .unwrap();
+    assert!(last_line < note_at);
+    // Calibration B.16: the open attempt follows the new amount at once, silently.
+    let ip = entries(&m, &cause)
+        .into_iter()
+        .find(|u| u.object_type == ObjectType::InvoicePayment)
+        .expect("the invoice payment is repriced with the note");
+    assert_eq!(ip.state["amount_requested"], total - 100);
+    assert!(ip.events.snapshot.is_empty());
     // The dunning retry pays the reduced amount.
     m.update_actions_config(|a| a.payment_failure_probability = 0.0)
         .unwrap();
@@ -275,8 +284,9 @@ async fn post_payment_note_refunds() {
         [
             "refund.created",
             "charge.refunded",
-            "credit_note.created",
-            "invoice.updated"
+            // Calibration A.25: the invoice's event precedes the note's.
+            "invoice.updated",
+            "credit_note.created"
         ]
     );
     let inv = state(&m, ObjectType::Invoice, &invoice);
@@ -311,7 +321,7 @@ async fn void_restores_the_invoice() {
     assert_eq!(note["voided_at"], m.now().unix_seconds());
     assert_eq!(
         events_of(&m, &voided),
-        ["credit_note.voided", "invoice.updated"]
+        ["invoice.updated", "credit_note.voided"]
     );
     let after = state(&m, ObjectType::Invoice, &invoice);
     for f in [
@@ -388,11 +398,13 @@ async fn lines_sub_list_pages() {
     let embedded = note["lines"]["data"].as_array().unwrap().clone();
     assert_eq!(embedded.len(), 3);
     assert_eq!(note["lines"]["url"], format!("/v1/credit_notes/{cn}/lines"));
-    // One line item per invoice line, in the invoice's line order.
-    let targets: Vec<&str> = embedded
+    // One line item per invoice line, in the order the lines were made (the invoice
+    // lists its lines newest first, calibration H.11).
+    let mut targets: Vec<&str> = embedded
         .iter()
         .map(|l| l["invoice_line_item"].as_str().unwrap())
         .collect();
+    targets.reverse();
     assert_eq!(targets, inv_lines);
     let r = get(&m, &format!("/v1/credit_notes/{cn}/lines?limit=2")).await;
     assert_eq!(r.status(), 200);
@@ -474,7 +486,12 @@ payment_failure_probability = 0.3",
             all["data"].as_array().unwrap().len() as i64,
             n["lines"]["total_count"].as_i64().unwrap()
         );
-        assert_line_items(n, all["data"].as_array().unwrap());
+        // Calibration A.25: a note made by amount has no line items.
+        if all["data"].as_array().unwrap().is_empty() {
+            check_payload(n).unwrap();
+        } else {
+            assert_line_items(n, all["data"].as_array().unwrap());
+        }
         let amount = n["amount"].as_i64().unwrap();
         assert!(amount >= 1, "{n}");
         if n["type"] == "post_payment" {

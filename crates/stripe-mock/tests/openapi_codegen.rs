@@ -15,7 +15,12 @@ fn generated_dir() -> PathBuf {
 }
 
 fn load_spec() -> serde_json::Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi/spec3.json");
+    load(Path::new("openapi/spec3.json"))
+}
+
+/// A vendored spec, by its path relative to the crate.
+fn load(rel: &Path) -> serde_json::Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     let bytes = std::fs::read(path).expect("vendored spec is missing");
     serde_json::from_slice(&bytes).expect("vendored spec is not JSON")
 }
@@ -85,6 +90,46 @@ fn generated_code_is_fresh() {
     assert!(
         problems.is_empty(),
         "src/stripe/generated/ is out of date with openapi/spec3.json:\n{}\nregenerate with: {REGENERATE}",
+        problems.join("\n")
+    );
+}
+
+/// The older versions' shapes in `src/versions/shapes/` (spec section 7.5) are derived from
+/// their vendored specs, like the generated types are from the pinned one.
+#[test]
+fn version_shapes_are_fresh() {
+    let regen = std::env::var_os("DUCTKIT_REGEN").is_some_and(|v| v == "1");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/versions/shapes");
+    let mut problems = Vec::new();
+    let mut expected = BTreeSet::new();
+    let pinned = load_spec();
+    for version in ductkit_stripe_mock::SUPPORTED_API_VERSIONS {
+        if *version == ductkit_stripe_mock::PINNED_API_VERSION {
+            continue;
+        }
+        let spec = load(Path::new(&format!("openapi/spec3.{version}.json")));
+        assert_eq!(spec["info"]["version"], *version);
+        let text = codegen::shape::shape_text(&spec, &pinned, codegen::ROOTS).unwrap();
+        let name = format!("{version}.json");
+        let path = dir.join(&name);
+        if regen {
+            std::fs::create_dir_all(&dir).unwrap();
+            if !std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+                std::fs::write(&path, &text).unwrap();
+            }
+        } else if !std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+            problems.push(format!("  {name}: missing or differs"));
+        }
+        expected.insert(name);
+    }
+    for stale in files_under(&dir) {
+        if !expected.contains(&stale) {
+            problems.push(format!("  {stale}: not generated (stale file)"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "src/versions/shapes/ is out of date with the vendored specs:\n{}\nregenerate with: {REGENERATE}",
         problems.join("\n")
     );
 }
