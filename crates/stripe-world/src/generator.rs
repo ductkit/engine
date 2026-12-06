@@ -104,8 +104,8 @@ pub(crate) struct Generator {
     lanes: Vec<Vec<Lane>>,
     /// The pending draws; exactly the lanes whose `due` is set.
     pending: BinaryHeap<Reverse<Slot>>,
-    /// Counts generated values, so that an update always changes something.
-    serial: u64,
+    /// Per scope, the pagination writes' count of generated values (see `Lane::serial`).
+    pagination_serials: Vec<u64>,
 }
 
 struct Lane {
@@ -113,6 +113,9 @@ struct Lane {
     rate: f64,
     stream: String,
     due: Option<SimTime>,
+    /// Counts the lane's generated values. Each source of values (a lane, a scope's
+    /// pagination writes) has its own count, so one source never changes another's values.
+    serial: u64,
 }
 
 impl Generator {
@@ -123,7 +126,7 @@ impl Generator {
             scale: 1.0,
             lanes: scopes.iter().map(Generator::lanes).collect(),
             pending: BinaryHeap::new(),
-            serial: 0,
+            pagination_serials: vec![0; scopes.len()],
         }
     }
 
@@ -134,6 +137,7 @@ impl Generator {
                 rate: 0.0,
                 stream: format!("{}/generate/{}", scope.as_str(), g.name),
                 due: None,
+                serial: 0,
             })
             .collect()
     }
@@ -163,12 +167,14 @@ impl World {
         if !self.activity {
             return None;
         }
+        let rank = self.scopes.iter().position(|s| s == scope)?;
         let name = format!("{}/pagination_write", scope.as_str());
         let mut pick = Pick {
             rng: stream(&mut self.rngs, self.config.seed, &name),
             truth: &self.truth,
             scope,
-            serial: &mut self.generator.serial,
+            mark: "p",
+            serial: &mut self.generator.pagination_serials[rank],
         };
         let flow = match ty {
             ObjectType::Customer => {
@@ -251,15 +257,18 @@ impl World {
         self.generator.lanes[scope_rank][flow].due = None;
         let scope = self.scopes[scope_rank].clone();
         let g = &GENERATED[flow];
+        let lane = &mut self.generator.lanes[scope_rank][flow];
         let mut pick = Pick {
-            rng: stream(
-                &mut self.rngs,
-                self.config.seed,
-                &self.generator.lanes[scope_rank][flow].stream,
-            ),
+            rng: stream(&mut self.rngs, self.config.seed, &lane.stream),
             truth: &self.truth,
             scope: &scope,
-            serial: &mut self.generator.serial,
+            // A creation's values cannot equal an update's.
+            mark: if g.name.starts_with("create_") {
+                ""
+            } else {
+                "u"
+            },
+            serial: &mut lane.serial,
         };
         if let Some(chosen) = (g.pick)(&mut pick) {
             match self.run(&scope, chosen) {
@@ -276,6 +285,9 @@ struct Pick<'a> {
     rng: &'a mut SimRng,
     truth: &'a Truth,
     scope: &'a AccountId,
+    /// Prefixes the serial in generated values, so that values from different counts
+    /// differ: `""` for creations, `"u"` for updates, `"p"` for pagination writes.
+    mark: &'static str,
     serial: &'a mut u64,
 }
 
@@ -286,10 +298,10 @@ impl Pick<'_> {
         (!ids.is_empty()).then(|| self.rng.pick(ids).clone())
     }
 
-    /// A number no earlier generated value has.
-    fn serial(&mut self) -> u64 {
+    /// A tag no earlier value from any source has: the source's mark and its next count.
+    fn serial(&mut self) -> String {
         *self.serial += 1;
-        *self.serial
+        format!("{}{}", self.mark, self.serial)
     }
 
     /// A person's name, unique to this world.

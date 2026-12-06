@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use ductkit_stripe_world::testing::{Customer, state};
 use ductkit_stripe_world::{
     AccountId, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig,
 };
@@ -75,23 +76,58 @@ fn every_entry_is_at_the_time_its_step_ran() {
     assert_eq!(w.now(), START.plus(DAY));
 }
 
+/// Every customer entry, `seq` aside: when, which, which version, what change, and the
+/// state written.
+fn customer_entries(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind, Customer)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.key.ty == ObjectType::Customer)
+        .map(|e| {
+            let state = state::<Customer>(e).expect("a customer entry holds a customer");
+            (e.at, e.key.clone(), e.version, e.kind, state.clone())
+        })
+        .collect()
+}
+
 #[test]
 fn changing_one_rate_keeps_other_flows_draws() {
-    let customers = |rates: Rates| {
-        let w = advanced(config(7, rates), DAY);
-        w.entries(0..w.truth_len())
-            .iter()
-            .filter(|e| e.key.ty == ObjectType::Customer && e.kind == ChangeKind::Created)
-            .map(|e| e.at)
-            .collect::<Vec<_>>()
-    };
+    let customers = |rates: Rates| customer_entries(&advanced(config(7, rates), DAY));
     let with = customers(busy_rates());
     let without = customers(Rates {
         create_product: 0.0,
         ..busy_rates()
     });
-    assert!(with.len() > 100);
+    assert!(with.len() > 500, "{} customer entries", with.len());
+    assert!(
+        with.iter()
+            .any(|(.., kind, _)| *kind == ChangeKind::Updated)
+    );
     assert_eq!(with, without);
+}
+
+#[test]
+fn a_pagination_write_on_products_leaves_later_customers_unchanged() {
+    let rates = busy_rates();
+    let world = |paginate: bool| {
+        let mut w = advanced(config(7, rates.clone()), DAY / 2);
+        if paginate {
+            let scope = w.platform().clone();
+            let run = w.pagination_write(&scope, ObjectType::Product);
+            assert_eq!(run.expect("a product exists").flow, "update_product");
+        }
+        w.advance_to(START.plus(DAY)).unwrap();
+        w
+    };
+    let (plain, paginated) = (world(false), world(true));
+    assert_eq!(paginated.truth_len(), plain.truth_len() + 1);
+    let later = |w: &World| {
+        customer_entries(w)
+            .into_iter()
+            .filter(|(at, ..)| *at > START.plus(DAY / 2))
+            .collect::<Vec<_>>()
+    };
+    assert!(later(&plain).len() > 200);
+    assert_eq!(later(&plain), later(&paginated));
 }
 
 #[test]

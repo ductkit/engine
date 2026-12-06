@@ -305,14 +305,17 @@ impl Run<'_> {
             .any(pred)
     }
 
-    /// The named random stream.
-    pub(crate) fn rng(&mut self, name: &'static str) -> &mut SimRng {
-        self.world.rng(name)
+    /// The run's scope's random stream called `name`: the world's stream `"{scope}/{name}"`.
+    pub(crate) fn rng(&mut self, name: &str) -> &mut SimRng {
+        let name = format!("{}/{name}", self.scope.as_str());
+        self.world.rng(&name)
     }
 
     /// A new ID for an object of type `ty`: its prefix and 14 alphanumerics, as Stripe's.
+    /// Drawn from `"{scope}/ids/{object}"`, so creating one type never shifts another's IDs.
     pub(crate) fn new_id(&mut self, ty: ObjectType) -> String {
-        new_id(self.rng("ids"), descriptor(ty).prefix, 14)
+        let d = descriptor(ty);
+        new_id(self.rng(&format!("ids/{}", d.object)), d.prefix, 14)
     }
 
     /// Runs step `n` (from 1) of the flow, then sorts the step's events into the order its
@@ -338,10 +341,10 @@ impl Run<'_> {
 /// references to them. In debug and test builds, panics if the events do not fit the
 /// declaration: `One` exactly once, `Opt` zero or once, `Each` zero or more.
 ///
-/// Each event fills the first declared `One` slot with its name that is still empty, else
-/// the first `Opt` or `Each` slot with its name that still has room. So a name declared
-/// twice (a second `invoice.updated`) fills its slots in emission order, and with
-/// `[Opt(x), One(x)]` a single `x` fills the `One`.
+/// The events of one name keep their emission order: they fill that name's slots in
+/// declaration order, an earlier event never in a later slot than a later event. An `Opt`
+/// or `Each` slot takes only as many as the later `One` slots of the name can spare, so with
+/// `[Opt(x), One(x)]` a single `x` fills the `One` and two fill both, in order.
 fn order_step_events(
     world: &mut World,
     first_event: usize,
@@ -350,44 +353,57 @@ fn order_step_events(
     n: u32,
 ) {
     let declared = flow.steps[n as usize - 1].events;
-    let mut filled = vec![0usize; declared.len()];
-    let mut slots = Vec::new();
-    for e in &world.events[first_event..] {
-        let room = |ev: &Ev, k: usize| ev.name() == e.ty && (matches!(ev, Ev::Each(_)) || k == 0);
-        let first = |one: bool| {
-            declared
+    let emitted = &world.events[first_event..];
+    // The declared slot of each emitted event; `usize::MAX` for one that fits none.
+    let mut slots = vec![usize::MAX; emitted.len()];
+    let mut done: Vec<&str> = Vec::new();
+    for ev in declared {
+        let name = ev.name();
+        if done.contains(&name) {
+            continue;
+        }
+        done.push(name);
+        let events: Vec<usize> = (0..emitted.len())
+            .filter(|&i| emitted[i].ty == name)
+            .collect();
+        let named: Vec<usize> = (0..declared.len())
+            .filter(|&s| declared[s].name() == name)
+            .collect();
+        let mut next = 0;
+        for (j, &s) in named.iter().enumerate() {
+            let left = events.len() - next;
+            let later_ones = named[j + 1..]
                 .iter()
-                .zip(&filled)
-                .position(|(ev, &k)| matches!(ev, Ev::One(_)) == one && room(ev, k))
-        };
-        let slot = first(true).or_else(|| first(false));
-        match slot {
-            Some(i) => {
-                filled[i] += 1;
-                slots.push(i);
-            }
-            None => {
-                if cfg!(debug_assertions) {
-                    panic!(
-                        "{} step {n} emitted {:?}, which its declaration {declared:?} does not \
-                         allow (again)",
-                        flow.name, e.ty
-                    );
+                .filter(|&&t| matches!(declared[t], Ev::One(_)))
+                .count();
+            let spare = left.saturating_sub(later_ones);
+            let take = match declared[s] {
+                Ev::One(_) if left == 0 => {
+                    if cfg!(debug_assertions) {
+                        panic!(
+                            "{} step {n} did not emit {name:?}, which its declaration requires",
+                            flow.name
+                        );
+                    }
+                    0
                 }
-                slots.push(usize::MAX);
+                Ev::One(_) => 1,
+                Ev::Opt(_) => spare.min(1),
+                Ev::Each(_) => spare,
+            };
+            for &i in &events[next..next + take] {
+                slots[i] = s;
             }
+            next += take;
         }
     }
     if cfg!(debug_assertions)
-        && let Some((ev, _)) = declared
-            .iter()
-            .zip(&filled)
-            .find(|&(ev, &k)| matches!(ev, Ev::One(_)) && k == 0)
+        && let Some(i) = slots.iter().position(|&s| s == usize::MAX)
     {
         panic!(
-            "{} step {n} did not emit {:?}, which its declaration requires",
-            flow.name,
-            ev.name()
+            "{} step {n} emitted {:?}, which its declaration {declared:?} does not allow \
+             (again)",
+            flow.name, emitted[i].ty
         );
     }
 
@@ -578,30 +594,79 @@ mod tests {
         });
     }
 
-    static OPT_THEN_ONE: FlowDecl = FlowDecl {
-        name: "opt_then_one",
-        steps: &[StepDecl {
-            name: "create",
-            origin: Origin::Request,
-            events: &[Ev::Opt("customer.created"), Ev::One("customer.created")],
-            tag: FROM_V1,
-        }],
-    };
+    const X: &str = "customer.created";
+
+    /// A one-step flow declaring `events`.
+    fn one_step(events: &'static [Ev]) -> &'static FlowDecl {
+        Box::leak(Box::new(FlowDecl {
+            name: "one_step",
+            steps: Box::leak(Box::new([StepDecl {
+                name: "create",
+                origin: Origin::Request,
+                events,
+                tag: FROM_V1,
+            }])),
+        }))
+    }
+
+    /// Runs one step of `decl` creating `k` customers, and returns the `write_seq` of each
+    /// event in timeline order.
+    fn create_in_one_step(decl: &'static FlowDecl, k: usize) -> Vec<u64> {
+        let mut w = world();
+        let mut run = run_of(&mut w, decl);
+        run.step(1, |s| {
+            for i in 0..k {
+                let id = format!("cus_{i}");
+                s.create(id.clone(), customer(&id), CREATED);
+            }
+        });
+        w.events().iter().map(|e| e.write_seq.unwrap()).collect()
+    }
 
     #[test]
-    fn a_name_declared_twice_fills_its_one_slot_first() {
-        let mut w = world();
-        let mut run = run_of(&mut w, &OPT_THEN_ONE);
-        run.step(1, |s| s.create("cus_a".into(), customer("cus_a"), CREATED));
-        assert_eq!(w.events().len(), 1);
+    fn events_of_one_name_keep_their_emission_order() {
+        let opt_one = one_step(&[Ev::Opt(X), Ev::One(X)]);
+        // A single `x` fills the `One` (otherwise the step would panic as missing it).
+        assert_eq!(create_in_one_step(opt_one, 1), [1]);
+        assert_eq!(create_in_one_step(opt_one, 2), [1, 2]);
+        let each_one = one_step(&[Ev::Each(X), Ev::One(X)]);
+        assert_eq!(create_in_one_step(each_one, 3), [1, 2, 3]);
+        assert_eq!(create_in_one_step(each_one, 1), [1]);
+        let one_each = one_step(&[Ev::One(X), Ev::Each(X)]);
+        assert_eq!(create_in_one_step(one_each, 3), [1, 2, 3]);
+    }
 
-        // Two fill both slots.
+    #[test]
+    fn slots_of_one_name_around_another_name_keep_both_orders() {
+        let decl = one_step(&[Ev::Opt(X), Ev::Each("customer.updated"), Ev::One(X)]);
         let mut w = world();
-        let mut run = run_of(&mut w, &OPT_THEN_ONE);
+        let mut run = run_of(&mut w, decl);
         run.step(1, |s| {
             s.create("cus_a".into(), customer("cus_a"), CREATED);
             s.create("cus_b".into(), customer("cus_b"), CREATED);
+            s.update::<Customer>("cus_a", |c| c.balance = 1, UPDATED);
         });
-        assert_eq!(w.events().len(), 2);
+        let order: Vec<(&str, u64)> = w
+            .events()
+            .iter()
+            .map(|e| (e.ty, e.write_seq.unwrap()))
+            .collect();
+        assert_eq!(
+            order,
+            [(X, 1), ("customer.updated", 3), (X, 2)],
+            "the first creation fills the Opt, the second the One"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not allow")]
+    fn more_events_than_the_slots_of_their_name_hold_panic() {
+        create_in_one_step(one_step(&[Ev::Opt(X), Ev::One(X)]), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "did not emit")]
+    fn fewer_events_than_the_ones_of_their_name_panic() {
+        create_in_one_step(one_step(&[Ev::One(X), Ev::Opt(X), Ev::One(X)]), 1);
     }
 }
