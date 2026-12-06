@@ -264,6 +264,8 @@ dependencies = [
  "ductkit-stripe-schema",
  "ductkit-stripe-world",
  "form_urlencoded",
+ "futures-core",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",

@@ -11,6 +11,7 @@ chrono.workspace = true
 ductkit-stripe-schema.workspace = true
 ductkit-stripe-world.workspace = true
 form_urlencoded.workspace = true
+futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -24,5 +25,6 @@ validate-payloads = []
 
 [dev-dependencies]
 ductkit-stripe-mock = { workspace = true, features = ["validate-payloads"] }
+futures-util.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

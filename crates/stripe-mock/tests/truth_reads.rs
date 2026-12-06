@@ -1,0 +1,436 @@
+//! Truth reads and the latest-state subscription, rendered per API version (spec 12.1).
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use common::{get_with, json, mock};
+use ductkit_stripe_mock::{
+    AccountId, ApiVersion, ChangeKind, Config, Flow, MockStripe, ObjectKey, ObjectType,
+    SubscribeFilter, SubscriptionItem, TruthEntry, TruthState,
+};
+use ductkit_stripe_world::{CustomerChange, descriptor};
+use futures_util::{FutureExt, Stream, StreamExt};
+use serde_json::Value;
+
+fn config() -> Config {
+    Config::new(7, ApiVersion::Endive)
+}
+
+/// A config whose generator creates, updates, archives and deletes customers, products and
+/// prices.
+fn busy_config() -> Config {
+    let mut c = config();
+    let r = &mut c.rates;
+    r.create_customer = 20.0;
+    r.update_customer = 10.0;
+    r.delete_customer = 4.0;
+    r.create_product = 6.0;
+    r.update_product = 3.0;
+    r.archive_product = 1.0;
+    r.delete_product = 2.0;
+    r.create_price = 10.0;
+    r.update_price = 3.0;
+    r.archive_price = 2.0;
+    c
+}
+
+fn create_customer(m: &MockStripe) -> String {
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+        )
+        .expect("customer created");
+    run.created[0].id.clone()
+}
+
+fn create_product(m: &MockStripe, name: &str) -> String {
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::CreateProduct {
+                name: name.to_string(),
+            },
+        )
+        .expect("product created");
+    run.created[0].id.clone()
+}
+
+fn rename_customer(m: &MockStripe, id: &str, name: &str) {
+    m.run(
+        &m.platform(),
+        Flow::UpdateCustomer {
+            id: id.to_string(),
+            change: CustomerChange {
+                name: Some(Some(name.to_string())),
+                ..CustomerChange::default()
+            },
+        },
+    )
+    .expect("customer updated");
+}
+
+fn delete_customer(m: &MockStripe, id: &str) {
+    m.run(&m.platform(), Flow::DeleteCustomer { id: id.to_string() })
+        .expect("customer deleted");
+}
+
+fn key(m: &MockStripe, ty: ObjectType, id: &str) -> ObjectKey {
+    ObjectKey {
+        scope: m.platform(),
+        ty,
+        id: id.to_string(),
+    }
+}
+
+/// The whole truth log at `v`.
+fn whole_log(m: &MockStripe, v: ApiVersion) -> Vec<TruthEntry> {
+    m.truth_log(v, 0..u64::MAX)
+}
+
+/// The retrieve body of every version, as the API serves it now.
+async fn bodies(m: &MockStripe, path: &str) -> BTreeMap<ApiVersion, Value> {
+    let mut out = BTreeMap::new();
+    for v in ApiVersion::ALL {
+        let r = get_with(m, path, &[("Stripe-Version", v.as_str())]).await;
+        assert_eq!(r.status(), 200, "GET {path} at {}", v.as_str());
+        out.insert(v, json(r).await);
+    }
+    out
+}
+
+/// The stream's next item if it has one ready: `Some(None)` once it has ended. Polled outside
+/// tokio's cooperative budget, which would otherwise report a long ready run as pending.
+fn now(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Option<Option<SubscriptionItem>> {
+    tokio::task::unconstrained(s.next()).now_or_never()
+}
+
+/// The items the stream has ready, without waiting; `None` at the end marks an ended stream.
+fn ready(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Vec<Option<SubscriptionItem>> {
+    let mut out = Vec::new();
+    while let Some(item) = now(s) {
+        let end = item.is_none();
+        out.push(item);
+        if end {
+            break;
+        }
+    }
+    out
+}
+
+/// The ready items up to and including `Synced`: the snapshot's entries.
+fn snapshot(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Vec<TruthEntry> {
+    let mut out = Vec::new();
+    loop {
+        match now(s) {
+            Some(Some(SubscriptionItem::Update(e))) => out.push(e),
+            Some(Some(SubscriptionItem::Synced)) => return out,
+            other => panic!("expected the snapshot or Synced, got {other:?}"),
+        }
+    }
+}
+
+/// The ready `Update`s; panics on anything else.
+fn updates(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Vec<TruthEntry> {
+    ready(s)
+        .into_iter()
+        .map(|item| match item {
+            Some(SubscriptionItem::Update(e)) => e,
+            other => panic!("expected an update, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn state_equals_the_api_for_every_object() {
+    let m = mock(busy_config()).await;
+    m.step(Duration::from_secs(6 * 3600)).await.unwrap();
+    let mut types = BTreeSet::new();
+    let mut deleted = 0;
+    for v in ApiVersion::ALL {
+        let state = m.state(v);
+        assert!(!state.is_empty());
+        for (key, s) in &state {
+            assert_eq!(key.scope, m.platform());
+            types.insert(key.ty);
+            assert_eq!(m.object(v, key).as_ref(), Some(s), "object({key:?})");
+            let path = descriptor(key.ty)
+                .retrieve
+                .expect("every type so far has a retrieve")
+                .replace("{id}", &key.id);
+            let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
+            let status = r.status();
+            let body = json(r).await;
+            match s {
+                TruthState::Live(x) => {
+                    assert_eq!(status, 200, "GET {path} at {}: {body}", v.as_str());
+                    assert_eq!(&body, x, "GET {path} at {}", v.as_str());
+                }
+                TruthState::Deleted => {
+                    deleted += 1;
+                    match status.as_u16() {
+                        200 => {
+                            assert_eq!(body["deleted"], true, "{body}");
+                            assert_eq!(body["id"], key.id.as_str());
+                        }
+                        404 => assert_eq!(body["error"]["code"], "resource_missing"),
+                        other => panic!("GET {path} of a deleted object: {other} {body}"),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        types,
+        BTreeSet::from([ObjectType::Customer, ObjectType::Product, ObjectType::Price])
+    );
+    assert!(deleted > 0, "the run deleted nothing");
+    let missing = key(&m, ObjectType::Customer, "cus_nothing");
+    assert_eq!(m.object(ApiVersion::Endive, &missing), None);
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn truth_log_states_are_rendered_at_the_asked_version() {
+    let m = mock(config()).await;
+    let start = m.now();
+    let id = create_customer(&m);
+    let path = format!("/v1/customers/{id}");
+    let created = bodies(&m, &path).await;
+    m.step(Duration::from_secs(10)).await.unwrap();
+    rename_customer(&m, &id, "Ada");
+    let updated = bodies(&m, &path).await;
+    delete_customer(&m, &id);
+    // The versions render a customer differently.
+    assert_ne!(created[&ApiVersion::Acacia], created[&ApiVersion::Dahlia]);
+
+    let k = key(&m, ObjectType::Customer, &id);
+    let mut event_ids: Option<Vec<Vec<String>>> = None;
+    for v in ApiVersion::ALL {
+        let log = whole_log(&m, v);
+        assert_eq!(log.len(), 3, "{log:?}");
+        let seqs: Vec<u64> = log.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        let kinds: Vec<ChangeKind> = log.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ChangeKind::Created,
+                ChangeKind::Updated,
+                ChangeKind::Deleted
+            ]
+        );
+        let versions: Vec<u64> = log.iter().map(|e| e.version).collect();
+        assert_eq!(versions, [1, 2, 3]);
+        assert!(log.iter().all(|e| e.key == k));
+        assert_eq!(log[0].at, start);
+        assert_eq!(log[1].at, start.plus(Duration::from_secs(10)));
+        let flows: Vec<&str> = log.iter().map(|e| e.cause.flow).collect();
+        assert_eq!(
+            flows,
+            ["create_customer", "update_customer", "delete_customer"]
+        );
+        assert_eq!(log[0].state, TruthState::Live(created[&v].clone()));
+        assert_eq!(log[1].state, TruthState::Live(updated[&v].clone()));
+        assert_eq!(log[2].state, TruthState::Deleted);
+        // One snapshot event per write, the same at every version.
+        let ids: Vec<Vec<String>> = log.iter().map(|e| e.events.clone()).collect();
+        for e in &ids {
+            assert_eq!(e.len(), 1, "{ids:?}");
+            let suffix = e[0].strip_prefix("evt_").expect("evt_ prefix");
+            assert_eq!(suffix.len(), 24, "{}", e[0]);
+            assert!(
+                suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "{}",
+                e[0]
+            );
+        }
+        let distinct: BTreeSet<&String> = ids.iter().flatten().collect();
+        assert_eq!(distinct.len(), 3);
+        match &event_ids {
+            None => event_ids = Some(ids),
+            Some(first) => assert_eq!(first, &ids),
+        }
+
+        // `a..b` holds the entries with `seq` in `a + 1..=b`, cut to the log.
+        let seqs = |r: std::ops::Range<u64>| -> Vec<u64> {
+            m.truth_log(v, r).iter().map(|e| e.seq).collect()
+        };
+        assert_eq!(seqs(1..2), [2]);
+        assert_eq!(seqs(2..100), [3]);
+        assert_eq!(seqs(5..9), Vec::<u64>::new());
+        // A start past the end is empty, not a panic.
+        let backwards = std::ops::Range { start: 2, end: 1 };
+        assert_eq!(seqs(backwards), Vec::<u64>::new());
+    }
+}
+
+#[tokio::test]
+async fn subscribe_sends_snapshot_then_synced_then_changes() {
+    let m = mock(config()).await;
+    let a = create_customer(&m);
+    let b = create_customer(&m);
+    let product = create_product(&m, "Thing");
+    delete_customer(&m, &b);
+
+    let v = ApiVersion::Dahlia;
+    let mut s = m.subscribe(v, SubscribeFilter::default());
+    let snap = snapshot(&mut s);
+    let want: Vec<(ObjectKey, TruthState)> = m.state(v).into_iter().collect();
+    let got: Vec<(ObjectKey, TruthState)> = snap
+        .iter()
+        .map(|e| (e.key.clone(), e.state.clone()))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(got.len(), 3);
+    assert!(got.contains(&(key(&m, ObjectType::Customer, &b), TruthState::Deleted)));
+    // Each snapshot entry is the object's latest entry.
+    let log = whole_log(&m, v);
+    for e in &snap {
+        let latest = log.iter().rfind(|l| l.key == e.key).unwrap();
+        assert_eq!(e, latest);
+    }
+    assert!(
+        snap.iter()
+            .any(|e| e.key == key(&m, ObjectType::Product, &product))
+    );
+    // Nothing more until the world changes.
+    assert_eq!(ready(&mut s), Vec::new());
+
+    let before = log.len() as u64;
+    rename_customer(&m, &a, "Ada");
+    let c = create_customer(&m);
+    let live = updates(&mut s);
+    assert_eq!(live, m.truth_log(v, before..before + 2));
+    assert_eq!(live[0].key, key(&m, ObjectType::Customer, &a));
+    assert_eq!(live[0].kind, ChangeKind::Updated);
+    assert_eq!(live[0].version, 2);
+    assert_eq!(live[1].key, key(&m, ObjectType::Customer, &c));
+    assert_eq!(live[1].kind, ChangeKind::Created);
+    assert_eq!(ready(&mut s), Vec::new());
+}
+
+#[tokio::test]
+async fn snapshot_and_changes_cover_the_log_without_gap_or_duplicate() {
+    let m = mock(busy_config()).await;
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    let v = ApiVersion::Endive;
+    let mut s = m.subscribe(v, SubscribeFilter::default());
+    let snap = snapshot(&mut s);
+    let synced_at = whole_log(&m, v).len() as u64;
+    assert!(synced_at > 0);
+    assert_eq!(snap.len(), m.state(v).len());
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    let live = updates(&mut s);
+    let log = whole_log(&m, v);
+    assert!(
+        log.len() as u64 > synced_at,
+        "the second hour wrote nothing"
+    );
+    assert_eq!(live, log[synced_at as usize..]);
+}
+
+#[tokio::test]
+async fn filter_by_type_and_scope() {
+    let m = mock(config()).await;
+    create_customer(&m);
+    let p1 = create_product(&m, "One");
+    let other = AccountId::parse("acct_1Other0000000000").unwrap();
+    let v = ApiVersion::Endive;
+
+    let mut products = m.subscribe(
+        v,
+        SubscribeFilter {
+            types: Some(vec![ObjectType::Product]),
+            scopes: None,
+        },
+    );
+    let mut platform = m.subscribe(
+        v,
+        SubscribeFilter {
+            types: None,
+            scopes: Some(vec![m.platform()]),
+        },
+    );
+    let mut elsewhere = m.subscribe(
+        v,
+        SubscribeFilter {
+            types: None,
+            scopes: Some(vec![other]),
+        },
+    );
+    let mut no_types = m.subscribe(
+        v,
+        SubscribeFilter {
+            types: Some(vec![]),
+            scopes: None,
+        },
+    );
+
+    let ids = |entries: &[TruthEntry]| -> Vec<String> {
+        entries.iter().map(|e| e.key.id.clone()).collect()
+    };
+    assert_eq!(ids(&snapshot(&mut products)), std::slice::from_ref(&p1));
+    assert_eq!(snapshot(&mut platform).len(), 2);
+    assert!(snapshot(&mut elsewhere).is_empty());
+    assert!(snapshot(&mut no_types).is_empty());
+
+    let c2 = create_customer(&m);
+    let p2 = create_product(&m, "Two");
+    assert_eq!(ids(&updates(&mut products)), std::slice::from_ref(&p2));
+    assert_eq!(ids(&updates(&mut platform)), [c2, p2]);
+    assert!(updates(&mut elsewhere).is_empty());
+    assert!(updates(&mut no_types).is_empty());
+}
+
+#[tokio::test]
+async fn slow_subscriber_is_told_it_lagged() {
+    let m = mock(config()).await;
+    let v = ApiVersion::Endive;
+    let mut slow = m.subscribe(v, SubscribeFilter::default());
+    let mut products = m.subscribe(
+        v,
+        SubscribeFilter {
+            types: Some(vec![ObjectType::Product]),
+            scopes: None,
+        },
+    );
+    for _ in 0..2_000 {
+        create_customer(&m);
+    }
+    let p = create_product(&m, "After");
+
+    assert!(snapshot(&mut slow).is_empty());
+    let items = ready(&mut slow);
+    assert_eq!(items.len(), 1024 + 2, "1024 updates, Lagged, the end");
+    assert!(
+        items[..1024]
+            .iter()
+            .all(|i| matches!(i, Some(SubscriptionItem::Update(_))))
+    );
+    let seqs: Vec<u64> = items[..1024]
+        .iter()
+        .map(|i| match i {
+            Some(SubscriptionItem::Update(e)) => e.seq,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(seqs, (1..=1024).collect::<Vec<u64>>());
+    assert_eq!(items[1024], Some(SubscriptionItem::Lagged));
+    assert_eq!(items[1025], None);
+
+    // The other subscriber did not lag.
+    assert!(snapshot(&mut products).is_empty());
+    let got = updates(&mut products);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].key.id, p);
+
+    // A new subscription starts from a fresh snapshot.
+    let mut again = m.subscribe(v, SubscribeFilter::default());
+    assert_eq!(snapshot(&mut again).len(), 2_001);
+}

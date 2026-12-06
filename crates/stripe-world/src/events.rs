@@ -35,6 +35,9 @@ pub enum Subject {
 pub struct EventRecord {
     /// Position in the timeline, from 1.
     pub ordinal: u64,
+    /// The snapshot event's ID: `evt_` and 24 alphanumerics, drawn when the event is
+    /// emitted from the stream `"{scope}/ids/event"`.
+    pub id: String,
     pub ty: &'static str,
     pub scope: AccountId,
     pub created: SimTime,

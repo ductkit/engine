@@ -152,6 +152,11 @@ impl Truth {
             .take_while(move |k| k.scope == *scope && k.ty == ty)
     }
 
+    /// The keys of every object ever written, in key order.
+    pub(crate) fn all_keys(&self) -> impl Iterator<Item = &ObjectKey> {
+        self.history.keys()
+    }
+
     /// The newest entry.
     pub(crate) fn last(&self) -> Option<&Entry> {
         self.entries.last()

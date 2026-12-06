@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::events::{EventRecord, Subject, has_thin_twin};
 use crate::flows::{Continues, Flow};
-use crate::id::AccountId;
+use crate::id::{AccountId, new_id};
 use crate::registry::{Model, Object, ObjectKey, ObjectType, descriptor};
 use crate::tasks::TaskClass;
 use crate::time::SimTime;
@@ -322,8 +322,11 @@ impl<'w> Step<'w> {
     /// step finishes.
     fn push_event(&mut self, ty: &'static str, subject: Subject, write_seq: Option<u64>) -> u64 {
         let ordinal = self.world.events.len() as u64 + 1;
+        let stream = format!("{}/ids/event", self.scope.as_str());
+        let id = new_id(self.world.rng(&stream), "evt_", 24);
         self.world.events.push(EventRecord {
             ordinal,
+            id,
             ty,
             scope: self.scope.clone(),
             created: self.world.now,

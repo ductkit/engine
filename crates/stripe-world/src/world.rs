@@ -7,6 +7,7 @@ use crate::config::WorldConfig;
 use crate::events::EventRecord;
 use crate::generator::Generator;
 use crate::id::AccountId;
+use crate::registry::ObjectKey;
 use crate::rng::{RngStreams, SimRng};
 use crate::tasks::{TaskClass, TaskQueue};
 use crate::time::SimTime;
@@ -88,6 +89,16 @@ impl World {
     /// Truth entries by index: `a..b` holds the entries with `seq` in `a + 1..=b`.
     pub fn entries(&self, range: Range<u64>) -> &[Entry] {
         self.truth.entries(range)
+    }
+
+    /// The key of every object ever written, deleted or not, in key order.
+    pub fn keys(&self) -> impl Iterator<Item = &ObjectKey> {
+        self.truth.all_keys()
+    }
+
+    /// The object's latest entry, deleted or not; `None` if it was never written.
+    pub fn latest(&self, key: &ObjectKey) -> Option<&Entry> {
+        self.truth.latest(key)
     }
 
     pub fn events(&self) -> &[EventRecord] {
