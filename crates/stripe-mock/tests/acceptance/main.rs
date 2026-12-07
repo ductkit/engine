@@ -124,11 +124,24 @@ async fn naive_diverges_and_careful_converges(version: ApiVersion) {
     }
     // The causes the doc names as lasting each left a difference.
     let caused: BTreeSet<Cause> = causes.keys().map(|(_, cause)| *cause).collect();
+    // The scripted draft rename: the naive consumer's draft is stale by it, and the careful
+    // consumer fetched the draft again for its customer's hint (rule 8).
+    assert!(
+        causes
+            .get(&("stale", Cause::DraftCustomer))
+            .is_some_and(|keys| keys.contains(&run.renamed_draft)),
+        "the scripted draft rename is not a DraftCustomer difference\n{summary}"
+    );
+    assert!(
+        run.careful.draft_refetches > 0,
+        "rule 8 never fetched a draft again\n{summary}"
+    );
     for cause in [
         Cause::Silent,
         Cause::Embedded,
         Cause::DeletedIsCancel,
         Cause::Retry,
+        Cause::DraftCustomer,
     ] {
         assert!(
             caused.contains(&cause),
@@ -309,6 +322,10 @@ enum Cause {
     StaleRead,
     /// `customer.subscription.deleted` removed a subscription that is live, canceled.
     DeletedIsCancel,
+    /// The copy is of a draft invoice whose customer was written after the copy, and it
+    /// differs only in `customer_name` and `customer_email`: a draft shows its customer's
+    /// current values, and no invoice event says when they change (T.11).
+    DraftCustomer,
     /// No evidence: a bug of the suite or of the mock.
     Other,
 }
@@ -444,6 +461,36 @@ impl Evidence {
             })
     }
 
+    /// Whether `key` is an invoice that is a draft in the truth, whose customer has a truth
+    /// entry newer than `point`, and `held` differs from the truth's body only in
+    /// `customer_name` and `customer_email`.
+    fn draft_customer_explains(&self, key: &ObjectKey, held: &Value, point: Point) -> bool {
+        let Some(TruthState::Live(want)) = self.truth.get(key) else {
+            return false;
+        };
+        if key.ty != ObjectType::Invoice || want["status"] != "draft" {
+            return false;
+        }
+        let customer = match &want["customer"] {
+            Value::String(id) => id.clone(),
+            other => match other["id"].as_str() {
+                Some(id) => id.to_owned(),
+                None => return false,
+            },
+        };
+        let renamed = self
+            .by_id
+            .get(&(key.scope.clone(), customer))
+            .is_some_and(|e| self.after(e, point));
+        let mut paths = Vec::new();
+        differing(held, want, &mut Vec::new(), &mut paths);
+        renamed
+            && !paths.is_empty()
+            && paths.iter().all(|p| {
+                matches!(p.as_slice(), [Step::Field(f)] if f == "customer_name" || f == "customer_email")
+            })
+    }
+
     /// The cause of the naive consumer's difference of class `class` (missing, stale or
     /// resurrected) on `key`.
     fn cause(&self, naive: &Naive, class: &str, key: &ObjectKey) -> Cause {
@@ -497,7 +544,9 @@ impl Evidence {
                     Cause::Other
                 };
             }
-            return if self.embedded_explains(key, &naive.target[key], point) {
+            return if self.draft_customer_explains(key, &naive.target[key], point) {
+                Cause::DraftCustomer
+            } else if self.embedded_explains(key, &naive.target[key], point) {
                 Cause::Embedded
             } else {
                 Cause::Other
@@ -710,12 +759,13 @@ fn summary(
         .count();
     let mut s = format!(
         "seed {SEED}, {}: {compared} compared objects, {} events, {} webhook attempts \
-         ({retried} retries); careful: {} hints, {} fetches\n",
+         ({retried} retries); careful: {} hints, {} fetches ({} draft refetches by rule 8)\n",
         version.as_str(),
         m.event_timeline().len(),
         log.len(),
         run.careful.hints,
         run.careful.fetches,
+        run.careful.draft_refetches,
     );
     if let Some((n, causes)) = naive {
         s += &format!("  naive:                  {n}\n");

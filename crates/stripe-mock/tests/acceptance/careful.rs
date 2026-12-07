@@ -55,6 +55,8 @@ pub struct Careful {
     /// How many hints it has taken, and how many fetches it made.
     pub hints: u64,
     pub fetches: u64,
+    /// The stored draft invoices fetched again for a hint about their customer (rule 8).
+    pub draft_refetches: u64,
     /// Per object, the `Request-Id` of the last read that stored or removed it: a backfill
     /// page or a fetch.
     pub last_read: BTreeMap<ObjectKey, String>,
@@ -69,6 +71,7 @@ impl Careful {
             hooks,
             hints: 0,
             fetches: 0,
+            draft_refetches: 0,
             last_read: BTreeMap::new(),
             platform,
         }
@@ -110,10 +113,15 @@ impl Careful {
             ));
         }
         for (key, body) in &self.target {
-            if embedded(body)
-                .into_iter()
-                .any(|id| hinted.contains(&(key.scope.clone(), id)))
-                || draft_of(key, body).is_some_and(|c| hinted.contains(&(key.scope.clone(), c)))
+            let draft =
+                draft_of(key, body).is_some_and(|c| hinted.contains(&(key.scope.clone(), c)));
+            if draft {
+                self.draft_refetches += 1;
+            }
+            if draft
+                || embedded(body)
+                    .into_iter()
+                    .any(|id| hinted.contains(&(key.scope.clone(), id)))
             {
                 fetch.push((key.clone(), retrieve_path(key)));
             }

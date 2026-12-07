@@ -13,9 +13,9 @@
 use std::time::Duration;
 
 use ductkit_stripe_mock::{
-    ApiVersion, Config, CustomerChange, DestinationConfig, Distribution, FaultKind, Flow,
-    InvoiceOutcome, LateTail, MockStripe, ObjectKey, ObjectType, PayloadFormat, Rates, SimTime,
-    StaleRead, TruthState, thin_event_types,
+    ApiVersion, Config, CustomerChange, DestinationConfig, Distribution, FaultKind, Flow, Interval,
+    InvoiceOutcome, LateTail, MockStripe, ObjectKey, ObjectType, PayloadFormat, Rates, Recurring,
+    SimTime, StaleRead, TruthState, thin_event_types,
 };
 
 use crate::careful::Careful;
@@ -34,6 +34,15 @@ const TICKS: usize = 36;
 const SCRIPT_AT: usize = 18;
 /// How many platform customers the script updates and then deletes.
 const SCRIPTED: usize = 6;
+/// The daily subscription scripted at the start renews this far into the run: in its last
+/// hour, so its renewal is still a draft when the run settles (settle freezes the
+/// collection an hour later), and early enough that a first-failing hint of the draft is
+/// retried (30 minutes later) before the run's last tick.
+const RENEWS_INTO_RUN: Duration = Duration::from_secs(5 * 3600 + 300);
+/// The first tick before which the scripted draft's customer may be renamed: inside the
+/// draft hour. It is renamed at the first such tick at which the careful consumer holds the
+/// draft (its own hint may come later than the renewal), or after the last tick.
+const RENAME_AT: usize = 34;
 
 /// What a run varies.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +76,9 @@ pub struct Run {
     /// The invoice changed (silently, with silent changes on) after the careful consumer's
     /// last hint about it.
     pub silent: ObjectKey,
+    /// The scripted renewal draft whose customer was renamed during its draft hour: its body
+    /// changed with no invoice event (it shows its customer's current name and email).
+    pub renamed_draft: ObjectKey,
 }
 
 /// The generator's hourly rates per scope: every flow, deletes included.
@@ -152,9 +164,11 @@ pub fn config(o: Options) -> Config {
     c
 }
 
-/// Runs the scenario: backfill, six simulated hours in ten-minute ticks with the scripted
-/// resurrections in the middle and a scripted silent change at the end, then `settle` and
-/// a last tick for what it delivered.
+/// Runs the scenario: a scripted daily subscription, backfill, a pause with the world frozen
+/// (so the subscription renews in the run's last hour), six simulated hours in ten-minute
+/// ticks with the scripted resurrections in the middle, a rename of the renewal draft's
+/// customer during its draft hour and a scripted silent change at the end, then `settle`
+/// and a last tick for what it delivered.
 pub async fn run(o: Options) -> Run {
     let naive_hooks = if o.naive {
         Some(Hooks::start(true).await)
@@ -180,21 +194,30 @@ pub async fn run(o: Options) -> Run {
     let mut naive = naive_hooks.map(Naive::new);
     let mut careful = Careful::new(careful_hooks, platform.clone());
 
+    let (draft_customer, draft_subscription) = script_daily_subscription(&m);
     if let Some(n) = &mut naive {
         n.backfill(&client, &scopes).await;
     }
     careful.backfill(&client, &scopes).await;
+    pause_until_renewal(&m, &draft_subscription).await;
 
     let mut scripted = Vec::new();
+    let mut renamed_draft = None;
     for tick in 0..TICKS {
         if tick == SCRIPT_AT {
             scripted = script_resurrections(&m, o.version).await;
+        }
+        if tick >= RENAME_AT && renamed_draft.is_none() {
+            renamed_draft = script_draft_rename(&m, &careful, &draft_customer, &draft_subscription);
         }
         m.step(TICK).await.expect("the clock steps");
         if let Some(n) = &mut naive {
             n.tick(&client, &scopes, &platform, m.now()).await;
         }
         careful.tick(&client).await;
+    }
+    if renamed_draft.is_none() {
+        renamed_draft = script_draft_rename(&m, &careful, &draft_customer, &draft_subscription);
     }
     let silent = script_silent_lag(&m).await;
     if let Some(n) = &mut naive {
@@ -230,7 +253,121 @@ pub async fn run(o: Options) -> Run {
         start,
         scripted,
         silent,
+        renamed_draft: renamed_draft
+            .expect("the careful consumer held the scripted draft before the run's end"),
     }
+}
+
+/// A platform customer with a daily subscription, started at the run's start. Returns the
+/// customer and the subscription.
+fn script_daily_subscription(m: &MockStripe) -> (String, String) {
+    let platform = m.platform();
+    let created = |flow: Flow, ty: ObjectType| -> String {
+        m.run(&platform, flow)
+            .expect("the flow runs")
+            .created
+            .into_iter()
+            .find(|k| k.ty == ty)
+            .unwrap_or_else(|| panic!("no {ty:?} created"))
+            .id
+    };
+    let customer = created(
+        Flow::CreateCustomer {
+            email: Some("draft@example.com".to_string()),
+            name: Some("Draft".to_string()),
+        },
+        ObjectType::Customer,
+    );
+    let product = created(
+        Flow::CreateProduct {
+            name: "Daily".to_string(),
+        },
+        ObjectType::Product,
+    );
+    let price = created(
+        Flow::CreatePrice {
+            product,
+            unit_amount: 700,
+            currency: "usd".to_string(),
+            recurring: Some(Recurring {
+                interval: Interval::Day,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let subscription = created(
+        Flow::StartSubscription {
+            customer: customer.clone(),
+            items: vec![(price, 1)],
+            fail: Some(false),
+        },
+        ObjectType::Subscription,
+    );
+    (customer, subscription)
+}
+
+/// Moves the clock on with the world frozen (settled, then stepped, which keeps the
+/// generator off and scheduled work frozen; then resumed), so the daily subscription renews
+/// `RENEWS_INTO_RUN` after the run continues. Deliveries go on meanwhile. The settle itself
+/// moves the clock some minutes, so the step is measured from the period's end.
+async fn pause_until_renewal(m: &MockStripe, subscription: &str) {
+    m.settle().await.expect("the mock settles");
+    let key = ObjectKey {
+        scope: m.platform(),
+        ty: ObjectType::Subscription,
+        id: subscription.to_string(),
+    };
+    let Some(TruthState::Live(sub)) = m.object(ApiVersion::Endive, &key) else {
+        panic!("the scripted subscription is live");
+    };
+    let end = sub["items"]["data"][0]["current_period_end"]
+        .as_i64()
+        .expect("a period end");
+    let wait = end - m.now().unix_seconds() - RENEWS_INTO_RUN.as_secs() as i64;
+    m.step(Duration::from_secs(
+        wait.try_into().expect("the renewal is ahead"),
+    ))
+    .await
+    .expect("the clock steps");
+    m.resume().await.expect("the mock resumes");
+}
+
+/// Renames the customer of the scripted daily subscription while its renewal is a draft,
+/// if the careful consumer holds that draft. Returns the draft if it renamed.
+fn script_draft_rename(
+    m: &MockStripe,
+    careful: &Careful,
+    customer: &str,
+    subscription: &str,
+) -> Option<ObjectKey> {
+    let draft = m
+        .state(ApiVersion::Endive)
+        .into_iter()
+        .find(|(k, s)| {
+            k.ty == ObjectType::Invoice
+                && matches!(s, TruthState::Live(x)
+                    if x["status"] == "draft"
+                        && x["parent"]["subscription_details"]["subscription"] == subscription)
+        })
+        .map(|(k, _)| k)
+        .expect("the scripted subscription's renewal is a draft");
+    if !careful.target.contains_key(&draft) {
+        return None;
+    }
+    m.run(
+        &m.platform(),
+        Flow::UpdateCustomer {
+            id: customer.to_string(),
+            change: CustomerChange {
+                name: Some(Some("Draft Renamed".to_string())),
+                email: Some(Some("renamed@example.com".to_string())),
+                ..CustomerChange::default()
+            },
+        },
+    )
+    .expect("the customer is renamed");
+    Some(draft)
 }
 
 /// Forces a storm that never ends and sends one request into it: a 429 with
