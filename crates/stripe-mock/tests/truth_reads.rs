@@ -19,7 +19,7 @@ fn config() -> Config {
 }
 
 /// A config whose generator creates, updates, archives and deletes customers, products and
-/// prices, and makes payments and refunds.
+/// prices, makes payments and refunds, and bills invoices and invoice items.
 fn busy_config() -> Config {
     let mut c = config();
     let r = &mut c.rates;
@@ -36,6 +36,10 @@ fn busy_config() -> Config {
     r.one_off_payment = 10.0;
     r.refund = 3.0;
     r.detach_payment_method = 1.0;
+    r.one_off_invoice = 6.0;
+    r.update_invoice = 3.0;
+    r.create_invoice_item = 4.0;
+    r.delete_invoice_item = 1.0;
     c
 }
 
@@ -149,22 +153,79 @@ fn updates(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Vec<TruthE
         .collect()
 }
 
+/// Every item of the list at `path` at `v`, following `starting_after` while `has_more`.
+async fn page_all_at(m: &MockStripe, path: &str, v: ApiVersion) -> Vec<Value> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut url = path.to_string();
+    loop {
+        let r = get_with(m, &url, &[("Stripe-Version", v.as_str())]).await;
+        assert_eq!(r.status(), 200, "GET {url} at {}", v.as_str());
+        let page = json(r).await;
+        all.extend(page["data"].as_array().unwrap().iter().cloned());
+        if page["has_more"] != true {
+            return all;
+        }
+        let last = all.last().unwrap()["id"].as_str().unwrap().to_string();
+        url = format!("{path}?starting_after={last}");
+    }
+}
+
+/// Line items have no retrieve: each is compared with its entry in its invoice's lines
+/// sub-list, and a deleted one's invoice is deleted too, so its sub-list is 404. Invoice
+/// payments exist from dahlia: acacia's state has none.
 #[tokio::test]
 async fn state_equals_the_api_for_every_object() {
     let m = mock(busy_config()).await;
     m.step(Duration::from_secs(6 * 3600)).await.unwrap();
+    // Each line's invoice, from its live states.
+    let invoice_of: BTreeMap<String, String> = whole_log(&m, ApiVersion::Endive)
+        .into_iter()
+        .filter(|e| e.key.ty == ObjectType::InvoiceLineItem)
+        .filter_map(|e| match e.state {
+            TruthState::Live(x) => Some((e.key.id, x["invoice"].as_str()?.to_owned())),
+            TruthState::Deleted => None,
+        })
+        .collect();
     let mut types = BTreeSet::new();
     let mut deleted = 0;
+    let mut lines_compared = 0;
     for v in ApiVersion::ALL {
         let state = m.state(v);
         assert!(!state.is_empty());
+        let mut sub_lists: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (key, s) in &state {
             assert_eq!(key.scope, m.platform());
             types.insert(key.ty);
             assert_eq!(m.object(v, key).as_ref(), Some(s), "object({key:?})");
+            if v == ApiVersion::Acacia {
+                assert_ne!(key.ty, ObjectType::InvoicePayment, "{key:?} at acacia");
+            }
+            if key.ty == ObjectType::InvoiceLineItem {
+                let invoice = &invoice_of[&key.id];
+                let path = format!("/v1/invoices/{invoice}/lines");
+                match s {
+                    TruthState::Live(x) => {
+                        if !sub_lists.contains_key(invoice) {
+                            let lines = page_all_at(&m, &path, v).await;
+                            sub_lists.insert(invoice.clone(), lines);
+                        }
+                        let listed = sub_lists[invoice]
+                            .iter()
+                            .find(|l| l["id"] == key.id.as_str());
+                        assert_eq!(listed, Some(x), "{key:?} in {path} at {}", v.as_str());
+                        lines_compared += 1;
+                    }
+                    TruthState::Deleted => {
+                        deleted += 1;
+                        let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
+                        assert_eq!(r.status(), 404, "{path} of a deleted line's invoice");
+                    }
+                }
+                continue;
+            }
             let path = descriptor(key.ty)
                 .retrieve
-                .expect("every type so far has a retrieve")
+                .expect("every type but line items has a retrieve")
                 .replace("{id}", &key.id);
             let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
             let status = r.status();
@@ -198,9 +259,14 @@ async fn state_equals_the_api_for_every_object() {
             ObjectType::Charge,
             ObjectType::Refund,
             ObjectType::PaymentMethod,
+            ObjectType::Invoice,
+            ObjectType::InvoiceItem,
+            ObjectType::InvoiceLineItem,
+            ObjectType::InvoicePayment,
         ])
     );
     assert!(deleted > 0, "the run deleted nothing");
+    assert!(lines_compared > 0);
     let missing = key(&m, ObjectType::Customer, "cus_nothing");
     assert_eq!(m.object(ApiVersion::Endive, &missing), None);
     assert_eq!(m.validation_failures(), Vec::<String>::new());

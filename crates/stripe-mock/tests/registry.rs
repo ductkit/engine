@@ -150,25 +150,10 @@ fn not_expandable_has_no_stale_entry() {
 /// the flow and removes the entry. The test fails once a listed event is emitted, so the
 /// list only shrinks.
 const FLOWS_PENDING: &[(&str, u32)] = &[
-    ("customer.subscription.created", 18),
-    ("customer.subscription.updated", 18),
-    ("customer.subscription.deleted", 18),
-    ("invoice.created", 18),
-    ("invoice.updated", 18),
-    ("invoice.finalized", 18),
-    ("invoice.paid", 18),
-    ("invoice.payment_succeeded", 18),
-    ("invoice.payment_failed", 18),
-    ("invoice.voided", 18),
-    ("invoice.marked_uncollectible", 18),
-    ("invoice.deleted", 18),
+    ("customer.subscription.created", 19),
+    ("customer.subscription.updated", 19),
+    ("customer.subscription.deleted", 19),
     ("invoice.upcoming", 19),
-    ("invoiceitem.created", 19),
-    ("invoiceitem.deleted", 19),
-    // Voiding a one-off invoice after a failed payment cancels its intent (spec 8.4,
-    // `one_off_invoice`; A.11); no payment flow of Task 17 cancels an intent.
-    ("payment_intent.canceled", 18),
-    ("invoice_payment.paid", 18),
 ];
 
 #[test]

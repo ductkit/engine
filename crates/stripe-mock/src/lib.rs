@@ -22,7 +22,7 @@ pub use delivery::{AttemptOutcome, DeliveryRecord, verify_signature};
 pub use ductkit_stripe_schema::ApiVersion;
 pub use ductkit_stripe_world::{
     AccountId, Cause, ChangeKind, Claim, ClockError, Distribution, Flow, FlowError, FlowRun,
-    HistoryConfig, ObjectKey, ObjectType, Origin, Rates, SimTime, Tag,
+    HistoryConfig, InvoiceOutcome, ObjectKey, ObjectType, Origin, Rates, SimTime, Tag,
 };
 pub use events::{EventInfo, thin_event_types};
 pub use handle::MockStripe;

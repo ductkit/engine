@@ -7,21 +7,21 @@ use std::time::Duration;
 
 use common::{get, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
-    ApiVersion, ChangeKind, Config, EventInfo, Flow, MockStripe, ObjectKey, TruthEntry, TruthState,
+    ApiVersion, ChangeKind, Config, EventInfo, Flow, InvoiceOutcome, MockStripe, ObjectKey,
+    ObjectType, TruthEntry, TruthState,
 };
 use ductkit_stripe_world::CustomerChange;
 use serde_json::{Map, Value, json};
 
-// `data_object_shows_the_end_of_step_state` arrives with the invoice flows. The one-off
-// payment is two requests, a create and a confirm, so `payment_intent.created` shows the
-// intent as its create step left it: `requires_payment_method` (A.13).
+// The one-off payment is two requests, a create and a confirm, so `payment_intent.created`
+// shows the intent as its create step left it: `requires_payment_method` (A.13).
 
 fn config() -> Config {
     Config::new(7, ApiVersion::Endive)
 }
 
 /// A config whose generator creates, updates, archives and deletes customers, products and
-/// prices, and pays, refunds and detaches cards.
+/// prices, pays, refunds and detaches cards, and bills invoices and invoice items.
 fn busy_config() -> Config {
     let mut c = config();
     let r = &mut c.rates;
@@ -38,6 +38,10 @@ fn busy_config() -> Config {
     r.one_off_payment = 10.0;
     r.refund = 3.0;
     r.detach_payment_method = 1.0;
+    r.one_off_invoice = 6.0;
+    r.update_invoice = 3.0;
+    r.create_invoice_item = 4.0;
+    r.delete_invoice_item = 1.0;
     c
 }
 
@@ -151,6 +155,21 @@ fn live(state: &TruthState) -> &Value {
     }
 }
 
+/// A step: its flow, run and step number.
+type StepId = (&'static str, u64, u32);
+
+fn step_of(e: &TruthEntry) -> StepId {
+    (e.cause.flow, e.cause.run, e.cause.step)
+}
+
+/// For every `*.updated` event, `data.object` is the subject at the end of the event's step,
+/// and laying `previous_attributes` over it gives the subject before the step. A step may
+/// write several objects, and an invoice's amounts and lines are other objects, so the
+/// states compared are the subject's last entry by the event's `seq` and its last entry
+/// before the step's first write. Each entry is rendered as of its own `seq`; at endive that
+/// equals the render at the end of the entry's step, because every step writes an invoice
+/// after its lines, and nothing written after it in a step (a payment intent, an invoice
+/// payment) shows in an endive invoice by default.
 #[tokio::test]
 async fn previous_attributes_reconstruct_the_previous_version() {
     let m = mock(busy_config()).await;
@@ -163,14 +182,31 @@ async fn previous_attributes_reconstruct_the_previous_version() {
 
     let log = m.truth_log(ApiVersion::Endive, 0..u64::MAX);
     let mut by_event: HashMap<&str, &TruthEntry> = HashMap::new();
-    let mut by_version: HashMap<(&ObjectKey, u64), &TruthEntry> = HashMap::new();
+    let mut by_key: HashMap<&ObjectKey, Vec<&TruthEntry>> = HashMap::new();
+    let mut step_start: HashMap<StepId, u64> = HashMap::new();
     for e in &log {
         for id in &e.events {
             by_event.insert(id, e);
         }
-        by_version.insert((&e.key, e.version), e);
+        by_key.entry(&e.key).or_default().push(e);
+        step_start.entry(step_of(e)).or_insert(e.seq);
     }
+    let seq_of: HashMap<String, u64> = m
+        .event_timeline()
+        .into_iter()
+        .map(|e| (e.id, e.seq))
+        .collect();
+    // The key's last entry at or before `seq`.
+    let as_of = |key: &ObjectKey, seq: u64| -> &TruthEntry {
+        by_key[key]
+            .iter()
+            .rev()
+            .find(|e| e.seq <= seq)
+            .copied()
+            .unwrap_or_else(|| panic!("{key:?} has no entry by {seq}"))
+    };
     let mut checked = BTreeMap::<String, usize>::new();
+    let mut several_writes = 0;
     for ev in all_events(&m).await {
         let ty = ev["type"].as_str().unwrap();
         if !ty.ends_with(".updated") {
@@ -179,10 +215,10 @@ async fn previous_attributes_reconstruct_the_previous_version() {
         let id = ev["id"].as_str().unwrap();
         let entry = by_event[id];
         assert_eq!(entry.kind, ChangeKind::Updated, "{id}");
-        // Each step so far writes one object once: the end of the step is the entry, and
-        // the state before the step is the entry's previous version.
-        assert_eq!(&ev["data"]["object"], live(&entry.state), "{ty} {id}");
-        let before = live(&by_version[&(&entry.key, entry.version - 1)].state);
+        let end = as_of(&entry.key, seq_of[id]);
+        assert_eq!(&ev["data"]["object"], live(&end.state), "{ty} {id}");
+        let start = step_start[&step_of(entry)];
+        let before = live(&as_of(&entry.key, start - 1).state);
         let rebuilt = overlay(&ev["data"]["object"], &ev["data"]["previous_attributes"]);
         assert_eq!(
             strip_nulls(&rebuilt),
@@ -190,14 +226,165 @@ async fn previous_attributes_reconstruct_the_previous_version() {
             "{ty} {id}: previous_attributes {}",
             ev["data"]["previous_attributes"]
         );
+        if entry.seq != start {
+            several_writes += 1;
+        }
         *checked.entry(ty.to_string()).or_default() += 1;
     }
-    for ty in ["customer.updated", "product.updated", "price.updated"] {
+    for ty in [
+        "customer.updated",
+        "product.updated",
+        "price.updated",
+        "invoice.updated",
+        "charge.updated",
+    ] {
         assert!(
             checked.get(ty).is_some_and(|&n| n > 0),
             "no {ty}: {checked:?}"
         );
     }
+    // Invoice traffic has steps that write several objects before the subject.
+    assert!(several_writes > 0, "{checked:?}");
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+/// Runs a one-off invoice of `lines` (unit amount, quantity) for a new customer; returns the
+/// invoice's ID and the run's created keys.
+fn one_off_invoice(
+    m: &MockStripe,
+    lines: &[(i64, u32)],
+    outcome: InvoiceOutcome,
+) -> (String, Vec<ObjectKey>) {
+    let customer = create_customer(m);
+    let product = create_product(m, "Billed");
+    let lines = lines
+        .iter()
+        .map(|&(unit_amount, quantity)| {
+            let run = m
+                .run(
+                    &m.platform(),
+                    Flow::CreatePrice {
+                        product: product.clone(),
+                        unit_amount,
+                        currency: "usd".into(),
+                        recurring: None,
+                    },
+                )
+                .unwrap();
+            (run.created[0].id.clone(), quantity)
+        })
+        .collect();
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::OneOffInvoice {
+                customer,
+                lines,
+                outcome: Some(outcome),
+            },
+        )
+        .unwrap();
+    let invoice = run
+        .created
+        .iter()
+        .find(|k| k.ty == ObjectType::Invoice)
+        .unwrap()
+        .id
+        .clone();
+    (invoice, run.created)
+}
+
+/// The invoice's events of type `ty`, oldest first.
+async fn invoice_events(m: &MockStripe, ty: &str, invoice: &str) -> Vec<Value> {
+    let mut events: Vec<Value> = page_all(m, &format!("/v1/events?type={ty}&limit=100"))
+        .await
+        .into_iter()
+        .filter(|e| e["data"]["object"]["id"] == invoice)
+        .collect();
+    events.reverse();
+    events
+}
+
+#[tokio::test]
+async fn invoice_updated_after_an_item_shows_the_previous_amounts() {
+    let m = mock(config()).await;
+    let (invoice, _) = one_off_invoice(&m, &[(500, 2), (1200, 1)], InvoiceOutcome::Paid);
+    let updates = invoice_events(&m, "invoice.updated", &invoice).await;
+    // One per item, then finalize and pay.
+    assert_eq!(updates.len(), 4);
+    for (ev, (before, after)) in updates[..2].iter().zip([(0, 1000), (1000, 2200)]) {
+        let object = &ev["data"]["object"];
+        let previous = &ev["data"]["previous_attributes"];
+        for field in ["subtotal", "total", "amount_due", "amount_remaining"] {
+            assert_eq!(object[field], after, "{field}: {ev}");
+            assert_eq!(previous[field], before, "{field}: {previous}");
+        }
+        assert_eq!(object["status"], "draft");
+        assert!(previous.get("status").is_none(), "{previous}");
+    }
+    // The second item's line is new in the list's first page.
+    let lines = &updates[1]["data"]["previous_attributes"]["lines"]["data"];
+    assert_eq!(lines.as_array().map(Vec::len), Some(1), "{lines}");
+}
+
+#[tokio::test]
+async fn invoice_updated_when_paid_shows_the_previous_status() {
+    let m = mock(config()).await;
+    let (invoice, _) = one_off_invoice(&m, &[(700, 1)], InvoiceOutcome::Paid);
+    let updates = invoice_events(&m, "invoice.updated", &invoice).await;
+    let finalized = &updates[updates.len() - 2]["data"];
+    assert_eq!(finalized["object"]["status"], "open");
+    assert_eq!(finalized["previous_attributes"]["status"], "draft");
+    let paid = &updates[updates.len() - 1]["data"];
+    assert_eq!(paid["object"]["status"], "paid");
+    assert_eq!(paid["previous_attributes"]["status"], "open");
+    assert_eq!(paid["previous_attributes"]["amount_paid"], 0);
+    assert_eq!(paid["previous_attributes"]["amount_remaining"], 700);
+    assert_eq!(paid["object"]["amount_remaining"], 0);
+    let transitions = &paid["previous_attributes"]["status_transitions"];
+    assert_eq!(transitions["paid_at"], Value::Null, "{transitions}");
+}
+
+/// An event shows its subject as its whole step left it (D.2), even where the step changed
+/// the subject after the write that emitted the event: finalizing writes the invoice, then
+/// creates its payment intent, which an acacia invoice names.
+#[tokio::test]
+async fn data_object_shows_the_end_of_step_state() {
+    let m = mock(Config::new(7, ApiVersion::Acacia)).await;
+    let (invoice, created) = one_off_invoice(&m, &[(900, 1)], InvoiceOutcome::Uncollectible);
+    let intent = created
+        .iter()
+        .find(|k| k.ty == ObjectType::PaymentIntent)
+        .unwrap()
+        .id
+        .clone();
+    let finalized = invoice_events(&m, "invoice.finalized", &invoice).await;
+    assert_eq!(finalized.len(), 1);
+    let ev = &finalized[0];
+    assert_eq!(ev["data"]["object"]["status"], "open");
+    assert_eq!(ev["data"]["object"]["payment_intent"], intent.as_str());
+    // The write that emitted it is before the intent's: as of that write, the invoice had
+    // no intent.
+    let id = ev["id"].as_str().unwrap();
+    let log = m.truth_log(ApiVersion::Acacia, 0..u64::MAX);
+    let write = log
+        .iter()
+        .find(|e| e.events.iter().any(|e| e == id))
+        .unwrap();
+    assert_eq!(live(&write.state)["payment_intent"], Value::Null);
+    let pi = log
+        .iter()
+        .find(|e| e.key.id == intent && e.kind == ChangeKind::Created)
+        .unwrap();
+    assert!(pi.seq > write.seq);
+    assert_eq!(step_of(pi), step_of(write));
+    // `invoice.updated` of the same step shows the same end-of-step invoice.
+    let updated = invoice_events(&m, "invoice.updated", &invoice).await;
+    let same_step = updated
+        .iter()
+        .find(|e| e["data"]["object"]["status"] == "open")
+        .unwrap();
+    assert_eq!(same_step["data"]["object"], ev["data"]["object"]);
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 

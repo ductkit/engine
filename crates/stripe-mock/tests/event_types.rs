@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use common::{Receiver, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
-    ApiVersion, Config, DestinationConfig, Flow, MockStripe, ObjectType, PayloadFormat,
-    thin_event_types,
+    ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
+    PayloadFormat, thin_event_types,
 };
-use ductkit_stripe_world::{CustomerChange, flow_decls};
+use ductkit_stripe_world::{CustomerChange, REGISTRY, flow_decls};
 use serde_json::Value;
 
 /// Every event type some outcome of some flow step declares.
@@ -117,6 +117,79 @@ fn every_flow(m: &MockStripe) {
     run(m, Flow::DetachPaymentMethod { id: card });
     let other = created(m, customer(), ObjectType::Customer);
     run(m, Flow::DeleteCustomer { id: other });
+    invoices(m);
+}
+
+/// Every invoice flow and outcome, and a zero-amount invoice. With silent changes off, as
+/// here, `webhooks_delivered_at` is announced by `invoice.updated`; with them on, the
+/// invoice flows emit a subset of these types (the fill-in and joining are silent), so this
+/// one position covers both.
+fn invoices(m: &MockStripe) {
+    let cus = created(
+        m,
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("Billed".into()),
+        },
+        ObjectType::Customer,
+    );
+    let prod = created(
+        m,
+        Flow::CreateProduct {
+            name: "Consulting".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = |unit_amount| {
+        created(
+            m,
+            Flow::CreatePrice {
+                product: prod.clone(),
+                unit_amount,
+                currency: "usd".into(),
+                recurring: None,
+            },
+            ObjectType::Price,
+        )
+    };
+    let (hour, free) = (price(15_000), price(0));
+    let item = created(
+        m,
+        Flow::CreateInvoiceItem {
+            customer: cus.clone(),
+            price: hour.clone(),
+            quantity: 2,
+        },
+        ObjectType::InvoiceItem,
+    );
+    run(m, Flow::DeleteInvoiceItem { id: item });
+    let invoice = |lines: Vec<(String, u32)>, outcome| Flow::OneOffInvoice {
+        customer: cus.clone(),
+        lines,
+        outcome: Some(outcome),
+    };
+    for outcome in [
+        InvoiceOutcome::Paid,
+        InvoiceOutcome::FailedThenVoid,
+        InvoiceOutcome::Uncollectible,
+        InvoiceOutcome::DeletedDraft,
+    ] {
+        let id = created(
+            m,
+            invoice(vec![(hour.clone(), 3)], outcome),
+            ObjectType::Invoice,
+        );
+        if outcome == InvoiceOutcome::Paid {
+            run(
+                m,
+                Flow::UpdateInvoice {
+                    id,
+                    note: "Thanks".into(),
+                },
+            );
+        }
+    }
+    run(m, invoice(vec![(free, 1)], InvoiceOutcome::Paid));
 }
 
 #[tokio::test]
@@ -164,6 +237,25 @@ async fn every_declared_event_type_is_served_and_delivered() {
     let got = rx.requests();
     let twins: BTreeSet<String> = thin_event_types().into_iter().collect();
     for ty in &declared {
+        // The first version that has the subjects' type: before it, the event is not
+        // delivered to a destination pinned to that version (an invoice payment's, before
+        // dahlia). `/v1/events` renders at the account's version, whatever the request's.
+        let since = timeline
+            .iter()
+            .filter(|e| e.ty == *ty)
+            .filter_map(|e| e.object.as_ref())
+            .map(|k| REGISTRY.iter().find(|d| d.ty == k.ty).unwrap().since)
+            .max()
+            .unwrap_or(ApiVersion::Acacia);
+        for v in ApiVersion::ALL.into_iter().filter(|v| *v < since) {
+            assert!(
+                !got.iter()
+                    .filter(|r| r.path == format!("/{}", v.as_str()))
+                    .any(|r| r.json()["type"] == *ty),
+                "{ty} delivered at {}",
+                v.as_str()
+            );
+        }
         for v in ApiVersion::ALL {
             let r = get_with(
                 &m,
@@ -176,6 +268,9 @@ async fn every_declared_event_type_is_served_and_delivered() {
             let data = page["data"].as_array().unwrap();
             assert!(!data.is_empty(), "no {ty} listed at {}", v.as_str());
             assert!(data.iter().all(|e| e["type"] == *ty), "{ty}");
+            if v < since {
+                continue;
+            }
             let delivered = got
                 .iter()
                 .filter(|r| r.path == format!("/{}", v.as_str()))
