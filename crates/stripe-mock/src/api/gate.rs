@@ -188,7 +188,18 @@ fn data_object(
             message: "an event's data.object has no `object`".to_string(),
         }];
     };
-    match ductkit_stripe_schema::validator::validate_schema(version, schema, object) {
+    // `invoice.upcoming` previews an invoice that does not exist yet: it has no `id`.
+    let checked = if event["type"] == "invoice.upcoming" {
+        ductkit_stripe_schema::validator::validate_schema_allowing(
+            version,
+            schema,
+            object,
+            ductkit_stripe_schema::Allowance::UpcomingInvoice,
+        )
+    } else {
+        ductkit_stripe_schema::validator::validate_schema(version, schema, object)
+    };
+    match checked {
         Ok(()) => Vec::new(),
         Err(vs) => vs
             .into_iter()

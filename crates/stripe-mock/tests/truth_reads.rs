@@ -40,6 +40,9 @@ fn busy_config() -> Config {
     r.update_invoice = 3.0;
     r.create_invoice_item = 4.0;
     r.delete_invoice_item = 1.0;
+    r.start_subscription = 6.0;
+    r.cancel_subscription = 1.0;
+    r.update_subscription = 2.0;
     c
 }
 
@@ -275,6 +278,8 @@ async fn state_equals_the_api_for_every_object() {
             ObjectType::Customer,
             ObjectType::Product,
             ObjectType::Price,
+            ObjectType::Subscription,
+            ObjectType::SubscriptionItem,
             ObjectType::PaymentIntent,
             ObjectType::Charge,
             ObjectType::Refund,

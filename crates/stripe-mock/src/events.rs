@@ -38,7 +38,7 @@ use ductkit_stripe_schema::generated::v2::{
 use ductkit_stripe_schema::spec::{event_types, schema_fields};
 use ductkit_stripe_world::{
     AccountId, EventRecord, ExpandTree, Found, ObjectKey, ObjectType, Origin, REGISTRY, SimTime,
-    Subject, World, descriptor, has_thin_twin, render,
+    Subject, World, descriptor, has_thin_twin, render, render_upcoming,
 };
 use serde_json::{Map, Value, json};
 
@@ -135,24 +135,38 @@ pub(crate) fn render_snapshot(
     version: ApiVersion,
     pending_webhooks: u64,
 ) -> Value {
-    let key = match &rec.subject {
-        Subject::Object(key) => key,
-        Subject::UpcomingInvoice { .. } => {
-            unimplemented!("invoice.upcoming events are rendered from Task 19 (upcoming invoices)")
-        }
-        Subject::Application => unimplemented!(
-            "account.application.* events are rendered from Task 21 (application events)"
-        ),
-    };
     assert_eq!(
         &rec.scope,
         world.platform(),
         "connected accounts' events are rendered once Connect arrives"
     );
-    let object = render_object(world, key, version, rec.seq)
-        .unwrap_or_else(|| panic!("{key:?} does not exist as of its event's seq {}", rec.seq));
+    let key = match &rec.subject {
+        Subject::Object(key) => Some(key),
+        Subject::UpcomingInvoice { .. } => None,
+        Subject::Application => unimplemented!(
+            "account.application.* events are rendered from Task 21 (application events)"
+        ),
+    };
+    let object = match (&rec.subject, key) {
+        (_, Some(key)) => render_object(world, key, version, rec.seq)
+            .unwrap_or_else(|| panic!("{key:?} does not exist as of its event's seq {}", rec.seq)),
+        // A preview of the subscription's next invoice, as of the event: no ID, and no
+        // previous attributes (its type is no `*.updated`).
+        (Subject::UpcomingInvoice { subscription }, None) => {
+            let view = world.view(rec.scope.clone(), version, rec.seq);
+            render_upcoming(&view, subscription).unwrap_or_else(|| {
+                panic!(
+                    "{subscription} has no invoice to preview as of seq {}",
+                    rec.seq
+                )
+            })
+        }
+        _ => unreachable!("only an upcoming invoice's event has no object key"),
+    };
     let mut data = Map::new();
-    if carries_previous_attributes(rec.ty) {
+    if let Some(key) = key
+        && carries_previous_attributes(rec.ty)
+    {
         let write_seq = rec
             .write_seq
             .unwrap_or_else(|| panic!("a {} event has an emitting write", rec.ty));

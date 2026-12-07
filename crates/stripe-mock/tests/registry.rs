@@ -146,29 +146,9 @@ fn not_expandable_has_no_stale_entry() {
     }
 }
 
-/// Declared snapshot events whose flows do not exist yet, each with the task that brings
-/// the flow and removes the entry. The test fails once a listed event is emitted, so the
-/// list only shrinks.
-const FLOWS_PENDING: &[(&str, u32)] = &[
-    ("customer.subscription.created", 19),
-    ("customer.subscription.updated", 19),
-    ("customer.subscription.deleted", 19),
-    ("invoice.upcoming", 19),
-];
-
 #[test]
 fn every_declared_event_is_in_the_enum_and_emitted() {
     let decls = flow_decls();
-    let declared: Vec<&str> = REGISTRY
-        .iter()
-        .flat_map(|d| d.events.iter().copied())
-        .collect();
-    for (name, task) in FLOWS_PENDING {
-        assert!(
-            declared.contains(name),
-            "FLOWS_PENDING lists {name} (Task {task}), which no type declares"
-        );
-    }
     for d in REGISTRY {
         for name in d.events {
             for v in versions(d) {
@@ -184,17 +164,11 @@ fn every_declared_event_is_in_the_enum_and_emitted() {
                 .flat_map(|f| f.steps)
                 .flat_map(|s| s.outcomes())
                 .any(|o| o.events.iter().any(|e| e.name() == *name));
-            match FLOWS_PENDING.iter().find(|(n, _)| n == name) {
-                Some((_, task)) => assert!(
-                    !emitted,
-                    "{name} is emitted now: remove it from FLOWS_PENDING (Task {task})"
-                ),
-                None => assert!(
-                    emitted,
-                    "{} declares {name}, but no flow emits it",
-                    d.object
-                ),
-            }
+            assert!(
+                emitted,
+                "{} declares {name}, but no flow emits it",
+                d.object
+            );
         }
     }
 }

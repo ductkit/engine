@@ -11,9 +11,9 @@ use std::time::Duration;
 use common::{Receiver, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
     ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
-    PayloadFormat, thin_event_types,
+    PayloadFormat, Rates, SimTime, thin_event_types,
 };
-use ductkit_stripe_world::{CustomerChange, REGISTRY, flow_decls};
+use ductkit_stripe_world::{CustomerChange, Interval, REGISTRY, Recurring, flow_decls};
 use serde_json::Value;
 
 /// Every event type some outcome of some flow step declares.
@@ -192,6 +192,106 @@ fn invoices(m: &MockStripe) {
     run(m, invoice(vec![(free, 1)], InvoiceOutcome::Paid));
 }
 
+const DAY: Duration = Duration::from_secs(24 * 3600);
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Every subscription flow and outcome: a start paid, declined (it expires after 23 hours)
+/// and free; an update; a cancel now and one at the period end; a renewal whose collection
+/// fails and whose one retry fails, ending dunning; a free renewal; and a customer deleted
+/// while its renewal is a draft (the cascade). `invoice.upcoming` comes with each renewal.
+async fn subscriptions(m: &MockStripe) {
+    let customer = |name: &str| {
+        created(
+            m,
+            Flow::CreateCustomer {
+                email: None,
+                name: Some(name.into()),
+            },
+            ObjectType::Customer,
+        )
+    };
+    let prod = created(
+        m,
+        Flow::CreateProduct {
+            name: "Subscription".into(),
+        },
+        ObjectType::Product,
+    );
+    let monthly = |unit_amount| {
+        created(
+            m,
+            Flow::CreatePrice {
+                product: prod.clone(),
+                unit_amount,
+                currency: "usd".into(),
+                recurring: Some(Recurring {
+                    interval: Interval::Month,
+                    interval_count: 1,
+                }),
+            },
+            ObjectType::Price,
+        )
+    };
+    let (paid, free) = (monthly(1000), monthly(0));
+    let start = |cus: &str, price: &str, fail| {
+        created(
+            m,
+            Flow::StartSubscription {
+                customer: cus.to_owned(),
+                items: vec![(price.to_owned(), 1)],
+                fail,
+            },
+            ObjectType::Subscription,
+        )
+    };
+    let at_end = start(&customer("At end"), &paid, Some(false));
+    start(&customer("Declined"), &paid, Some(true));
+    let dunned = start(&customer("Dunned"), &paid, Some(false));
+    let deleted = customer("Deleted");
+    let cascaded = start(&deleted, &paid, Some(false));
+    let now = start(&customer("Now"), &paid, Some(false));
+    start(&customer("Free"), &free, None);
+    run(
+        m,
+        Flow::UpdateSubscription {
+            id: dunned.clone(),
+            note: "vip".into(),
+        },
+    );
+    run(
+        m,
+        Flow::CancelSubscription {
+            id: now,
+            at_period_end: false,
+        },
+    );
+    run(
+        m,
+        Flow::CancelSubscription {
+            id: at_end,
+            at_period_end: true,
+        },
+    );
+    // Every renewal's collection and retry is declined; one retry.
+    m.update_rates(Rates {
+        payment_failure_probability: 1.0,
+        retry_schedule: vec![DAY],
+        ..Rates::default()
+    });
+    // The period end, from acacia's `current_period_end`.
+    let r = get_with(
+        m,
+        &format!("/v1/subscriptions/{cascaded}"),
+        &[("Stripe-Version", ApiVersion::Acacia.as_str())],
+    )
+    .await;
+    let end = json(r).await["current_period_end"].as_i64().unwrap();
+    m.advance_to(SimTime(end * 1000)).await.unwrap();
+    // The renewal is a draft: deleting its customer marks it uncollectible.
+    run(m, Flow::DeleteCustomer { id: deleted });
+    m.step(HOUR + DAY).await.unwrap();
+}
+
 #[tokio::test]
 async fn every_declared_event_type_is_served_and_delivered() {
     let rx = Receiver::ok().await;
@@ -224,6 +324,7 @@ async fn every_declared_event_type_is_served_and_delivered() {
     .unwrap();
 
     every_flow(&m);
+    subscriptions(&m).await;
     // The fill-ins run, and every event is delivered.
     m.step(Duration::from_secs(10)).await.unwrap();
 
