@@ -2,15 +2,14 @@ use std::time::{Duration, Instant};
 
 use std::collections::BTreeMap;
 
-use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
     Account, Charge, CheckoutSession, Customer, Invoice, InvoiceItem, InvoiceLineItem,
     InvoicePayment, PaymentIntent, PaymentMethod, Price, Product, Refund, SubStatus, Subscription,
     SubscriptionItem, state,
 };
 use ductkit_stripe_world::{
-    AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Found, HistoryConfig,
-    ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig, render,
+    AccountId, AccountsConfig, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType,
+    Rates, SimTime, World, WorldConfig,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
