@@ -367,6 +367,26 @@ pub(crate) fn render_thin(
     Value::Object(out)
 }
 
+/// The thin twin of `rec` as `/v2/core/events` serves it at `version`, in an account whose
+/// default version (the one `/v1/events` serves) is `account_version`: `snapshot_event` is
+/// left out, as at the versions before endive (T.7; the specs do not let it be null), when
+/// `/v1/events` does not serve the snapshot event (`served_at`), so that it never names an
+/// event the account cannot retrieve.
+pub(crate) fn render_thin_api(
+    world: &World,
+    rec: &EventRecord,
+    version: ApiVersion,
+    account_version: ApiVersion,
+) -> Value {
+    let mut thin = render_thin(world, rec, true, false, version);
+    if !served_at(rec, account_version)
+        && let Value::Object(map) = &mut thin
+    {
+        map.remove("snapshot_event");
+    }
+    thin
+}
+
 /// A thin event's `context`: as the snapshot event's when listed or retrieved (the
 /// platform's ID, or `{platform}/{account}` for a connected account's, D.6, D.9, T.7); in a
 /// delivery the bare ID of a connected account's event, and none on a platform event's

@@ -43,7 +43,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         Embedded {
             field: "payments",
             child: ObjectType::InvoicePayment,
-            // Oldest first: assumed, as the default payment is the first.
+            // Oldest first: assumed, as the default payment is the first. Its url,
+            // `/v1/invoice_payments?invoice=`, lists in the same order (`list_order`).
             order: Order::CreationAsc,
             // From dahlia, absent unless expanded (calibration H.12).
             includable: true,
@@ -97,6 +98,17 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         },
         ExpandPath {
             path: "on_behalf_of",
+            target: None,
+        },
+        // The mock models no discounts: always empty, so expanding it is a no-op
+        // (calibration T.12 for an invoice's).
+        ExpandPath {
+            path: "discounts",
+            target: None,
+        },
+        // The mock sets no account tax IDs: always null (calibration T.12).
+        ExpandPath {
+            path: "account_tax_ids",
             target: None,
         },
         ExpandPath {

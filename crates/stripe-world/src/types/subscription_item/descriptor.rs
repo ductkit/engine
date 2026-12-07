@@ -4,7 +4,7 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::SubscriptionItem;
 use crate::registry::{
-    DeleteStyle, ListEndpoint, Model, Object, ObjectType, Parent, TypeDescriptor,
+    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -35,7 +35,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     default_unless: &[],
     has_created: true,
     embedded: &[],
-    expand: &[],
+    expand: &[
+        // The mock models no discounts: always empty, so expanding it is a no-op
+        // (calibration T.12 for an invoice's).
+        ExpandPath {
+            path: "discounts",
+            target: None,
+        },
+    ],
     // Assumed: I.2 did not run a deleted subscription item's retrieve.
     delete: DeleteStyle::NotFound,
     // None of its own: its subscription's events announce it (calibration B.8).

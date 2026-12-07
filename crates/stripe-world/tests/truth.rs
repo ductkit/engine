@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ductkit_stripe_schema::ApiVersion;
-use ductkit_stripe_world::testing::{Announce, Customer, Evidence, WhenOff, state, with_step};
+use ductkit_stripe_world::testing::{
+    Account, Announce, Customer, Evidence, WhenOff, state, with_step,
+};
 use ductkit_stripe_world::{
     AccountId, AccountsConfig, Announced, ChangeKind, ExpandTree, Found, ObjectType, REGISTRY,
     Rates, SimTime, Subject, World, WorldConfig, descriptor, render,
@@ -250,23 +252,49 @@ fn by_parent_on_a_type_without_parent_panics() {
 }
 
 #[test]
-#[should_panic(expected = "ScopeEvent")]
+#[should_panic(expected = "emitted no account.application")]
 fn scope_event_without_application_event_panics() {
     let mut w = world(true);
-    with_step(&mut w, |s| {
-        s.create("cus_a".into(), customer("cus_a"), Announce::ScopeEvent)
-    });
+    let id = w.platform().as_str().to_owned();
+    let account = Account {
+        id: id.clone(),
+        created: START,
+        email: None,
+        country: "US".into(),
+        business_name: None,
+    };
+    with_step(&mut w, |s| s.create(id, account, Announce::ScopeEvent));
 }
 
 #[test]
 fn scope_event_with_application_event_passes() {
     let mut w = world(true);
+    let id = w.platform().as_str().to_owned();
+    let account = Account {
+        id: id.clone(),
+        created: START,
+        email: None,
+        country: "US".into(),
+        business_name: None,
+    };
     with_step(&mut w, |s| {
-        s.create("cus_a".into(), customer("cus_a"), Announce::ScopeEvent);
+        s.create(id, account, Announce::ScopeEvent);
         s.emit("account.application.authorized", Subject::Application);
     });
     assert_eq!(w.entries(0..1)[0].announced, Announced::ScopeEvent);
     assert!(!w.events()[0].thin);
+}
+
+/// Only a type whose descriptor declares it a scope object may be announced by the scope
+/// event, whatever the step emits.
+#[test]
+#[should_panic(expected = "not a scope object")]
+fn scope_event_on_another_type_panics() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create("cus_a".into(), customer("cus_a"), Announce::ScopeEvent);
+        s.emit("account.application.authorized", Subject::Application);
+    });
 }
 
 #[test]

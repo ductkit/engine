@@ -31,6 +31,125 @@ pub const MAX_SPEED: f64 = 1_000_000.0;
 /// test needs to show Connect.
 pub const MAX_INITIAL_ACCOUNTS: u32 = 100;
 
+/// The largest generator rate, per simulated hour, of a flow (`rates.*`) or of
+/// `accounts.connect_rate` / `disconnect_rate`: 100 a simulated second. Like `MAX_SPEED`,
+/// it keeps one value from making a step's work unbounded: a step of `d` runs at most
+/// about `MAX_RATE * d` draws per lane.
+pub const MAX_RATE: f64 = 360_000.0;
+
+/// The largest `rates.retry_schedule` entry (a failed invoice payment's retry delay): a
+/// year.
+pub const MAX_DUNNING_DELAY: Duration = Duration::from_secs(365 * 86_400);
+
+/// The largest cap of `webhooks.delivery_delay`, in simulated time: an hour, like the
+/// event delays (`MAX_EVENT_DELAY`), so that `settle` can wait every first attempt out.
+pub const MAX_DELIVERY_DELAY: Duration = Duration::from_secs(3600);
+
+/// The largest `webhooks.retry_schedule` entry and `webhooks.max_retry_duration`, in
+/// simulated time: 30 days (Stripe retries for up to 3 days).
+pub const MAX_WEBHOOK_RETRY_DELAY: Duration = Duration::from_secs(30 * 86_400);
+
+/// The largest `webhooks.response_timeout` and `connect_timeout`, in real time: 10 minutes.
+pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The longest `history.duration`: about three years (1,096 days).
+pub const MAX_HISTORY_DURATION: Duration = Duration::from_secs(1_096 * 86_400);
+
+/// The largest `history.scale`.
+pub const MAX_HISTORY_SCALE: f64 = 1_000.0;
+
+/// The earliest world beginning (`clock.start - history.duration`): the Unix epoch, since
+/// Stripe's timestamps are seconds after it.
+pub const MIN_CLOCK_START: SimTime = SimTime(0);
+
+/// The latest `clock.start`: 9999-12-31T23:59:59.999Z, the last instant with a four-digit
+/// year. The clock may run 1,000 years past the start, and every instant up to then renders
+/// (`SimTime::rfc3339_millis`).
+pub const MAX_CLOCK_START: SimTime = SimTime(253_402_300_799_999);
+
+/// Checks the generator's rates (`rates`), as `Config::validate` does at `start` and
+/// `MockStripe::update_rates` does later. The error is the TOML key path and a message.
+pub(crate) fn check_rates(rates: &Rates) -> Result<(), (String, String)> {
+    // Exhaustive, with no `..`: a field added to `Rates` must be validated here.
+    let Rates {
+        create_customer,
+        update_customer,
+        delete_customer,
+        create_product,
+        update_product,
+        archive_product,
+        delete_product,
+        create_price,
+        update_price,
+        archive_price,
+        start_subscription,
+        cancel_subscription,
+        update_subscription,
+        one_off_invoice,
+        update_invoice,
+        create_invoice_item,
+        delete_invoice_item,
+        one_off_payment,
+        refund,
+        detach_payment_method,
+        checkout,
+        payment_failure_probability,
+        retry_schedule,
+    } = rates;
+    for (name, rate) in [
+        ("create_customer", create_customer),
+        ("update_customer", update_customer),
+        ("delete_customer", delete_customer),
+        ("create_product", create_product),
+        ("update_product", update_product),
+        ("archive_product", archive_product),
+        ("delete_product", delete_product),
+        ("create_price", create_price),
+        ("update_price", update_price),
+        ("archive_price", archive_price),
+        ("start_subscription", start_subscription),
+        ("cancel_subscription", cancel_subscription),
+        ("update_subscription", update_subscription),
+        ("one_off_invoice", one_off_invoice),
+        ("update_invoice", update_invoice),
+        ("create_invoice_item", create_invoice_item),
+        ("delete_invoice_item", delete_invoice_item),
+        ("one_off_payment", one_off_payment),
+        ("refund", refund),
+        ("detach_payment_method", detach_payment_method),
+        ("checkout", checkout),
+    ] {
+        check_rate(*rate).map_err(|m| (format!("rates.{name}"), m))?;
+    }
+    let p = *payment_failure_probability;
+    if !(0.0..=1.0).contains(&p) {
+        return Err((
+            "rates.payment_failure_probability".to_string(),
+            format!("must be between 0 and 1, got {p}"),
+        ));
+    }
+    if let Some(i) = retry_schedule.iter().position(|d| *d > MAX_DUNNING_DELAY) {
+        return Err((
+            format!("rates.retry_schedule[{i}]"),
+            format!(
+                "must be at most {MAX_DUNNING_DELAY:?}, got {:?}",
+                retry_schedule[i]
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A generator rate: finite, at least 0, at most `MAX_RATE`.
+fn check_rate(rate: f64) -> Result<(), String> {
+    if !rate.is_finite() || !(0.0..=MAX_RATE).contains(&rate) {
+        return Err(format!(
+            "must be a finite rate >= 0 and at most {MAX_RATE}, got {rate}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -637,72 +756,15 @@ impl Config {
 
     /// Checks what the types alone cannot.
     pub fn validate(&self) -> Result<(), MockError> {
-        // Exhaustive, with no `..`: a field added to `Rates` must be validated here.
-        let Rates {
-            create_customer,
-            update_customer,
-            delete_customer,
-            create_product,
-            update_product,
-            archive_product,
-            delete_product,
-            create_price,
-            update_price,
-            archive_price,
-            start_subscription,
-            cancel_subscription,
-            update_subscription,
-            one_off_invoice,
-            update_invoice,
-            create_invoice_item,
-            delete_invoice_item,
-            one_off_payment,
-            refund,
-            detach_payment_method,
-            checkout,
-            payment_failure_probability,
-            retry_schedule: _,
-        } = &self.rates;
-        for (name, rate) in [
-            ("create_customer", create_customer),
-            ("update_customer", update_customer),
-            ("delete_customer", delete_customer),
-            ("create_product", create_product),
-            ("update_product", update_product),
-            ("archive_product", archive_product),
-            ("delete_product", delete_product),
-            ("create_price", create_price),
-            ("update_price", update_price),
-            ("archive_price", archive_price),
-            ("start_subscription", start_subscription),
-            ("cancel_subscription", cancel_subscription),
-            ("update_subscription", update_subscription),
-            ("one_off_invoice", one_off_invoice),
-            ("update_invoice", update_invoice),
-            ("create_invoice_item", create_invoice_item),
-            ("delete_invoice_item", delete_invoice_item),
-            ("one_off_payment", one_off_payment),
-            ("refund", refund),
-            ("detach_payment_method", detach_payment_method),
-            ("checkout", checkout),
-        ] {
-            let rate = *rate;
-            if !rate.is_finite() || rate < 0.0 {
-                return invalid(
-                    &format!("rates.{name}"),
-                    format!("must be a finite rate >= 0, got {rate}"),
-                );
-            }
+        if let Err((key, message)) = check_rates(&self.rates) {
+            return invalid(&key, message);
         }
         for (name, rate) in [
             ("connect_rate", self.accounts.connect_rate),
             ("disconnect_rate", self.accounts.disconnect_rate),
         ] {
-            if !rate.is_finite() || rate < 0.0 {
-                return invalid(
-                    &format!("accounts.{name}"),
-                    format!("must be a finite rate >= 0, got {rate}"),
-                );
+            if let Err(message) = check_rate(rate) {
+                return invalid(&format!("accounts.{name}"), message);
             }
         }
         let initial = self.accounts.initial;
@@ -712,18 +774,41 @@ impl Config {
                 format!("must be at most {MAX_INITIAL_ACCOUNTS}, got {initial}"),
             );
         }
-        let p = *payment_failure_probability;
-        if !(0.0..=1.0).contains(&p) {
-            return invalid(
-                "rates.payment_failure_probability",
-                format!("must be between 0 and 1, got {p}"),
-            );
-        }
         let scale = self.history.scale;
-        if !scale.is_finite() || scale < 0.0 {
+        if !scale.is_finite() || !(0.0..=MAX_HISTORY_SCALE).contains(&scale) {
             return invalid(
                 "history.scale",
-                format!("must be a finite number >= 0, got {scale}"),
+                format!(
+                    "must be a finite number >= 0 and at most {MAX_HISTORY_SCALE}, got {scale}"
+                ),
+            );
+        }
+        let start = self.clock.start;
+        if start < MIN_CLOCK_START || start > MAX_CLOCK_START {
+            return invalid(
+                "clock.start",
+                format!(
+                    "must be from {} to {}, got {} ms since the epoch",
+                    MIN_CLOCK_START.rfc3339_millis(),
+                    MAX_CLOCK_START.rfc3339_millis(),
+                    start.0
+                ),
+            );
+        }
+        let duration = self.history.duration;
+        if duration > MAX_HISTORY_DURATION {
+            return invalid(
+                "history.duration",
+                format!("must be at most {MAX_HISTORY_DURATION:?}, got {duration:?}"),
+            );
+        }
+        if start.minus(duration) < MIN_CLOCK_START {
+            return invalid(
+                "history.duration",
+                format!(
+                    "the world would begin before {}: `clock.start` minus {duration:?}",
+                    MIN_CLOCK_START.rfc3339_millis()
+                ),
             );
         }
         let speed = self.clock.speed;
@@ -735,6 +820,9 @@ impl Config {
         }
         if self.api.keys.is_empty() {
             return invalid("api.keys", "must hold at least one key".to_string());
+        }
+        if let Some(i) = self.api.keys.iter().position(String::is_empty) {
+            return invalid(&format!("api.keys[{i}]"), "must not be empty".to_string());
         }
         if let Err(message) = check_tolerance(self.webhooks.signature_tolerance) {
             return invalid("webhooks.signature_tolerance", message);
@@ -748,27 +836,47 @@ impl Config {
                 "must be at least 1".to_string(),
             );
         }
-        if self.webhooks.response_timeout.is_zero() {
+        let cap = self.webhooks.delivery_delay.cap();
+        if cap > MAX_DELIVERY_DELAY {
             return invalid(
-                "webhooks.response_timeout",
-                "must be longer than 0".to_string(),
+                "webhooks.delivery_delay",
+                format!(
+                    "its cap must be at most {MAX_DELIVERY_DELAY:?} of simulated time, got {cap:?}"
+                ),
             );
         }
-        if self.webhooks.connect_timeout.is_zero() {
-            return invalid(
-                "webhooks.connect_timeout",
-                "must be longer than 0".to_string(),
-            );
+        for (key, timeout) in [
+            ("response_timeout", self.webhooks.response_timeout),
+            ("connect_timeout", self.webhooks.connect_timeout),
+        ] {
+            if timeout.is_zero() || timeout > MAX_HTTP_TIMEOUT {
+                return invalid(
+                    &format!("webhooks.{key}"),
+                    format!(
+                        "must be longer than 0 and at most {MAX_HTTP_TIMEOUT:?}, got {timeout:?}"
+                    ),
+                );
+            }
         }
         if let Some(i) = self
             .webhooks
             .retry_schedule
             .iter()
-            .position(|d| d.is_zero())
+            .position(|d| d.is_zero() || *d > MAX_WEBHOOK_RETRY_DELAY)
         {
             return invalid(
                 &format!("webhooks.retry_schedule[{i}]"),
-                "must be longer than 0".to_string(),
+                format!(
+                    "must be longer than 0 and at most {MAX_WEBHOOK_RETRY_DELAY:?}, got {:?}",
+                    self.webhooks.retry_schedule[i]
+                ),
+            );
+        }
+        let max = self.webhooks.max_retry_duration;
+        if max > MAX_WEBHOOK_RETRY_DELAY {
+            return invalid(
+                "webhooks.max_retry_duration",
+                format!("must be at most {MAX_WEBHOOK_RETRY_DELAY:?}, got {max:?}"),
             );
         }
         for (i, d) in self.destinations.iter().enumerate() {

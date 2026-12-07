@@ -322,3 +322,18 @@ fn a_fill_in_that_queues_panics() {
     );
     w.advance_to(START.plus(2 * HOUR)).unwrap();
 }
+
+/// A clock error prints any target, even one chrono cannot render.
+#[test]
+fn clock_errors_print_any_target() {
+    let e = ClockError::InThePast {
+        now: SimTime(0),
+        target: SimTime(i64::MIN),
+    };
+    assert!(e.to_string().contains(&i64::MIN.to_string()), "{e}");
+    let e = ClockError::TooFar {
+        now: SimTime(0),
+        target: SimTime(i64::MAX),
+    };
+    assert!(e.to_string().contains(&i64::MAX.to_string()), "{e}");
+}

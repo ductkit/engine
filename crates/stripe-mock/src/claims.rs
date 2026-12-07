@@ -75,6 +75,16 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.expand",
+            "expand[]=discounts and expand[]=account_tax_ids on an invoice are accepted, discounts [] and account_tax_ids null",
+            Tag::Calibrated("T.12"),
+        ),
+        claim(
+            "rest.expand",
+            "expand[]=discounts on a subscription, a subscription item, an invoice line item and an invoice item is accepted as a no-op on the always-empty array",
+            Tag::Assumed("as an invoice's (T.12); the mock models no discounts; not observed"),
+        ),
+        claim(
+            "rest.expand",
             "expanding a charge's balance_transaction is 400 with the standard expand error, nested paths under it too, on retrieve and on lists, although the charge carries a txn_ ID once its fill-in has run",
             Tag::Assumed(
                 "known deviation: Stripe expands it to a balance transaction object; balance transactions are not modelled in the core (spec 5.1)",
@@ -153,6 +163,18 @@ pub fn claims() -> Vec<Claim> {
             "rest.list",
             "created[gt|gte|lt|lte] filters every list of a type with created",
             Tag::Assumed("H.7 tried customers and events only"),
+        ),
+        claim(
+            "rest.list",
+            "a bare integer created=<t> on the customers list means equality",
+            Tag::Calibrated("T.13"),
+        ),
+        claim(
+            "rest.list",
+            "every list that takes created[...] (and /v1/events) takes a bare integer created=<t> as equality",
+            Tag::Assumed(
+                "T.13 tried the customers list only; the vendored specs type created as an integer or a range object",
+            ),
         ),
         claim(
             "rest.list",
@@ -307,7 +329,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "charge.refunds and /v1/charges/{id}/refunds are newest first; invoice.payments oldest first with url /v1/invoice_payments?invoice=<id>",
+            "charge.refunds and /v1/charges/{id}/refunds are newest first; invoice.payments oldest first with url /v1/invoice_payments?invoice=<id>, which lists oldest first too (unfiltered, /v1/invoice_payments is newest first)",
             Tag::Assumed("H.12 recorded presence only, not order or the payments url"),
         ),
         claim(
@@ -538,6 +560,13 @@ pub fn claims() -> Vec<Claim> {
             "events.thin",
             "as the API serves it, a thin event's shape follows the request's version, the same for list items and the retrieve: at every version id, object, context, created (RFC 3339 with milliseconds), data: null, reason, related_object, type, livemode; changes: null from dahlia; snapshot_event from endive; in that key order",
             Tag::Calibrated("T.7"),
+        ),
+        claim(
+            "events.thin",
+            "at a version with snapshot_event, the key is left out when the account's default version (the one /v1/events serves) has no such snapshot event (its type or its object's type is newer), so it never names an event /v1/events/{id} answers 404 for",
+            Tag::Assumed(
+                "T.7 saw the key absent only at versions before endive, never for this case; the specs do not let it be null; not observed",
+            ),
         ),
         claim(
             "events.thin",
@@ -1251,7 +1280,7 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.accounts",
-            "the platform's own account is a Standard account with the platform's ID, created at the clock's start",
+            "the platform's own account is a Standard account with the platform's ID, created at the world's beginning (the clock's start minus history.duration)",
             Tag::Assumed("the platform's account fields were not compared"),
         ),
         claim(

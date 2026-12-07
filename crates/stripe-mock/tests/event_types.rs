@@ -238,7 +238,8 @@ fn declined(m: &MockStripe, all: bool) {
         payment_failure_probability: if all { 1.0 } else { 0.0 },
         retry_schedule: vec![DAY, DAY],
         ..Rates::default()
-    });
+    })
+    .unwrap();
 }
 
 /// Every subscription flow and every outcome of its steps, and the customer-delete

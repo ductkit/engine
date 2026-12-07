@@ -116,8 +116,9 @@ impl<'w> Step<'w> {
     pub(crate) fn finish(self) {
         let world = self.world;
         let events = &world.events[self.first_event..];
-        if cfg!(debug_assertions)
-            && let Some(key) = self.scope_writes.first()
+        // Checked in every build: a scope write with no scope event would leave the change
+        // unannounced.
+        if let Some(key) = self.scope_writes.first()
             && !events
                 .iter()
                 .any(|e| e.ty.starts_with("account.application."))
@@ -127,20 +128,17 @@ impl<'w> Step<'w> {
             );
         }
         // An account is announced in its own scope.
-        if cfg!(debug_assertions) {
-            for key in self
-                .scope_writes
-                .iter()
-                .filter(|k| k.ty == ObjectType::Account)
-            {
-                assert!(
-                    events
-                        .iter()
-                        .any(|e| e.ty.starts_with("account.application.")
-                            && e.scope.as_str() == key.id),
-                    "Announce::ScopeEvent on {key:?}, but no account.application.* event of its scope"
-                );
-            }
+        for key in self
+            .scope_writes
+            .iter()
+            .filter(|k| k.ty == ObjectType::Account)
+        {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.ty.starts_with("account.application.") && e.scope.as_str() == key.id),
+                "Announce::ScopeEvent on {key:?}, but no account.application.* event of its scope"
+            );
         }
         // A child change is a parent change (spec 6.1).
         for child in &self.by_parent {
@@ -343,6 +341,11 @@ impl<'w> Step<'w> {
             panic!(
                 "event {name:?} announced on a {ty:?} write, but the {ty:?} descriptor \
                  does not declare it"
+            );
+        }
+        if matches!(how, Announce::ScopeEvent) && !descriptor(ty).scope_object {
+            panic!(
+                "Announce::ScopeEvent on a {ty:?} write, but {ty:?} is not a scope object                  (its descriptor's scope_object is false)"
             );
         }
         Some(match how {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::SimTime;
 
 use crate::faults::delivery::SignatureOdds;
@@ -40,9 +41,10 @@ pub(crate) enum JobState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Job {
-    /// Whether the destination takes snapshot events: only those count in
-    /// `pending_webhooks`.
-    pub(crate) snapshot: bool,
+    /// The version a snapshot job's body is rendered at: its destination's when the event
+    /// was matched to it, so a later change to the destination applies to later events
+    /// only. `None` for a thin job. Only snapshot jobs count in `pending_webhooks`.
+    pub(crate) version: Option<ApiVersion>,
     pub(crate) state: JobState,
     /// Attempts made so far.
     pub(crate) attempts: u32,
@@ -70,13 +72,13 @@ impl Queue {
     pub(crate) fn add(
         &mut self,
         key: JobKey,
-        snapshot: bool,
+        version: Option<ApiVersion>,
         due: SimTime,
         n: u64,
         odds: SignatureOdds,
     ) {
         let job = Job {
-            snapshot,
+            version,
             state: JobState::Pending,
             attempts: 0,
             first_due: due,
@@ -180,7 +182,7 @@ impl Queue {
         };
         self.jobs
             .range(from..=to)
-            .filter(|(k, j)| k.copy == 0 && j.snapshot && j.state != JobState::Delivered)
+            .filter(|(k, j)| k.copy == 0 && j.version.is_some() && j.state != JobState::Delivered)
             .count() as u64
     }
 }
@@ -215,7 +217,8 @@ mod tests {
     }
 
     fn add(q: &mut Queue, key: JobKey, snapshot: bool, due: SimTime) {
-        q.add(key, snapshot, due, key.ordinal, SignatureOdds::default());
+        let version = snapshot.then_some(ApiVersion::Endive);
+        q.add(key, version, due, key.ordinal, SignatureOdds::default());
     }
 
     #[test]

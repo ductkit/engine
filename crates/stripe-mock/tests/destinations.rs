@@ -501,3 +501,96 @@ fn debug_output_hides_the_secret() {
     c.destinations.push(d);
     assert!(!format!("{c:?}").contains("whsec_do_not_print"));
 }
+
+fn created_of(m: &MockStripe, flow: Flow, ty: ductkit_stripe_mock::ObjectType) -> String {
+    m.run(&m.platform(), flow)
+        .unwrap()
+        .created
+        .into_iter()
+        .find(|k| k.ty == ty)
+        .unwrap()
+        .id
+}
+
+/// A delivery is rendered at the version its destination had when the event was matched
+/// to it: a later `api_version` change applies to later events only, and an
+/// `invoice_payment.paid` queued at endive is not re-rendered at acacia (which has no
+/// invoice payments).
+#[tokio::test]
+async fn a_version_change_applies_to_later_events_only() {
+    use ductkit_stripe_mock::{Interval, ObjectType, Recurring};
+    let rx = Receiver::ok().await;
+    let m = mock(config()).await;
+    let mut d = snapshot("a", &["*"]);
+    d.url = rx.url("/");
+    m.add_destination(d.clone()).unwrap();
+    let product = created_of(
+        &m,
+        Flow::CreateProduct {
+            name: "Plan".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = created_of(
+        &m,
+        Flow::CreatePrice {
+            product,
+            unit_amount: 1000,
+            currency: "usd".into(),
+            recurring: Some(Recurring {
+                interval: Interval::Month,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let customer = create_customer(&m);
+    m.run(
+        &m.platform(),
+        Flow::StartSubscription {
+            customer,
+            items: vec![(price, 1)],
+            fail: Some(false),
+        },
+    )
+    .unwrap();
+    // Every event so far is queued at endive; the destination moves to acacia.
+    let before: Vec<String> = common::page_all(&m, "/v1/events")
+        .await
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_string())
+        .collect();
+    m.update_destination(
+        "a",
+        DestinationConfig {
+            api_version: Some(ApiVersion::Acacia),
+            ..d.clone()
+        },
+    )
+    .unwrap();
+    let later = create_customer(&m);
+    m.step(Duration::from_secs(60)).await.unwrap();
+    let got = rx.requests();
+    assert!(
+        got.iter()
+            .any(|r| r.json()["type"] == "invoice_payment.paid"),
+        "the queued invoice payment event is delivered"
+    );
+    for r in &got {
+        let body = r.json();
+        let want = if before.iter().any(|id| body["id"] == id.as_str()) {
+            ApiVersion::Endive
+        } else {
+            ApiVersion::Acacia
+        };
+        assert_eq!(body["api_version"], want.as_str(), "{}", body["type"]);
+    }
+    assert!(
+        got.iter()
+            .any(|r| r.json()["data"]["object"]["id"] == later.as_str()),
+        "the later event is delivered"
+    );
+    // The world still answers: the lock was not poisoned.
+    assert_eq!(get(&m, "/v1/customers").await.status(), 200);
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

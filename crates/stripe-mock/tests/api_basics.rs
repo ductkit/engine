@@ -233,11 +233,23 @@ async fn filters_and_created_ranges() {
             format!("created[lte]={b_created}"),
             vec![b.clone(), a.clone()],
         ),
+        // A bare integer means equality (calibration T.13).
+        (format!("created={b_created}"), vec![b.clone()]),
+        ("created=1".to_string(), vec![]),
     ];
     for (query, want) in cases {
         let page = json(get(&m, &format!("/v1/customers?{query}")).await).await;
         assert_eq!(ids(page["data"].as_array().unwrap()), want, "{query}");
     }
+    let r = get(&m, "/v1/customers?created=soon").await;
+    assert_eq!(r.status(), 400);
+    // `/v1/events` takes it too.
+    let events = json(get(&m, &format!("/v1/events?created={b_created}")).await).await;
+    let events = events["data"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e["created"] == b_created));
+    let none = json(get(&m, "/v1/events?created=1").await).await;
+    assert_eq!(none["data"], Value::Array(Vec::new()));
 
     let p1 = create_product(&m, "One");
     let p2 = create_product(&m, "Two");
@@ -585,7 +597,7 @@ async fn generated_customers_are_listed() {
     m.step(Duration::from_secs(3600)).await.unwrap();
     let listed = page_all(&m, "/v1/customers?limit=100").await;
     assert!(!listed.is_empty());
-    m.update_rates(Rates::default());
+    m.update_rates(Rates::default()).unwrap();
     let n = listed.len();
     m.step(Duration::from_secs(3600)).await.unwrap();
     assert_eq!(page_all(&m, "/v1/customers?limit=100").await.len(), n);

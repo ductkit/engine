@@ -68,6 +68,12 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "on_behalf_of",
             target: None,
         },
+        // The mock models no discounts: always empty, so expanding it is a no-op
+        // (calibration T.12 for an invoice's).
+        ExpandPath {
+            path: "discounts",
+            target: None,
+        },
         ExpandPath {
             path: "pending_setup_intent",
             target: None,

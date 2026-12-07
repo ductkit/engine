@@ -4,7 +4,9 @@
 //!   ordinal is later than the timeline's length when it was added: so only events created
 //!   at or after that simulated time, and never history (F.11).
 //! - New events are matched to the destinations when the world is locked (`scan`), before
-//!   any destination changes, so a change to a destination applies to later events only.
+//!   any destination changes, so a change to a destination applies to later events only:
+//!   a snapshot job keeps the `api_version` its destination had when it was matched, and is
+//!   rendered at it whenever its first attempt is sent.
 //!   A job's first attempt is due at `created + delivery_delay`, drawn in timeline order
 //!   from the destination's own stream `mock/webhooks/delivery-delay/{name}` (so adding or
 //!   removing a destination moves no other destination's delays), plus the reorder fault's
@@ -237,9 +239,14 @@ impl Delivery {
                     rank: dest.rank,
                     copy: 0,
                 };
-                let snapshot = dest.config.payload == PayloadFormat::Snapshot;
+                // The version is fixed now: a later change to the destination applies to
+                // later events only.
+                let version = match dest.config.payload {
+                    PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
+                    PayloadFormat::Thin => None,
+                };
                 let due = rec.created.plus(delay + decided.jitter);
-                self.queue.add(key, snapshot, due, n, decided.odds);
+                self.queue.add(key, version, due, n, decided.odds);
                 let event_id = dest.event_id(rec);
                 if !decided.jitter.is_zero() {
                     f.record(
@@ -256,7 +263,7 @@ impl Delivery {
                 if let Some(after) = decided.duplicate {
                     let dup = key.sibling();
                     self.queue
-                        .add(dup, snapshot, due.plus(after), n, decided.odds);
+                        .add(dup, version, due.plus(after), n, decided.odds);
                     f.record(
                         rec.created,
                         FaultKind::Duplicate,
@@ -482,9 +489,9 @@ impl Delivery {
 
     /// Starts the job's next attempt, taken from the queue (due at `due`), at `now`: its
     /// number is counted, and with `request` (a request goes out) its secrets, signature
-    /// faults and body are prepared. The body is rendered at the first attempt sent of the
-    /// job or its duplicate and kept for both and their retries; the signature faults are
-    /// drawn for the attempt.
+    /// faults and body are prepared. The body is rendered, at the version fixed when the event
+    /// was matched to the destination, at the first attempt sent of the job or its duplicate
+    /// and kept for both and their retries; the signature faults are drawn for the attempt.
     fn start(
         &mut self,
         world: &World,
@@ -496,11 +503,8 @@ impl Delivery {
         let dest = destination(&self.destinations, key.rank);
         let rec = &world.events()[key.ordinal as usize - 1];
         let pending = self.queue.pending_snapshot(key.ordinal);
-        let version = match dest.config.payload {
-            PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
-            PayloadFormat::Thin => None,
-        };
         let job = self.queue.job_mut(key).expect("a queued job exists");
+        let version = job.version;
         job.attempts += 1;
         let mut attempt = Attempt {
             key,

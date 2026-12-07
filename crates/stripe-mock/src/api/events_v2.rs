@@ -34,7 +34,7 @@ use crate::api::error::ApiError;
 use crate::api::gate::RenderedAt;
 use crate::api::list::decode;
 use crate::api::scope::Scope;
-use crate::events::render_thin;
+use crate::events::render_thin_api;
 use crate::faults::event_visibility::{Api, Key, Listing};
 use crate::handle::{Shared, Sim};
 
@@ -370,7 +370,7 @@ pub(crate) fn list(
                 .map(|first| url(Dir::Before, first));
             let data: Vec<Value> = page
                 .iter()
-                .map(|(r, _)| render_thin(world, r, true, false, version))
+                .map(|(r, _)| render_thin_api(world, r, version, shared.api_version))
                 .collect();
             Ok(json!({ "data": data, "next_page_url": next, "previous_page_url": previous }))
         })
@@ -404,7 +404,7 @@ pub(crate) fn retrieve(
         scope.resolve(world).and_then(|scope| {
             listing(shared, &sim, &scope)
                 .find(id)
-                .map(|(r, _)| render_thin(world, r, true, false, version))
+                .map(|(r, _)| render_thin_api(world, r, version, shared.api_version))
                 .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))
         })
     };

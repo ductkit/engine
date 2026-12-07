@@ -127,13 +127,15 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
 }
 
 /// The platform's own account as `GET /v1/account` serves it to the platform: a fixed
-/// Standard account with the platform's ID, created at the clock's start. Not an object of
+/// Standard account with the platform's ID, created at the world's beginning (the clock's
+/// start minus `history.duration`). Not an object of
 /// the truth: the platform is no account of its own scope.
 pub fn render_platform_account(view: &View) -> Value {
     let world = view.world;
     let platform = crate::types::account::Account {
         id: world.platform().as_str().to_owned(),
-        created: world.config.start,
+        // The world's beginning: before every object, history included.
+        created: world.began,
         email: Some("platform@example.com".to_owned()),
         country: "US".to_owned(),
         business_name: Some("Mock platform".to_owned()),

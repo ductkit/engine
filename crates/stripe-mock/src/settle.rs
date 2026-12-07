@@ -63,7 +63,7 @@
 //! step that queued it), and the quiet time, whose terms are capped by validation (a stale
 //! lag at most `MAX_STALE_LAG`, a visibility lag and a late tail each at most
 //! `MAX_EVENT_DELAY`, a reorder jitter at most `MAX_REORDER_WINDOW` after a drawn
-//! `delivery_delay`). The test with 3,000 subscriptions renewing over a day checks this.
+//! `delivery_delay` at most `MAX_DELIVERY_DELAY`). The test with 3,000 subscriptions renewing over a day checks this.
 //!
 //! **After `settle` returns** (each checked by `tests/settle.rs`):
 //!

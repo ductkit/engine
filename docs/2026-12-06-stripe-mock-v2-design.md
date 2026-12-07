@@ -512,7 +512,7 @@ The Rust handle is the only control surface. Its operations are defined as one e
 | flows | `run(scope, flow, params)` returning the cause; one typed constructor per flow |
 | accounts | `platform()`, `connect_account()`, `disconnect_account(id)`, `accounts()` |
 | webhooks | `add_destination`, `update_destination`, `remove_destination`, `rotate_secret`, `start_outage`, `end_outage`, `enable_destination`, `destination_status` |
-| config | `update_faults(...)`, `update_rates(...)`, `force_rate_limit(duration)` |
+| config | `update_faults(...)`, `update_rates(...)` (validated as `start` validates `rates`; refused, the old rates stay), `force_rate_limit(duration)` |
 | truth | `truth_log(version, range)`, `state(version)`, `object(version, key)`, `subscribe(version, filter)` |
 | logs | `event_timeline()`, `steps_taken()`, `delivery_log()`, `fault_log()` |
 | health | `validation_failures()` (empty without the `validate-payloads` feature), `driver_failure()` (wall mode) |
@@ -548,6 +548,8 @@ A Rust struct, validated as a whole at `start`; TOML loading is kept through ser
 A distribution (`latency`, `visibility_lag`, `delivery_delay`) is `{ Fixed = { ms } }` or `{ Lognormal = { median_ms, p99_ms, max_ms } }`; durations are strings such as `"250ms"`, `"90s"` or `"3d"`. In TOML the fault keys sit in their block (`[api]`, `[webhooks]`); in the Rust struct they are gathered in a `faults` field (`config.api.faults`, `config.webhooks.faults`, and `config.events`, which is all faults), the part `update_faults` changes at run time.
 
 Every fault defaults to off. **[C]** Distribution defaults follow v1's values.
+
+Bounds. Every value with no natural limit has one, a named constant in `config.rs` checked by `validate` (and, for `rates`, by `update_rates`), generous enough never to restrict a test: a generator rate (each `rates.*` flow rate, `accounts.connect_rate`, `disconnect_rate`) at most `MAX_RATE`, 360,000 an hour (100 a simulated second); a `rates.retry_schedule` entry at most a year; `webhooks.delivery_delay`'s cap at most an hour of simulated time, like the event delays, so that `settle` can wait it out; a `webhooks.retry_schedule` entry and `max_retry_duration` at most 30 days; `response_timeout` and `connect_timeout` at most 10 minutes of real time; `history.duration` at most 1,096 days and `history.scale` at most 1,000; `clock.start` no later than 9999-12-31T23:59:59.999Z, and the world's beginning (`clock.start` minus `history.duration`) no earlier than the Unix epoch; `clock.speed` at most 1,000,000; `accounts.initial` at most 100. `api.keys` holds at least one key and no empty one.
 
 ## 13. Fidelity
 

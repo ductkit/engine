@@ -152,8 +152,19 @@ pub fn schema_fields(v: ApiVersion, schema: &str) -> Vec<FieldInfo> {
         .collect()
 }
 
-/// An expandable field is an `anyOf` of an ID string and the object it refers to.
+/// An expandable field is an `anyOf` of an ID string and the object it refers to, or an
+/// array of such references (the `anyOf` and `x-expansionResources` then sit on `items`).
 fn is_expandable(prop: &Value) -> bool {
+    if prop["type"] == "array"
+        && let Some(items) = prop.get("items")
+    {
+        return is_reference(items);
+    }
+    is_reference(prop)
+}
+
+/// Whether `prop` is an ID string or the object it refers to.
+fn is_reference(prop: &Value) -> bool {
     if prop.get("x-expansionResources").is_some() {
         return true;
     }

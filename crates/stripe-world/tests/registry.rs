@@ -145,6 +145,22 @@ fn every_embedded_list_is_served_by_a_list() {
                 );
                 assert_eq!(sub.by, e.by, "{what}");
                 assert_eq!(sub.child_order, e.order, "{what}");
+            } else {
+                // The child's list filtered by the parent is the url, and lists the members
+                // in the embedded list's order, so that paging the url continues the
+                // embedded list.
+                let what = format!("{}.{}", d.object, e.field);
+                let path = &c.list.as_ref().unwrap().path;
+                assert_eq!(
+                    d.embedded_url(e, "x_1"),
+                    format!("{path}?{by}=x_1"),
+                    "{what}"
+                );
+                assert_eq!(
+                    c.list_order(&[(by.to_string(), "x_1".to_string())]),
+                    e.order,
+                    "{what}: the order of {path}?{by}="
+                );
             }
         }
     }

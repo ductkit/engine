@@ -515,7 +515,8 @@ fn an_account_renders_valid_with_its_field_presence_at_every_version() {
             }
         }
 
-        // The platform's own account: fixed, created at the clock's start.
+        // The platform's own account: fixed, created at the world's beginning (here the
+        // clock's start: no history).
         let own = render_platform_account(&w.view(platform(), v, w.truth_len()));
         assert_eq!(own["id"], platform().as_str());
         assert_eq!(own["created"], START.unix_seconds());
@@ -549,4 +550,28 @@ fn the_account_type_is_a_scope_object_with_no_events() {
             other.object
         );
     }
+}
+
+/// The platform's own account was created at the world's beginning: with history, before
+/// every history object.
+#[test]
+fn the_platform_account_predates_history() {
+    let day = std::time::Duration::from_secs(86_400);
+    let mut c = config(accounts(0, 0.0, 0.0), busy_rates());
+    c.history = Some(HistoryConfig {
+        duration: 2 * day,
+        scale: 1.0,
+    });
+    let w = World::new(c);
+    let view = w.view(platform(), ApiVersion::Endive, w.truth_len());
+    let own = render_platform_account(&view);
+    let began = START.minus(2 * day).unix_seconds();
+    assert_eq!(own["created"], began);
+    let earliest = w
+        .entries(0..w.truth_len())
+        .iter()
+        .map(|e| e.at.unix_seconds())
+        .min()
+        .unwrap();
+    assert!(own["created"].as_i64().unwrap() <= earliest);
 }

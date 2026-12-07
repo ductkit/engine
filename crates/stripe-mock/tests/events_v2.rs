@@ -575,3 +575,70 @@ async fn page_token_naming_no_listed_event_is_400() {
     let r = get(&m, &format!("/v2/core/events?page={token}")).await;
     assert_eq!(r.status(), 400);
 }
+
+/// At an account whose default version is older than an event type, a thin event read at a
+/// newer `Stripe-Version` names no snapshot event that `/v1/events/{id}` cannot retrieve:
+/// `snapshot_event` is left out for an event `/v1/events` does not serve.
+#[tokio::test]
+async fn snapshot_event_names_only_a_retrievable_event() {
+    use ductkit_stripe_mock::{Interval, ObjectType, Recurring};
+    let m = mock(Config::new(7, ApiVersion::Acacia)).await;
+    let p = m.platform();
+    let first = |flow, ty| {
+        m.run(&p, flow)
+            .unwrap()
+            .created
+            .into_iter()
+            .find(|k: &ductkit_stripe_mock::ObjectKey| k.ty == ty)
+            .unwrap()
+            .id
+    };
+    let product = create_product(&m, "Plan");
+    let price = first(
+        Flow::CreatePrice {
+            product,
+            unit_amount: 1000,
+            currency: "usd".into(),
+            recurring: Some(Recurring {
+                interval: Interval::Month,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let customer = create_customer(&m);
+    m.run(
+        &p,
+        Flow::StartSubscription {
+            customer,
+            items: vec![(price, 1)],
+            fail: Some(false),
+        },
+    )
+    .unwrap();
+    m.step(Duration::from_secs(60)).await.unwrap();
+    let endive = [("Stripe-Version", ApiVersion::Endive.as_str())];
+    let list = json(get_with(&m, "/v2/core/events?limit=100", &endive).await).await;
+    let items = list["data"].as_array().unwrap();
+    assert!(
+        items.iter().any(|e| e["type"] == "v1.invoice_payment.paid"),
+        "the invoice payment's thin event is listed"
+    );
+    for e in items {
+        let id = e["id"].as_str().unwrap();
+        let one = json(get_with(&m, &format!("/v2/core/events/{id}"), &endive).await).await;
+        for body in [e, &one] {
+            match body["snapshot_event"].as_str() {
+                Some(snap) => {
+                    let r = get(&m, &format!("/v1/events/{snap}")).await;
+                    assert_eq!(r.status(), 200, "{}: {snap}", e["type"]);
+                }
+                None => {
+                    assert!(body.get("snapshot_event").is_none(), "{}", e["type"]);
+                    assert_eq!(e["type"], "v1.invoice_payment.paid");
+                }
+            }
+        }
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

@@ -996,7 +996,7 @@ async fn operations_while_settled_are_typed_errors() {
     let wider = m.update_faults(|f| f.api.stale_read.max_lag = HOUR);
     assert!(matches!(wider, Err(MockError::Settled)), "{wider:?}");
     m.update_faults(|f| f.api.errors.p500 = 0.5).unwrap();
-    m.update_rates(Default::default());
+    m.update_rates(Default::default()).unwrap();
     assert!(m.is_settled());
     m.resume().await.unwrap();
     assert!(!m.is_settled());
@@ -1020,7 +1020,8 @@ async fn a_step_after_settle_pauses_and_resume_still_turns_activity_on() {
     m.update_rates(ductkit_stripe_mock::Rates {
         create_customer: 60.0,
         ..Default::default()
-    });
+    })
+    .unwrap();
     assert!(m.is_settled());
     let truth = m.truth_log(V, 0..u64::MAX).len();
     m.step(2 * DAY).await.unwrap();

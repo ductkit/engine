@@ -45,9 +45,9 @@ impl fmt::Display for ClockError {
         match self {
             ClockError::InThePast { now, target } => write!(
                 f,
-                "cannot move the clock into the past: it is {}, the target is {}",
+                "cannot move the clock into the past: it is {}, the target is {} ms since the epoch",
                 now.rfc3339_millis(),
-                target.rfc3339_millis()
+                target.0
             ),
             ClockError::TooFar { now, target } => write!(
                 f,

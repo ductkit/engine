@@ -250,3 +250,78 @@ async fn expanding_a_charge_balance_transaction_is_400() {
     }
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
+
+/// The arrays of references the mock always leaves empty or null (discounts, an invoice's
+/// account_tax_ids) expand as no-ops (calibration T.12), on retrieve and on lists.
+#[tokio::test]
+async fn expanding_an_always_empty_reference_array_is_a_no_op() {
+    use ductkit_stripe_mock::{Interval, ObjectType, Recurring};
+    let m = mock(config()).await;
+    let p = m.platform();
+    let first = |flow, ty| {
+        m.run(&p, flow)
+            .unwrap()
+            .created
+            .into_iter()
+            .find(|k: &ductkit_stripe_mock::ObjectKey| k.ty == ty)
+            .unwrap()
+            .id
+    };
+    let product = first(
+        Flow::CreateProduct {
+            name: "Plan".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = first(
+        Flow::CreatePrice {
+            product,
+            unit_amount: 1000,
+            currency: "usd".into(),
+            recurring: Some(Recurring {
+                interval: Interval::Month,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let customer = first(
+        Flow::CreateCustomer {
+            email: None,
+            name: None,
+        },
+        ObjectType::Customer,
+    );
+    let sub = first(
+        Flow::StartSubscription {
+            customer,
+            items: vec![(price, 1)],
+            fail: Some(false),
+        },
+        ObjectType::Subscription,
+    );
+    let invoice = json(get(&m, &format!("/v1/subscriptions/{sub}")).await).await["latest_invoice"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for path in [
+        format!("/v1/invoices/{invoice}?expand[]=discounts"),
+        format!("/v1/invoices/{invoice}?expand[]=account_tax_ids"),
+        format!("/v1/subscriptions/{sub}?expand[]=discounts"),
+        "/v1/invoices?expand[]=data.discounts".to_string(),
+        "/v1/subscriptions?expand[]=data.discounts".to_string(),
+        format!("/v1/subscription_items?subscription={sub}&expand[]=data.discounts"),
+        format!("/v1/invoices/{invoice}/lines?expand[]=data.discounts"),
+    ] {
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        let body = json(r).await;
+        let obj = if body["object"] == "list" {
+            body["data"][0].clone()
+        } else {
+            body
+        };
+        assert_eq!(obj["discounts"], serde_json::json!([]), "{path}");
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

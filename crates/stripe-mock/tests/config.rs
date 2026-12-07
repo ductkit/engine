@@ -256,3 +256,144 @@ async fn start_validates() {
     assert!(matches!(err, MockError::Config { ref key, .. } if key == "api.keys"));
     assert!(err.to_string().contains("api.keys"), "{err}");
 }
+
+/// `update_rates` validates with the same rules as `start`: a refused update leaves the old
+/// rates in force.
+#[tokio::test]
+async fn update_rates_refuses_what_start_refuses() {
+    let m = ductkit_stripe_mock::MockStripe::start(Config::new(1, ApiVersion::Endive))
+        .await
+        .unwrap();
+    let bad: Vec<(Rates, &str)> = vec![
+        (
+            Rates {
+                payment_failure_probability: 1.5,
+                ..Rates::default()
+            },
+            "rates.payment_failure_probability",
+        ),
+        (
+            Rates {
+                update_customer: f64::NAN,
+                ..Rates::default()
+            },
+            "rates.update_customer",
+        ),
+        (
+            Rates {
+                refund: -1.0,
+                ..Rates::default()
+            },
+            "rates.refund",
+        ),
+        (
+            Rates {
+                checkout: ductkit_stripe_mock::MAX_RATE * 2.0,
+                ..Rates::default()
+            },
+            "rates.checkout",
+        ),
+    ];
+    for (mut rates, key) in bad {
+        // Each refused update would otherwise create customers.
+        rates.create_customer = 3600.0;
+        match m.update_rates(rates) {
+            Err(MockError::Config { key: got, .. }) => assert_eq!(got, key),
+            other => panic!("expected a config error at {key}, got {other:?}"),
+        }
+    }
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    let state = m.state(ApiVersion::Endive);
+    assert!(
+        state
+            .keys()
+            .all(|k| k.ty != ductkit_stripe_mock::ObjectType::Customer),
+        "the old rates (all 0) stayed in force"
+    );
+    m.update_rates(Rates::default()).unwrap();
+}
+
+/// The bounds on config values that had none (spec 12.3): each refused just above its
+/// bound, and accepted at it.
+#[test]
+fn unbounded_values_are_bounded() {
+    use ductkit_stripe_mock::{
+        Distribution, MAX_CLOCK_START, MAX_DELIVERY_DELAY, MAX_DUNNING_DELAY, MAX_HISTORY_DURATION,
+        MAX_HISTORY_SCALE, MAX_HTTP_TIMEOUT, MAX_RATE, MAX_WEBHOOK_RETRY_DELAY, MIN_CLOCK_START,
+    };
+    let base = || Config::new(1, ApiVersion::Endive);
+    let ms = Duration::from_millis(1);
+    let fixed = |d: Duration| Distribution::Fixed {
+        ms: d.as_millis() as u64,
+    };
+    let mut c = base();
+    c.webhooks.delivery_delay = fixed(MAX_DELIVERY_DELAY + ms);
+    assert_eq!(invalid_key(c), "webhooks.delivery_delay");
+    let mut c = base();
+    c.webhooks.delivery_delay = Distribution::Lognormal {
+        median_ms: 10,
+        p99_ms: 100,
+        max_ms: MAX_DELIVERY_DELAY.as_millis() as u64 + 1,
+    };
+    assert_eq!(invalid_key(c), "webhooks.delivery_delay");
+    let mut c = base();
+    c.webhooks.retry_schedule = vec![ms, MAX_WEBHOOK_RETRY_DELAY + ms];
+    assert_eq!(invalid_key(c), "webhooks.retry_schedule[1]");
+    let mut c = base();
+    c.webhooks.max_retry_duration = MAX_WEBHOOK_RETRY_DELAY + ms;
+    assert_eq!(invalid_key(c), "webhooks.max_retry_duration");
+    let mut c = base();
+    c.webhooks.response_timeout = MAX_HTTP_TIMEOUT + ms;
+    assert_eq!(invalid_key(c), "webhooks.response_timeout");
+    let mut c = base();
+    c.webhooks.connect_timeout = MAX_HTTP_TIMEOUT + ms;
+    assert_eq!(invalid_key(c), "webhooks.connect_timeout");
+    let mut c = base();
+    c.history.duration = MAX_HISTORY_DURATION + ms;
+    assert_eq!(invalid_key(c), "history.duration");
+    for scale in [MAX_HISTORY_SCALE * 1.5, f64::INFINITY] {
+        let mut c = base();
+        c.history.scale = scale;
+        assert_eq!(invalid_key(c), "history.scale");
+    }
+    let mut c = base();
+    c.rates.create_customer = MAX_RATE * 1.01;
+    assert_eq!(invalid_key(c), "rates.create_customer");
+    let mut c = base();
+    c.accounts.connect_rate = MAX_RATE * 1.01;
+    assert_eq!(invalid_key(c), "accounts.connect_rate");
+    let mut c = base();
+    c.rates.retry_schedule = vec![MAX_DUNNING_DELAY + ms];
+    assert_eq!(invalid_key(c), "rates.retry_schedule[0]");
+    let mut c = base();
+    c.clock.start = SimTime(MAX_CLOCK_START.0 + 1);
+    assert_eq!(invalid_key(c), "clock.start");
+    let mut c = base();
+    c.clock.start = SimTime(MIN_CLOCK_START.0 - 1);
+    assert_eq!(invalid_key(c), "clock.start");
+    // The world's beginning, `start - history.duration`, is held to the same range.
+    let mut c = base();
+    c.clock.start = SimTime(MIN_CLOCK_START.0 + 1000);
+    c.history.duration = Duration::from_secs(2);
+    assert_eq!(invalid_key(c), "history.duration");
+    let mut c = base();
+    c.api.keys = vec!["sk_test_mock".into(), String::new()];
+    assert_eq!(invalid_key(c), "api.keys[1]");
+    // At the bounds: accepted.
+    let mut c = base();
+    c.webhooks.delivery_delay = fixed(MAX_DELIVERY_DELAY);
+    c.webhooks.retry_schedule = vec![MAX_WEBHOOK_RETRY_DELAY];
+    c.webhooks.max_retry_duration = MAX_WEBHOOK_RETRY_DELAY;
+    c.webhooks.response_timeout = MAX_HTTP_TIMEOUT;
+    c.webhooks.connect_timeout = MAX_HTTP_TIMEOUT;
+    c.history.duration = MAX_HISTORY_DURATION;
+    c.history.scale = MAX_HISTORY_SCALE;
+    c.rates.create_customer = MAX_RATE;
+    c.accounts.disconnect_rate = MAX_RATE;
+    c.rates.retry_schedule = vec![MAX_DUNNING_DELAY];
+    c.clock.start = MAX_CLOCK_START;
+    c.validate().unwrap();
+    let mut c = base();
+    c.clock.start = MIN_CLOCK_START;
+    c.validate().unwrap();
+}

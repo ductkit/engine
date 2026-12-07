@@ -17,8 +17,10 @@ mod truth;
 use std::fmt;
 
 pub use config::{
-    ApiConfig, ClockConfig, ClockMode, Config, DestinationConfig, MAX_INITIAL_ACCOUNTS, MAX_SPEED,
-    PayloadFormat, PayloadsConfig, WebhooksConfig,
+    ApiConfig, ClockConfig, ClockMode, Config, DestinationConfig, MAX_CLOCK_START,
+    MAX_DELIVERY_DELAY, MAX_DUNNING_DELAY, MAX_HISTORY_DURATION, MAX_HISTORY_SCALE,
+    MAX_HTTP_TIMEOUT, MAX_INITIAL_ACCOUNTS, MAX_RATE, MAX_SPEED, MAX_WEBHOOK_RETRY_DELAY,
+    MIN_CLOCK_START, PayloadFormat, PayloadsConfig, WebhooksConfig,
 };
 pub use delivery::{AttemptOutcome, DeliveryRecord, verify_signature};
 pub use ductkit_stripe_schema::ApiVersion;

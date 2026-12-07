@@ -47,6 +47,12 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "subscription",
             target: None,
         },
+        // The mock models no discounts: always empty, so expanding it is a no-op
+        // (calibration T.12 for an invoice's).
+        ExpandPath {
+            path: "discounts",
+            target: None,
+        },
         ExpandPath {
             path: "test_clock",
             target: None,

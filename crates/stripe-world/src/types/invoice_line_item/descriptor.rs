@@ -50,6 +50,12 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "subscription_item",
             target: Some(ObjectType::SubscriptionItem),
         },
+        // The mock models no discounts: always empty, so expanding it is a no-op
+        // (calibration T.12 for an invoice's).
+        ExpandPath {
+            path: "discounts",
+            target: None,
+        },
     ],
     // It goes with its draft or its invoice item; there is nothing to retrieve.
     delete: DeleteStyle::NotFound,

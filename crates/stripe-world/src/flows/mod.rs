@@ -24,6 +24,7 @@ use crate::types::price::Recurring;
 use crate::world::{Continued, StepRecord, World};
 use crate::write::{Announce, Evidence, Step};
 
+pub(crate) use catalog::claims as catalog_claims;
 pub(crate) use checkout::claims as checkout_claims;
 pub use customers::CustomerChange;
 pub use invoices::InvoiceOutcome;

@@ -3,9 +3,10 @@
 
 use super::{Ev, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
+use crate::tags::Claim;
 use crate::tags::Tag;
 use crate::truth::Origin;
-use crate::types::price::{Price, Recurring};
+use crate::types::price::{Interval, Price, Recurring};
 use crate::types::product::Product;
 use crate::write::Announce;
 
@@ -58,6 +59,31 @@ pub(crate) static CREATE_PRICE: FlowDecl = FlowDecl {
     name: "create_price",
     steps: &request("create", &[Ev::One("price.created")], A19),
 };
+
+/// A recurring price's longest interval, the refusal's evidence.
+const INTERVAL_LIMIT: Tag = Tag::Assumed(
+    "the vendored specs describe the limit for `POST /v1/plans` `interval_count` (\"Maximum of three years interval allowed (3 years, 36 months, or 156 weeks)\"), not for a price's `recurring.interval_count`; a day interval's limit (1,095 days), the refusal of 0 and the message are ours; not observed",
+);
+
+/// The catalog flows' claims besides their event orders.
+pub(crate) fn claims() -> Vec<Claim> {
+    vec![Claim {
+        area: "create_price",
+        what: "a recurring price whose interval_count is 0 or makes an interval longer than three years (36 months, 3 years, 156 weeks or 1,095 days) is refused before any write",
+        tag: INTERVAL_LIMIT,
+    }]
+}
+
+/// Whether `r`'s interval is at least one unit and at most three years.
+fn interval_allowed(r: &Recurring) -> bool {
+    let most = match r.interval {
+        Interval::Day => 1_095,
+        Interval::Week => 156,
+        Interval::Month => 36,
+        Interval::Year => 3,
+    };
+    (1..=most).contains(&r.interval_count)
+}
 
 pub(crate) static UPDATE_PRICE: FlowDecl = FlowDecl {
     name: "update_price",
@@ -142,6 +168,11 @@ pub(crate) fn create_price(
     recurring: Option<Recurring>,
 ) -> Result<(), FlowError> {
     run.live::<Product>(&product)?;
+    if recurring.as_ref().is_some_and(|r| !interval_allowed(r)) {
+        return Err(FlowError::Refused(
+            "a recurring interval must be at least 1 and at most three years",
+        ));
+    }
     let id = run.new_id(ObjectType::Price);
     let price = Price {
         id: id.clone(),

@@ -91,7 +91,8 @@ pub(crate) struct Paging {
 }
 
 impl Paging {
-    /// Takes `key` = `value` if it is a paging parameter (`created[..]` only `with_created`):
+    /// Takes `key` = `value` if it is a paging parameter (`created` and `created[..]` only
+    /// `with_created`):
     /// `Ok(true)` if taken, `Ok(false)` if `key` is no paging parameter.
     pub(crate) fn take(
         &mut self,
@@ -108,6 +109,13 @@ impl Paging {
             "limit" => self.limit = Some(integer()?),
             "starting_after" => self.after = Some(cursor(key, value)?),
             "ending_before" => self.before = Some(cursor(key, value)?),
+            // A bare integer means equality (calibration T.13; the specs type `created` as
+            // an integer or a range object).
+            "created" if with_created => {
+                let t = integer()?;
+                self.created.gte = Some(t);
+                self.created.lte = Some(t);
+            }
             "created[gt]" if with_created => self.created.gt = Some(integer()?),
             "created[gte]" if with_created => self.created.gte = Some(integer()?),
             "created[lt]" if with_created => self.created.lt = Some(integer()?),
@@ -320,7 +328,15 @@ pub(crate) fn page<'w>(
     for scope in &scopes {
         scope.check(view)?;
     }
-    page_of(world, view, d, p, view.all(d.ty), d.list_order(), &scopes)
+    page_of(
+        world,
+        view,
+        d,
+        p,
+        view.all(d.ty),
+        d.list_order(&p.filters),
+        &scopes,
+    )
 }
 
 /// One page of `objs` (all live objects of `d`'s type that the list may show, in creation

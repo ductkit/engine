@@ -437,10 +437,14 @@ impl MockStripe {
     }
 
     /// Replaces the generator's rates from now on; while activity is off (after `settle`),
-    /// from `resume` on.
-    pub fn update_rates(&self, rates: Rates) {
+    /// from `resume` on. The rates are validated as `start` validates `config.rates`
+    /// (`MockError::Config` names the key); refused, the old rates stay in force.
+    pub fn update_rates(&self, rates: Rates) -> Result<(), MockError> {
+        crate::config::check_rates(&rates)
+            .map_err(|(key, message)| MockError::Config { key, message })?;
         self.shared.lock().world.set_rates(rates);
         self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// The truth log's entries with `seq` in `range.start + 1..=range.end` (the convention

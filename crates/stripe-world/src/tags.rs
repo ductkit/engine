@@ -1,7 +1,8 @@
 //! Behaviour tags (spec 13.4): every behavioural claim says where it comes from.
 
 use crate::flows::{
-    checkout_claims, flow_decls, invoice_claims, payment_claims, subscription_claims,
+    catalog_claims, checkout_claims, flow_decls, invoice_claims, payment_claims,
+    subscription_claims,
 };
 
 /// The source of one behavioural claim.
@@ -40,6 +41,7 @@ pub fn claims() -> Vec<Claim> {
                 })
             })
         })
+        .chain(catalog_claims())
         .chain(payment_claims())
         .chain(invoice_claims())
         .chain(subscription_claims())

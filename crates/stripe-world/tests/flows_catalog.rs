@@ -413,3 +413,59 @@ fn price_field_presence_covers_the_schema() {
     .unwrap();
     presence_covers_the_schema(&w, ObjectType::Price, "price", &pr);
 }
+
+/// A recurring price's `interval_count` is refused, before any write, at 0 or when the
+/// interval would exceed three years (36 months, 156 weeks, 1,095 days).
+#[test]
+fn create_price_refuses_an_interval_over_three_years_or_zero() {
+    let mut w = world();
+    let p = product(&mut w);
+    let (len, events) = (w.truth_len(), w.events().len());
+    for (interval, count) in [
+        (Interval::Month, 0),
+        (Interval::Month, 37),
+        (Interval::Year, 4),
+        (Interval::Week, 157),
+        (Interval::Day, 1_096),
+        (Interval::Month, u32::MAX),
+    ] {
+        let got = run(
+            &mut w,
+            Flow::CreatePrice {
+                product: p.clone(),
+                unit_amount: 100,
+                currency: "usd".into(),
+                recurring: Some(Recurring {
+                    interval,
+                    interval_count: count,
+                }),
+            },
+        );
+        assert!(
+            matches!(got, Err(FlowError::Refused(_))),
+            "{interval:?} x {count}: {got:?}"
+        );
+    }
+    assert_eq!(w.truth_len(), len);
+    assert_eq!(w.events().len(), events);
+    for (interval, count) in [
+        (Interval::Month, 36),
+        (Interval::Year, 3),
+        (Interval::Week, 156),
+        (Interval::Day, 1_095),
+    ] {
+        run(
+            &mut w,
+            Flow::CreatePrice {
+                product: p.clone(),
+                unit_amount: 100,
+                currency: "usd".into(),
+                recurring: Some(Recurring {
+                    interval,
+                    interval_count: count,
+                }),
+            },
+        )
+        .unwrap();
+    }
+}

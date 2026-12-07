@@ -177,8 +177,8 @@ pub struct Embedded {
 pub struct ExpandPath {
     pub path: &'static str,
     /// The type the path expands to. `None`: Stripe can expand the field but the mock never
-    /// sets it (it always renders null), so the path is accepted as a no-op, with any
-    /// nested path under it unchecked.
+    /// sets it (it always renders null, or an empty array for an array of references), so
+    /// the path is accepted as a no-op, with any nested path under it unchecked.
     pub target: Option<ObjectType>,
 }
 
@@ -226,24 +226,35 @@ pub fn descriptor(ty: ObjectType) -> &'static TypeDescriptor {
 }
 
 impl TypeDescriptor {
-    /// The order of the type's list: its embedded list's when the list is the URL of one (it
-    /// requires the parent's ID), otherwise newest first.
-    pub fn list_order(&self) -> Order {
-        let Some(parent) = &self.parent else {
-            return Order::NewestFirst;
-        };
-        let serves_embedded = self
-            .list
-            .as_ref()
-            .is_some_and(|l| l.required.contains(&parent.field));
-        match descriptor(parent.ty)
-            .embedded
-            .iter()
-            .find(|e| e.child == self.ty)
-        {
-            Some(e) if serves_embedded => e.order,
-            _ => Order::NewestFirst,
+    /// The order of the type's list under the request's `filters`: when the list is the URL
+    /// of an embedded list (it requires the parent's ID, or the request filters by the field
+    /// the embedded list's URL names, such as `/v1/invoice_payments?invoice=`), the embedded
+    /// list's order, so that paging the URL continues the embedded list; otherwise newest
+    /// first.
+    pub fn list_order(&self, filters: &[(String, String)]) -> Order {
+        let filtered = |by: &str| filters.iter().any(|(k, _)| k == by);
+        for parent in REGISTRY {
+            // A sub-list of the parent serves the embedded list, in its own order.
+            if self.sublists.iter().any(|s| s.parent == parent.ty) {
+                continue;
+            }
+            for e in parent.embedded.iter().filter(|e| e.child == self.ty) {
+                let by = e.by.or_else(|| {
+                    self.parent
+                        .as_ref()
+                        .filter(|p| p.ty == parent.ty)
+                        .map(|p| p.field)
+                });
+                let required = by
+                    .is_some_and(|by| self.list.as_ref().is_some_and(|l| l.required.contains(&by)));
+                if let Some(by) = by
+                    && (required || filtered(by))
+                {
+                    return e.order;
+                }
+            }
         }
+        Order::NewestFirst
     }
 
     /// The URL of the list of the objects of the embedded list `e` of the object `id` of
