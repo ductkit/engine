@@ -14,16 +14,27 @@
 //!   neighbours (two events of one second but different milliseconds keep `created` order
 //!   on `/v2/`).
 //! - **Draws.** Per event, never per read: `draw` names each fault's stream by the event's
-//!   timeline ordinal, so the values are a pure function of the seed and the event, the same
-//!   for every read, both APIs, and every mock of the seed and the same handle calls.
+//!   scope and its place among that scope's events (from 1), so the values are a pure
+//!   function of the seed and the event's own scope's history, the same for every read, both
+//!   APIs, and every mock of the seed whatever other scopes do (as the request faults draw
+//!   per scope).
 //! - **Stored once.** An event's `visible_at` and tiebreak are drawn under the settings in
 //!   force when it was created and kept (`EventIndex`): changing the settings applies to
 //!   events created afterwards. Its order key is fixed with them, so a cursor never moves.
 //! - **Log.** When an event is stored: a `LateTail` record when its tail fired, and a
 //!   `Shuffle` record when it lists below an event of its scope created before it in its
 //!   second (or millisecond on `/v2/`), i.e. its position differs from timeline order. Once
-//!   per event, stamped with its `created`, in timeline order, whatever reads it. A plain lag
-//!   is not logged.
+//!   per event, in timeline order, whatever reads it, and before the call that created the
+//!   event returns (`EventIndex` says when events are stored). The stamp is the event's
+//!   `created`, raised, as every stamp, to the last record's when that is later: in virtual
+//!   mode it never is (a request's record is stamped with the world's time, which no later
+//!   event precedes); in wall mode a request can stamp the time real time has reached before
+//!   the world catches up, and an event the catch-up then creates is stamped with that time.
+//!   A plain lag is not logged.
+//! - **For `settle`.** `visible_at = created + lag + tail`, the lag's cap and the tail's `max`
+//!   each at most `MAX_EVENT_DELAY`, drawn and stored when the event is created: settling
+//!   must wait for the latest stored `visible_at` (`EventIndex::latest_visible_at`), not for
+//!   the delays the settings now in force allow, which may have been lowered since.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -139,12 +150,14 @@ impl EventsConfig {
     }
 }
 
-/// How an event's draws are named: `mock/events/<fault>/<ordinal>`, the ordinal being the
-/// event's position in the world's one timeline (from 1, every scope's events together).
-/// Each fault has its own name, so one fault's setting never changes another's draws, and
-/// the prefix is not the request faults' `mock/faults/`, so no event draw is a request's.
-fn draw(seed: u64, fault: &str, rec: &EventRecord) -> SimRng {
-    RngStreams::new(seed).stream(&format!("mock/events/{fault}/{}", rec.ordinal))
+/// How an event's draws are named: `mock/events/<fault>/<scope>/<n>`, `n` being the event's
+/// place among its own scope's events (from 1, counted by `EventIndex::scan`). Unique per
+/// event: one scope's events have distinct `n`, and the scope is in the name. Independent of
+/// other scopes: their events never change a scope's `n`. Each fault has its own name, so
+/// one fault's setting never changes another's draws, and the prefix is not the request
+/// faults' `mock/faults/`, so no event draw is a request's.
+fn draw(seed: u64, fault: &str, rec: &EventRecord, n: u64) -> SimRng {
+    RngStreams::new(seed).stream(&format!("mock/events/{fault}/{}/{n}", rec.scope.as_str()))
 }
 
 /// The draw names.
@@ -157,33 +170,41 @@ const TIEBREAK: &str = "tiebreak";
 /// event lists newest of its second (as in timeline order) and never below an earlier one.
 const UNSHUFFLED: u64 = u64::MAX;
 
-/// The event's lag and, if the tail fires for it, its tail, drawn under `cfg`.
-fn delays(cfg: &EventsConfig, seed: u64, rec: &EventRecord) -> (Duration, Option<Duration>) {
+/// The event's lag and, if the tail fires for it, its tail, drawn under `cfg`; `n` is its
+/// place in its scope.
+fn delays(
+    cfg: &EventsConfig,
+    seed: u64,
+    rec: &EventRecord,
+    n: u64,
+) -> (Duration, Option<Duration>) {
     let lag = cfg
         .visibility_lag
         .as_ref()
-        .map_or(Duration::ZERO, |d| d.sample(&mut draw(seed, LAG, rec)));
+        .map_or(Duration::ZERO, |d| d.sample(&mut draw(seed, LAG, rec, n)));
     let tail = cfg.late_tail.as_ref().and_then(|t| {
-        if !(t.probability > 0.0 && draw(seed, TAIL, rec).chance(t.probability)) {
+        if !(t.probability > 0.0 && draw(seed, TAIL, rec, n).chance(t.probability)) {
             return None;
         }
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        let length = draw(seed, TAIL_LENGTH, rec).range(ms(t.min)..=ms(t.max));
+        let length = draw(seed, TAIL_LENGTH, rec, n).range(ms(t.min)..=ms(t.max));
         Some(Duration::from_millis(length))
     });
     (lag, tail)
 }
 
-/// When the event is first listed under `cfg`: `created + lag (+ tail)`.
-pub(crate) fn visible_at(cfg: &EventsConfig, seed: u64, rec: &EventRecord) -> SimTime {
-    let (lag, tail) = delays(cfg, seed, rec);
+/// When the event, the `n`th of its scope, is first listed under `cfg`:
+/// `created + lag (+ tail)`.
+pub(crate) fn visible_at(cfg: &EventsConfig, seed: u64, rec: &EventRecord, n: u64) -> SimTime {
+    let (lag, tail) = delays(cfg, seed, rec, n);
     rec.created.plus(lag + tail.unwrap_or_default())
 }
 
-/// The event's place among the events of its `created` second (or millisecond) with the
-/// shuffle on: a uniform `u64`, the same for every read, both APIs and every mock of `seed`.
-pub(crate) fn tiebreak(seed: u64, rec: &EventRecord) -> u64 {
-    draw(seed, TIEBREAK, rec).range(0..=u64::MAX)
+/// The place of the event, the `n`th of its scope, among the events of its `created` second
+/// (or millisecond) with the shuffle on: a uniform `u64`, the same for every read, both APIs
+/// and every mock of `seed`.
+pub(crate) fn tiebreak(seed: u64, rec: &EventRecord, n: u64) -> u64 {
+    draw(seed, TIEBREAK, rec, n).range(0..=u64::MAX)
 }
 
 /// The events API a listing is for.
@@ -261,12 +282,18 @@ struct ScopeLists {
 /// sorted index rather than sorting the timeline.
 ///
 /// **When values are stored.** `scan` stores every event the world created since the last
-/// scan, under the settings in force; `Shared::lock` runs it each time the world is locked,
-/// right after the clock's catch-up, so before anything that lock's holder can observe (both
-/// event APIs, their retrieves, the handle's timeline, webhook delivery). The world creates
-/// events only while its lock is held, and `MockStripe::update_faults` takes the lock (so
-/// scans) before it puts new settings in place, under that same lock: every event is stored
-/// under the settings in force when it was created, whichever request first looks at it.
+/// scan, under the settings in force. It runs each time the world lock is taken
+/// (`Shared::lock`, right after the clock's catch-up, so before anything the holder can
+/// observe: both event APIs, their retrieves, the handle's timeline, webhook delivery) and
+/// each time it is released (`SimGuard`'s drop), so the events a call created (`run`, `step`,
+/// a pagination write) are stored, and their faults logged, before that call returns. The
+/// world creates events only while its lock is held, and `MockStripe::update_faults` takes
+/// the lock (so scans) before it puts new settings in place, under that same lock: every
+/// event is stored under the settings in force when it was created, whichever request first
+/// looks at it.
+///
+/// **Memory.** One `Stored` per event and both IDs of every event in `by_id`, never pruned
+/// (expired events stay): bounded by, and small beside, the world's own event store.
 pub(crate) struct EventIndex {
     seed: u64,
     /// By timeline ordinal, from 1.
@@ -274,6 +301,10 @@ pub(crate) struct EventIndex {
     /// Snapshot and thin IDs, to the event's ordinal.
     by_id: HashMap<String, u64>,
     scopes: HashMap<AccountId, ScopeLists>,
+    /// How many events each scope has: the next event's place in its scope, less one.
+    counts: HashMap<AccountId, u64>,
+    /// The latest `visible_at` stored.
+    latest_visible_at: Option<SimTime>,
 }
 
 impl EventIndex {
@@ -283,7 +314,17 @@ impl EventIndex {
             stored: Vec::new(),
             by_id: HashMap::new(),
             scopes: HashMap::new(),
+            counts: HashMap::new(),
+            latest_visible_at: None,
         }
+    }
+
+    /// The latest `visible_at` of the events stored so far; `None` before the first. Every
+    /// event is listed once the clock reaches it (unless it expired first): what `settle`
+    /// waits for.
+    #[cfg_attr(not(test), allow(dead_code))] // For `settle`, which is not built yet.
+    pub(crate) fn latest_visible_at(&self) -> Option<SimTime> {
+        self.latest_visible_at
     }
 
     /// Stores the events created since the last scan, under the event settings now in force,
@@ -301,9 +342,13 @@ impl EventIndex {
 
     fn store(&mut self, rec: &EventRecord, cfg: &EventsConfig, faults: &Faults) {
         debug_assert_eq!(rec.ordinal, self.stored.len() as u64 + 1);
-        let visible_at = visible_at(cfg, self.seed, rec);
+        let count = self.counts.entry(rec.scope.clone()).or_insert(0);
+        *count += 1;
+        let n = *count;
+        let visible_at = visible_at(cfg, self.seed, rec, n);
+        self.latest_visible_at = self.latest_visible_at.max(Some(visible_at));
         let tiebreak = if cfg.same_second_shuffle {
-            tiebreak(self.seed, rec)
+            tiebreak(self.seed, rec, n)
         } else {
             UNSHUFFLED
         };
@@ -330,7 +375,7 @@ impl EventIndex {
             0
         };
         // The draws again, for the record: they are pure, so they are the ones just used.
-        if let (lag, Some(tail)) = delays(cfg, self.seed, rec) {
+        if let (lag, Some(tail)) = delays(cfg, self.seed, rec, n) {
             faults.record(
                 rec.created,
                 FaultKind::LateTail,
@@ -401,8 +446,12 @@ impl EventIndex {
 ///
 /// Cost: a cursor or ID is found by a hash lookup; a page walks the scope's sorted keys from
 /// the bound, skipping the events not listed now or not matching the request's filters, and
-/// stops at the retention cutoff: `O(log n + walked)`, `walked` being the page plus what it
-/// skips. Nothing is sorted per request.
+/// stops at the retention cutoff: `O(log n + walked)`, `walked` being the page (and one more,
+/// to tell whether there is more) plus what it skips. A `/v2/` page with a cursor also walks
+/// the other side of it until the first matching event, for `previous_page_url`; with a
+/// selective filter (`types`, `object_id`) either walk can cross the scope's whole retention
+/// window. Nothing is sorted per request. The index (`EventIndex`) keeps both IDs of every
+/// event and is never pruned.
 pub(crate) struct Listing<'a> {
     world: &'a World,
     index: &'a EventIndex,
@@ -495,23 +544,29 @@ mod tests {
         sim.world.run(&scope, flow).unwrap();
     }
 
-    /// The draws are the world's named-stream hash under `mock/events/<fault>/<ordinal>`,
+    /// The draws are the world's named-stream hash under `mock/events/<fault>/<scope>/<n>`,
     /// pinned; each fault draws from its own stream, so turning the tail on leaves the lag
-    /// as it was.
+    /// as it was; the `n`th event of another scope draws differently.
     #[test]
     fn draws_are_pinned_and_each_fault_has_its_own() {
         let shared = Shared::new(&Config::new(7, ApiVersion::Endive));
         create(&shared);
         let rec = shared.lock().world.events()[0].clone();
         assert_eq!(rec.ordinal, 1);
-        let t = tiebreak(7, &rec);
+        let t = tiebreak(7, &rec, 1);
         assert_eq!(
             t,
             RngStreams::new(7)
-                .stream("mock/events/tiebreak/1")
+                .stream("mock/events/tiebreak/acct_1PlatformMock000/1")
                 .range(0..=u64::MAX)
         );
-        assert_ne!(t, tiebreak(8, &rec));
+        assert_ne!(t, tiebreak(8, &rec, 1));
+        assert_ne!(t, tiebreak(7, &rec, 2));
+        let elsewhere = EventRecord {
+            scope: AccountId::parse("acct_1Connected000001").unwrap(),
+            ..rec.clone()
+        };
+        assert_ne!(t, tiebreak(7, &elsewhere, 1));
         let lag = EventsConfig {
             visibility_lag: Some(Distribution::Lognormal {
                 median_ms: 200,
@@ -520,8 +575,9 @@ mod tests {
             }),
             ..EventsConfig::default()
         };
-        let lagged = visible_at(&lag, 7, &rec);
-        let mut rng = RngStreams::new(7).stream("mock/events/visibility_lag/1");
+        let lagged = visible_at(&lag, 7, &rec, 1);
+        let mut rng =
+            RngStreams::new(7).stream("mock/events/visibility_lag/acct_1PlatformMock000/1");
         let want = lag.visibility_lag.as_ref().unwrap().sample(&mut rng);
         assert_eq!(lagged, rec.created.plus(want));
         let tailed = EventsConfig {
@@ -533,11 +589,42 @@ mod tests {
             ..lag.clone()
         };
         assert_eq!(
-            visible_at(&tailed, 7, &rec),
+            visible_at(&tailed, 7, &rec, 1),
             lagged.plus(Duration::from_secs(60))
         );
         // Every fault off: listed at `created`, nothing drawn.
-        assert_eq!(visible_at(&EventsConfig::default(), 7, &rec), rec.created);
+        assert_eq!(
+            visible_at(&EventsConfig::default(), 7, &rec, 1),
+            rec.created
+        );
+    }
+
+    /// The index tracks the latest stored `visible_at`, under the settings each event was
+    /// created with: lowering the lag later does not lower it.
+    #[test]
+    fn latest_visible_at_is_the_latest_stored() {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        config.events.visibility_lag = Some(Distribution::Fixed { ms: 60_000 });
+        let shared = Shared::new(&config);
+        assert_eq!(shared.lock().events.latest_visible_at(), None);
+        let t0 = shared.lock().world.now();
+        create(&shared);
+        let first = Some(t0.plus(Duration::from_secs(60)));
+        assert_eq!(shared.lock().events.latest_visible_at(), first);
+        {
+            let sim = shared.lock();
+            let mut events = shared.faults.config();
+            events.events.visibility_lag = None;
+            shared.faults.install(events);
+            drop(sim);
+        }
+        shared
+            .lock()
+            .world
+            .advance_to(t0.plus(Duration::from_secs(1)))
+            .unwrap();
+        create(&shared);
+        assert_eq!(shared.lock().events.latest_visible_at(), first);
     }
 
     /// Retention cuts inside a second: `/v1/events` orders by whole seconds, and of two

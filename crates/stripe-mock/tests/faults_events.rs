@@ -701,12 +701,38 @@ async fn a_webhook_can_arrive_before_its_event_is_listed() {
 }
 
 /// With every event fault on, each scope lists only its own events, on both APIs and with
-/// every cursor, and another scope's event is never a cursor there.
+/// every cursor, and another scope's event is never a cursor, a retrieve or a page token
+/// there: checked while some events are not visible yet, and again once all are.
 #[tokio::test]
 async fn event_faults_keep_events_in_their_scope() {
     let mut c = config();
     c.accounts.initial = 2;
-    c.events = EventsConfig {
+    c.events = faulty();
+    let m = mock(c).await;
+    let scopes: Vec<AccountId> = m.accounts().into_iter().map(|a| a.id).collect();
+    for _ in 0..10 {
+        for s in &scopes {
+            customer_in(&m, s);
+            customer_in(&m, s);
+        }
+        m.step(SEC).await.unwrap();
+    }
+    let now = m.now();
+    let timeline = m.event_timeline();
+    assert!(
+        timeline.iter().any(|e| e.visible_at > now) && timeline.iter().any(|e| e.visible_at <= now),
+        "partly visible"
+    );
+    check_scopes(&m, &scopes).await;
+    m.step(5 * MINUTE).await.unwrap();
+    assert!(m.event_timeline().iter().all(|e| e.visible_at <= m.now()));
+    check_scopes(&m, &scopes).await;
+    assert_valid(&m);
+}
+
+/// Every event fault on: a lag, a late tail for a fifth of events, the shuffle.
+fn faulty() -> EventsConfig {
+    EventsConfig {
         visibility_lag: Some(Distribution::Lognormal {
             median_ms: 200,
             p99_ms: 5_000,
@@ -719,55 +745,260 @@ async fn event_faults_keep_events_in_their_scope() {
         }),
         same_second_shuffle: true,
         retention: 30 * DAY,
-    };
-    let m = mock(c).await;
-    let scopes: Vec<AccountId> = m.accounts().into_iter().map(|a| a.id).collect();
-    for _ in 0..10 {
-        for s in &scopes {
-            customer_in(&m, s);
-            customer_in(&m, s);
-        }
-        m.step(SEC).await.unwrap();
     }
-    m.step(5 * MINUTE).await.unwrap();
+}
+
+/// Request headers, owned.
+type Headers = Vec<(&'static str, String)>;
+
+/// The scope checks of `event_faults_keep_events_in_their_scope`, at the mock's time now.
+async fn check_scopes(m: &MockStripe, scopes: &[AccountId]) {
+    let now = m.now();
     let timeline = m.event_timeline();
     let platform = m.platform();
-    for s in &scopes {
-        let own: BTreeSet<String> = timeline
-            .iter()
-            .filter(|e| &e.scope == s)
-            .map(|e| e.id.clone())
-            .collect();
-        let (account, context) = if s == &platform {
+    let headers = |s: &AccountId| -> (Headers, Headers) {
+        if s == &platform {
             (vec![], vec![])
         } else {
             (
-                vec![("Stripe-Account", s.as_str())],
-                vec![("Stripe-Context", s.as_str())],
+                vec![("Stripe-Account", s.as_str().to_string())],
+                vec![("Stripe-Context", s.as_str().to_string())],
             )
-        };
-        let v1: BTreeSet<String> = v1_forward(&m, 3, &account).await.into_iter().collect();
+        }
+    };
+    // A page token of each scope, naming one of its listed events.
+    let mut tokens = Vec::new();
+    for s in scopes {
+        let (_, context) = headers(s);
+        let cs: Vec<(&str, &str)> = context.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let page = json(get_with(m, "/v2/core/events?limit=1", &cs).await).await;
+        let next = page["next_page_url"].as_str().expect("a second page");
+        tokens.push((s.clone(), next.to_string()));
+    }
+    for s in scopes {
+        let (account, context) = headers(s);
+        let hs: Vec<(&str, &str)> = account.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let cs: Vec<(&str, &str)> = context.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mine = |e: &&EventInfo| &e.scope == s && e.visible_at <= now;
+        let own: BTreeSet<String> = timeline.iter().filter(mine).map(|e| e.id.clone()).collect();
+        let v1: BTreeSet<String> = v1_forward(m, 3, &hs).await.into_iter().collect();
         assert_eq!(v1, own, "{s:?}");
         let own_thin: BTreeSet<String> = timeline
             .iter()
-            .filter(|e| &e.scope == s)
+            .filter(mine)
             .filter_map(|e| e.thin_id.clone())
             .collect();
-        let v2: BTreeSet<String> = v2_forward(&m, 3, &context)
-            .await
-            .iter()
-            .map(id_of)
-            .collect();
+        let v2: BTreeSet<String> = v2_forward(m, 3, &cs).await.iter().map(id_of).collect();
         assert_eq!(v2, own_thin, "{s:?}");
         for e in timeline.iter().filter(|e| &e.scope != s) {
             let url = format!("/v1/events?starting_after={}", e.id);
-            let r = get_with(&m, &url, &account).await;
+            let r = get_with(m, &url, &hs).await;
             assert_eq!(r.status(), 404, "{url} in {s:?}");
             let url = format!("/v1/events/{}", e.id);
-            assert_eq!(get_with(&m, &url, &account).await.status(), 404);
+            assert_eq!(get_with(m, &url, &hs).await.status(), 404);
+            if let Some(thin) = &e.thin_id {
+                let url = format!("/v2/core/events/{thin}");
+                let r = get_with(m, &url, &cs).await;
+                assert_eq!(r.status(), 404, "{url} in {s:?}");
+                assert_eq!(json(r).await["error"]["code"], "not_found");
+            }
+        }
+        for (owner, token) in &tokens {
+            let r = get_with(m, token, &cs).await;
+            if owner == s {
+                assert_eq!(r.status(), 200, "{s:?}'s own token");
+            } else {
+                assert_eq!(r.status(), 400, "{owner:?}'s token in {s:?}");
+                assert_eq!(json(r).await["error"]["code"], "invalid_fields");
+            }
         }
     }
+}
+
+/// An event's draws depend on its own scope's history only: with connected accounts busy in
+/// one mock and none in the other, the platform's events have the same `visible_at` and
+/// list in the same order, with every event fault on.
+#[tokio::test]
+async fn other_scopes_never_change_a_scopes_event_faults() {
+    let start = |initial: u32| async move {
+        let mut c = config();
+        c.accounts.initial = initial;
+        c.rates.create_customer = 60.0;
+        c.rates.update_customer = 60.0;
+        c.events = faulty();
+        let m = mock(c).await;
+        let platform = m.platform();
+        for i in 0..20 {
+            let id = customer(&m);
+            rename(&m, &id, &format!("n{i}"));
+        }
+        for s in m.accounts().iter().filter(|a| a.id != platform) {
+            customer_in(&m, &s.id);
+        }
+        m.step(30 * MINUTE).await.unwrap();
+        m
+    };
+    let alone = start(0).await;
+    let busy = start(2).await;
+    let platform_events = |m: &MockStripe| -> Vec<(String, SimTime, SimTime)> {
+        let p = m.platform();
+        m.event_timeline()
+            .into_iter()
+            .filter(|e| e.scope == p)
+            .map(|e| (e.id, e.created, e.visible_at))
+            .collect()
+    };
+    let (a, b) = (platform_events(&alone), platform_events(&busy));
+    assert!(a.len() > 60, "{}", a.len());
+    assert_eq!(a, b);
+    assert!(a.iter().any(|(_, c, v)| v > c), "some lag drawn");
+    assert!(
+        busy.event_timeline()
+            .iter()
+            .any(|e| e.scope != busy.platform()),
+        "the connected scopes made events"
+    );
+    // Listed in the same order, mid-way through some lags and after them.
+    assert_eq!(
+        v1_forward(&alone, 100, &[]).await,
+        v1_forward(&busy, 100, &[]).await
+    );
+    let thin_a: Vec<String> = v2_forward(&alone, 100, &[])
+        .await
+        .iter()
+        .map(id_of)
+        .collect();
+    let thin_b: Vec<String> = v2_forward(&busy, 100, &[])
+        .await
+        .iter()
+        .map(id_of)
+        .collect();
+    assert_eq!(thin_a, thin_b);
+    // The platform's event-fault records are the same.
+    let records = |m: &MockStripe| -> Vec<(FaultKind, String, SimTime)> {
+        let ids: BTreeSet<String> = platform_events(m)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        m.fault_log()
+            .into_iter()
+            .filter(|r| ids.contains(&r.subject))
+            .map(|r| (r.kind, r.subject, r.at))
+            .collect()
+    };
+    assert!(!records(&alone).is_empty());
+    assert_eq!(records(&alone), records(&busy));
+    assert_valid(&alone);
+    assert_valid(&busy);
+}
+
+/// Event faults are logged before the call that created the event returns, stamped with
+/// the event's `created`, and interleave with request faults in the same order in two
+/// identical runs.
+#[tokio::test]
+async fn event_faults_are_logged_by_the_creating_call_in_a_reproducible_order() {
+    let start = || async {
+        let mut c = config();
+        c.api.faults.errors.p500 = 0.5;
+        c.events.late_tail = Some(tail(MINUTE, 2 * MINUTE));
+        c.rates.create_customer = 600.0;
+        let m = mock(c).await;
+        for _ in 0..4 {
+            get(&m, "/v1/customers").await;
+        }
+        customer(&m);
+        // Nothing between the run and the read (`event_timeline` would lock the world): the
+        // record is already there.
+        let log = m.fault_log();
+        let e = last_event(&m);
+        let tails: Vec<_> = log
+            .iter()
+            .filter(|r| r.kind == FaultKind::LateTail)
+            .collect();
+        assert_eq!(tails.len(), 1, "{log:?}");
+        assert_eq!((&tails[0].subject, tails[0].at), (&e.id, e.created));
+        for _ in 0..4 {
+            get(&m, "/v1/customers").await;
+        }
+        // Events the generator creates inside a step are logged when the step returns.
+        m.step(5 * MINUTE).await.unwrap();
+        let tails = m
+            .fault_log()
+            .into_iter()
+            .filter(|r| r.kind == FaultKind::LateTail)
+            .count();
+        let timeline = m.event_timeline();
+        assert_eq!(tails, timeline.len());
+        m
+    };
+    let a = start().await;
+    let b = start().await;
+    let log = a.fault_log();
+    assert!(log.iter().any(|r| r.kind == FaultKind::Error500));
+    assert_eq!(log, b.fault_log());
+    // In virtual mode an event's record is stamped with its own `created`.
+    let timeline = a.event_timeline();
+    for r in log.iter().filter(|r| r.kind == FaultKind::LateTail) {
+        let e = timeline.iter().find(|e| e.id == r.subject).unwrap();
+        assert_eq!(r.at, e.created, "{r:?}");
+    }
+    assert!(timeline.iter().any(|e| e.created > timeline[0].created));
+    assert_valid(&a);
+}
+
+/// A page token naming a listed event at a position it does not have is refused with the
+/// v2 error, as a token naming no event.
+#[tokio::test]
+async fn a_page_token_at_the_wrong_position_is_refused() {
+    let m = mock(config()).await;
+    for _ in 0..3 {
+        customer(&m);
+    }
+    let page = json(get(&m, "/v2/core/events?limit=1").await).await;
+    let next = page["next_page_url"].as_str().unwrap().to_string();
+    assert_eq!(get(&m, &next).await.status(), 200);
+    let (path, rest) = next.split_once("page=page_").unwrap();
+    let (hex, tail) = rest.split_once('&').unwrap();
+    let cursor: Value = serde_json::from_slice(&unhex(hex)).unwrap();
+    assert!(
+        cursor["id"].is_string() && cursor["key"].is_object(),
+        "{cursor}"
+    );
+    for (field, value) in [("tiebreak", 7u64), ("ordinal", 1)] {
+        let mut wrong = cursor.clone();
+        wrong["key"][field] = value.into();
+        let url = format!(
+            "{path}page=page_{}&{tail}",
+            to_hex(&serde_json::to_vec(&wrong).unwrap())
+        );
+        let r = get(&m, &url).await;
+        assert_eq!(r.status(), 400, "{wrong}");
+        let body = json(r).await;
+        assert_eq!(body["error"]["code"], "invalid_fields", "{body}");
+        assert_eq!(
+            body["error"]["invalid_fields"][0]["field"], "page",
+            "{body}"
+        );
+        assert!(body["error"].get("type").is_none(), "{body}");
+    }
+    // Re-encoded unchanged, it still works.
+    let url = format!(
+        "{path}page=page_{}&{tail}",
+        to_hex(&serde_json::to_vec(&cursor).unwrap())
+    );
+    assert_eq!(get(&m, &url).await.status(), 200);
     assert_valid(&m);
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The event faults' draws are a pure function of the seed and the event: two mocks agree

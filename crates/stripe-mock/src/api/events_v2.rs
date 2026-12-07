@@ -328,19 +328,31 @@ pub(crate) fn list(
             };
             let wanted = |(r, _): &(&EventRecord, Key)| q.matches(r);
             let limit = q.limit;
-            let page: Vec<(&EventRecord, Key)> = match cursor {
-                None => listing.older(None).filter(wanted).take(limit).collect(),
-                Some((Dir::After, at)) => {
-                    listing.older(Some(at)).filter(wanted).take(limit).collect()
-                }
-                Some((Dir::Before, at)) => {
-                    let mut page: Vec<_> = listing.newer(at).filter(wanted).take(limit).collect();
-                    page.reverse();
-                    page
-                }
-            };
-            // A link where the list goes on past the page's last (older) or first (newer)
-            // event.
+            // The page, walked from the bound with one more event to tell whether the list
+            // goes on that way; the other way, it goes on if any matching event lies past the
+            // page's other end (none can without a cursor), found by an early-exit walk.
+            let (page, more_older, more_newer): (Vec<(&EventRecord, Key)>, bool, bool) =
+                match cursor {
+                    None => {
+                        let (page, more) = take(listing.older(None).filter(wanted), limit);
+                        (page, more, false)
+                    }
+                    Some((Dir::After, at)) => {
+                        let (page, more) = take(listing.older(Some(at)).filter(wanted), limit);
+                        let newer = page
+                            .first()
+                            .is_some_and(|(_, first)| listing.newer(*first).any(|e| wanted(&e)));
+                        (page, more, newer)
+                    }
+                    Some((Dir::Before, at)) => {
+                        let (mut page, more) = take(listing.newer(at).filter(wanted), limit);
+                        page.reverse();
+                        let older = page.last().is_some_and(|(_, last)| {
+                            listing.older(Some(*last)).any(|e| wanted(&e))
+                        });
+                        (page, older, more)
+                    }
+                };
             let url = |dir, (r, at): &(&EventRecord, Key)| {
                 q.page_url(
                     dir,
@@ -350,11 +362,11 @@ pub(crate) fn list(
             };
             let next = page
                 .last()
-                .filter(|(_, at)| listing.older(Some(*at)).any(|e| wanted(&e)))
+                .filter(|_| more_older)
                 .map(|last| url(Dir::After, last));
             let previous = page
                 .first()
-                .filter(|(_, at)| listing.newer(*at).any(|e| wanted(&e)))
+                .filter(|_| more_newer)
                 .map(|first| url(Dir::Before, first));
             let data: Vec<Value> = page
                 .iter()
@@ -364,6 +376,14 @@ pub(crate) fn list(
         })
     };
     respond(body)
+}
+
+/// The first `limit` of `items`, and whether there were more (one more is taken to tell).
+fn take<T>(items: impl Iterator<Item = T>, limit: usize) -> (Vec<T>, bool) {
+    let mut page: Vec<T> = items.take(limit + 1).collect();
+    let has_more = page.len() > limit;
+    page.truncate(limit);
+    (page, has_more)
 }
 
 /// `GET /v2/core/events/{id}`: 404 for an event not listed now (not visible yet, or

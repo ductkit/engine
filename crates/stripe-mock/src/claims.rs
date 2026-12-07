@@ -722,12 +722,12 @@ fn event_fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.events",
-            "the lag, the late tail and the tiebreak are drawn per event from streams named by the fault and the event's timeline ordinal, under the settings in force when the event was created, and kept: a settings change applies to later events only",
+            "the lag, the late tail and the tiebreak are drawn per event from streams named by the fault, the event's scope and its place among that scope's events, under the settings in force when the event was created, and kept: other scopes' activity never changes a scope's draws, and a settings change applies to later events only",
             Tag::Assumed("the mock's own determinism rule (spec 10)"),
         ),
         claim(
             "faults.events",
-            "the fault log records a late tail, and a shuffle that lists an event below one of its scope created before it in its second (or millisecond on /v2/), once per event, subject its event ID, stamped with its created; a plain lag is not logged",
+            "the fault log records a late tail, and a shuffle that lists an event below one of its scope created before it in its second (or millisecond on /v2/), once per event, subject its event ID, before the call that created the event returns; stamped with the event's created, raised to the last record's stamp when that is later (only in wall mode, after a request stamped a time the world had not caught up to); a plain lag is not logged",
             Tag::Assumed("the mock's own record (spec 10)"),
         ),
     ]

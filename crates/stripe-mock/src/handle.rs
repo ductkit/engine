@@ -74,11 +74,14 @@ pub(crate) struct Sim {
 }
 
 /// The locked world. Whatever was written while it was held is published to the truth
-/// subscribers when it is released, so no writer can forget to.
+/// subscribers when it is released, and the events created while it was held are stored and
+/// their faults logged (`EventIndex::scan`), so no writer can forget to.
 pub(crate) struct SimGuard<'a> {
     sim: MutexGuard<'a, Sim>,
     /// The truth length up to which the subscribers have been sent the changes.
     published: u64,
+    /// The fault settings the events are stored under, and the log they go to.
+    faults: &'a Faults,
 }
 
 impl SimGuard<'_> {
@@ -107,9 +110,12 @@ impl DerefMut for SimGuard<'_> {
 
 impl Drop for SimGuard<'_> {
     fn drop(&mut self) {
-        // A panic while the lock was held poisons the world; publish nothing from it.
+        // A panic while the lock was held poisons the world; publish and store nothing from
+        // it, and do nothing that could panic a second time while unwinding.
         if !std::thread::panicking() {
             self.publish();
+            let Sim { world, events, .. } = &mut *self.sim;
+            events.scan(world, self.faults);
         }
     }
 }
@@ -194,7 +200,11 @@ impl Shared {
             panic!("the mock's world is poisoned: a panic while it was locked may have left it half-written")
         });
         let published = sim.world.truth_len();
-        let mut guard = SimGuard { sim, published };
+        let mut guard = SimGuard {
+            sim,
+            published,
+            faults: &self.faults,
+        };
         let Sim {
             world,
             clock,
