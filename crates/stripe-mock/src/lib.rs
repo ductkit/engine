@@ -45,6 +45,9 @@ pub enum MockError {
     NotSettled,
     /// The world is settled; the operation needs it running.
     Settled,
+    /// The wall-mode delivery driver panicked (its message): webhook attempts no longer go
+    /// out in the background, so `step` and `advance_to` refuse to run.
+    Driver(String),
     Io(std::io::Error),
 }
 
@@ -59,6 +62,7 @@ impl fmt::Display for MockError {
             MockError::Clock(e) => write!(f, "clock error: {e}"),
             MockError::NotSettled => f.write_str("the mock is not settled"),
             MockError::Settled => f.write_str("the mock is settled"),
+            MockError::Driver(m) => write!(f, "the wall-mode delivery driver panicked: {m}"),
             MockError::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -70,7 +74,10 @@ impl std::error::Error for MockError {
             MockError::Flow(e) => Some(e),
             MockError::Clock(e) => Some(e),
             MockError::Io(e) => Some(e),
-            MockError::Config { .. } | MockError::NotSettled | MockError::Settled => None,
+            MockError::Config { .. }
+            | MockError::NotSettled
+            | MockError::Settled
+            | MockError::Driver(_) => None,
         }
     }
 }

@@ -33,6 +33,9 @@ pub(crate) async fn advance(
     target: impl FnOnce(SimTime) -> SimTime,
     anchor: bool,
 ) -> Result<(), MockError> {
+    if let Some(failure) = shared.driver_failure() {
+        return Err(MockError::Driver(failure));
+    }
     let _turn = shared.stepping.lock().await;
     let t = {
         let sim = shared.lock();
@@ -105,9 +108,14 @@ impl OutAttempt<'_> {
 }
 
 impl Drop for OutAttempt<'_> {
+    /// Never panics: it may run while a panic unwinds (a payload refused by validation, say),
+    /// and a second panic would abort the process. On a poisoned world the attempt is not
+    /// put back; nothing can read that world any more.
     fn drop(&mut self) {
-        if let Some(a) = self.attempt.take() {
-            self.shared.lock().delivery.unsend(&a);
+        if let Some(a) = self.attempt.take()
+            && let Some(mut sim) = self.shared.lock_if_sound()
+        {
+            sim.delivery.unsend(&a);
         }
     }
 }
@@ -116,22 +124,51 @@ impl Drop for OutAttempt<'_> {
 /// real time through `speed`), or until woken by a handle call, then advances to the
 /// clock's current time. It shares `advance`'s turn with `step` and `advance_to`, so never
 /// overlaps them. It ends when `stop` fires or is dropped.
-pub(crate) fn spawn_wall_driver(shared: Arc<Shared>, speed: f64, mut stop: oneshot::Receiver<()>) {
+///
+/// If it panics, the panic hook prints the panic as for any task, and a watcher keeps the
+/// message in `Shared::driver_failure`: from then on `step` and `advance_to` return
+/// `MockError::Driver` rather than run as if attempts still went out in the background.
+pub(crate) fn spawn_wall_driver(shared: Arc<Shared>, speed: f64, stop: oneshot::Receiver<()>) {
+    let driver = tokio::spawn(drive(shared.clone(), speed, stop));
     tokio::spawn(async move {
-        loop {
-            let wait = next_wait(&shared, speed);
-            tokio::select! {
-                _ = &mut stop => return,
-                _ = shared.wake.notified() => {}
-                _ = tokio::time::sleep(wait) => {}
-            }
-            tokio::select! {
-                _ = &mut stop => return,
-                // To now: only the time limit can refuse it, and then there is nothing to do.
-                _ = advance(&shared, |now| now, false) => {}
-            }
+        if let Err(e) = driver.await
+            && e.is_panic()
+        {
+            let message = panic_message(e.into_panic());
+            *shared
+                .driver_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(message);
         }
     });
+}
+
+/// The text of a panic payload.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(s) => s.to_string(),
+            Err(_) => "a panic with a payload that is not text".to_string(),
+        },
+    }
+}
+
+/// The wall-mode driver's loop.
+async fn drive(shared: Arc<Shared>, speed: f64, mut stop: oneshot::Receiver<()>) {
+    loop {
+        let wait = next_wait(&shared, speed);
+        tokio::select! {
+            _ = &mut stop => return,
+            _ = shared.wake.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+        tokio::select! {
+            _ = &mut stop => return,
+            // To now: only the time limit can refuse it, and then there is nothing to do.
+            _ = advance(&shared, |now| now, false) => {}
+        }
+    }
 }
 
 /// The real time until the next due world task or attempt, at `speed` simulated seconds per
@@ -190,3 +227,85 @@ fn validate(shared: &Shared, a: &Attempt) {
 
 #[cfg(not(feature = "validate-payloads"))]
 fn validate(_: &Shared, _: &Attempt) {}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use ductkit_stripe_schema::ApiVersion;
+
+    use super::*;
+    use crate::config::{ClockMode, DestinationConfig, PayloadFormat};
+    use crate::{Config, Flow};
+
+    /// A world with one destination and one event, its attempt due now.
+    fn config() -> Config {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        config.destinations.push(DestinationConfig {
+            name: "a".to_string(),
+            url: "http://127.0.0.1:9/a".to_string(),
+            payload: PayloadFormat::Snapshot,
+            enabled_events: vec!["*".to_string()],
+            secret: "whsec_test".to_string(),
+            api_version: None,
+            connect: false,
+            events_from: Vec::new(),
+        });
+        config
+    }
+
+    /// An attempt out when the world lock is poisoned: dropping it must not panic, as the
+    /// drop may run while a panic unwinds, and a second panic aborts the process.
+    #[test]
+    fn an_out_attempt_dropped_on_a_poisoned_world_does_not_panic() {
+        let shared = Shared::new(&config());
+        {
+            let mut sim = shared.lock();
+            let scope = sim.world.platform().clone();
+            let flow = Flow::CreateCustomer {
+                email: None,
+                name: None,
+            };
+            sim.world.run(&scope, flow).unwrap();
+        }
+        let attempt = {
+            // Locking again matches the new event to the destination.
+            let mut sim = shared.lock();
+            let Sim {
+                world, delivery, ..
+            } = &mut *sim;
+            let now = world.now();
+            delivery.prepare(world, now).expect("an attempt is due")
+        };
+        shared.poison();
+        let out = OutAttempt {
+            shared: &shared,
+            attempt: Some(attempt),
+        };
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(out)));
+        assert!(dropped.is_ok(), "dropping the attempt panicked");
+    }
+
+    /// The wall driver dies on a panic (here the poisoned world it locks): the failure is
+    /// kept, and the next advance reports it instead of running without a driver.
+    #[tokio::test]
+    async fn a_panicked_wall_driver_is_reported_by_the_next_advance() {
+        let mut config = config();
+        config.clock.mode = ClockMode::Wall;
+        let shared = Arc::new(Shared::new(&config));
+        shared.poison();
+        let (_stop, stopped) = oneshot::channel();
+        spawn_wall_driver(shared.clone(), 1.0, stopped);
+        let start = std::time::Instant::now();
+        while shared.driver_failure().is_none() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let failure = shared.driver_failure().expect("the driver's panic is kept");
+        assert!(failure.contains("poisoned"), "{failure}");
+        let err = advance(&shared, |now| now, true).await.unwrap_err();
+        assert!(
+            matches!(&err, MockError::Driver(m) if m == &failure),
+            "{err:?}"
+        );
+    }
+}

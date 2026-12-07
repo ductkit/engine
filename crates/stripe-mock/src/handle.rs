@@ -52,6 +52,9 @@ pub(crate) struct Shared {
     pub(crate) stepping: tokio::sync::Mutex<()>,
     /// Wakes the wall-mode delivery driver after a handle call changed what is due.
     pub(crate) wake: tokio::sync::Notify,
+    /// The panic message of the wall-mode delivery driver, once it died: `step` and
+    /// `advance_to` report it from then on.
+    pub(crate) driver_failure: Mutex<Option<String>>,
 }
 
 /// The world, its clock, the truth subscribers and webhook delivery, behind one lock.
@@ -142,16 +145,41 @@ impl Shared {
                 .expect("an HTTP client builds"),
             stepping: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
+            driver_failure: Mutex::new(None),
         }
+    }
+
+    /// Poisons the world lock, as a panic while it was held would.
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _sim = self.sim.lock().unwrap();
+            std::panic::resume_unwind(Box::new("poisoning the world on purpose"));
+        }));
+        assert!(self.sim.is_poisoned());
+    }
+
+    /// The wall-mode driver's panic message, if it died.
+    pub(crate) fn driver_failure(&self) -> Option<String> {
+        self.driver_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The world, with the clock caught up (wall mode), the catch-up's changes published,
     /// and every event matched to the webhook destinations. A panic while the lock was held
     /// may have left the world half-written, so a poisoned lock is fatal.
     pub(crate) fn lock(&self) -> SimGuard<'_> {
-        let sim = self.sim.lock().unwrap_or_else(|_| {
+        self.lock_if_sound().unwrap_or_else(|| {
             panic!("the mock's world is poisoned: a panic while it was locked may have left it half-written")
-        });
+        })
+    }
+
+    /// `lock`, or `None` where the lock is poisoned: for code that must not panic, such as a
+    /// drop guard that may run while a panic unwinds.
+    pub(crate) fn lock_if_sound(&self) -> Option<SimGuard<'_>> {
+        let sim = self.sim.lock().ok()?;
         let published = sim.world.truth_len();
         let mut guard = SimGuard { sim, published };
         let Sim {
@@ -163,7 +191,7 @@ impl Shared {
         clock.catch_up(world);
         delivery.scan(world);
         guard.publish();
-        guard
+        Some(guard)
     }
 
     /// The next `Request-Id`.
