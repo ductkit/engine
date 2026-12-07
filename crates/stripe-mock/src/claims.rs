@@ -121,8 +121,15 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "on /v1/ a repeated paging parameter or created bound (limit, starting_after, ending_before, created[gt]) takes its last value; a repeated filter applies every value, so two different values list nothing",
+            "on /v1/ a repeated paging parameter (limit, starting_after, ending_before) takes its last value; a repeated filter applies every value, so two different values list nothing",
             Tag::Assumed("Stripe's answer to a repeated v1 query parameter is unchecked"),
+        ),
+        claim(
+            "rest.list",
+            "on /v1/ every created bound given is kept, in any order: repeated bounds and a bare created= mixed with created[gt|gte|lt|lte] intersect (the larger lower bound, the smaller upper bound)",
+            Tag::Assumed(
+                "T.13 read a bare created= alone; Stripe's answer to repeated bounds and to a bare value mixed with brackets was not observed",
+            ),
         ),
         claim(
             "rest.list",

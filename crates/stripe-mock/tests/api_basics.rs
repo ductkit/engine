@@ -1073,9 +1073,10 @@ async fn invoice_payments_are_not_served_at_acacia() {
     assert_valid(&m);
 }
 
-/// A repeated /v1/ list parameter: a paging parameter or a `created` bound takes its last
-/// value; a repeated filter applies each value, so two different values list nothing. An
-/// empty filter value (`email=`) is 400 naming the filter.
+/// A repeated /v1/ list parameter: a paging parameter takes its last value; repeated
+/// `created` bounds intersect, in either order, also with a bare `created=`; a repeated
+/// filter applies each value, so two different values list nothing. An empty filter value
+/// (`email=`) is 400 naming the filter.
 #[tokio::test]
 async fn repeated_list_parameters_and_an_empty_email() {
     let m = mock(config()).await;
@@ -1093,8 +1094,24 @@ async fn repeated_list_parameters_and_an_empty_email() {
     assert_eq!(ids(&body), vec![b.clone(), a.clone()]);
     let body = json(get(&m, "/v1/customers?limit=2&limit=1").await).await;
     assert_eq!(ids(&body), vec![b.clone()]);
+    // The larger lower bound first: under "the last value wins" this would list both.
+    let body = json(get(&m, "/v1/customers?created[gt]=99999999999&created[gt]=0").await).await;
+    assert_eq!(ids(&body), Vec::<String>::new());
     let body = json(get(&m, "/v1/customers?created[gt]=0&created[gt]=99999999999").await).await;
     assert_eq!(ids(&body), Vec::<String>::new());
+    // `/v1/events` too: a bare `created=` after a larger lower bound does not lower it.
+    let b_created = json(get(&m, &format!("/v1/customers/{b}")).await).await["created"]
+        .as_i64()
+        .unwrap();
+    let at_b = json(get(&m, &format!("/v1/events?created={b_created}")).await).await;
+    assert!(!ids(&at_b).is_empty());
+    for query in [
+        format!("created[gte]={}&created={b_created}", b_created + 1),
+        format!("created={b_created}&created[gte]={}", b_created + 1),
+    ] {
+        let body = json(get(&m, &format!("/v1/events?{query}")).await).await;
+        assert_eq!(ids(&body), Vec::<String>::new(), "{query}");
+    }
     let body = json(get(&m, "/v1/customers?email=a@example.com&email=a@example.com").await).await;
     assert_eq!(ids(&body), vec![a.clone()]);
     let body = json(get(&m, "/v1/customers?email=a@example.com&email=b@example.com").await).await;
