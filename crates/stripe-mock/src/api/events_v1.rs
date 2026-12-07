@@ -2,7 +2,11 @@
 //!
 //! - Events are rendered at the config's API version whatever the request's
 //!   `Stripe-Version` names (D.5); the gate still refuses an unsupported one.
-//! - Newest first by `created` in whole seconds, ties by timeline ordinal, later first.
+//! - Newest first by `created` in whole seconds, ties by timeline ordinal, later first; with
+//!   `events.same_second_shuffle`, ties by a drawn tiebreak (`event_visibility.rs`).
+//! - Listed: visible (`visible_at` passed) and inside retention. A cursor is a position in
+//!   that order; one naming an event not listed now (not visible yet, expired, another
+//!   scope's) is 404 as an unknown one, and so is its retrieve.
 //! - Filters: `type` or `types[]` (at most 20; a trailing `*` matches a prefix; both together
 //!   is 400, E.4), `created`, `delivery_success`. Paging as every list (`api/list.rs`).
 //! - `pending_webhooks`: the snapshot destinations that take the event and have not
@@ -17,21 +21,20 @@
 //! - Malformed patterns are 400 (assumed): an empty `type` or `types[]` value, a `*`
 //!   anywhere but the end, a repeated `type`.
 
-use std::cmp::Reverse;
-
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use ductkit_stripe_world::{AccountId, EventRecord, World};
+use ductkit_stripe_world::{AccountId, EventRecord};
 use serde_json::{Value, json};
 
 use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::RenderedAt;
-use crate::api::list::{Created, Cursor, Paging, cut, decode};
+use crate::api::list::{Created, Cursor, Paging, decode};
 use crate::api::scope::Scope;
 use crate::delivery::Delivery;
-use crate::events::{is_listed, render_snapshot, served_at};
-use crate::handle::Shared;
+use crate::events::render_snapshot;
+use crate::faults::event_visibility::{Api, Key, Listing};
+use crate::handle::{Shared, Sim};
 
 /// The most types `types[]` takes.
 const MAX_TYPES: usize = 20;
@@ -168,25 +171,17 @@ fn refuse_expand(pairs: Vec<(String, String)>) -> Result<Vec<(String, String)>, 
     }
 }
 
-/// The list order's key: newest first is this key descending.
-fn order_key(rec: &EventRecord) -> (i64, u64) {
-    (rec.created.unix_seconds(), rec.ordinal)
-}
-
-/// The events served at the config's version: the scope's, listed now, that the version
-/// can show (`served_at`). Listing, cursors and retrieve all read through this.
-fn listed<'w>(
-    world: &'w World,
-    shared: &Shared,
-    scope: &AccountId,
-) -> impl Iterator<Item = &'w EventRecord> + use<'w> {
-    let now = world.now();
-    let version = shared.api_version;
-    let scope = scope.clone();
-    world
-        .events()
-        .iter()
-        .filter(move |r| r.scope == scope && is_listed(r, now) && served_at(r, version))
+/// The events `/v1/events` lists in `scope` now (`event_visibility.rs`): visible, inside
+/// retention, and shown at the config's version (`served_at`). Listing, cursors and
+/// retrieve all read through this.
+fn listing<'a>(shared: &Shared, sim: &'a Sim, scope: &AccountId) -> Listing<'a> {
+    let retention = shared.faults.events_config().retention;
+    sim.events.listing(
+        &sim.world,
+        scope,
+        Api::Snapshot(shared.api_version),
+        retention,
+    )
 }
 
 /// `GET /v1/events`.
@@ -198,38 +193,55 @@ pub(crate) fn list(shared: &Shared, scope: &Scope, query: Option<&str>) -> Respo
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let (world, delivery) = (&sim.world, &sim.delivery);
-        let scope = scope.resolve(world);
-        let bound = scope.and_then(|scope| match &params.cursor {
-            None => Ok((scope, None)),
-            Some(c) => {
-                let (param, id) = c.param_and_id();
-                listed(world, shared, &scope)
-                    .find(|r| r.id == id)
-                    .map(|r| Some((c, order_key(r))))
-                    .ok_or_else(|| ApiError::resource_missing("notification", id, param))
-                    .map(|bound| (scope, bound))
-            }
-        });
-        bound.map(|(scope, bound)| {
-            let mut events: Vec<&EventRecord> = listed(world, shared, &scope)
-                .filter(|r| params.matches(r, delivery))
-                .collect();
-            events.sort_by_key(|r| Reverse(order_key(r)));
-            let (page, has_more) = cut(events, |r| order_key(r), bound, params.limit);
+        scope.resolve(world).and_then(|scope| {
+            let listing = listing(shared, &sim, &scope);
+            let bound = match &params.cursor {
+                None => None,
+                Some(c) => {
+                    let (param, id) = c.param_and_id();
+                    let (_, key) = listing
+                        .find(id)
+                        .ok_or_else(|| ApiError::resource_missing("notification", id, param))?;
+                    Some((c, key))
+                }
+            };
+            let wanted = |(r, _): &(&EventRecord, Key)| params.matches(r, delivery);
+            let limit = params.limit;
+            let (page, has_more) = match bound {
+                Some((Cursor::EndingBefore(_), key)) => {
+                    // The page just before the cursor: the `limit` nearest newer events.
+                    let (mut page, has_more) = take(listing.newer(key).filter(wanted), limit);
+                    page.reverse();
+                    (page, has_more)
+                }
+                Some((Cursor::StartingAfter(_), key)) => {
+                    take(listing.older(Some(key)).filter(wanted), limit)
+                }
+                None => take(listing.older(None).filter(wanted), limit),
+            };
             let data: Vec<Value> = page
                 .iter()
-                .map(|r| {
+                .map(|(r, _)| {
                     let pending = delivery.pending_webhooks(r.ordinal);
                     render_snapshot(world, r, shared.api_version, pending)
                 })
                 .collect();
-            json!({ "object": "list", "data": data, "has_more": has_more, "url": "/v1/events" })
+            Ok(json!({ "object": "list", "data": data, "has_more": has_more, "url": "/v1/events" }))
         })
     };
     respond(shared, body)
 }
 
-/// `GET /v1/events/{id}`.
+/// The first `limit` of `items`, and whether there were more (one more is taken to tell).
+fn take<T>(items: impl Iterator<Item = T>, limit: usize) -> (Vec<T>, bool) {
+    let mut page: Vec<T> = items.take(limit + 1).collect();
+    let has_more = page.len() > limit;
+    page.truncate(limit);
+    (page, has_more)
+}
+
+/// `GET /v1/events/{id}`: 404 for an event not listed now (not visible yet, or expired), as
+/// for an unknown one.
 pub(crate) fn retrieve(shared: &Shared, scope: &Scope, id: &str, query: Option<&str>) -> Response {
     match refuse_expand(decode(query)) {
         Ok(rest) => {
@@ -243,9 +255,9 @@ pub(crate) fn retrieve(shared: &Shared, scope: &Scope, id: &str, query: Option<&
         let sim = shared.lock();
         let world = &sim.world;
         scope.resolve(world).and_then(|scope| {
-            listed(world, shared, &scope)
-                .find(|r| r.id == id)
-                .map(|r| {
+            listing(shared, &sim, &scope)
+                .find(id)
+                .map(|(r, _)| {
                     let pending = sim.delivery.pending_webhooks(r.ordinal);
                     render_snapshot(world, r, shared.api_version, pending)
                 })

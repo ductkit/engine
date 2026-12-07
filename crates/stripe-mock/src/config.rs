@@ -15,7 +15,9 @@ use serde_path_to_error::Segment;
 
 use crate::MockError;
 use crate::events::thin_event_types;
-use crate::faults::{ApiErrors, ApiFaults, FaultsConfig, RateLimit, StaleRead};
+use crate::faults::{
+    ApiErrors, ApiFaults, EventsConfig, FaultsConfig, LateTail, RateLimit, StaleRead,
+};
 
 /// The largest `clock.speed`: simulated seconds per real second.
 pub const MAX_SPEED: f64 = 1_000_000.0;
@@ -55,6 +57,10 @@ pub struct Config {
     pub payloads: PayloadsConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    /// The event faults (spec 10): visibility lag, late tail, same-second shuffle and
+    /// retention; changed later by `MockStripe::update_faults`.
+    #[serde(default)]
+    pub events: EventsConfig,
     /// Webhook delivery (spec 9.5).
     #[serde(default)]
     pub webhooks: WebhooksConfig,
@@ -214,6 +220,66 @@ impl From<ApiToml> for ApiConfig {
                 },
                 pagination_writes: t.pagination_writes.probability,
             },
+        }
+    }
+}
+
+/// The `[events]` block as TOML spells it: `retention` a duration string such as `"30d"`,
+/// `late_tail` a table `{ probability, min, max }` with duration strings, `visibility_lag` a
+/// distribution as `api.latency`.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct EventsToml {
+    visibility_lag: Option<Distribution>,
+    late_tail: Option<LateTailToml>,
+    same_second_shuffle: bool,
+    #[serde(deserialize_with = "duration")]
+    retention: Duration,
+}
+
+/// `[events.late_tail]`: every key required.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateTailToml {
+    probability: f64,
+    #[serde(deserialize_with = "duration")]
+    min: Duration,
+    #[serde(deserialize_with = "duration")]
+    max: Duration,
+}
+
+impl Default for EventsToml {
+    fn default() -> EventsToml {
+        let EventsConfig {
+            visibility_lag,
+            late_tail,
+            same_second_shuffle,
+            retention,
+        } = EventsConfig::default();
+        EventsToml {
+            visibility_lag,
+            late_tail: late_tail.map(|t| LateTailToml {
+                probability: t.probability,
+                min: t.min,
+                max: t.max,
+            }),
+            same_second_shuffle,
+            retention,
+        }
+    }
+}
+
+impl From<EventsToml> for EventsConfig {
+    fn from(t: EventsToml) -> EventsConfig {
+        EventsConfig {
+            visibility_lag: t.visibility_lag,
+            late_tail: t.late_tail.map(|t| LateTail {
+                probability: t.probability,
+                min: t.min,
+                max: t.max,
+            }),
+            same_second_shuffle: t.same_second_shuffle,
+            retention: t.retention,
         }
     }
 }
@@ -422,6 +488,7 @@ impl Config {
             accounts: AccountsConfig::default(),
             payloads: PayloadsConfig::default(),
             api: ApiConfig::default(),
+            events: EventsConfig::default(),
             webhooks: WebhooksConfig::default(),
             destinations: Vec::new(),
         }
@@ -431,6 +498,7 @@ impl Config {
     pub(crate) fn faults(&self) -> FaultsConfig {
         FaultsConfig {
             api: self.api.faults.clone(),
+            events: self.events.clone(),
             ..FaultsConfig::default()
         }
     }

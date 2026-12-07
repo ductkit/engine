@@ -45,6 +45,8 @@ use ductkit_stripe_world::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::faults::event_visibility::EventIndex;
+
 /// One event of the timeline, for tests that check what a consumer could see when.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EventInfo {
@@ -55,7 +57,8 @@ pub struct EventInfo {
     pub ty: String,
     pub scope: AccountId,
     pub created: SimTime,
-    /// When the event is first listed; `created` until late events exist.
+    /// When the event is first listed: `created` plus its visibility lag and late tail, as
+    /// stored under the event settings in force when it was created.
     pub visible_at: SimTime,
     /// The subject, for an event about an object.
     pub object: Option<ObjectKey>,
@@ -64,14 +67,14 @@ pub struct EventInfo {
 }
 
 impl EventInfo {
-    pub(crate) fn of(rec: &EventRecord) -> EventInfo {
+    pub(crate) fn of(rec: &EventRecord, visible_at: SimTime) -> EventInfo {
         EventInfo {
             id: rec.id.clone(),
             thin_id: rec.thin_id.clone(),
             ty: rec.ty.to_string(),
             scope: rec.scope.clone(),
             created: rec.created,
-            visible_at: rec.created,
+            visible_at,
             object: match &rec.subject {
                 Subject::Object(key) => Some(key.clone()),
                 Subject::UpcomingInvoice { .. } | Subject::Application => None,
@@ -79,11 +82,6 @@ impl EventInfo {
             seq: rec.seq,
         }
     }
-}
-
-/// Whether the event is listed at `now`: always, until late and expired events exist.
-pub(crate) fn is_listed(_rec: &EventRecord, _now: SimTime) -> bool {
-    true
 }
 
 /// Whether the event can be served at `version`: the version's event enum has its type and
@@ -394,9 +392,13 @@ pub fn thin_event_types() -> Vec<String> {
         .collect()
 }
 
-/// The timeline as tests see it.
-pub(crate) fn timeline(world: &World) -> Vec<EventInfo> {
-    world.events().iter().map(EventInfo::of).collect()
+/// The timeline as tests see it. Every event must have been scanned into `index`.
+pub(crate) fn timeline(world: &World, index: &EventIndex) -> Vec<EventInfo> {
+    world
+        .events()
+        .iter()
+        .map(|rec| EventInfo::of(rec, index.visible_at(rec)))
+        .collect()
 }
 
 #[cfg(test)]

@@ -28,8 +28,8 @@ pub use ductkit_stripe_world::{
 };
 pub use events::{EventInfo, thin_event_types};
 pub use faults::{
-    ApiErrors, ApiFaults, EventsConfig, FaultKind, FaultRecord, FaultsConfig, MAX_FAULT_WAIT,
-    MAX_STALE_LAG, RateLimit, StaleRead, WebhookFaults,
+    ApiErrors, ApiFaults, EventsConfig, FaultKind, FaultRecord, FaultsConfig, LateTail,
+    MAX_EVENT_DELAY, MAX_FAULT_WAIT, MAX_STALE_LAG, RateLimit, StaleRead, WebhookFaults,
 };
 pub use handle::{AccountInfo, MockStripe};
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};

@@ -240,7 +240,7 @@ pub(crate) fn list_v2(shared: &Shared, query: Option<&str>) -> Response {
         all.reverse();
         let bound = match &cursor {
             None => Ok(None),
-            Some(PageCursor { dir, id }) => all
+            Some(PageCursor { dir, id, .. }) => all
                 .iter()
                 .find(|d| d.id == *id)
                 .map(|d| Some((*dir, d.rank())))
@@ -254,7 +254,7 @@ pub(crate) fn list_v2(shared: &Shared, query: Option<&str>) -> Response {
                 Vec::new()
             };
             let (next, previous) = page_links(&all, (start, end), |dir, d| {
-                page_url(V2_PATH, dir, &d.id, limit, &filters)
+                page_url(V2_PATH, dir, &d.id, None, limit, &filters)
             });
             let data: Vec<Value> = all[start..end]
                 .iter()

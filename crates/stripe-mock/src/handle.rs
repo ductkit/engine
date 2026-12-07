@@ -21,6 +21,7 @@ use crate::clock::Clock;
 use crate::config::DestinationConfig;
 use crate::delivery::{self, Delivery, DeliveryRecord};
 use crate::events::EventInfo;
+use crate::faults::event_visibility::EventIndex;
 use crate::faults::transport::{self, Conn};
 use crate::faults::{FaultRecord, Faults, FaultsConfig};
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
@@ -62,12 +63,14 @@ pub(crate) struct Shared {
     pub(crate) driver_failure: Mutex<Option<String>>,
 }
 
-/// The world, its clock, the truth subscribers and webhook delivery, behind one lock.
+/// The world, its clock, the truth subscribers, webhook delivery and the events' stored
+/// visibility and order, behind one lock.
 pub(crate) struct Sim {
     pub(crate) world: World,
     pub(crate) clock: Clock,
     pub(crate) subscribers: Subscribers,
     pub(crate) delivery: Delivery,
+    pub(crate) events: EventIndex,
 }
 
 /// The locked world. Whatever was written while it was held is published to the truth
@@ -132,6 +135,7 @@ impl Shared {
                 clock,
                 subscribers: Subscribers::default(),
                 delivery,
+                events: EventIndex::new(config.seed),
             }),
             keys: config.api.keys.clone(),
             api_version: config.api_version,
@@ -182,8 +186,9 @@ impl Shared {
     }
 
     /// The world, with the clock caught up (wall mode), the catch-up's changes published,
-    /// and every event matched to the webhook destinations. A panic while the lock was held
-    /// may have left the world half-written, so a poisoned lock is fatal.
+    /// every event matched to the webhook destinations, and every event's visibility and
+    /// order stored under the event settings in force (`EventIndex::scan`). A panic while
+    /// the lock was held may have left the world half-written, so a poisoned lock is fatal.
     pub(crate) fn lock(&self) -> SimGuard<'_> {
         let sim = self.sim.lock().unwrap_or_else(|_| {
             panic!("the mock's world is poisoned: a panic while it was locked may have left it half-written")
@@ -194,10 +199,12 @@ impl Shared {
             world,
             clock,
             delivery,
+            events,
             ..
         } = &mut *guard.sim;
         clock.catch_up(world);
         delivery.scan(world);
+        events.scan(world, &self.faults);
         guard.publish();
         guard
     }
@@ -390,10 +397,11 @@ impl MockStripe {
         truth::subscribe(&self.shared, v, filter)
     }
 
-    /// Every event of the timeline, in timeline order, whatever its type or visibility: what
-    /// a test compares the events a consumer saw with.
+    /// Every event of the timeline, in timeline order, whatever its type or visibility (each
+    /// with its `visible_at`): what a test compares the events a consumer saw with.
     pub fn event_timeline(&self) -> Vec<EventInfo> {
-        crate::events::timeline(&self.shared.lock().world)
+        let sim = self.shared.lock();
+        crate::events::timeline(&sim.world, &sim.events)
     }
 
     /// Every flow step the world has taken, in order: which declared step of which flow,
@@ -473,9 +481,17 @@ impl MockStripe {
     /// Changes the fault settings from now on: `f` edits a copy of the current ones, which
     /// replaces them if valid, at once, while the server runs. An invalid result is a
     /// `Config` error naming the TOML key, such as `api.errors.p500`, and changes nothing.
-    /// A changed `rate_limit` refills every scope's bucket.
+    /// A changed `rate_limit` refills every scope's bucket. New event settings apply to
+    /// events created from now on: every event created so far keeps the visibility drawn
+    /// under the settings it was created with.
     pub fn update_faults(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
-        self.shared.faults.update(f)
+        let config = self.shared.faults.prepare(f)?;
+        // Locking stores every event created so far under the settings in force (no event
+        // is created while the lock is held); the new ones go in place under the same lock.
+        let sim = self.shared.lock();
+        self.shared.faults.install(config);
+        drop(sim);
+        Ok(())
     }
 
     /// Answers every request that passes the gate, in every scope, 429 for `real` of real

@@ -490,7 +490,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin_list",
-            "newest first by created in milliseconds, ties in timeline order",
+            "newest first by created in milliseconds, ties in timeline order (with events.same_second_shuffle off)",
             Tag::Assumed("E.6 did not record the order"),
         ),
         claim(
@@ -520,7 +520,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin_list",
-            "the page URLs carry the request's filters after the limit; the token names the cursor event, and one that does not decode or names no listed event is 400",
+            "the page URLs carry the request's filters after the limit; the token names the cursor event and its position in the list's order, and one that does not decode, names no event listed now or names it at another position is 400",
             Tag::Assumed("T.7 read a page URL of an unfiltered list only"),
         ),
     ]
@@ -655,7 +655,82 @@ fn fault_claims() -> Vec<Claim> {
     ]
     .into_iter()
     .chain(consistency_claims())
+    .chain(event_fault_claims())
     .collect()
+}
+
+/// The claims of the event faults (spec 10): visibility lag, late tail, same-second shuffle
+/// and retention.
+fn event_fault_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "faults.events",
+            "with events.visibility_lag, an event is listed, usable as a cursor and retrievable on /v1/events and /v2/core/events from created plus a lag drawn per event; off by default, so every event is listed at its created",
+            Tag::Assumed(
+                "E.2 saw every event listed by the first poll, under 0.7 s; the lag is configured, not measured",
+            ),
+        ),
+        claim(
+            "faults.events",
+            "with events.late_tail, a share of events is listed a further delay uniform in min to max after the lag, so an event can be listed after a newer one; off by default",
+            Tag::Assumed("E.2 looked for late events and saw none in a small sample (N.2)"),
+        ),
+        claim(
+            "faults.events",
+            "an event listed late takes its place by created, behind events already listed: a consumer polling with ending_before from the newest event it has seen never lists it, while a created query does",
+            Tag::Assumed("E.2's suspicion, not observed"),
+        ),
+        claim(
+            "faults.events",
+            "a snapshot event and its thin twin share their lag and late tail: they become listed at the same instant",
+            Tag::Assumed("the mock's own rule; how Stripe lists the two is not observed"),
+        ),
+        claim(
+            "faults.events",
+            "with events.same_second_shuffle, events of one scope sharing a created second list on /v1/events in an order drawn per event rather than timeline order, and those sharing a created millisecond on /v2/core/events; the order is the same on every read, page size and cursor, so a snapshot event and its twin can order differently among their neighbours",
+            Tag::Assumed(
+                "E.1 saw no inversion in 12 same-second updates, and saw that event IDs are not monotonic",
+            ),
+        ),
+        claim(
+            "faults.events",
+            "events older than 30 days leave /v1/events and /v2/core/events and are no longer retrievable; retention is always on and events.retention changes the period",
+            Tag::Documented("https://docs.stripe.com/api/events"),
+        ),
+        claim(
+            "faults.events",
+            "an event older than retention is gone from the first request on, generated history included; a change of events.retention applies to every event at once",
+            Tag::Assumed(
+                "the mock's own rule; retention was not testable in a new sandbox (E.3, N.1)",
+            ),
+        ),
+        claim(
+            "faults.events",
+            "a cursor or retrieve naming an expired event is 404 resource_missing on /v1/events, as an unknown one; on /v2/core/events the retrieve is 404 not_found and a page token naming it is 400 invalid_fields on page",
+            Tag::Assumed("E.3 checked unknown cursors only; retention was not testable"),
+        ),
+        claim(
+            "faults.events",
+            "an event not visible yet is not listed, not a cursor (404, as an unknown one) and not retrievable (404), on both APIs",
+            Tag::Assumed("the mock's own rule: not observed, as no event was seen late (E.2)"),
+        ),
+        claim(
+            "faults.events",
+            "webhooks are delivered on their own schedule whatever the event's visibility, so a delivered event may not be listed yet",
+            Tag::Assumed("spec 9.5 is silent; Stripe's lists and deliveries are separate systems"),
+        ),
+        claim(
+            "faults.events",
+            "the lag, the late tail and the tiebreak are drawn per event from streams named by the fault and the event's timeline ordinal, under the settings in force when the event was created, and kept: a settings change applies to later events only",
+            Tag::Assumed("the mock's own determinism rule (spec 10)"),
+        ),
+        claim(
+            "faults.events",
+            "the fault log records a late tail, and a shuffle that lists an event below one of its scope created before it in its second (or millisecond on /v2/), once per event, subject its event ID, stamped with its created; a plain lag is not logged",
+            Tag::Assumed("the mock's own record (spec 10)"),
+        ),
+    ]
 }
 
 /// The claims of stale reads and pagination writes (spec 10).

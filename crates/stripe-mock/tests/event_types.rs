@@ -481,11 +481,15 @@ async fn checkout_reaches_every_outcome_with_silent_changes_on() {
 #[tokio::test]
 async fn every_declared_event_type_is_served_and_delivered() {
     let rx = Receiver::ok().await;
-    let m = mock(Config {
+    let mut c = Config {
         silent_changes: false,
         ..Config::new(7, ApiVersion::Endive)
-    })
-    .await;
+    };
+    // The scenario runs subscriptions through months of renewals: with the default 30 days
+    // of retention, the connect's `account.application.authorized` at its start would have
+    // left `/v1/events` by the time every type is read back.
+    c.events.retention = Duration::from_secs(365 * 86_400);
+    let m = mock(c).await;
     let snapshot = |v: ApiVersion| DestinationConfig {
         name: v.as_str().to_string(),
         url: rx.url(&format!("/{}", v.as_str())),

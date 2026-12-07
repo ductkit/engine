@@ -27,13 +27,16 @@
 //! The faults themselves: `transport.rs` (rate limits, 500 and 503, timeouts, resets,
 //! latency), called by the gate after its checks; `pagination_write.rs` and `stale_read.rs`,
 //! called by the object handlers through `reading`, which gives a handler the view its
-//! request reads.
+//! request reads; `event_visibility.rs` (visibility lag, late tail, same-second shuffle,
+//! retention), drawn per event rather than per request and read by the event handlers.
 
+pub(crate) mod event_visibility;
 mod log;
 pub(crate) mod pagination_write;
 pub(crate) mod stale_read;
 pub(crate) mod transport;
 
+pub use event_visibility::{EventsConfig, LateTail, MAX_EVENT_DELAY};
 pub use log::{FaultKind, FaultRecord};
 
 use std::collections::HashMap;
@@ -53,7 +56,7 @@ use crate::faults::log::FaultLog;
 use crate::handle::Shared;
 
 /// Every fault's settings (spec 12.3). In TOML the API faults sit in the `[api]` block, next
-/// to `keys`; the events and webhook blocks arrive with their faults.
+/// to `keys`, and the event faults in `[events]`; the webhook block arrives with its faults.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FaultsConfig {
     pub api: ApiFaults,
@@ -141,11 +144,6 @@ pub struct StaleRead {
     /// At least 1 ms when `probability` is above 0; at most `MAX_STALE_LAG`.
     pub max_lag: Duration,
 }
-
-/// The event faults (visibility lag, late tail, same-second shuffle, retention): task 24
-/// fills this block. Empty until then.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EventsConfig {}
 
 /// The webhook faults (duplicates, reorder window, disabling, outages, signature skew): task
 /// 25 fills this block. Empty until then; the delivery settings that exist are in
@@ -255,7 +253,7 @@ impl FaultsConfig {
                 format!("must be between 0 and 1, got {pagination_writes}"),
             );
         }
-        Ok(())
+        self.events.check()
     }
 }
 
@@ -377,23 +375,36 @@ impl Faults {
         self.state().config.clone()
     }
 
-    /// Applies `f` to a copy of the settings, outside the lock (so `f` may call the handle,
-    /// and requests are not held up), and if the result is valid puts it in place at once;
-    /// an invalid result changes nothing. Of two updates running at once, the later swap
-    /// wins whole.
-    pub(crate) fn update(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
+    /// The event faults' settings now.
+    pub(crate) fn events_config(&self) -> EventsConfig {
+        self.state().config.events.clone()
+    }
+
+    /// Applies `f` to a copy of the settings, outside every lock (so `f` may call the handle,
+    /// and requests are not held up), and checks the result; an invalid result is the
+    /// `Config` error naming its key. `install` puts it in place.
+    pub(crate) fn prepare(
+        &self,
+        f: impl FnOnce(&mut FaultsConfig),
+    ) -> Result<FaultsConfig, MockError> {
         let mut config = self.config();
         f(&mut config);
         config
             .check()
             .map_err(|(key, message)| MockError::Config { key, message })?;
+        Ok(config)
+    }
+
+    /// Puts checked settings in place at once. Of two updates running at once, the later
+    /// swap wins whole. The caller holds the world lock, so that every event created so far
+    /// has been stored under the settings it replaces (`EventIndex`).
+    pub(crate) fn install(&self, config: FaultsConfig) {
         let mut state = self.state();
         let rate_limit_changed = config.api.rate_limit != state.config.api.rate_limit;
         state.config = config;
         if rate_limit_changed {
             state.transport.reset_buckets();
         }
-        Ok(())
     }
 
     /// The ticket of a request in `scope` that passed the gate: the scope's next ordinal.

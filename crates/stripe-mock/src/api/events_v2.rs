@@ -5,26 +5,28 @@
 //! - Served at every version (T.7); the items' shape follows the request's version (see
 //!   `events.rs`), list and retrieve alike. The same events are listed at every version.
 //!   Bodies are validated against `v2.core.event` at the newest version that has it.
-//! - Listed: the scope's events with a thin twin, newest first by `created` in
-//!   milliseconds, ties by timeline ordinal, later first (E.6).
+//! - Listed: the scope's events with a thin twin that are visible and inside retention
+//!   (`event_visibility.rs`), newest first by `created` in milliseconds, ties by timeline
+//!   ordinal, later first, or with `events.same_second_shuffle` by a drawn tiebreak (E.6).
 //! - Filters: `types` (exact names, repeated, at most 20), `object_id`,
 //!   `created[gt|gte|lt|lte]` (RFC 3339), `limit` (1 to 100, default 10).
 //! - Paging by `next_page_url` / `previous_page_url` (E.6), paths of the observed form
 //!   `/v2/core/events?page=page_<token>&limit=<n>` followed by the request's filters (T.7).
-//!   The opaque token names the cursor; one that does not decode or names no listed event is
-//!   400. The paging helpers are shared with `GET /v2/core/event_destinations`.
+//!   The opaque token names the cursor event and its position in the order; one that does
+//!   not decode, names no event listed now (expired, or another scope's) or names it at
+//!   another position is 400. The paging helpers are shared with
+//!   `GET /v2/core/event_destinations`.
 //! - A bad parameter value is 400 `invalid_fields` naming the field (T.7); so is a repeated
 //!   parameter other than `types` (assumed). A `types` value naming no thin type (unknown,
 //!   or snapshot-only) matches nothing (assumed).
 
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::newest_with;
-use ductkit_stripe_world::{AccountId, EventRecord, SimTime, World};
+use ductkit_stripe_world::{AccountId, EventRecord, SimTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,8 +34,9 @@ use crate::api::error::ApiError;
 use crate::api::gate::RenderedAt;
 use crate::api::list::decode;
 use crate::api::scope::Scope;
-use crate::events::{is_listed, render_thin};
-use crate::handle::Shared;
+use crate::events::render_thin;
+use crate::faults::event_visibility::{Api, Key, Listing};
+use crate::handle::{Shared, Sim};
 
 const PATH: &str = "/v2/core/events";
 /// The most `types` a list takes (the spec's description of the parameter).
@@ -54,13 +57,16 @@ pub(crate) enum Dir {
     Before,
 }
 
-/// What a page token holds: the ID of a listed item and the side of it the page lies on.
-/// The token is `page_` and this as hex-encoded JSON.
+/// What a page token holds: the ID of a listed item, the side of it the page lies on, and
+/// for a thin event its position in the list's order (`Key`). The token is `page_` and this
+/// as hex-encoded JSON.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PageCursor {
     pub(crate) dir: Dir,
     pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<Key>,
 }
 
 impl PageCursor {
@@ -146,9 +152,9 @@ impl Query {
             && lte.is_none_or(|v| t <= v)
     }
 
-    /// The URL of the page on `dir`'s side of the thin event `id`: the token, the limit, and
-    /// the filters needed to continue.
-    fn page_url(&self, dir: Dir, id: &str) -> String {
+    /// The URL of the page on `dir`'s side of the thin event `id`, at `key`: the token, the
+    /// limit, and the filters needed to continue.
+    fn page_url(&self, dir: Dir, id: &str, key: Key) -> String {
         let mut filters: Vec<(&str, String)> =
             self.types.iter().map(|ty| ("types", ty.clone())).collect();
         if let Some(id) = &self.object_id {
@@ -159,7 +165,7 @@ impl Query {
                 filters.push((name, SimTime(ms).rfc3339_millis()));
             }
         }
-        page_url(PATH, dir, id, self.limit, &filters)
+        page_url(PATH, dir, id, Some(key), self.limit, &filters)
     }
 }
 
@@ -176,18 +182,20 @@ pub(crate) fn given_once<'a>(seen: &mut BTreeSet<&'a str>, key: &'a str) -> Resu
     }
 }
 
-/// The URL of the page of the list at `path` on `dir`'s side of the item `id`: the token,
-/// the limit, then `filters` (form-encoded) to continue with.
+/// The URL of the page of the list at `path` on `dir`'s side of the item `id` (at `key`, for
+/// a thin event): the token, the limit, then `filters` (form-encoded) to continue with.
 pub(crate) fn page_url(
     path: &str,
     dir: Dir,
     id: &str,
+    key: Option<Key>,
     limit: usize,
     filters: &[(&str, String)],
 ) -> String {
     let token = PageCursor {
         dir,
         id: id.to_string(),
+        key,
     }
     .token();
     let mut url = format!("{path}?page={token}&limit={limit}");
@@ -287,23 +295,11 @@ fn object_id(rec: &EventRecord) -> Option<&str> {
     }
 }
 
-/// The list order's key: newest first is this key descending.
-fn order_key(rec: &EventRecord) -> (i64, u64) {
-    (rec.created.0, rec.ordinal)
-}
-
-/// The thin events listed now: the scope's events with a twin. Listing, cursors and
-/// retrieve all read through this.
-fn listed<'w>(
-    world: &'w World,
-    scope: &AccountId,
-) -> impl Iterator<Item = &'w EventRecord> + use<'w> {
-    let now = world.now();
-    let scope = scope.clone();
-    world
-        .events()
-        .iter()
-        .filter(move |r| r.scope == scope && r.thin_id.is_some() && is_listed(r, now))
+/// The thin events `/v2/core/events` lists in `scope` now (`event_visibility.rs`): with a
+/// twin, visible and inside retention. Listing, cursors and retrieve all read through this.
+fn listing<'a>(shared: &Shared, sim: &'a Sim, scope: &AccountId) -> Listing<'a> {
+    let retention = shared.faults.events_config().retention;
+    sim.events.listing(&sim.world, scope, Api::Thin, retention)
 }
 
 /// `GET /v2/core/events`.
@@ -321,33 +317,57 @@ pub(crate) fn list(
         let sim = shared.lock();
         let world = &sim.world;
         scope.resolve(world).and_then(|scope| {
-            let mut events: Vec<&EventRecord> =
-                listed(world, &scope).filter(|r| q.matches(r)).collect();
-            events.sort_by_key(|r| Reverse(order_key(r)));
+            let listing = listing(shared, &sim, &scope);
+            // The token's event must be listed now, at the position the token names.
             let cursor = match &q.cursor {
-                None => Ok(None),
-                Some(PageCursor { dir, id }) => listed(world, &scope)
-                    .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
-                    .map(|c| Some((*dir, order_key(c))))
-                    .ok_or_else(ApiError::invalid_page_token),
+                None => None,
+                Some(PageCursor { dir, id, key }) => match listing.find(id) {
+                    Some((_, at)) if *key == Some(at) => Some((*dir, at)),
+                    _ => return Err(ApiError::invalid_page_token()),
+                },
             };
-            cursor.map(|cursor| {
-                let (start, end) = window(&events, |r| order_key(r), cursor, q.limit);
-                let (next, previous) = page_links(&events, (start, end), |dir, r| {
-                    q.page_url(dir, r.thin_id.as_deref().expect("a listed event is thin"))
-                });
-                let data: Vec<Value> = events[start..end]
-                    .iter()
-                    .map(|r| render_thin(world, r, true, false, version))
-                    .collect();
-                json!({ "data": data, "next_page_url": next, "previous_page_url": previous })
-            })
+            let wanted = |(r, _): &(&EventRecord, Key)| q.matches(r);
+            let limit = q.limit;
+            let page: Vec<(&EventRecord, Key)> = match cursor {
+                None => listing.older(None).filter(wanted).take(limit).collect(),
+                Some((Dir::After, at)) => {
+                    listing.older(Some(at)).filter(wanted).take(limit).collect()
+                }
+                Some((Dir::Before, at)) => {
+                    let mut page: Vec<_> = listing.newer(at).filter(wanted).take(limit).collect();
+                    page.reverse();
+                    page
+                }
+            };
+            // A link where the list goes on past the page's last (older) or first (newer)
+            // event.
+            let url = |dir, (r, at): &(&EventRecord, Key)| {
+                q.page_url(
+                    dir,
+                    r.thin_id.as_deref().expect("a listed event is thin"),
+                    *at,
+                )
+            };
+            let next = page
+                .last()
+                .filter(|(_, at)| listing.older(Some(*at)).any(|e| wanted(&e)))
+                .map(|last| url(Dir::After, last));
+            let previous = page
+                .first()
+                .filter(|(_, at)| listing.newer(*at).any(|e| wanted(&e)))
+                .map(|first| url(Dir::Before, first));
+            let data: Vec<Value> = page
+                .iter()
+                .map(|(r, _)| render_thin(world, r, true, false, version))
+                .collect();
+            Ok(json!({ "data": data, "next_page_url": next, "previous_page_url": previous }))
         })
     };
     respond(body)
 }
 
-/// `GET /v2/core/events/{id}`.
+/// `GET /v2/core/events/{id}`: 404 for an event not listed now (not visible yet, or
+/// expired), as for an unknown one.
 pub(crate) fn retrieve(
     shared: &Shared,
     version: ApiVersion,
@@ -362,9 +382,9 @@ pub(crate) fn retrieve(
         let sim = shared.lock();
         let world = &sim.world;
         scope.resolve(world).and_then(|scope| {
-            listed(world, &scope)
-                .find(|r| r.thin_id.as_deref() == Some(id))
-                .map(|r| render_thin(world, r, true, false, version))
+            listing(shared, &sim, &scope)
+                .find(id)
+                .map(|(r, _)| render_thin(world, r, true, false, version))
                 .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))
         })
     };
@@ -406,7 +426,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(q.created[1], Some(1_767_225_600_000));
-        let url = q.page_url(Dir::After, "evt_test_1");
+        let key = Key {
+            at: 1_767_225_600_123,
+            tiebreak: u64::MAX,
+            ordinal: 4,
+        };
+        let url = q.page_url(Dir::After, "evt_test_1", key);
         assert!(url.starts_with("/v2/core/events?page=page_"), "{url}");
         let query = url.strip_prefix("/v2/core/events?").unwrap();
         let back = Query::parse(&pairs(query)).unwrap();
@@ -414,7 +439,8 @@ mod tests {
             back.cursor,
             Some(PageCursor {
                 dir: Dir::After,
-                id: "evt_test_1".to_string()
+                id: "evt_test_1".to_string(),
+                key: Some(key),
             })
         );
         assert_eq!(
@@ -434,6 +460,10 @@ mod tests {
             format!(
                 "page_{}",
                 hex::encode(br#"{"dir":"After","id":"x","more":1}"#)
+            ),
+            format!(
+                "page_{}",
+                hex::encode(br#"{"dir":"After","id":"x","key":{"at":1}}"#)
             ),
         ] {
             let e = Query::parse(&pairs(&format!("page={bad}"))).unwrap_err();

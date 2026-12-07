@@ -51,8 +51,14 @@ fn unknown_key_is_an_error() {
     );
     // Sections whose behaviour does not exist yet are unknown too.
     assert_eq!(
-        error_key(Config::from_toml_str(&format!("{v}[events]\n"))),
-        "events"
+        error_key(Config::from_toml_str(&format!(
+            "{v}[webhooks]\nduplicate_probability = 0.1\n"
+        ))),
+        "webhooks.duplicate_probability"
+    );
+    assert_eq!(
+        error_key(Config::from_toml_str(&format!("{v}[events]\nnope = 1\n"))),
+        "events.nope"
     );
     assert_eq!(
         error_key(Config::from_toml_str(&format!("{v}[api]\nlatency = 1\n"))),
@@ -95,6 +101,10 @@ fn defaults_have_every_fault_off() {
     assert_eq!(api.timeout_hold, Duration::from_secs(2));
     assert_eq!(api.stale_read.probability, 0.0);
     assert_eq!(api.pagination_writes, 0.0);
+    assert_eq!(c.events.visibility_lag, None);
+    assert_eq!(c.events.late_tail, None);
+    assert!(!c.events.same_second_shuffle);
+    assert_eq!(c.events.retention, Duration::from_secs(30 * 86_400));
     c.validate().unwrap();
     // TOML gives the same defaults.
     let t = Config::from_toml_str("seed = 3\napi_version = \"2026-08-26.dahlia\"\n").unwrap();
