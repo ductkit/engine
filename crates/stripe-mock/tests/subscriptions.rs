@@ -323,6 +323,46 @@ async fn embedded_items_are_not_cut_at_the_page_size() {
     }
 }
 
+/// An invoice's `lines` stay cut at `nested_list_page_size`, with `has_more` true and
+/// `total_count` the full count, in a retrieve and in `invoice.created` (calibration T.17):
+/// a line past the page is in neither, only in the lines list.
+#[tokio::test]
+async fn invoice_lines_are_cut_at_the_page_in_a_retrieve_and_in_events() {
+    for v in ApiVersion::ALL {
+        let mut c = Config::new(7, v);
+        c.payloads.nested_list_page_size = 2;
+        let m = mock(c).await;
+        let cus = customer(&m);
+        let prices: Vec<String> = (1..=3).map(|n| monthly(&m, 100 * n)).collect();
+        let items: Vec<(&str, u32)> = prices.iter().map(|p| (p.as_str(), 1)).collect();
+        let sub = start(&m, &cus, &items, false);
+        let body = json(get(&m, &format!("/v1/subscriptions/{sub}")).await).await;
+        let inv = body["latest_invoice"].as_str().unwrap().to_owned();
+        let all = page_all(&m, &format!("/v1/invoices/{inv}/lines")).await;
+        assert_eq!(all.len(), 3);
+        let check = |lines: &Value, what: &str| {
+            assert_eq!(
+                lines["data"].as_array().unwrap(),
+                &all[..2],
+                "{what} at {}",
+                v.as_str()
+            );
+            assert_eq!(lines["has_more"], true, "{what} at {}", v.as_str());
+            assert_eq!(lines["total_count"], 3, "{what} at {}", v.as_str());
+        };
+        check(
+            &json(get(&m, &format!("/v1/invoices/{inv}")).await).await["lines"],
+            "the retrieve",
+        );
+        let created = json(get(&m, "/v1/events?type=invoice.created").await).await;
+        check(
+            &created["data"][0]["data"]["object"]["lines"],
+            "invoice.created",
+        );
+        assert_eq!(m.validation_failures(), Vec::<String>::new());
+    }
+}
+
 #[tokio::test]
 async fn subscription_links_expand() {
     let m = mock(Config::new(7, ApiVersion::Endive)).await;

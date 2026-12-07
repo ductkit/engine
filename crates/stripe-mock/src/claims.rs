@@ -215,6 +215,21 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
+            "invoice.lines is cut at the page in event payloads as in a retrieve: with 11 lines, invoice.created's lines hold 10, has_more true, total_count 11, so a line past the page is in no retrieve body and no event payload, only in the lines list",
+            Tag::Calibrated("T.17"),
+        ),
+        claim(
+            "rest.list",
+            "the lines left out past the page are the oldest, as the lines list newest first",
+            Tag::Assumed("T.17 did not read which line was left out"),
+        ),
+        claim(
+            "rest.list",
+            "charge.refunds and invoice.payments, when expanded, are cut at the page as invoice.lines, with has_more and total_count the full count",
+            Tag::Assumed("not observed past a page; T.17 tried invoice.lines only"),
+        ),
+        claim(
+            "rest.list",
             "subscription.items is not cut at the page: with 11 or 12 items at 2026-11-18.endive, a retrieve and customer.subscription.created embed every item with has_more false and total_count the number of items, and customer.subscription.updated's items.data holds every item, an added item last",
             Tag::Calibrated("T.16"),
         ),

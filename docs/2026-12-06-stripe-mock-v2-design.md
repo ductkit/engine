@@ -377,6 +377,8 @@ Writes that are not silent although they emit no event of their own:
 
 **Hazard: an open invoice payment is in no payload.** An invoice payment created `open` is announced by its invoice's event, but that event's payload does not show it: `invoice.payments` appears only when `expand[]` names it and never in events (H.12), and the payment has no event of its own until `invoice_payment.paid` (B.11; A.9 is consistent). This is Stripe's behaviour, and the mock keeps it. A consumer that wants open invoice payments must list `/v1/invoice_payments` or retrieve the invoice with `expand[]=payments`; one that reads only event payloads first sees a payment when it is paid, and never sees one that stays open (a voided or uncollectible invoice's, A.11).
 
+**Hazard: an invoice line past the page is in no payload.** Invoice lines have no events; the invoice's event announces them (`ByParent`). But `invoice.lines` is cut at the page in event payloads as in a retrieve: with 11 lines, `invoice.created` showed 10, with `has_more: true` and `total_count: 11` (T.17). So a line past the page is in no retrieve body and no event payload; it is reachable only through the lines list. This is Stripe's behaviour, and the mock keeps it, cut at `nested_list_page_size`. Which lines are left out follows the mock's list order, newest first (H.11), so the oldest lines are left out; T.17 did not read which line Stripe leaves out (*assumed*). A consumer must page `lines.url` when `lines.has_more` is true. `subscription.items` is not cut (T.16), so this hazard does not apply to items. The includable lists (`charge.refunds`, `invoice.payments`) are cut at the page too (*assumed*: not observed past a page).
+
 ## 9. The projection
 
 ### 9.1 Views **[C]**
