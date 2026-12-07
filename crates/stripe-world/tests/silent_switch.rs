@@ -14,13 +14,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
     CheckoutSession, CsStatus, Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, AccountsConfig, Announced, ChangeKind, Flow, Interval, ObjectKey, ObjectType, Rates,
-    Recurring, SimTime, Subject, World, WorldConfig, flow_decls,
+    AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Flow, Found, Interval,
+    ObjectKey, ObjectType, Rates, Recurring, SimTime, Subject, World, WorldConfig, flow_decls,
+    render,
 };
+use serde_json::Value;
 
 const START: SimTime = SimTime(1_767_225_600_000);
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -267,6 +270,11 @@ fn joining_world() -> World {
 /// Every truth entry of `w` is named by an event of its object or of its declared parent,
 /// in its own step and at or after it; an account (a scope object) by the
 /// `account.application.*` event of its own scope in its step. None is silent.
+///
+/// And the naming event shows the change at the newest version: an event of the object
+/// itself has it as `data.object`; an event of the parent only must show the child in the
+/// parent's default (unexpanded) body as of the event, as it is then (a created or updated
+/// child), or no longer show it (a deleted one).
 fn assert_every_entry_named(w: &World) {
     // Per subject, the steps (as `(before_seq, seq]` ranges) whose events name it.
     let mut named: BTreeMap<&ObjectKey, Vec<(u64, u64)>> = BTreeMap::new();
@@ -291,6 +299,10 @@ fn assert_every_entry_named(w: &World) {
     };
     let covers = |key: &ObjectKey, seq: u64| in_step(named.get(key), seq);
     let mut unnamed = Vec::new();
+    let mut unseen = Vec::new();
+    let mut open_payments_unseen = 0;
+    // A parent's default body as of a step's end, rendered once.
+    let mut bodies: BTreeMap<(ObjectKey, u64), Option<Value>> = BTreeMap::new();
     for entry in w.entries(0..w.truth_len()) {
         assert_ne!(
             entry.announced,
@@ -299,12 +311,36 @@ fn assert_every_entry_named(w: &World) {
             entry.key
         );
         let parent = w.parent_of(&entry.key);
+        let own = covers(&entry.key, entry.seq);
         let ok = if entry.key.ty == ObjectType::Account {
             assert_eq!(entry.announced, Announced::ScopeEvent, "{:?}", entry.key);
             in_step(applications.get(entry.key.id.as_str()), entry.seq)
         } else {
-            covers(&entry.key, entry.seq) || parent.as_ref().is_some_and(|p| covers(p, entry.seq))
+            own || parent.as_ref().is_some_and(|p| covers(p, entry.seq))
         };
+        if ok
+            && !own
+            && let Some(p) = &parent
+            && !parent_shows(w, &mut bodies, named.get(p), p, &entry, entry.seq)
+        {
+            // The one known gap: an invoice payment created open is announced by its
+            // invoice's events only (no event of its own: A.9, B.11), and from dahlia the
+            // invoice's default body does not include `payments` (H.12). The calibration
+            // record supports no event to add, so the gap is reported, not fixed.
+            if entry.key.ty == ObjectType::InvoicePayment && entry.kind == ChangeKind::Created {
+                open_payments_unseen += 1;
+                continue;
+            }
+            unseen.push(format!(
+                "seq {} {:?} {} {:?} by {} step {}: its parent's events do not show it",
+                entry.seq,
+                entry.kind,
+                entry.key.id,
+                entry.key.ty,
+                entry.cause.flow,
+                entry.cause.step
+            ));
+        }
         if !ok {
             unnamed.push(format!(
                 "seq {} {:?} {} {:?} by {} step {}",
@@ -318,6 +354,67 @@ fn assert_every_entry_named(w: &World) {
         }
     }
     assert!(unnamed.is_empty(), "entries no event names: {unnamed:#?}");
+    assert!(unseen.is_empty(), "entries no event shows: {unseen:#?}");
+    // The known gap is real in this world: printed for the record.
+    println!("invoice payments created open, shown by no event: {open_payments_unseen}");
+}
+
+/// Whether an event of `parent` in the step of the child's write at `seq` shows the child's
+/// change in the parent's default body at the newest version, as of the event: a created or
+/// updated child as it is then, a deleted one gone. `steps` are the `(before_seq, seq]`
+/// ranges of the parent's events; `bodies` caches the parent's rendered bodies.
+fn parent_shows(
+    w: &World,
+    bodies: &mut BTreeMap<(ObjectKey, u64), Option<Value>>,
+    steps: Option<&Vec<(u64, u64)>>,
+    parent: &ObjectKey,
+    child: &Entry,
+    seq: u64,
+) -> bool {
+    let v = ApiVersion::Endive;
+    let lasts: BTreeSet<u64> = steps
+        .into_iter()
+        .flatten()
+        .filter(|&&(before, last)| before < seq && seq <= last)
+        .map(|&(_, last)| last)
+        .collect();
+    lasts.into_iter().any(|last| {
+        let view = w.view(parent.scope.clone(), v, last);
+        let body = bodies.entry((parent.clone(), last)).or_insert_with(|| {
+            match view.find(parent.ty, &parent.id) {
+                Some(Found::Live(p) | Found::Deleted(p)) => {
+                    Some(render(&view, &p, &ExpandTree::default()))
+                }
+                None => None,
+            }
+        });
+        let Some(body) = body else { return false };
+        let shown = find_by_id(body, &child.key.id);
+        match child.kind {
+            ChangeKind::Deleted => shown.is_none(),
+            _ => match view.find(child.key.ty, &child.key.id) {
+                Some(Found::Live(c)) => shown == Some(&render(&view, &c, &ExpandTree::default())),
+                _ => false,
+            },
+        }
+    })
+}
+
+/// The nested object with `id` in `body`, below its top level.
+fn find_by_id<'a>(body: &'a Value, id: &str) -> Option<&'a Value> {
+    fn walk<'a>(v: &'a Value, top: bool, id: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(map) => {
+                if !top && map.get("id").and_then(Value::as_str) == Some(id) {
+                    return Some(v);
+                }
+                map.values().find_map(|x| walk(x, false, id))
+            }
+            Value::Array(items) => items.iter().find_map(|x| walk(x, false, id)),
+            _ => None,
+        }
+    }
+    walk(body, true, id)
 }
 
 /// The `(flow, outcome)` of every step `w` took.

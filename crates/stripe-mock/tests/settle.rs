@@ -12,7 +12,8 @@ use common::{Receiver, eventually, get_with, json, mock};
 use ductkit_stripe_mock::{
     AccountId, ApiVersion, AttemptOutcome, ClockMode, ClockSkew, Config, DeliveryRecord,
     DestinationConfig, DisableAfter, Distribution, FaultKind, Flow, LateTail, MockError,
-    MockStripe, ObjectType, PayloadFormat, SimTime, StaleRead, TruthState, thin_event_types,
+    MockStripe, ObjectKey, ObjectType, PayloadFormat, SimTime, StaleRead, TruthState,
+    thin_event_types,
 };
 use ductkit_stripe_world::{Interval, Recurring};
 use serde_json::Value;
@@ -231,6 +232,8 @@ fn every_delivery_ended(log: &[DeliveryRecord]) -> Result<usize, String> {
 /// After settle, every list of every connected scope, retried past the 500s, equals the
 /// truth, though every read is stale: subscriptions with `status=all`, subscription items
 /// per subscription, invoice lines per invoice, and the accounts in the platform's scope.
+/// So do the retrieves of a sample of each type's live objects (the first three by ID), and
+/// each scope's `/v1/account`.
 #[tokio::test]
 async fn after_settle_every_read_equals_truth() {
     let b = busy().await;
@@ -239,6 +242,7 @@ async fn after_settle_every_read_equals_truth() {
     assert!(m.is_settled());
     let state = m.state(V);
     let mut compared = 0;
+    let mut retrieved = 0;
     for scope in connected(m) {
         let headers = scope_headers(m, &scope, "Stripe-Account");
         let live = |ty: ObjectType| -> BTreeMap<String, Value> {
@@ -283,7 +287,36 @@ async fn after_settle_every_read_equals_truth() {
         let lines = by_id(lines);
         compared += lines.len();
         assert_eq!(lines, live(ObjectType::InvoiceLineItem), "{scope:?}");
+        for d in ductkit_stripe_world::REGISTRY.iter() {
+            let Some(retrieve) = d.retrieve else { continue };
+            if d.ty == ObjectType::Account && scope != m.platform() {
+                continue;
+            }
+            for (id, x) in live(d.ty).into_iter().take(3) {
+                let path = retrieve.replace("{id}", &id);
+                assert_eq!(
+                    get_ok(m, &path, &headers).await,
+                    x,
+                    "GET {path} in {scope:?}"
+                );
+                retrieved += 1;
+            }
+        }
+        let own = get_ok(m, "/v1/account", &headers).await;
+        assert_eq!(own["id"], scope.as_str());
+        if scope == m.platform() {
+            let path = format!("/v1/accounts/{}", scope.as_str());
+            assert_eq!(own, get_ok(m, &path, &[]).await, "/v1/account is {path}");
+        } else {
+            let key = ObjectKey {
+                scope: m.platform(),
+                ty: ObjectType::Account,
+                id: scope.as_str().to_owned(),
+            };
+            assert_eq!(state.get(&key), Some(&TruthState::Live(own)), "{scope:?}");
+        }
     }
+    assert!(retrieved > 30, "only {retrieved} objects retrieved");
     assert!(compared > 1_000, "only {compared} objects compared");
     let stale = m
         .fault_log()

@@ -1434,3 +1434,50 @@ fn connected_accounts_leave_the_platform_lanes_unchanged() {
     assert!(writes.len() > 200, "{} platform writes", writes.len());
     assert_eq!(platform_writes(&with), writes);
 }
+
+/// History is live stepping started earlier: a world with `history.duration = d` (scale 1)
+/// has the same truth log as one started at `start - d` and advanced to `start`, past
+/// renewals, collections and retries, with a connected account.
+#[test]
+fn history_equals_live_stepping() {
+    let d = 40 * DAY;
+    let rates = Rates {
+        one_off_invoice: 0.5,
+        create_invoice_item: 0.5,
+        one_off_payment: 1.0,
+        refund: 0.3,
+        checkout: 0.3,
+        ..subscription_rates()
+    };
+    let mut base = config(7, rates);
+    base.accounts.initial = 1;
+    let history = World::new(WorldConfig {
+        history: Some(HistoryConfig {
+            duration: d,
+            scale: 1.0,
+        }),
+        ..base.clone()
+    });
+    let mut live = World::new(WorldConfig {
+        start: START.minus(d),
+        ..base
+    });
+    live.advance_to(START).unwrap();
+    assert_eq!(history.now(), live.now());
+    let (h, l) = (signature(&history), signature(&live));
+    assert!(h.len() > 1_000, "{} entries", h.len());
+    assert!(
+        h.iter().any(|(_, _, k, _, _)| k.ty == ObjectType::Invoice),
+        "no invoice"
+    );
+    let first_difference = h.iter().zip(&l).position(|(a, b)| a != b);
+    assert_eq!(
+        first_difference, None,
+        "history and live stepping part at entry {first_difference:?}"
+    );
+    assert_eq!(h.len(), l.len());
+    let names = |w: &World| -> Vec<(&'static str, String)> {
+        w.events().iter().map(|e| (e.ty, e.id.clone())).collect()
+    };
+    assert_eq!(names(&history), names(&live));
+}

@@ -10,7 +10,7 @@ use ductkit_stripe_mock::{
     AccountId, ApiVersion, ChangeKind, Config, Flow, MockStripe, ObjectKey, ObjectType,
     SubscribeFilter, SubscriptionItem, TruthEntry, TruthState,
 };
-use ductkit_stripe_world::{CustomerChange, descriptor};
+use ductkit_stripe_world::{CustomerChange, DeleteStyle, descriptor};
 use futures_util::{FutureExt, Stream, StreamExt};
 use serde_json::Value;
 
@@ -191,7 +191,10 @@ async fn page_all_in(
 /// For every scope: two accounts connected at the start run the same rates, read with
 /// `Stripe-Account`; a third connects, runs a while and disconnects, after which every read
 /// in its scope is `account_invalid`. The accounts themselves are the platform's objects:
-/// a live one is its `/v1/accounts/{id}`, a disconnected one `account_invalid` there.
+/// a live one is its `/v1/accounts/{id}`, a disconnected one `account_invalid` there, and
+/// its scope's `/v1/account`. A deleted object answers exactly what its type's descriptor
+/// says (a stub or 404). One connected scope is read through `Stripe-Context` as well, with
+/// the same answers; the platform's `/v1/account` is its `/v1/accounts/{id}`.
 #[tokio::test]
 async fn state_equals_the_api_for_every_object() {
     let mut c = busy_config();
@@ -214,6 +217,14 @@ async fn state_equals_the_api_for_every_object() {
     let mut types = BTreeSet::new();
     let mut deleted = 0;
     let mut lines_compared = 0;
+    let mut by_context = 0;
+    // A connected scope still connected, read through `Stripe-Context` too.
+    let context_scope = m
+        .accounts()
+        .into_iter()
+        .map(|a| a.id)
+        .find(|id| *id != m.platform() && *id != gone)
+        .expect("a connected account");
     for v in ApiVersion::ALL {
         let state = m.state(v);
         assert!(!state.is_empty());
@@ -307,6 +318,16 @@ async fn state_equals_the_api_for_every_object() {
             let r = get_with(&m, &path, &headers).await;
             let status = r.status();
             let body = json(r).await;
+            if key.scope == context_scope {
+                let via = [
+                    ("Stripe-Context", key.scope.as_str()),
+                    ("Stripe-Version", v.as_str()),
+                ];
+                let r = get_with(&m, &path, &via).await;
+                assert_eq!(r.status(), status, "GET {path} by Stripe-Context");
+                assert_eq!(json(r).await, body, "GET {path} by Stripe-Context");
+                by_context += 1;
+            }
             match s {
                 TruthState::Live(x) => {
                     assert_eq!(status, 200, "GET {path} at {}: {body}", v.as_str());
@@ -314,18 +335,49 @@ async fn state_equals_the_api_for_every_object() {
                 }
                 TruthState::Deleted => {
                     deleted += 1;
-                    match status.as_u16() {
-                        200 => {
+                    match descriptor(key.ty).delete {
+                        DeleteStyle::Stub => {
+                            assert_eq!(status, 200, "GET {path} of a deleted object: {body}");
                             assert_eq!(body["deleted"], true, "{body}");
                             assert_eq!(body["id"], key.id.as_str());
                         }
-                        404 => assert_eq!(body["error"]["code"], "resource_missing"),
-                        other => panic!("GET {path} of a deleted object: {other} {body}"),
+                        DeleteStyle::NotFound => {
+                            assert_eq!(status, 404, "GET {path} of a deleted object: {body}");
+                            assert_eq!(body["error"]["code"], "resource_missing");
+                        }
+                        DeleteStyle::Never => panic!("{key:?} is deleted, but never deletes"),
                     }
                 }
             }
         }
+        // Each scope's `/v1/account`: the platform's is its `/v1/accounts/{id}`; a live
+        // connected account's is its state.
+        let own = |scope: Option<(&'static str, String)>| {
+            let m = &m;
+            async move {
+                let mut headers = vec![("Stripe-Version", v.as_str().to_owned())];
+                headers.extend(scope.map(|(h, id)| (h, id)));
+                let headers: Vec<(&str, &str)> =
+                    headers.iter().map(|(h, x)| (*h, x.as_str())).collect();
+                let r = get_with(m, "/v1/account", &headers).await;
+                assert_eq!(r.status(), 200);
+                json(r).await
+            }
+        };
+        let platform = own(None).await;
+        assert_eq!(platform["id"], m.platform().as_str());
+        let path = format!("/v1/accounts/{}", m.platform().as_str());
+        let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
+        assert_eq!(json(r).await, platform, "/v1/account is {path}");
+        for (key, s) in state.iter().filter(|(k, _)| k.ty == ObjectType::Account) {
+            if let TruthState::Live(x) = s {
+                let id = key.id.clone();
+                assert_eq!(&own(Some(("Stripe-Account", id.clone()))).await, x);
+                assert_eq!(&own(Some(("Stripe-Context", id))).await, x);
+            }
+        }
     }
+    assert!(by_context > 0, "nothing read by Stripe-Context");
     assert_eq!(
         types,
         BTreeSet::from([

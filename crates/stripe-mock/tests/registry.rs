@@ -217,7 +217,8 @@ fn has_created_follows_the_schema() {
     }
 }
 
-/// Spec 9.4: for one event of every thin type a busy run produces, in the platform and in
+/// Spec 9.4: for one event of every thin type a busy run produces (the customer, catalog,
+/// billing and payment types), in the platform and in
 /// each of two connected accounts, `GET related_object.url` with the event's context
 /// answers 200 (the object or its deleted stub), or 404 only when the truth says the object
 /// is deleted. The context is the path form `<platform>/<account>` for an account's event.
@@ -236,6 +237,19 @@ async fn every_thin_related_object_url_resolves() {
     r.create_price = 10.0;
     r.update_price = 3.0;
     r.archive_price = 2.0;
+    // The billing and payment types too.
+    r.start_subscription = 6.0;
+    r.cancel_subscription = 1.0;
+    r.update_subscription = 2.0;
+    r.one_off_invoice = 6.0;
+    r.update_invoice = 2.0;
+    r.create_invoice_item = 4.0;
+    r.delete_invoice_item = 1.0;
+    r.one_off_payment = 8.0;
+    r.refund = 3.0;
+    r.detach_payment_method = 1.0;
+    r.checkout = 3.0;
+    r.payment_failure_probability = 0.3;
     let m = mock(c).await;
     m.step(Duration::from_secs(4 * 3600)).await.unwrap();
     let accounts = m.accounts();
@@ -269,6 +283,16 @@ async fn every_thin_related_object_url_resolves() {
             "v1.customer.created",
             "v1.customer.updated",
             "v1.customer.deleted",
+            "v1.customer.subscription.created",
+            "v1.invoice.created",
+            "v1.invoice.paid",
+            "v1.invoiceitem.created",
+            "v1.invoice_payment.paid",
+            "v1.payment_intent.succeeded",
+            "v1.charge.succeeded",
+            "v1.refund.created",
+            "v1.payment_method.attached",
+            "v1.checkout.session.completed",
         ] {
             assert!(by_type.contains_key(t), "no {t}: {:?}", by_type.keys());
         }
