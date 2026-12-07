@@ -376,3 +376,43 @@ fn events_point_at_the_state_before_their_step() {
     // The second write's own previous version already has the first write's change.
     assert_eq!(name_at(events[1].write_seq.unwrap() - 1), "Ada");
 }
+
+#[test]
+fn a_view_lists_an_objects_versions_up_to_its_seq() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create("cus_a".into(), customer("cus_a"), CREATED);
+        s.create("cus_b".into(), customer("cus_b"), CREATED);
+    });
+    with_step(&mut w, |s| {
+        assert!(s.update::<Customer>("cus_a", |c| c.balance = 5, UPDATED));
+    });
+    with_step(&mut w, |s| {
+        s.delete(
+            ObjectType::Customer,
+            "cus_a",
+            Announce::Events(&["customer.deleted"]),
+        );
+    });
+    let scope = w.platform().clone();
+    let versions = |as_of| -> Vec<u64> {
+        w.view(scope.clone(), ApiVersion::Endive, as_of)
+            .versions(ObjectType::Customer, "cus_a")
+            .iter()
+            .map(|o| o.version())
+            .collect()
+    };
+    assert_eq!(versions(0), Vec::<u64>::new());
+    assert_eq!(versions(1), [1]);
+    assert_eq!(versions(3), [1, 2]);
+    assert_eq!(versions(4), [1, 2, 3]);
+    let view = w.view(scope.clone(), ApiVersion::Endive, 4);
+    assert!(view.versions(ObjectType::Customer, "cus_x").is_empty());
+    assert!(view.versions(ObjectType::Product, "cus_a").is_empty());
+    // Each version knows the object's creation.
+    assert!(
+        view.versions(ObjectType::Customer, "cus_a")
+            .iter()
+            .all(|o| o.created_ordinal() == 1)
+    );
+}

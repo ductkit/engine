@@ -200,8 +200,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                         match id {
                             Ok(Path(id)) => resources::sublist(
                                 &s,
-                                d,
-                                sub,
+                                resources::SubRoute { d, sub },
                                 served,
                                 &request,
                                 &id,
@@ -282,7 +281,15 @@ mod tests {
                 ),
                 (
                     "sublist",
-                    resources::sublist(s, owner, sub, v1.clone(), &r, "x", sub.path, None),
+                    resources::sublist(
+                        s,
+                        resources::SubRoute { d: owner, sub },
+                        v1.clone(),
+                        &r,
+                        "x",
+                        sub.path,
+                        None,
+                    ),
                 ),
                 ("account", accounts::own(s, v1.clone(), &r, None)),
                 ("events v1", events_v1::list(s, &v1.scope, None)),

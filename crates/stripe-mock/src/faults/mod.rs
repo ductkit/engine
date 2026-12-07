@@ -317,7 +317,7 @@ pub(crate) fn reading<'w>(
         pagination_write::apply(shared, world, &scope, ty, request);
     }
     let world: &'w World = world;
-    let as_of = stale_read::as_of(&shared.faults, world, request);
+    let as_of = stale_read::as_of(&shared.faults, world, request, &scope, served.version);
     Ok(Reading {
         world,
         scope,
@@ -326,8 +326,11 @@ pub(crate) fn reading<'w>(
     })
 }
 
-/// The fault state the handle and the server share: its own locks, never the world's, so a
-/// fault decision never waits on the world.
+/// The fault state the handle and the server share: its own locks, never the world's. The
+/// transport faults decide without the world lock, so they never wait on the world; stale
+/// reads and pagination writes decide inside a handler, under the world lock it reads with
+/// (`reading`), taking these locks briefly within it. Lock order is always the world, then
+/// these, never the reverse: code holding `state` or `log` never takes the world lock.
 pub(crate) struct Faults {
     streams: RngStreams,
     state: Mutex<State>,

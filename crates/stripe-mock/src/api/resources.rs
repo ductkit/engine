@@ -92,17 +92,20 @@ pub(crate) fn list(
     respond(body)
 }
 
+/// A sub-list route: the listed type and which of its sub-lists.
+#[derive(Clone, Copy)]
+pub(crate) struct SubRoute {
+    pub(crate) d: &'static TypeDescriptor,
+    pub(crate) sub: &'static SubList,
+}
+
 /// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live members of the
 /// parent `parent_id` (its children, or those `SubList::by` selects) in the sub-list's
 /// order, as a list. A parent the view does not see
 /// live is 404 `resource_missing` with `param` the parent's object (calibration T.8).
-// The route's parts (type, sub-list, scope and version, faults, parent, path, query) each
-// come from a different extractor; a struct of them would only be unpacked again here.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sublist(
     shared: &Shared,
-    d: &'static TypeDescriptor,
-    sub: &'static SubList,
+    SubRoute { d, sub }: SubRoute,
     served: Served,
     request: &RequestFaults,
     parent_id: &str,

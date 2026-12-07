@@ -401,10 +401,11 @@ async fn event_lists_are_never_stale() {
 }
 
 /// Accounts read the platform's stale view (no account update flow exists, so connects and
-/// disconnects inside the lag window are what can be stale): `GET /v1/account` in a scope
-/// connected inside the window is `account_invalid`, as the view predates the account, and
-/// its own objects are not there yet; the platform retrieves an account connected inside the
-/// window as `account_invalid` and one disconnected inside it as still connected.
+/// disconnects inside the lag window are what can be stale). In a scope connected inside the
+/// window, `as_of` is raised to the connection: `GET /v1/account` answers with the account,
+/// never `account_invalid`, while the scope's own objects written since are absent. The
+/// platform retrieves an account connected inside the window as an unknown one
+/// (`account_invalid`) and one disconnected inside it as still connected, and lists it.
 #[tokio::test]
 async fn v1_account_can_be_stale() {
     let mut c = faulty(1.0, 0.0);
@@ -413,13 +414,20 @@ async fn v1_account_can_be_stale() {
     let leaving = m.accounts()[1].id.clone();
     m.step(PAST_LAG).await.unwrap();
     let joined = m.connect_account();
+    let connected_at = truth_len(&m) as u64;
     let mine = customer_in(&m, &joined, "mine@example.com");
     m.disconnect_account(&leaving).unwrap();
     let in_joined = [("Stripe-Account", joined.as_str())];
     let (status, body, records) = read(&m, "/v1/account", &in_joined).await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(body["error"]["code"], "account_invalid");
-    stale(&records);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], joined.as_str());
+    assert_eq!(stale(&records), connected_at);
+    assert!(
+        records[0]
+            .detail
+            .contains(&format!("to the scope's connection, seq {connected_at}")),
+        "{records:?}"
+    );
     let (status, list, _) = read(&m, "/v1/customers", &in_joined).await;
     assert_eq!(status, 200);
     assert_eq!(ids(&list), Vec::<String>::new());
@@ -638,15 +646,9 @@ async fn pagination_write_on_a_sub_list_runs_the_flow_of_its_listed_type() {
             "{path}: {:?}",
             taken[steps]
         );
-        // The write runs before the page: a detach of the cursor's own card takes it out of
-        // the customer's list, so the cursor names no member of it any more (404, as any
-        // cursor from outside the list).
-        if taken[steps].flow == "detach_payment_method" {
-            assert_eq!(status, 404, "{path}: {body}");
-            assert_eq!(body["error"]["param"], "starting_after");
-        } else {
-            assert_eq!(status, 200, "{path}: {body}");
-        }
+        // A detach of the cursor's own card takes it out of the list; the cursor still
+        // pages from where it sorts.
+        assert_eq!(status, 200, "{path}: {body}");
         assert_eq!(records.len(), 1, "{path}: {records:?}");
         assert_eq!(records[0].kind, FaultKind::PaginationWrite);
         assert!(records[0].detail.contains(taken[steps].flow), "{records:?}");
@@ -992,4 +994,327 @@ probability = 0.1
         key("[api]\npagination_writes = 0.1\n"),
         "api.pagination_writes"
     );
+}
+
+/// The paying customer's attached card, after a paid one-off invoice attached it.
+fn paid_card(m: &MockStripe, customer: &str, price: &str) -> String {
+    m.run(
+        &m.platform(),
+        Flow::OneOffInvoice {
+            customer: customer.to_string(),
+            lines: vec![(price.to_string(), 1)],
+            outcome: Some(InvoiceOutcome::Paid),
+        },
+    )
+    .unwrap();
+    m.state(V)
+        .into_iter()
+        .find_map(|(k, s)| match s {
+            TruthState::Live(pm)
+                if k.ty == ObjectType::PaymentMethod && pm["customer"] == customer =>
+            {
+                Some(k.id)
+            }
+            _ => None,
+        })
+        .expect("the customer has an attached card")
+}
+
+/// A cursor whose object left a filter-confined list (a card detached by the request's own
+/// pagination write) is a position: the page continues from where it sorts. A card that was
+/// never in the list (another customer's) is still 404. The mock's flows never attach a
+/// second card to a customer, so a customer's list holds at most one card: the card that
+/// stayed attached throughout is the one checked.
+#[tokio::test]
+async fn a_cursor_that_left_its_list_is_a_position() {
+    let m = mock(config()).await;
+    let p = m.platform();
+    let price = price(&m, false);
+    let x = customer_in(&m, &p, "x@example.com");
+    let y = customer_in(&m, &p, "y@example.com");
+    let z = customer_in(&m, &p, "z@example.com");
+    let cx = paid_card(&m, &x, &price);
+    let cy = paid_card(&m, &y, &price);
+    // Y's card leaves Y's list; X's card is then the only attached one, which a pagination
+    // write on payment methods detaches.
+    m.run(&p, Flow::DetachPaymentMethod { id: cy.clone() })
+        .unwrap();
+    m.update_faults(|f| f.api.pagination_writes = 1.0).unwrap();
+    let path = format!("/v1/customers/{x}/payment_methods?starting_after={cx}");
+    let (status, body, records) = read(&m, &path, &[]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        records[0].detail.contains("detach_payment_method"),
+        "{records:?}"
+    );
+    assert_eq!(body["data"], Value::Array(Vec::new()));
+    assert_eq!(body["has_more"], false);
+    // Now detached: still a position, either way.
+    let path = format!("/v1/customers/{x}/payment_methods?ending_before={cx}");
+    assert_eq!(read(&m, &path, &[]).await.0, 200, "{path}");
+    // Y's card was never in X's list: 404, as a cursor naming nothing.
+    for param in ["starting_after", "ending_before"] {
+        let path = format!("/v1/customers/{x}/payment_methods?{param}={cy}");
+        let (status, body, _) = read(&m, &path, &[]).await;
+        assert_eq!(status, 404, "{path}: {body}");
+        assert_eq!(body["error"]["param"], param);
+    }
+    // A card that stayed attached throughout is paged exactly once, under writes.
+    m.update_faults(|f| f.api.pagination_writes = 0.0).unwrap();
+    let cz = paid_card(&m, &z, &price);
+    m.update_faults(|f| f.api.pagination_writes = 1.0).unwrap();
+    let mut seen = Vec::new();
+    let mut url = format!("/v1/customers/{z}/payment_methods?limit=1");
+    loop {
+        let (status, page, _) = read(&m, &url, &[]).await;
+        assert_eq!(status, 200, "{url}: {page}");
+        let got = ids(&page);
+        seen.extend(got.iter().cloned());
+        if page["has_more"] != true {
+            break;
+        }
+        url = format!(
+            "/v1/customers/{z}/payment_methods?limit=1&starting_after={}",
+            got[0]
+        );
+    }
+    assert_eq!(seen, [cz]);
+    assert_valid(&m);
+}
+
+/// A subscription canceled while it is the cursor leaves the default list but still pages,
+/// with or without a status filter.
+#[tokio::test]
+async fn a_subscription_canceled_while_it_is_the_cursor_still_pages() {
+    let m = mock(config()).await;
+    let p = m.platform();
+    let price = price(&m, true);
+    let subs: Vec<String> = (0..3)
+        .map(|i| {
+            let customer = customer_in(&m, &p, &format!("s{i}@example.com"));
+            created(
+                &m,
+                Flow::StartSubscription {
+                    customer,
+                    items: vec![(price.clone(), 1)],
+                    fail: Some(false),
+                },
+                ObjectType::Subscription,
+            )
+        })
+        .collect();
+    let (_, first, _) = read(&m, "/v1/subscriptions?limit=1", &[]).await;
+    assert_eq!(ids(&first), [subs[2].clone()]);
+    m.run(
+        &p,
+        Flow::CancelSubscription {
+            id: subs[2].clone(),
+            at_period_end: false,
+        },
+    )
+    .unwrap();
+    for q in ["", "&status=active"] {
+        let path = format!("/v1/subscriptions?starting_after={}{q}", subs[2]);
+        let (status, page, _) = read(&m, &path, &[]).await;
+        assert_eq!(status, 200, "{path}: {page}");
+        assert_eq!(ids(&page), [subs[1].clone(), subs[0].clone()], "{path}");
+    }
+    // Backward from the oldest: the canceled one is no longer listed.
+    let path = format!("/v1/subscriptions?ending_before={}", subs[0]);
+    let (_, page, _) = read(&m, &path, &[]).await;
+    assert_eq!(ids(&page), [subs[1].clone()]);
+    assert_valid(&m);
+}
+
+/// Which list `full_pass_under_creating_writes` pages.
+#[derive(Clone, Copy, Debug)]
+enum Created {
+    Refunds,
+    InvoiceItems,
+}
+
+/// Pages `/v1/refunds` or `/v1/invoiceitems` while every cursor request's pagination write
+/// creates one more of them: every object that existed before the first page is seen once,
+/// the list grew while paging, and paging backward (toward the newest) also sees every
+/// object the writes created.
+async fn full_pass_under_creating_writes(list: Created, limit: usize, direction: Direction) {
+    let m = mock(config()).await;
+    let p = m.platform();
+    let (path, ty) = match list {
+        Created::Refunds => ("/v1/refunds", ObjectType::Refund),
+        Created::InvoiceItems => ("/v1/invoiceitems", ObjectType::InvoiceItem),
+    };
+    match list {
+        Created::Refunds => {
+            // Enough charges that a refund always finds one with an amount left.
+            for i in 0..40 {
+                let charge = m
+                    .run(
+                        &p,
+                        Flow::OneOffPayment {
+                            customer: None,
+                            amount: 1000,
+                            currency: "usd".into(),
+                            fail: Some(false),
+                        },
+                    )
+                    .unwrap()
+                    .created
+                    .into_iter()
+                    .find(|k| k.ty == ObjectType::Charge)
+                    .unwrap()
+                    .id;
+                if i < 8 {
+                    m.run(
+                        &p,
+                        Flow::Refund {
+                            charge,
+                            amount: Some(1),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        Created::InvoiceItems => {
+            let price = price(&m, false);
+            let customer = customer_in(&m, &p, "items@example.com");
+            for _ in 0..8 {
+                m.run(
+                    &p,
+                    Flow::CreateInvoiceItem {
+                        customer: customer.clone(),
+                        price: price.clone(),
+                        quantity: 1,
+                    },
+                )
+                .unwrap();
+            }
+        }
+    }
+    let of_type = |m: &MockStripe| -> Vec<String> {
+        m.state(V)
+            .into_iter()
+            .filter(|(k, s)| k.ty == ty && matches!(s, TruthState::Live(_)))
+            .map(|(k, _)| k.id)
+            .collect()
+    };
+    let before: BTreeSet<String> = of_type(&m).into_iter().collect();
+    assert_eq!(before.len(), 8);
+    // The oldest is the backward pass's starting cursor.
+    let (_, all, _) = read(&m, &format!("{path}?limit=100"), &[]).await;
+    let oldest = ids(&all).last().unwrap().clone();
+    m.update_faults(|f| f.api.pagination_writes = 1.0).unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = match direction {
+        Direction::Forward => None,
+        Direction::Backward => Some(oldest.clone()),
+    };
+    let mut cursor_requests = 0;
+    loop {
+        let q = match (&cursor, direction) {
+            (None, _) => String::new(),
+            (Some(c), Direction::Forward) => format!("&starting_after={c}"),
+            (Some(c), Direction::Backward) => format!("&ending_before={c}"),
+        };
+        cursor_requests += usize::from(cursor.is_some());
+        let url = format!("{path}?limit={limit}{q}");
+        let (status, page, _) = read(&m, &url, &[]).await;
+        assert_eq!(status, 200, "{url}: {page}");
+        let got = ids(&page);
+        seen.extend(got.iter().cloned());
+        if page["has_more"] != true {
+            break;
+        }
+        cursor = Some(match direction {
+            Direction::Forward => got.last().unwrap().clone(),
+            Direction::Backward => got[0].clone(),
+        });
+    }
+    let case = format!("{list:?}, limit {limit}, {direction:?}");
+    let unique: BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), seen.len(), "{case}: seen twice");
+    for id in &before {
+        assert!(
+            seen.contains(id) || (matches!(direction, Direction::Backward) && *id == oldest),
+            "{case}: {id} missed"
+        );
+    }
+    let after: BTreeSet<String> = of_type(&m).into_iter().collect();
+    let new: Vec<&String> = after.difference(&before).collect();
+    assert_eq!(
+        new.len(),
+        cursor_requests,
+        "{case}: one creation per cursor page"
+    );
+    assert!(!new.is_empty(), "{case}: the writes changed nothing");
+    if matches!(direction, Direction::Backward) {
+        for id in &new {
+            assert!(seen.contains(id), "{case}: created {id} missed going newer");
+        }
+    }
+    let writes = m
+        .fault_log()
+        .into_iter()
+        .filter(|r| r.kind == FaultKind::PaginationWrite)
+        .count();
+    assert_eq!(writes, cursor_requests, "{case}");
+    assert_valid(&m);
+}
+
+/// The pagination writes themselves change the list: refunds and invoice items, whose
+/// writes create one. Limit 1 is left out on purpose: paging toward the newest one at a time
+/// while every page creates a newer one never reaches the end (each page gains nothing), so
+/// it would end only when the writes run out of charges to refund.
+#[tokio::test]
+async fn full_pagination_under_creating_writes_sees_every_object_that_existed_throughout() {
+    for list in [Created::Refunds, Created::InvoiceItems] {
+        for limit in [2, 5] {
+            for direction in [Direction::Forward, Direction::Backward] {
+                full_pass_under_creating_writes(list, limit, direction).await;
+            }
+        }
+    }
+}
+
+/// A request a transport fault answers never reaches the handler: no pagination write.
+#[tokio::test]
+async fn a_request_that_draws_a_500_never_writes() {
+    let mut c = faulty(0.0, 1.0);
+    c.api.faults.errors.p500 = 1.0;
+    let m = mock(c).await;
+    let p = m.platform();
+    customer_in(&m, &p, "a@example.com");
+    let newest = customer_in(&m, &p, "b@example.com");
+    let entries = truth_len(&m);
+    let (status, _, records) =
+        read(&m, &format!("/v1/customers?starting_after={newest}"), &[]).await;
+    assert_eq!(status, 500);
+    let kinds: Vec<FaultKind> = records.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [FaultKind::Error500]);
+    assert_eq!(truth_len(&m), entries);
+}
+
+/// A stale view is of the request's own scope: objects of the platform and of another
+/// account never show in it.
+#[tokio::test]
+async fn a_stale_view_never_shows_another_scopes_objects() {
+    let mut c = faulty(1.0, 0.0);
+    c.accounts.initial = 2;
+    let m = mock(c).await;
+    let (a, b) = (m.accounts()[1].id.clone(), m.accounts()[2].id.clone());
+    let theirs = customer_in(&m, &b, "b@example.com");
+    let platforms = customer_in(&m, &m.platform(), "p@example.com");
+    m.step(PAST_LAG).await.unwrap();
+    let in_a = [("Stripe-Account", a.as_str())];
+    let (status, list, records) = read(&m, "/v1/customers", &in_a).await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&list), Vec::<String>::new());
+    stale(&records);
+    for id in [&theirs, &platforms] {
+        let (status, _, records) = read(&m, &format!("/v1/customers/{id}"), &in_a).await;
+        assert_eq!(status, 404, "{id}");
+        stale(&records);
+    }
+    assert_valid(&m);
 }

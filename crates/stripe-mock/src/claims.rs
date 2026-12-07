@@ -701,13 +701,21 @@ fn consistency_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.stale_read",
-            "an account connected inside the lag window is not there yet: GET /v1/account in \
-             its scope and the platform's GET /v1/accounts/{id} are 403 account_invalid, and \
-             its scope lists nothing; an account disconnected inside the window still \
-             retrieves and lists from the platform",
+            "in a connected account's scope a stale read never reaches before the account's \
+             connection: its as_of is raised to the entry that created the account object, \
+             so GET /v1/account answers with the account, never account_invalid, while the \
+             scope's objects written since are absent; the fault log says when it was raised",
             Tag::Assumed(
-                "follows from reading an older seq; Stripe's behaviour right after a connect is not observed",
+                "the mock's own rule: the gate has just authorized the scope; Stripe's behaviour right after a connect is not observed",
             ),
+        ),
+        claim(
+            "faults.stale_read",
+            "the platform's stale view of an account connected inside the lag window has no \
+             such account: GET /v1/accounts/{id} is 403 account_invalid, as for an unknown \
+             account, and the list omits it; an account disconnected inside the window \
+             still retrieves (200, the account as it was) and is still listed",
+            Tag::Assumed("follows from reading an older seq; not observed"),
         ),
         claim(
             "faults.stale_read",
@@ -723,12 +731,24 @@ fn consistency_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.pagination_write",
-            "objects of the listed type can be created, changed or deleted while a client \
-             pages: with the configured probability, drawn per request by its ordinal, a \
-             list request carrying starting_after or ending_before first runs one flow of the \
-             listed type in its scope; a first page never does",
+            "with the configured probability, drawn per request by its ordinal, a list \
+             request carrying starting_after or ending_before first runs one flow of the \
+             listed type in its scope, which changes an object (customers, products, prices, \
+             invoices, subscriptions), creates one (payments, refunds, invoice items, \
+             Checkout sessions; a customer when none is live) or removes a card from its \
+             customer's list (a detach); none deletes; a first page never runs one",
             Tag::Assumed(
                 "H.5 saw no duplicate or missed customer in 10 passes during a burst; the mock's fault, off by default",
+            ),
+        ),
+        claim(
+            "rest.list",
+            "a cursor is a position: one naming an object that no longer passes the list's \
+             filters or default view, or that left a list confined to a parent (a card \
+             detached between pages), pages from where it sorts; one naming an object that \
+             was never in a confined list (another customer's card) is 404 resource_missing",
+            Tag::Assumed(
+                "by analogy with H.4, where a cursor naming a deleted customer still pages; not observed for these cases",
             ),
         ),
         claim(

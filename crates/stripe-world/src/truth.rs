@@ -135,6 +135,20 @@ impl Truth {
         Some((self.entry(at), history[0].0))
     }
 
+    /// The object's entries with a `seq` up to `seq`, oldest first, each with the `seq` of the
+    /// object's creation; empty if it did not exist yet.
+    pub(crate) fn versions_to(&self, key: &ObjectKey, seq: u64) -> Vec<(&Entry, u64)> {
+        let Some(history) = self.history.get(key) else {
+            return Vec::new();
+        };
+        let created = history[0].0;
+        history
+            .iter()
+            .take_while(|&&(s, _, _)| s <= seq)
+            .map(|&(s, _, _)| (self.entry(s), created))
+            .collect()
+    }
+
     /// The keys of every object of type `ty` in `scope` ever written, in key order.
     pub(crate) fn keys<'a>(
         &'a self,

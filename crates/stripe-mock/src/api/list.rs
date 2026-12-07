@@ -16,6 +16,14 @@
 //! - A child list (a sub-list, or a list requiring its parent's parameter) of a parent that
 //!   does not exist is 404 `resource_missing` on the parent, `param` the parameter or, for a
 //!   sub-list, the parent's object (T.8). Its cursor must name a child of the same parent.
+//! - A cursor is a position, not a membership test: it may name an object that no longer
+//!   passes the list's filters or default view (a subscription canceled while it is the
+//!   cursor), and, in a list confined by a filter (`SubList::by`, a lookup), one that was a
+//!   member at any version the view sees but left (a card detached between pages); the page
+//!   continues from where it sorts (assumed, by analogy with H.4's deleted cursor). One that
+//!   was never a member (a card of another customer, a refund of another charge) is 404, as
+//!   one naming nothing. Telling the two apart reads the cursor object's own versions
+//!   (`View::versions`), never the whole log.
 
 use ductkit_stripe_world::{
     DeepFilter, Found, Obj, ObjectType, Order, SubList, TypeDescriptor, View, World, descriptor,
@@ -346,7 +354,12 @@ pub(crate) fn page_of<'w>(
             let (Found::Live(obj) | Found::Deleted(obj)) = found;
             for scope in scopes {
                 let within = match scope.by {
-                    Some(by) => obj.passes(view, by, scope.id) == Some(true),
+                    // Ever a member, as far as the view sees: a member that left the list
+                    // (a card detached between two pages) is still a position.
+                    Some(by) => view
+                        .versions(d.ty, id)
+                        .iter()
+                        .any(|v| v.passes(view, by, scope.id) == Some(true)),
                     None => world
                         .parent_of(&obj.key())
                         .is_some_and(|k| k.ty == scope.ty && k.id == scope.id),

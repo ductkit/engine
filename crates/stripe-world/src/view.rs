@@ -60,6 +60,23 @@ impl<'w> View<'w> {
         })
     }
 
+    /// Every version of the object the view's `seq` reaches, oldest first, its deletion
+    /// included; empty if it did not exist yet. Costs one lookup and the object's own
+    /// history, never a scan of the log.
+    pub fn versions(&self, ty: ObjectType, id: &str) -> Vec<Obj<'w>> {
+        let key = ObjectKey {
+            scope: self.scope.clone(),
+            ty,
+            id: id.to_owned(),
+        };
+        self.world
+            .truth
+            .versions_to(&key, self.as_of)
+            .into_iter()
+            .map(|(entry, created)| Obj { entry, created })
+            .collect()
+    }
+
     /// The live objects of type `ty`, in creation order.
     pub fn all(&self, ty: ObjectType) -> Vec<Obj<'w>> {
         let mut objs: Vec<Obj<'w>> = self
