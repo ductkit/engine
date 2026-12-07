@@ -376,9 +376,14 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "create_invoice_item",
             what: "a customer may hold pending invoice items in two currencies: an item in \
-                   another currency than its pending one is accepted, and the customer's \
-                   currency stays the first item's",
+                   another currency than its pending one is accepted",
             tag: Tag::Calibrated("T.10"),
+        },
+        Claim {
+            area: "create_invoice_item",
+            what: "an invoice item in another currency than the customer's leaves the \
+                   customer's currency as the first item set it",
+            tag: Tag::Assumed("T.10 did not read the customer's currency after the second item"),
         },
         Claim {
             area: "start_subscription",
@@ -555,9 +560,8 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "collect_invoice",
             what: "a declined renewal whose retry is queued sets the invoice's \
-                   next_payment_attempt, in the attempt's invoice.updated; a declined retry \
-                   with another queued sets it in a second invoice.updated, after the attempt \
-                   count's",
+                   next_payment_attempt, announced by an invoice.updated; a declined retry \
+                   with another queued sends two invoice.updated and sets the field",
             tag: Tag::Calibrated("A.6, A.7"),
         },
         Claim {

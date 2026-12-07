@@ -380,9 +380,17 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "one_off_invoice",
-            what: "a draft shows its customer's current email and name: a change to the \
-                   customer shows in the draft at once",
+            what: "a draft shows its customer's current name: a rename of the customer shows \
+                   in the draft's customer_name at once",
             tag: Tag::Calibrated("T.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a draft's customer_email follows its customer's email in the same way",
+            tag: Tag::Assumed(
+                "T.11 read customer_name only; the documented rule for customer_email is the \
+                 one_off_invoice claim that cites the invoice object's customer_email field",
+            ),
         },
         Claim {
             area: "one_off_invoice",
