@@ -1442,8 +1442,9 @@ fn a_deleted_customer_s_draft_is_finalized_from_its_last_state() {
     );
 }
 
-/// A draft's customer_name and customer_email are its customer's current values, with no
-/// invoice event (T.11); finalizing freezes them.
+/// A draft's customer_name is its customer's current name (T.11) and its customer_email the
+/// current email (the API reference; otherwise assumed); the mock sends no invoice event for
+/// them (assumed: T.11 did not read it); finalizing freezes them.
 #[test]
 fn a_draft_follows_its_customer_until_finalized() {
     let mut w = world();

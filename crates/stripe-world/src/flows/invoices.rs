@@ -594,8 +594,8 @@ pub(crate) fn draft_invoice_as(
         period_end,
         billing_reason,
         metadata: BTreeMap::new(),
-        // A draft renders its customer's current values (T.11); the copies are taken when it
-        // leaves `draft`.
+        // A draft renders its customer's current values (T.11 for the name); the copies are
+        // taken when it leaves `draft`.
         customer_email: None,
         customer_name: None,
     };

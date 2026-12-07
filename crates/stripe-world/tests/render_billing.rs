@@ -334,8 +334,8 @@ fn billing() -> Billing {
             ),
         ],
     );
-    // A draft renders its customer's current email and name (T.11): the plain invoice's
-    // customer has neither.
+    // A draft renders its customer's current name (T.11) and email (the API reference;
+    // otherwise assumed): the plain invoice's customer has neither.
     let scope = w.platform().clone();
     let plain_customer = w
         .run(
@@ -845,7 +845,7 @@ fn invoice_amounts_are_the_sum_of_live_lines() {
 fn line_unit_amount_and_invoice_customer_copies_are_frozen() {
     let mut w = world(10);
     let c = catalog(&mut w);
-    // Finalized: its copies are frozen (a draft's follow the customer, T.11).
+    // Finalized: its copies are frozen (a draft's follow the customer: T.11 for the name).
     let inv = Invoice {
         status: InvStatus::Open,
         finalized_at: Some(START),

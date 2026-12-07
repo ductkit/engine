@@ -35,10 +35,12 @@
 //!    changes the subscription's body, and no event of the subscription says so. So a hint
 //!    about an object is also a hint about every stored object that embeds it, in the same
 //!    scope, and those are fetched again too.
-//! 8. **A draft invoice shows its customer as it is now.** A draft's `customer_email` and
-//!    `customer_name` are the customer's current values (calibration T.11) and no invoice
-//!    event says when they change. So a hint about a customer is also a hint about every
-//!    stored draft invoice of that customer, fetched again too.
+//! 8. **A draft invoice shows its customer as it is now.** A draft's `customer_name` is the
+//!    customer's current name (calibration T.11), and its `customer_email` the current email
+//!    (the API reference; otherwise assumed). The mock sends no invoice event when they
+//!    change (assumed: T.11 did not read whether Stripe sends one). So a hint about a
+//!    customer is also a hint about every stored draft invoice of that customer, fetched
+//!    again too.
 
 use std::collections::{BTreeMap, BTreeSet};
 

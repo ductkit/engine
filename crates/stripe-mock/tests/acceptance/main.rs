@@ -324,7 +324,8 @@ enum Cause {
     DeletedIsCancel,
     /// The copy is of a draft invoice whose customer was written after the copy, and it
     /// differs only in `customer_name` and `customer_email`: a draft shows its customer's
-    /// current values, and no invoice event says when they change (T.11).
+    /// current name (T.11) and email (the API reference; otherwise assumed), and the mock
+    /// sends no invoice event when they change (assumed: T.11 did not read it).
     DraftCustomer,
     /// No evidence: a bug of the suite or of the mock.
     Other,
