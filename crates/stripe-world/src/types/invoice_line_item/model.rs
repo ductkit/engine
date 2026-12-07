@@ -4,8 +4,6 @@
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a line yet (Task 18); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InvoiceLineItem {
     pub id: String,

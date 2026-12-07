@@ -24,8 +24,6 @@ pub enum Announce {
     /// The snapshot event names this write emits.
     Events(&'static [&'static str]),
     /// A child write announced by its parent's event in the same step.
-    // Without the `testing` feature no flow writes this way yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     ByParent,
     /// A scope object's write, announced by the step's `account.application.*` event.
     // Without the `testing` feature no flow writes this way yet; later flows will.
@@ -265,6 +263,11 @@ impl<'w> Step<'w> {
     pub(crate) fn new_id(&mut self, ty: ObjectType) -> String {
         let d = descriptor(ty);
         new_id(self.rng(&format!("ids/{}", d.object)), d.prefix, 14)
+    }
+
+    /// The current states of the scope's live objects of type `T`, in creation order.
+    pub(crate) fn all<T: Model>(&self) -> Vec<&T> {
+        self.world.truth.all_live::<T>(&self.scope)
     }
 
     /// The IDs of the scope's live objects of type `ty`.

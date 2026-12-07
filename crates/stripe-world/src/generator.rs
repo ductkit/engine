@@ -16,6 +16,8 @@ use crate::tasks::{Slot, SlotKind};
 use crate::time::SimTime;
 use crate::truth::Truth;
 use crate::types::charge::{Charge, ChargeStatus};
+use crate::types::invoice::{InvStatus, Invoice};
+use crate::types::invoice_item::InvoiceItem;
 use crate::types::payment_method::PaymentMethod;
 use crate::types::price::{Interval, Price, Recurring};
 use crate::types::refund::Refund;
@@ -31,8 +33,8 @@ struct Generated {
 
 /// Every flow the generator draws, in tie order. The rates of flows not built yet are
 /// accepted and ignored until the task that builds the flow adds its line here:
-/// `start_subscription`, `cancel_subscription`, `update_subscription`, `one_off_invoice`,
-/// `update_invoice`, `create_invoice_item`, `delete_invoice_item`, `checkout`. A new line goes
+/// `start_subscription`, `cancel_subscription`, `update_subscription`, `checkout`. A new
+/// line goes
 /// last, so the tie order of the others stays as it was.
 static GENERATED: &[Generated] = &[
     Generated {
@@ -112,6 +114,26 @@ static GENERATED: &[Generated] = &[
         rate: |r| r.detach_payment_method,
         pick: detach_payment_method,
     },
+    Generated {
+        name: "one_off_invoice",
+        rate: |r| r.one_off_invoice,
+        pick: one_off_invoice,
+    },
+    Generated {
+        name: "update_invoice",
+        rate: |r| r.update_invoice,
+        pick: update_invoice,
+    },
+    Generated {
+        name: "create_invoice_item",
+        rate: |r| r.create_invoice_item,
+        pick: create_invoice_item,
+    },
+    Generated {
+        name: "delete_invoice_item",
+        rate: |r| r.delete_invoice_item,
+        pick: delete_invoice_item,
+    },
 ];
 
 /// The generator's state: the configured rates, the current multiplier (history's `scale`,
@@ -187,11 +209,10 @@ impl World {
     /// (spec 10, 11.2): for a customer, an update of a random live one (a creation if there
     /// is none); for a product or a price, an update of a random live one; for a payment
     /// intent or a charge, a one-off payment; for a refund, a refund; for a payment method,
-    /// a detach if one is attached, else a one-off payment. `None` while activity is off,
-    /// when there is nothing to change, or when the flow is refused; later tasks add their
-    /// types:
-    /// `update_subscription`, `update_invoice` and `create_invoice_item` for subscriptions,
-    /// invoices and invoice items once those flows exist (Tasks 18-19).
+    /// a detach if one is attached, else a one-off payment; for an invoice, a metadata update
+    /// of a random live one; for an invoice item, a new pending one. `None` while activity is
+    /// off, when there is nothing to change, or when the flow is refused. A subscription's
+    /// types get `update_subscription` once it exists (Task 19).
     pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
         if !self.activity {
             return None;
@@ -216,13 +237,14 @@ impl World {
             ObjectType::PaymentMethod => {
                 detach_payment_method(&mut pick).or_else(|| one_off_payment(&mut pick))
             }
-            // Their flows arrive in Tasks 18-19; the children have no list of their own to
-            // page, or none a write of theirs could change.
+            ObjectType::Invoice => update_invoice(&mut pick),
+            ObjectType::InvoiceItem => create_invoice_item(&mut pick),
+            // Their flows arrive in Task 19; an invoice's lines and payments have no list of
+            // their own a write of theirs could change.
             ObjectType::Subscription
-            | ObjectType::Invoice
-            | ObjectType::InvoiceItem
             | ObjectType::SubscriptionItem
-            | ObjectType::InvoiceLineItem => None,
+            | ObjectType::InvoiceLineItem
+            | ObjectType::InvoicePayment => None,
             _ => None,
         }?;
         self.run(scope, flow).ok()
@@ -518,6 +540,113 @@ fn detach_payment_method(p: &mut Pick<'_>) -> Option<Flow> {
     }
     Some(Flow::DetachPaymentMethod {
         id: p.rng.pick(&attached).clone(),
+    })
+}
+
+/// The active one-time prices, which an invoice line or item may bill: (ID, unit amount,
+/// currency).
+fn billable_prices(p: &Pick<'_>) -> Vec<(String, i64, String)> {
+    p.states::<Price>()
+        .into_iter()
+        .filter(|price| price.active && price.recurring.is_none() && price.unit_amount >= 0)
+        .map(|price| (price.id.clone(), price.unit_amount, price.currency.clone()))
+        .collect()
+}
+
+/// A quantity of 1 to 5, lowered until `unit` times it is at most `room`; `None` if not even
+/// one fits.
+fn quantity_within(p: &mut Pick<'_>, unit: i64, room: i64) -> Option<u32> {
+    let mut quantity = p.rng.range(1..=5) as u32;
+    while unit.saturating_mul(i64::from(quantity)) > room {
+        if quantity == 1 {
+            return None;
+        }
+        quantity -= 1;
+    }
+    Some(quantity)
+}
+
+/// A one-off invoice of a random live customer: 1 to 3 lines of active one-time prices in
+/// the currency of a random one, each of a quantity of 1 to 5, lowered (or the line dropped)
+/// until the total is at most 99,999,999. The outcome is drawn by the flow. `None` with no
+/// customer or no such price.
+fn one_off_invoice(p: &mut Pick<'_>) -> Option<Flow> {
+    let prices = billable_prices(p);
+    if prices.is_empty() {
+        return None;
+    }
+    let customer = p.live(ObjectType::Customer)?;
+    let currency = p.rng.pick(&prices).2.clone();
+    let same: Vec<(String, i64)> = prices
+        .into_iter()
+        .filter(|(_, _, c)| *c == currency)
+        .map(|(id, unit, _)| (id, unit))
+        .collect();
+    let count = p.rng.range(1..=3);
+    let mut lines = Vec::new();
+    let mut total: i64 = 0;
+    for _ in 0..count {
+        let (price, unit) = p.rng.pick(&same).clone();
+        if let Some(quantity) = quantity_within(p, unit, MAX_AMOUNT - total) {
+            total += unit * i64::from(quantity);
+            lines.push((price, quantity));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(Flow::OneOffInvoice {
+        customer,
+        lines,
+        outcome: None,
+    })
+}
+
+/// A new note on a random live invoice.
+fn update_invoice(p: &mut Pick<'_>) -> Option<Flow> {
+    let id = p.live(ObjectType::Invoice)?;
+    Some(Flow::UpdateInvoice {
+        id,
+        note: format!("Note {}", p.serial()),
+    })
+}
+
+/// A pending invoice item of a random live customer: a random active one-time price and a
+/// quantity of 1 to 5, lowered until the amount is at most 99,999,999.
+fn create_invoice_item(p: &mut Pick<'_>) -> Option<Flow> {
+    let prices = billable_prices(p);
+    if prices.is_empty() {
+        return None;
+    }
+    let customer = p.live(ObjectType::Customer)?;
+    let (price, unit, _) = p.rng.pick(&prices).clone();
+    let quantity = quantity_within(p, unit, MAX_AMOUNT)?;
+    Some(Flow::CreateInvoiceItem {
+        customer,
+        price,
+        quantity,
+    })
+}
+
+/// A delete of a random invoice item that is pending or on a draft.
+fn delete_invoice_item(p: &mut Pick<'_>) -> Option<Flow> {
+    let drafts: Vec<&str> = p
+        .states::<Invoice>()
+        .into_iter()
+        .filter(|i| i.status == InvStatus::Draft)
+        .map(|i| i.id.as_str())
+        .collect();
+    let deletable: Vec<String> = p
+        .states::<InvoiceItem>()
+        .into_iter()
+        .filter(|i| i.invoice.as_deref().is_none_or(|inv| drafts.contains(&inv)))
+        .map(|i| i.id.clone())
+        .collect();
+    if deletable.is_empty() {
+        return None;
+    }
+    Some(Flow::DeleteInvoiceItem {
+        id: p.rng.pick(&deletable).clone(),
     })
 }
 

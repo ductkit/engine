@@ -187,9 +187,9 @@ const DECLINE_CODE: &str = "card_declined";
 const DECLINE_MESSAGE: &str = "Your card was declined.";
 
 /// One payment attempt: the charge it made and whether it succeeded.
-// The invoice flows (Task 18) read it; the one-off payment does not.
-#[expect(dead_code)]
 pub(crate) struct Attempt {
+    // No caller reads the charge yet: the invoice flows read only the outcome.
+    #[expect(dead_code)]
     pub charge: String,
     pub succeeded: bool,
 }

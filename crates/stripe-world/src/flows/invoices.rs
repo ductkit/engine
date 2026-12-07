@@ -1,0 +1,1046 @@
+//! The invoice flows (spec 8.4): pending invoice items, a one-off invoice and its outcomes,
+//! an invoice's metadata, and the `webhooks_delivered_at` fill-in.
+//!
+//! `draft_invoice`, `finalize`, `pay`, `void` and `mark_uncollectible` are the primitives the
+//! subscription flows share: each writes inside its caller's step and knows nothing of
+//! one-off invoices. An invoice's amounts are not stored but summed over its live lines
+//! (spec 6.1), so every step that changes its lines also writes the invoice, after them.
+//!
+//! Amounts are in the minor unit; no invoice totals more than 99,999,999 (spec 8.4, value
+//! rules).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use super::payments::{MAX_AMOUNT, attempt_payment, create_intent};
+use super::{Ev, FROM_V1, Flow, FlowDecl, FlowError, Outcome, Request, Run, StepDecl};
+use crate::registry::ObjectType;
+use crate::rng::SimRng;
+use crate::tags::{Claim, Tag};
+use crate::tasks::TaskClass;
+use crate::time::SimTime;
+use crate::truth::Origin;
+use crate::types::customer::Customer;
+use crate::types::invoice::{BillingReason, CollectionMethod, InvStatus, Invoice};
+use crate::types::invoice_item::InvoiceItem;
+use crate::types::invoice_line_item::InvoiceLineItem;
+use crate::types::invoice_payment::{InpayStatus, InvoicePayment};
+use crate::types::payment_intent::{PaymentIntent, PiStatus};
+use crate::types::price::Price;
+use crate::write::{Announce, Evidence, Step, WhenOff};
+
+/// How a one-off invoice ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InvoiceOutcome {
+    /// Finalized, then paid.
+    Paid,
+    /// Finalized, its payment declined, then voided.
+    FailedThenVoid,
+    /// Finalized, then marked uncollectible.
+    Uncollectible,
+    /// Deleted while a draft, with its items.
+    DeletedDraft,
+}
+
+/// A customer's first invoice or invoice item sets its currency, announced first (T.3, A.4).
+const CURRENCY_SET: Ev = Ev::Opt("customer.updated");
+
+/// The customer's first pending item sets its currency: `customer.updated` first (T.3).
+pub(crate) static CREATE_INVOICE_ITEM: FlowDecl = FlowDecl {
+    name: "create_invoice_item",
+    steps: &[StepDecl {
+        name: "create",
+        origin: Origin::Request,
+        request: Request::Own,
+        events: &[CURRENCY_SET, Ev::One("invoiceitem.created")],
+        tag: Tag::Calibrated("T.3"),
+        otherwise: &[],
+    }],
+};
+
+/// A pending item, or one on a draft; on a draft its line goes too and the draft is updated
+/// (A.9's log).
+pub(crate) static DELETE_INVOICE_ITEM: FlowDecl = FlowDecl {
+    name: "delete_invoice_item",
+    steps: &[StepDecl {
+        name: "delete",
+        origin: Origin::Request,
+        request: Request::Own,
+        events: &[Ev::One("invoiceitem.deleted"), Ev::Opt("invoice.updated")],
+        tag: Tag::Calibrated("A.9, A.24"),
+        otherwise: &[],
+    }],
+};
+
+// The one-off invoice's declared steps; a run takes `ADD_ITEM` once per line.
+const CREATE: u32 = 1;
+const ADD_ITEM: u32 = 2;
+const FINALIZE: u32 = 3;
+const PAY: u32 = 4;
+const VOID: u32 = 5;
+const UNCOLLECTIBLE: u32 = 6;
+const DELETE_DRAFT: u32 = 7;
+
+/// Each step is a request of its own, as each is its own API call (A.9): create the draft,
+/// add each item, then by outcome finalize and pay; finalize, fail and void; finalize and
+/// mark uncollectible; or delete the draft. A zero-amount invoice has no intent, invoice
+/// payment or charge (A.12), so the payment events of `finalize` and `pay` are optional.
+pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
+    name: "one_off_invoice",
+    steps: &[
+        StepDecl {
+            name: "create",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[CURRENCY_SET, Ev::One("invoice.created")],
+            tag: Tag::Calibrated("A.9, A.4"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "add item",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[Ev::One("invoiceitem.created"), Ev::One("invoice.updated")],
+            tag: Tag::Calibrated("A.9"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "finalize",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[
+                Ev::Opt("payment_intent.created"),
+                Ev::One("invoice.updated"),
+                Ev::One("invoice.finalized"),
+            ],
+            tag: Tag::Calibrated("A.9"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "pay (paid)",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[
+                Ev::Opt("payment_method.attached"),
+                Ev::Opt("charge.succeeded"),
+                Ev::Opt("payment_intent.succeeded"),
+                Ev::Opt("invoice_payment.paid"),
+                Ev::One("invoice.updated"),
+                Ev::One("invoice.paid"),
+                Ev::One("invoice.payment_succeeded"),
+            ],
+            tag: Tag::Calibrated("A.9"),
+            otherwise: &[Outcome {
+                name: "pay (declined)",
+                events: &[
+                    Ev::Opt("payment_method.attached"),
+                    Ev::One("charge.failed"),
+                    Ev::One("payment_intent.payment_failed"),
+                    Ev::One("invoice.updated"),
+                    Ev::One("invoice.payment_failed"),
+                ],
+                tag: Tag::Assumed(
+                    "A.6 saw charge.failed, payment_intent.payment_failed, ..., \
+                     invoice.updated, invoice.payment_failed for a renewal's payment, with \
+                     subscription events between; A.9 declined no card",
+                ),
+            }],
+        },
+        StepDecl {
+            name: "void",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[
+                Ev::One("invoice.updated"),
+                Ev::One("invoice.voided"),
+                Ev::One("payment_intent.canceled"),
+            ],
+            tag: Tag::Calibrated("A.11"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "mark uncollectible",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[
+                Ev::One("invoice.updated"),
+                Ev::One("invoice.marked_uncollectible"),
+            ],
+            // A.3 recorded this order when a subscription's drafts became uncollectible;
+            // A.11 marked an open invoice uncollectible.
+            tag: Tag::Calibrated("A.3, A.11"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "delete the draft",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[Ev::Each("invoiceitem.deleted"), Ev::One("invoice.deleted")],
+            tag: Tag::Calibrated("A.10"),
+            otherwise: &[],
+        },
+    ],
+};
+
+/// Sets `metadata.note`; the same note again changes nothing and emits nothing.
+pub(crate) static UPDATE_INVOICE: FlowDecl = FlowDecl {
+    name: "update_invoice",
+    steps: &[StepDecl {
+        name: "update",
+        origin: Origin::Request,
+        request: Request::Own,
+        events: &[Ev::Opt("invoice.updated")],
+        tag: FROM_V1,
+        otherwise: &[],
+    }],
+};
+
+/// Queued about 5 s after `invoice.finalized` and after `invoice.paid`, as a fill-in. Silent
+/// (S.d); with the switch off, `invoice.updated`.
+pub(crate) static WEBHOOKS_DELIVERED: FlowDecl = FlowDecl {
+    name: "webhooks_delivered",
+    steps: &[StepDecl {
+        name: "set webhooks_delivered_at",
+        origin: Origin::Time,
+        request: Request::Own,
+        events: &[Ev::Opt("invoice.updated")],
+        tag: Tag::Calibrated("S.d"),
+        otherwise: &[],
+    }],
+};
+
+/// The claims of these flows beyond their steps' event orders.
+pub(crate) fn claims() -> Vec<Claim> {
+    vec![
+        Claim {
+            area: "webhooks_delivered",
+            what: "webhooks_delivered_at is set with no event",
+            tag: Tag::Calibrated("S.d"),
+        },
+        Claim {
+            area: "webhooks_delivered",
+            what: "webhooks_delivered_at is set about 5 s after invoice.finalized or \
+                   invoice.paid, once; with silent changes off, invoice.updated announces it",
+            tag: Tag::Assumed("spec 8.4 and 8.6: the delay is assumed, the switch rule decided"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a joined item's invoice is set with no event (no invoiceitem.updated exists)",
+            tag: Tag::Calibrated("B.10"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "with silent changes off, pending items do not join invoices",
+            tag: Tag::Assumed("spec 8.6 decides it by hand"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "the customer's pending items in the invoice's currency join a one-off \
+                   invoice when it is finalized, after its own lines, so their lines list \
+                   first; oldest first, until the next would take the total above 99,999,999",
+            tag: Tag::Assumed(
+                "K.10 saw a renewal's pending item join and list first; a one-off invoice was \
+                 not run, nor an item above the maximum",
+            ),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "the payment intent is created at finalization, and the invoice payment \
+                   open with no event of its own",
+            tag: Tag::Calibrated("A.9, B.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "voiding leaves the invoice payment open and cancels the intent",
+            tag: Tag::Calibrated("A.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "marking an invoice uncollectible leaves its invoice payment and intent open",
+            tag: Tag::Calibrated("A.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a zero-amount invoice creates no payment intent, invoice payment or charge",
+            tag: Tag::Calibrated("A.12"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "the pay step attaches a card to the customer first if it has none",
+            tag: Tag::Assumed("spec 8.4 pay_invoice; the position was not observed"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "invoice_payment.paid is listed before invoice.updated in the pay step",
+            tag: Tag::Assumed(
+                "A.9's log saw it in the second of invoice.paid or 9 s later; A.5 listed it \
+                 before invoice.paid",
+            ),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a customer's first invoice sets its currency, announced by customer.updated \
+                   before invoice.created",
+            tag: Tag::Assumed(
+                "A.4's log saw customer.updated (currency) before a first subscription \
+                 invoice's invoice.created",
+            ),
+        },
+        Claim {
+            area: "create_invoice_item",
+            what: "a customer's first invoice item sets its currency, announced by \
+                   customer.updated",
+            tag: Tag::Assumed("T.3 saw customer.updated first; what changed was not read"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "an invoice's number is its customer's invoice prefix, a hyphen and the \
+                   customer's four-digit invoice sequence",
+            tag: Tag::Assumed("no calibration row read an invoice number"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a line or invoice item bills an active one-time price, and an invoice's \
+                   lines share its currency",
+            tag: Tag::Assumed("not tried in calibration"),
+        },
+        Claim {
+            area: "update_invoice",
+            what: "an invoice's metadata may change in every status",
+            tag: Tag::Assumed("not tried in calibration"),
+        },
+        Claim {
+            area: "delete_invoice_item",
+            what: "an invoice item is deleted only while pending or on a draft",
+            tag: Tag::Assumed("not tried in calibration"),
+        },
+    ]
+}
+
+const CUSTOMER_UPDATED: Announce = Announce::Events(&["customer.updated"]);
+const INVOICE_CREATED: Announce = Announce::Events(&["invoice.created"]);
+const INVOICE_UPDATED: Announce = Announce::Events(&["invoice.updated"]);
+const INVOICE_FINALIZED: Announce = Announce::Events(&["invoice.updated", "invoice.finalized"]);
+const INVOICE_PAID: Announce = Announce::Events(&[
+    "invoice.updated",
+    "invoice.paid",
+    "invoice.payment_succeeded",
+]);
+const INVOICE_PAYMENT_FAILED: Announce =
+    Announce::Events(&["invoice.updated", "invoice.payment_failed"]);
+const INVOICE_VOIDED: Announce = Announce::Events(&["invoice.updated", "invoice.voided"]);
+const INVOICE_UNCOLLECTIBLE: Announce =
+    Announce::Events(&["invoice.updated", "invoice.marked_uncollectible"]);
+const INVOICE_DELETED: Announce = Announce::Events(&["invoice.deleted"]);
+const ITEM_CREATED: Announce = Announce::Events(&["invoiceitem.created"]);
+const ITEM_DELETED: Announce = Announce::Events(&["invoiceitem.deleted"]);
+const INPAY_PAID: Announce = Announce::Events(&["invoice_payment.paid"]);
+const PI_CANCELED: Announce = Announce::Events(&["payment_intent.canceled"]);
+/// A pending item joining an invoice: no `invoiceitem.updated` exists (B.10). With the
+/// switch off, pending items do not join (spec 8.6).
+const ITEM_JOINED: Announce = Announce::Silent {
+    evidence: Evidence::NoEventType,
+    when_off: WhenOff::ByHand,
+};
+/// `webhooks_delivered_at` set with no event (S.d).
+const DELIVERED: Announce = Announce::Silent {
+    evidence: Evidence::Calibrated("S.d"),
+    when_off: WhenOff::Announce("invoice.updated"),
+};
+
+/// How long after `invoice.finalized` or `invoice.paid` the invoice's
+/// `webhooks_delivered_at` is set (spec 8.4: assumed).
+const WEBHOOKS_DELAY: Duration = Duration::from_secs(5);
+
+/// A line to bill on an invoice.
+pub(crate) struct NewLine {
+    pub(crate) price: String,
+    pub(crate) quantity: u64,
+    /// The subscription item billed, for a subscription's line.
+    pub(crate) subscription_item: Option<String>,
+    /// The invoice item billed, for an item's line.
+    pub(crate) invoice_item: Option<String>,
+    pub(crate) period_start: SimTime,
+    pub(crate) period_end: SimTime,
+}
+
+/// Creates a draft in `currency` with `lines`, then, with `join` and while silent changes
+/// are on, joins the customer's pending invoice items in the invoice's currency, oldest
+/// first, while the subtotal stays at most 99,999,999 (see `joining`). The customer's first
+/// invoice sets its currency (`customer.updated`). Announced with `invoice.created`; the
+/// lines are announced by it. A subscription's invoice bills its cycle and advances on its
+/// own; any other is manual.
+///
+/// Panics if the customer is not live, or a line's price is not live or is in another
+/// currency.
+pub(crate) fn draft_invoice(
+    step: &mut Step,
+    customer: &str,
+    subscription: Option<&str>,
+    currency: &str,
+    lines: Vec<NewLine>,
+    join: bool,
+) -> String {
+    let c = step
+        .get::<Customer>(customer)
+        .unwrap_or_else(|| panic!("a draft invoice for {customer}, which is not live"))
+        .clone();
+    set_customer_currency(step, customer, currency);
+    let id = step.new_id(ObjectType::Invoice);
+    let now = step.now();
+    let invoice = Invoice {
+        id: id.clone(),
+        created: now,
+        customer: customer.to_owned(),
+        subscription: subscription.map(str::to_owned),
+        status: InvStatus::Draft,
+        number: None,
+        currency: currency.to_owned(),
+        collection_method: CollectionMethod::ChargeAutomatically,
+        auto_advance: subscription.is_some(),
+        automatically_finalizes_at: None,
+        finalized_at: None,
+        paid_at: None,
+        voided_at: None,
+        marked_uncollectible_at: None,
+        webhooks_delivered_at: None,
+        attempt_count: 0,
+        period_start: now,
+        period_end: now,
+        billing_reason: match subscription {
+            Some(_) => BillingReason::SubscriptionCycle,
+            None => BillingReason::Manual,
+        },
+        metadata: BTreeMap::new(),
+        customer_email: c.email,
+        customer_name: c.name,
+    };
+    step.create(id.clone(), invoice, INVOICE_CREATED);
+    for line in lines {
+        add_line(step, &id, line);
+    }
+    if join && step.silent_on() {
+        join_pending(step, &id);
+    }
+    id
+}
+
+/// Draft to open: numbers the invoice, copies the customer's email and name, and, unless
+/// its total is 0, creates its payment intent (`payment_intent.created`) and an open invoice
+/// payment, announced by the invoice (B.11). Queues `WebhooksDelivered` 5 s later.
+///
+/// Panics if the invoice is not a live draft.
+pub(crate) fn finalize(step: &mut Step, invoice: &str) {
+    let inv = live_invoice(step, invoice);
+    assert_eq!(inv.status, InvStatus::Draft, "finalizing {invoice}");
+    let total = subtotal(step, invoice);
+    let number = next_number(step, &inv.customer);
+    let copies = step
+        .get::<Customer>(&inv.customer)
+        .map(|c| (c.email.clone(), c.name.clone()));
+    let now = step.now();
+    // The invoice is written before its intent and payment: an event of this step still
+    // shows them, as it shows the state at the end of its step (D.2).
+    step.update::<Invoice>(
+        invoice,
+        |i| {
+            i.status = InvStatus::Open;
+            i.number = Some(number);
+            i.finalized_at = Some(now);
+            if let Some((email, name)) = copies {
+                i.customer_email = email;
+                i.customer_name = name;
+            }
+        },
+        INVOICE_FINALIZED,
+    );
+    if total > 0 {
+        let intent = create_intent(
+            step,
+            Some(&inv.customer),
+            total,
+            &inv.currency,
+            Some(invoice),
+        );
+        let id = step.new_id(ObjectType::InvoicePayment);
+        let payment = InvoicePayment {
+            id: id.clone(),
+            created: now,
+            invoice: invoice.to_owned(),
+            payment_intent: intent,
+            amount_requested: total,
+            amount_paid: None,
+            currency: inv.currency.clone(),
+            status: InpayStatus::Open,
+            paid_at: None,
+        };
+        step.create(id, payment, Announce::ByParent);
+    }
+    queue_webhooks_delivered(step, invoice);
+}
+
+/// One attempt to pay an open invoice; whether it is paid. The customer pays with its
+/// attached card, attaching one first if it has none. A zero-amount invoice is paid with no
+/// payment objects (A.12). Paid: its invoice payment is paid (`invoice_payment.paid`) and
+/// `WebhooksDelivered` is queued 5 s later. `fail: None` draws from
+/// `payment_failure_probability`, on the stream of the calling flow.
+///
+/// Panics if the invoice is not live and open, or has a total but no open invoice payment.
+pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
+    let inv = live_invoice(step, invoice);
+    assert_eq!(inv.status, InvStatus::Open, "paying {invoice}");
+    let now = step.now();
+    let payment = payments_of(step, invoice)
+        .into_iter()
+        .find(|p| p.status == InpayStatus::Open);
+    let Some(payment) = payment else {
+        assert_eq!(
+            subtotal(step, invoice),
+            0,
+            "{invoice} has a total but no open invoice payment"
+        );
+        mark_paid(step, invoice, false);
+        return true;
+    };
+    let attempt = attempt_payment(step, &payment.payment_intent, true, fail);
+    if attempt.succeeded {
+        debug_assert!(payment.status.can_become(InpayStatus::Paid));
+        step.update::<InvoicePayment>(
+            &payment.id,
+            |p| {
+                p.status = InpayStatus::Paid;
+                p.amount_paid = Some(p.amount_requested);
+                p.paid_at = Some(now);
+            },
+            INPAY_PAID,
+        );
+        mark_paid(step, invoice, true);
+    } else {
+        step.update::<Invoice>(invoice, |i| i.attempt_count += 1, INVOICE_PAYMENT_FAILED);
+    }
+    attempt.succeeded
+}
+
+/// Open (or uncollectible) to void. Cancels the intent of each of its payments that is not
+/// paid (`payment_intent.canceled`); the invoice payments stay open (A.11).
+///
+/// Panics if the invoice is not live, or neither open nor uncollectible.
+pub(crate) fn void(step: &mut Step, invoice: &str) {
+    let inv = live_invoice(step, invoice);
+    assert!(
+        matches!(inv.status, InvStatus::Open | InvStatus::Uncollectible),
+        "voiding {invoice}, which is {:?}",
+        inv.status
+    );
+    let now = step.now();
+    for payment in payments_of(step, invoice) {
+        let cancels = step
+            .get::<PaymentIntent>(&payment.payment_intent)
+            .is_some_and(|pi| pi.status.can_become(PiStatus::Canceled));
+        if cancels {
+            step.update::<PaymentIntent>(
+                &payment.payment_intent,
+                |pi| {
+                    pi.status = PiStatus::Canceled;
+                    pi.canceled_at = Some(now);
+                },
+                PI_CANCELED,
+            );
+        }
+    }
+    step.update::<Invoice>(
+        invoice,
+        |i| {
+            i.status = InvStatus::Void;
+            i.voided_at = Some(now);
+        },
+        INVOICE_VOIDED,
+    );
+}
+
+/// Open to uncollectible; its invoice payment and intent stay open (A.11).
+///
+/// Panics if the invoice is not live and open.
+pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
+    let inv = live_invoice(step, invoice);
+    assert_eq!(
+        inv.status,
+        InvStatus::Open,
+        "marking {invoice} uncollectible"
+    );
+    let now = step.now();
+    step.update::<Invoice>(
+        invoice,
+        |i| {
+            i.status = InvStatus::Uncollectible;
+            i.marked_uncollectible_at = Some(now);
+        },
+        INVOICE_UNCOLLECTIBLE,
+    );
+}
+
+/// The open invoice paid: `invoice.paid`, `invoice.payment_succeeded`. `attempted`: a charge
+/// paid it, which counts as an attempt.
+fn mark_paid(step: &mut Step, invoice: &str, attempted: bool) {
+    let now = step.now();
+    step.update::<Invoice>(
+        invoice,
+        |i| {
+            i.status = InvStatus::Paid;
+            i.paid_at = Some(now);
+            if attempted {
+                i.attempt_count += 1;
+            }
+        },
+        INVOICE_PAID,
+    );
+    queue_webhooks_delivered(step, invoice);
+}
+
+fn queue_webhooks_delivered(step: &mut Step, invoice: &str) {
+    step.queue(
+        WEBHOOKS_DELAY,
+        TaskClass::FillIn,
+        Flow::WebhooksDelivered {
+            invoice: invoice.to_owned(),
+        },
+    );
+}
+
+fn live_invoice(step: &Step, invoice: &str) -> Invoice {
+    step.get::<Invoice>(invoice)
+        .unwrap_or_else(|| panic!("{invoice} is not a live invoice"))
+        .clone()
+}
+
+/// The invoice's live lines, in creation order.
+fn lines_of(step: &Step, invoice: &str) -> Vec<InvoiceLineItem> {
+    step.all::<InvoiceLineItem>()
+        .into_iter()
+        .filter(|l| l.invoice == invoice)
+        .cloned()
+        .collect()
+}
+
+/// The sum of the invoice's live lines: its subtotal, and with no discount or tax its total.
+fn subtotal(step: &Step, invoice: &str) -> i64 {
+    lines_of(step, invoice).iter().map(|l| l.amount).sum()
+}
+
+/// The invoice's live invoice payments, in creation order.
+fn payments_of(step: &Step, invoice: &str) -> Vec<InvoicePayment> {
+    step.all::<InvoicePayment>()
+        .into_iter()
+        .filter(|p| p.invoice == invoice)
+        .cloned()
+        .collect()
+}
+
+/// The customer's next invoice number: its invoice prefix and the count of its numbered
+/// invoices so far plus one, in four digits (`A1B2C3D4-0001`).
+fn next_number(step: &Step, customer: &str) -> String {
+    let prefix = step
+        .all::<Customer>()
+        .into_iter()
+        .find(|c| c.id == customer)
+        .map(|c| c.invoice_prefix.clone())
+        .or_else(|| {
+            // A deleted customer keeps its prefix in its last state.
+            step.get::<Customer>(customer)
+                .map(|c| c.invoice_prefix.clone())
+        })
+        .unwrap_or_else(|| panic!("numbering an invoice of {customer}, which is not live"));
+    let numbered = step
+        .all::<Invoice>()
+        .into_iter()
+        .filter(|i| i.customer == customer && i.number.is_some())
+        .count();
+    format!("{prefix}-{:04}", numbered + 1)
+}
+
+/// Sets the customer's currency, announced, if it has none yet.
+fn set_customer_currency(step: &mut Step, customer: &str, currency: &str) {
+    if step
+        .get::<Customer>(customer)
+        .is_some_and(|c| c.currency.is_none())
+    {
+        step.update::<Customer>(
+            customer,
+            |c| c.currency = Some(currency.to_owned()),
+            CUSTOMER_UPDATED,
+        );
+    }
+}
+
+/// Creates a line of `invoice`, announced by it; returns its ID. It bills the price's unit
+/// amount, frozen.
+fn add_line(step: &mut Step, invoice: &str, line: NewLine) -> String {
+    let price = step
+        .get::<Price>(&line.price)
+        .unwrap_or_else(|| panic!("a line of {}, which is not live", line.price))
+        .clone();
+    debug_assert_eq!(
+        step.get::<Invoice>(invoice).map(|i| i.currency.as_str()),
+        Some(price.currency.as_str()),
+        "a line of {invoice} in another currency"
+    );
+    let quantity = i64::try_from(line.quantity).expect("a quantity fits an i64");
+    let id = step.new_id(ObjectType::InvoiceLineItem);
+    let l = InvoiceLineItem {
+        id: id.clone(),
+        invoice: invoice.to_owned(),
+        amount: price.unit_amount * quantity,
+        currency: price.currency.clone(),
+        description: None,
+        quantity: line.quantity,
+        unit_amount: price.unit_amount,
+        price: price.id.clone(),
+        subscription_item: line.subscription_item,
+        invoice_item: line.invoice_item,
+        period_start: line.period_start,
+        period_end: line.period_end,
+    };
+    step.create(id.clone(), l, Announce::ByParent);
+    id
+}
+
+/// Of `items` (live, in creation order), the pending items of `customer` in `currency` that
+/// join an invoice whose lines sum to `subtotal`: oldest first, while the subtotal stays at
+/// most 99,999,999. The first that would take it above stays pending, and so does every
+/// later one.
+fn joining<'a>(
+    items: Vec<&'a InvoiceItem>,
+    customer: &str,
+    currency: &str,
+    mut subtotal: i64,
+) -> Vec<&'a InvoiceItem> {
+    let mut joined = Vec::new();
+    let pending = items
+        .into_iter()
+        .filter(|i| i.invoice.is_none() && i.customer == customer && i.currency == currency);
+    for item in pending {
+        match subtotal.checked_add(item.amount) {
+            Some(t) if t <= MAX_AMOUNT => {
+                subtotal = t;
+                joined.push(item);
+            }
+            _ => break,
+        }
+    }
+    joined
+}
+
+/// Joins the customer's pending items to the invoice (see `joining`): each item's `invoice`
+/// is set silently and it gets a line, after the invoice's lines so far, so that it lists
+/// before them (lines list newest first; K.10). The caller writes the invoice with an event
+/// in the same step.
+///
+/// Panics while silent changes are off: pending items then do not join (spec 8.6).
+fn join_pending(step: &mut Step, invoice: &str) {
+    assert!(
+        step.silent_on(),
+        "pending items join only while silent changes are on"
+    );
+    let inv = live_invoice(step, invoice);
+    let subtotal = subtotal(step, invoice);
+    let items: Vec<InvoiceItem> = joining(
+        step.all::<InvoiceItem>(),
+        &inv.customer,
+        &inv.currency,
+        subtotal,
+    )
+    .into_iter()
+    .cloned()
+    .collect();
+    for item in items {
+        step.update::<InvoiceItem>(
+            &item.id,
+            |i| i.invoice = Some(invoice.to_owned()),
+            ITEM_JOINED,
+        );
+        add_line(
+            step,
+            invoice,
+            NewLine {
+                price: item.price,
+                quantity: item.quantity,
+                subscription_item: None,
+                invoice_item: Some(item.id),
+                period_start: item.period_start,
+                period_end: item.period_end,
+            },
+        );
+    }
+}
+
+/// A one-off invoice's line: an invoice item on the draft, its `invoice` already set (A.9),
+/// and its line; the draft is updated.
+fn add_item(step: &mut Step, invoice: &str, price: &str, quantity: u64) {
+    let inv = live_invoice(step, invoice);
+    let p = step
+        .get::<Price>(price)
+        .unwrap_or_else(|| panic!("an item of {price}, which is not live"))
+        .clone();
+    let id = step.new_id(ObjectType::InvoiceItem);
+    let now = step.now();
+    let item = InvoiceItem {
+        id: id.clone(),
+        date: now,
+        customer: inv.customer,
+        invoice: Some(invoice.to_owned()),
+        amount: p.unit_amount * i64::try_from(quantity).expect("a quantity fits an i64"),
+        currency: p.currency.clone(),
+        description: None,
+        quantity,
+        price: p.id.clone(),
+        unit_amount: p.unit_amount,
+        period_start: now,
+        period_end: now,
+        metadata: BTreeMap::new(),
+    };
+    step.create(id.clone(), item, ITEM_CREATED);
+    add_line(
+        step,
+        invoice,
+        NewLine {
+            price: p.id,
+            quantity,
+            subscription_item: None,
+            invoice_item: Some(id),
+            period_start: now,
+            period_end: now,
+        },
+    );
+    step.touch(ObjectType::Invoice, invoice, INVOICE_UPDATED);
+}
+
+/// Deletes a draft: its items (`invoiceitem.deleted` each, A.10), its lines (announced by
+/// the invoice), then the invoice.
+fn delete_draft(step: &mut Step, invoice: &str) {
+    let items: Vec<String> = step
+        .all::<InvoiceItem>()
+        .into_iter()
+        .filter(|i| i.invoice.as_deref() == Some(invoice))
+        .map(|i| i.id.clone())
+        .collect();
+    for id in items {
+        step.delete(ObjectType::InvoiceItem, &id, ITEM_DELETED);
+    }
+    for line in lines_of(step, invoice) {
+        step.delete(ObjectType::InvoiceLineItem, &line.id, Announce::ByParent);
+    }
+    step.delete(ObjectType::Invoice, invoice, INVOICE_DELETED);
+}
+
+/// The price, if a line or an invoice item may bill it: active, one-time, not negative.
+fn billable<'r>(run: &'r Run, price: &str) -> Result<&'r Price, FlowError> {
+    let p = run.live::<Price>(price)?;
+    if !p.active {
+        return Err(FlowError::Refused("the price is not active"));
+    }
+    if p.recurring.is_some() {
+        return Err(FlowError::Refused("the price is recurring"));
+    }
+    if p.unit_amount < 0 {
+        return Err(FlowError::Refused("the price's unit amount is negative"));
+    }
+    Ok(p)
+}
+
+/// `unit_amount * quantity`; `None` if it overflows.
+fn amount(unit_amount: i64, quantity: u32) -> Option<i64> {
+    unit_amount.checked_mul(i64::from(quantity))
+}
+
+/// Paid 0.7, failed then voided 0.1, uncollectible 0.1, deleted draft 0.1.
+fn draw_outcome(rng: &mut SimRng) -> InvoiceOutcome {
+    match rng.uniform() {
+        u if u < 0.7 => InvoiceOutcome::Paid,
+        u if u < 0.8 => InvoiceOutcome::FailedThenVoid,
+        u if u < 0.9 => InvoiceOutcome::Uncollectible,
+        _ => InvoiceOutcome::DeletedDraft,
+    }
+}
+
+pub(crate) fn create_invoice_item(
+    run: &mut Run,
+    customer: &str,
+    price: &str,
+    quantity: u32,
+) -> Result<(), FlowError> {
+    run.live::<Customer>(customer)?;
+    let p = billable(run, price)?.clone();
+    let amount = amount(p.unit_amount, quantity)
+        .filter(|&a| a <= MAX_AMOUNT)
+        .ok_or(FlowError::Refused("the amount is above 99,999,999"))?;
+    let id = run.new_id(ObjectType::InvoiceItem);
+    let now = run.now();
+    let item = InvoiceItem {
+        id: id.clone(),
+        date: now,
+        customer: customer.to_owned(),
+        invoice: None,
+        amount,
+        currency: p.currency.clone(),
+        description: None,
+        quantity: u64::from(quantity),
+        price: p.id.clone(),
+        unit_amount: p.unit_amount,
+        period_start: now,
+        period_end: now,
+        metadata: BTreeMap::new(),
+    };
+    run.step(1, |s| {
+        set_customer_currency(s, customer, &p.currency);
+        s.create(id, item, ITEM_CREATED);
+    });
+    Ok(())
+}
+
+pub(crate) fn delete_invoice_item(run: &mut Run, id: &str) -> Result<(), FlowError> {
+    let invoice = run.live::<InvoiceItem>(id)?.invoice.clone();
+    if let Some(inv) = &invoice
+        && run.live::<Invoice>(inv)?.status != InvStatus::Draft
+    {
+        return Err(FlowError::Refused(
+            "the invoice item's invoice is finalized",
+        ));
+    }
+    run.step(1, |s| {
+        s.delete(ObjectType::InvoiceItem, id, ITEM_DELETED);
+        if let Some(inv) = &invoice {
+            for line in lines_of(s, inv) {
+                if line.invoice_item.as_deref() == Some(id) {
+                    s.delete(ObjectType::InvoiceLineItem, &line.id, Announce::ByParent);
+                }
+            }
+            s.touch(ObjectType::Invoice, inv, INVOICE_UPDATED);
+        }
+    });
+    Ok(())
+}
+
+/// Every refusal is decided before step 1, and the outcome is drawn before it too: once the
+/// draft is created, no step can fail.
+pub(crate) fn one_off_invoice(
+    run: &mut Run,
+    customer: &str,
+    lines: Vec<(String, u32)>,
+    outcome: Option<InvoiceOutcome>,
+) -> Result<(), FlowError> {
+    run.live::<Customer>(customer)?;
+    if lines.is_empty() {
+        return Err(FlowError::Refused("a one-off invoice needs a line"));
+    }
+    let mut currency: Option<String> = None;
+    let mut total: i64 = 0;
+    for (price, quantity) in &lines {
+        let p = billable(run, price)?;
+        match &currency {
+            Some(c) if *c != p.currency => {
+                return Err(FlowError::Refused("the lines' prices differ in currency"));
+            }
+            Some(_) => {}
+            None => currency = Some(p.currency.clone()),
+        }
+        total = amount(p.unit_amount, *quantity)
+            .and_then(|a| total.checked_add(a))
+            .filter(|&t| t <= MAX_AMOUNT)
+            .ok_or(FlowError::Refused("the invoice total is above 99,999,999"))?;
+    }
+    let currency = currency.expect("an invoice has a line");
+    let named = outcome.is_some();
+    let mut outcome = match outcome {
+        Some(o) => o,
+        None => draw_outcome(run.rng("one_off_invoice/outcome")),
+    };
+    // A finalized invoice is joined by the customer's pending items, while the switch is on.
+    let joins = run.silent_on() && outcome != InvoiceOutcome::DeletedDraft;
+    if outcome == InvoiceOutcome::FailedThenVoid {
+        let joined: i64 = if joins {
+            joining(run.all::<InvoiceItem>(), customer, &currency, total)
+                .iter()
+                .map(|i| i.amount)
+                .sum()
+        } else {
+            0
+        };
+        // A zero-amount invoice is paid at once (A.12): there is no payment to fail.
+        if total + joined == 0 {
+            if named {
+                return Err(FlowError::Refused(
+                    "a zero-amount invoice has no payment to fail",
+                ));
+            }
+            outcome = InvoiceOutcome::Paid;
+        }
+    }
+
+    let invoice = run.step(CREATE, |s| {
+        draft_invoice(s, customer, None, &currency, Vec::new(), false)
+    });
+    for (price, quantity) in lines {
+        run.step(ADD_ITEM, |s| {
+            add_item(s, &invoice, &price, u64::from(quantity))
+        });
+    }
+    if outcome == InvoiceOutcome::DeletedDraft {
+        run.step(DELETE_DRAFT, |s| delete_draft(s, &invoice));
+        return Ok(());
+    }
+    // Pending items join at finalization, after the invoice's own lines (see `claims`).
+    run.step(FINALIZE, |s| {
+        if joins {
+            join_pending(s, &invoice);
+        }
+        finalize(s, &invoice);
+    });
+    match outcome {
+        InvoiceOutcome::Paid => {
+            let paid = run.step(PAY, |s| pay(s, &invoice, Some(false)));
+            debug_assert!(paid);
+        }
+        InvoiceOutcome::FailedThenVoid => {
+            run.step(PAY, |s| pay(s, &invoice, Some(true)));
+            run.step(VOID, |s| void(s, &invoice));
+        }
+        InvoiceOutcome::Uncollectible => {
+            run.step(UNCOLLECTIBLE, |s| mark_uncollectible(s, &invoice));
+        }
+        InvoiceOutcome::DeletedDraft => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+/// Every status accepts a metadata change (see `claims`).
+pub(crate) fn update_invoice(run: &mut Run, id: &str, note: String) -> Result<(), FlowError> {
+    run.live::<Invoice>(id)?;
+    run.step(1, |s| {
+        s.update::<Invoice>(
+            id,
+            |i| {
+                i.metadata.insert("note".to_owned(), note);
+            },
+            INVOICE_UPDATED,
+        )
+    });
+    Ok(())
+}
+
+/// A deleted invoice is dropped by the queue (`Deleted`), and one that already has the time
+/// (`Stale`); a voided, uncollectible or paid one still gets it: the time says when its
+/// earlier events' webhooks went out.
+pub(crate) fn webhooks_delivered(run: &mut Run, invoice: &str) -> Result<(), FlowError> {
+    if run
+        .live::<Invoice>(invoice)?
+        .webhooks_delivered_at
+        .is_some()
+    {
+        return Err(FlowError::Stale("webhooks_delivered_at is set"));
+    }
+    run.step(1, |s| {
+        let now = s.now();
+        s.update::<Invoice>(invoice, |i| i.webhooks_delivered_at = Some(now), DELIVERED)
+    });
+    Ok(())
+}

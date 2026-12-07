@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::id::AccountId;
-use crate::registry::{Object, ObjectKey, ObjectType};
+use crate::registry::{Model, Object, ObjectKey, ObjectType};
 use crate::time::SimTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,6 +160,27 @@ impl Truth {
     /// The newest entry.
     pub(crate) fn last(&self) -> Option<&Entry> {
         self.entries.last()
+    }
+
+    /// The current states of the live objects of type `T` in `scope`, in creation order.
+    pub(crate) fn all_live<T: Model>(&self, scope: &AccountId) -> Vec<&T> {
+        let mut live: Vec<(u64, &T)> = self
+            .live_ids(scope, T::TYPE)
+            .iter()
+            .map(|id| {
+                let key = ObjectKey {
+                    scope: scope.clone(),
+                    ty: T::TYPE,
+                    id: id.clone(),
+                };
+                let history = &self.history[&key];
+                let state = T::of(&self.entry(history[history.len() - 1].0).state)
+                    .unwrap_or_else(|| panic!("{key:?} holds another type"));
+                (history[0].0, state)
+            })
+            .collect();
+        live.sort_by_key(|&(created, _)| created);
+        live.into_iter().map(|(_, t)| t).collect()
     }
 
     /// The IDs of the live objects of type `ty` in `scope`, in the order `LiveIds` describes.

@@ -24,7 +24,8 @@ pub use config::{HistoryConfig, Rates, WorldConfig, parse_duration};
 pub use dist::Distribution;
 pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
 pub use flows::{
-    CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, Outcome, Request, StepDecl, flow_decls,
+    CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, InvoiceOutcome, Outcome, Request,
+    StepDecl, flow_decls,
 };
 pub use id::{AccountId, new_id};
 pub use registry::{

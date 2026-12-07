@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ductkit_stripe_world::testing::{Announce, PaymentMethod, run_unchecked, with_step};
+use ductkit_stripe_world::testing::{
+    Announce, BillingReason, CollectionMethod, InvStatus, Invoice, InvoiceItem, InvoiceLineItem,
+    PaymentMethod, run_unchecked, with_step,
+};
 use ductkit_stripe_world::{
-    AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, ObjectType, Rates,
-    Recurring, Request, SimTime, Tag, World, WorldConfig, claims, flow_decls,
+    AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, InvoiceOutcome, ObjectType,
+    Rates, Recurring, Request, SimTime, Tag, World, WorldConfig, claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -84,6 +87,123 @@ fn refund(w: &mut World) -> String {
         amount: Some(250),
     };
     created(w, flow, ObjectType::Refund)
+}
+
+/// A one-time price of `unit_amount` in usd, of a new product.
+fn one_time_price(w: &mut World, unit_amount: i64) -> String {
+    let product = product(w);
+    let flow = Flow::CreatePrice {
+        product,
+        unit_amount,
+        currency: "usd".into(),
+        recurring: None,
+    };
+    created(w, flow, ObjectType::Price)
+}
+
+/// A one-off invoice of one line of 700 usd for a new customer, with `outcome`.
+fn invoice(w: &mut World, outcome: InvoiceOutcome) -> Flow {
+    one_off(w, 700, outcome)
+}
+
+fn one_off(w: &mut World, unit_amount: i64, outcome: InvoiceOutcome) -> Flow {
+    let price = one_time_price(w, unit_amount);
+    Flow::OneOffInvoice {
+        customer: customer(w),
+        lines: vec![(price.clone(), 2), (price, 1)],
+        outcome: Some(outcome),
+    }
+}
+
+/// Runs `flow` and returns the ID of the invoice it created.
+fn invoice_of(w: &mut World, flow: Flow) -> String {
+    created(w, flow, ObjectType::Invoice)
+}
+
+/// A pending invoice item of a new customer.
+fn pending_item(w: &mut World) -> String {
+    let price = one_time_price(w, 300);
+    let flow = Flow::CreateInvoiceItem {
+        customer: customer(w),
+        price,
+        quantity: 2,
+    };
+    created(w, flow, ObjectType::InvoiceItem)
+}
+
+/// A draft invoice of a new customer with one item and its line, written directly: no flow
+/// leaves a draft. Returns the item's ID.
+fn item_on_a_draft(w: &mut World) -> String {
+    let price = one_time_price(w, 300);
+    let customer = customer(w);
+    let now = w.now();
+    with_step(w, |s| {
+        let invoice = Invoice {
+            id: "in_draft".into(),
+            created: now,
+            customer: customer.clone(),
+            subscription: None,
+            status: InvStatus::Draft,
+            number: None,
+            currency: "usd".into(),
+            collection_method: CollectionMethod::ChargeAutomatically,
+            auto_advance: false,
+            automatically_finalizes_at: None,
+            finalized_at: None,
+            paid_at: None,
+            voided_at: None,
+            marked_uncollectible_at: None,
+            webhooks_delivered_at: None,
+            attempt_count: 0,
+            period_start: now,
+            period_end: now,
+            billing_reason: BillingReason::Manual,
+            metadata: BTreeMap::new(),
+            customer_email: None,
+            customer_name: None,
+        };
+        s.create(
+            "in_draft".into(),
+            invoice,
+            Announce::Events(&["invoice.created"]),
+        );
+        let item = InvoiceItem {
+            id: "ii_draft".into(),
+            date: now,
+            customer: customer.clone(),
+            invoice: Some("in_draft".into()),
+            amount: 300,
+            currency: "usd".into(),
+            description: None,
+            quantity: 1,
+            price: price.clone(),
+            unit_amount: 300,
+            period_start: now,
+            period_end: now,
+            metadata: BTreeMap::new(),
+        };
+        s.create(
+            "ii_draft".into(),
+            item,
+            Announce::Events(&["invoiceitem.created"]),
+        );
+        let line = InvoiceLineItem {
+            id: "il_draft".into(),
+            invoice: "in_draft".into(),
+            amount: 300,
+            currency: "usd".into(),
+            description: None,
+            quantity: 1,
+            unit_amount: 300,
+            price,
+            subscription_item: None,
+            invoice_item: Some("ii_draft".into()),
+            period_start: now,
+            period_end: now,
+        };
+        s.create("il_draft".into(), line, Announce::ByParent);
+    });
+    "ii_draft".into()
 }
 
 /// A card attached to a new customer, written directly so that the case works in both
@@ -181,7 +301,71 @@ const CASES: &[Case] = &[
     ("refund_fill_in", |w| Flow::RefundFillIn {
         refund: refund(w),
     }),
+    // The customer's first item sets its currency (`customer.updated`); a later one does not.
+    ("create_invoice_item", |w| {
+        let price = one_time_price(w, 250);
+        Flow::CreateInvoiceItem {
+            customer: customer(w),
+            price,
+            quantity: 3,
+        }
+    }),
+    ("create_invoice_item", |w| {
+        let first = pending_item(w);
+        let customer = created_customer_of(w, &first);
+        let price = one_time_price(w, 250);
+        Flow::CreateInvoiceItem {
+            customer,
+            price,
+            quantity: 1,
+        }
+    }),
+    ("delete_invoice_item", |w| Flow::DeleteInvoiceItem {
+        id: pending_item(w),
+    }),
+    ("delete_invoice_item", |w| Flow::DeleteInvoiceItem {
+        id: item_on_a_draft(w),
+    }),
+    ("one_off_invoice", |w| invoice(w, InvoiceOutcome::Paid)),
+    ("one_off_invoice", |w| {
+        invoice(w, InvoiceOutcome::FailedThenVoid)
+    }),
+    ("one_off_invoice", |w| {
+        invoice(w, InvoiceOutcome::Uncollectible)
+    }),
+    ("one_off_invoice", |w| {
+        invoice(w, InvoiceOutcome::DeletedDraft)
+    }),
+    // A zero-amount invoice: no intent, invoice payment or charge.
+    ("one_off_invoice", |w| one_off(w, 0, InvoiceOutcome::Paid)),
+    ("update_invoice", |w| {
+        let flow = invoice(w, InvoiceOutcome::Paid);
+        Flow::UpdateInvoice {
+            id: invoice_of(w, flow),
+            note: "Thanks".into(),
+        }
+    }),
+    // A finalized invoice whose delivery time is not set yet.
+    ("webhooks_delivered", |w| {
+        let flow = invoice(w, InvoiceOutcome::Uncollectible);
+        Flow::WebhooksDelivered {
+            invoice: invoice_of(w, flow),
+        }
+    }),
 ];
+
+/// The customer of the invoice item `id`.
+fn created_customer_of(w: &World, id: &str) -> String {
+    let key = ductkit_stripe_world::ObjectKey {
+        scope: w.platform().clone(),
+        ty: ObjectType::InvoiceItem,
+        id: id.to_owned(),
+    };
+    ductkit_stripe_world::testing::state::<InvoiceItem>(w.latest(&key).unwrap())
+        .unwrap()
+        .customer
+        .clone()
+}
 
 /// Whether `names` fit `declared`: `One` exactly once, `Opt` zero or once, `Each` zero or
 /// more, in declaration order. `Opt` and `Each` take only what the later slots can spare,
@@ -243,6 +427,8 @@ fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
             decl.name
         );
     }
+    // Per flow, step (from 1) and outcome, whether some case fitted it.
+    let mut fitted: BTreeSet<(&str, usize, usize)> = BTreeSet::new();
     for (name, make) in CASES {
         let decl = decls
             .iter()
@@ -254,6 +440,14 @@ fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
         // Continuations run here as runs of their own, so their steps are their own.
         let run = run_unchecked(&mut w, flow).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(run.flow, *name);
+        assert!(!run.steps.is_empty(), "{name}: the case took no step");
+        assert!(
+            run.steps
+                .iter()
+                .all(|&s| s >= 1 && s as usize <= decl.steps.len()),
+            "{name}: undeclared steps {:?}",
+            run.steps
+        );
 
         // The run's events, grouped by the step of the write that emitted them.
         let mut by_step: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
@@ -264,28 +458,45 @@ fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
             let entry = &w.entries(seq - 1..seq)[0];
             assert_eq!(entry.cause.flow, *name);
             assert_eq!(entry.cause.run, run.run);
-            assert_eq!(
-                entry.cause.origin,
-                decl.steps[entry.cause.step as usize - 1].origin
+            let taken = entry.cause.step as usize;
+            assert!(
+                (1..=run.steps.len()).contains(&taken),
+                "{name}: event {} from step {taken}, but the run took {} steps",
+                e.ty,
+                run.steps.len()
             );
+            let declared = &decl.steps[run.steps[taken - 1] as usize - 1];
+            assert_eq!(entry.cause.origin, declared.origin);
             by_step.entry(entry.cause.step).or_default().push(e.ty);
         }
-        assert!(
-            by_step
-                .keys()
-                .all(|&s| s >= 1 && s as usize <= decl.steps.len()),
-            "{name}: events from undeclared steps {:?}",
-            by_step.keys()
-        );
-        assert!(!by_step.is_empty(), "{name}: the case emitted nothing");
-        for (i, step) in decl.steps.iter().enumerate() {
+        // Each step the run took fits one of the outcomes of the step it declares.
+        for (i, &declared) in run.steps.iter().enumerate() {
+            let step = &decl.steps[declared as usize - 1];
             let names = by_step.get(&(i as u32 + 1)).cloned().unwrap_or_default();
-            assert!(
-                fits_an_outcome(step, &names),
-                "{name} step {} emitted {names:?}, declared {:?}",
-                i + 1,
-                step.outcomes()
-            );
+            let outcome = step.outcomes().iter().position(|o| fits(o.events, &names));
+            let Some(outcome) = outcome else {
+                panic!(
+                    "{name} step {} ({}) emitted {names:?}, declared {:?}",
+                    i + 1,
+                    step.name,
+                    step.outcomes()
+                );
+            };
+            fitted.insert((decl.name, declared as usize, outcome));
+        }
+    }
+    // Every outcome of every declared step has a case.
+    for decl in &decls {
+        for (i, step) in decl.steps.iter().enumerate() {
+            for (o, outcome) in step.outcomes().iter().enumerate() {
+                assert!(
+                    fitted.contains(&(decl.name, i + 1, o)),
+                    "{} step {} outcome {:?} has no case",
+                    decl.name,
+                    i + 1,
+                    outcome.name
+                );
+            }
         }
     }
 }
@@ -408,5 +619,96 @@ fn claims_list_every_step() {
                 );
             }
         }
+    }
+}
+
+/// The one-off invoice's steps (A.9): each is a request of its own, and every outcome of
+/// the flow is a sequence of them.
+#[test]
+fn a_one_off_invoice_declares_its_steps_and_outcomes() {
+    let decl = flow_decls()
+        .into_iter()
+        .find(|d| d.name == "one_off_invoice")
+        .unwrap();
+    let steps: Vec<(&str, Vec<&[Ev]>)> = decl
+        .steps
+        .iter()
+        .map(|s| (s.name, s.outcomes().iter().map(|o| o.events).collect()))
+        .collect();
+    use Ev::{Each, One, Opt};
+    let want: Vec<(&str, Vec<&[Ev]>)> = vec![
+        (
+            "create",
+            vec![&[Opt("customer.updated"), One("invoice.created")]],
+        ),
+        (
+            "add item",
+            vec![&[One("invoiceitem.created"), One("invoice.updated")]],
+        ),
+        (
+            "finalize",
+            vec![&[
+                Opt("payment_intent.created"),
+                One("invoice.updated"),
+                One("invoice.finalized"),
+            ]],
+        ),
+        (
+            "pay (paid)",
+            vec![
+                &[
+                    Opt("payment_method.attached"),
+                    Opt("charge.succeeded"),
+                    Opt("payment_intent.succeeded"),
+                    Opt("invoice_payment.paid"),
+                    One("invoice.updated"),
+                    One("invoice.paid"),
+                    One("invoice.payment_succeeded"),
+                ],
+                &[
+                    Opt("payment_method.attached"),
+                    One("charge.failed"),
+                    One("payment_intent.payment_failed"),
+                    One("invoice.updated"),
+                    One("invoice.payment_failed"),
+                ],
+            ],
+        ),
+        (
+            "void",
+            vec![&[
+                One("invoice.updated"),
+                One("invoice.voided"),
+                One("payment_intent.canceled"),
+            ]],
+        ),
+        (
+            "mark uncollectible",
+            vec![&[One("invoice.updated"), One("invoice.marked_uncollectible")]],
+        ),
+        (
+            "delete the draft",
+            vec![&[Each("invoiceitem.deleted"), One("invoice.deleted")]],
+        ),
+    ];
+    assert_eq!(steps, want);
+    assert!(decl.steps.iter().all(|s| s.request == Request::Own));
+    assert_eq!(decl.steps[0].tag, Tag::Calibrated("A.9, A.4"));
+    assert_eq!(decl.steps[6].tag, Tag::Calibrated("A.10"));
+    assert_eq!(decl.steps[4].tag, Tag::Calibrated("A.11"));
+    // The silent write of the fill-in, and joining, carry their evidence as claims.
+    let claims = claims();
+    for (area, starts) in [
+        ("webhooks_delivered", "webhooks_delivered_at is set"),
+        ("one_off_invoice", "a joined item's invoice is set"),
+        ("one_off_invoice", "voiding leaves the invoice payment open"),
+        ("one_off_invoice", "a zero-amount invoice"),
+    ] {
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.area == area && c.what.starts_with(starts)),
+            "no claim {area}: {starts}..."
+        );
     }
 }

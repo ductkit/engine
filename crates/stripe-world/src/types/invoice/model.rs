@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates an invoice yet (Task 18); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Invoice {
     pub id: String,
@@ -40,7 +38,6 @@ pub struct Invoice {
     pub customer_name: Option<String>,
 }
 
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InvStatus {
     Draft,
@@ -51,7 +48,6 @@ pub enum InvStatus {
 }
 
 /// Why the invoice exists (the reasons v1 generated).
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BillingReason {
     SubscriptionCreate,
@@ -59,7 +55,6 @@ pub enum BillingReason {
     Manual,
 }
 
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CollectionMethod {
     ChargeAutomatically,

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates a subscription yet (Task 18); only this crate's tests do.
+// No flow creates a subscription yet (Task 19); only this crate's tests do.
 #[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Subscription {
@@ -46,7 +46,7 @@ impl SubStatus {
     /// Whether a subscription in this status may move to `next`: an incomplete one becomes
     /// active or expires, an active one falls past due and recovers, and an active or past
     /// due one is canceled. `canceled` and `incomplete_expired` are final.
-    // No flow changes a status yet (Task 18).
+    // No flow changes a status yet (Task 19).
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn can_become(self, next: SubStatus) -> bool {
         use SubStatus::*;

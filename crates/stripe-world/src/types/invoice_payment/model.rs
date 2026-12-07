@@ -8,8 +8,6 @@
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates an invoice payment yet (Task 18); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InvoicePayment {
     pub id: String,
@@ -28,7 +26,6 @@ pub struct InvoicePayment {
 }
 
 /// Open while its intent is unpaid; paid once it succeeds. The mock does not cancel one.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InpayStatus {
     Open,
@@ -38,8 +35,6 @@ pub enum InpayStatus {
 impl InpayStatus {
     /// Whether a payment in this status may move to `next`: an open one is paid; `paid` is
     /// final.
-    // No flow changes a status yet (Task 18).
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn can_become(self, next: InpayStatus) -> bool {
         matches!((self, next), (InpayStatus::Open, InpayStatus::Paid))
     }

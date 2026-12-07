@@ -4,6 +4,7 @@
 
 mod catalog;
 mod customers;
+mod invoices;
 mod payments;
 
 use std::fmt;
@@ -20,6 +21,8 @@ use crate::world::{Continued, World};
 use crate::write::Step;
 
 pub use customers::CustomerChange;
+pub use invoices::InvoiceOutcome;
+pub(crate) use invoices::claims as invoice_claims;
 pub(crate) use payments::{MAX_AMOUNT, claims as payment_claims};
 
 /// One event of a step's declaration.
@@ -93,7 +96,9 @@ impl StepDecl {
 #[derive(Debug)]
 pub struct FlowDecl {
     pub name: &'static str,
-    /// Step `n` (from 1) is `steps[n - 1]`.
+    /// The steps a run may take; declared step `n` (from 1) is `steps[n - 1]`. A run takes
+    /// some of them, in an order of its own, some more than once (an invoice's line per
+    /// item): `FlowRun::steps` says which.
     pub steps: &'static [StepDecl],
 }
 
@@ -118,6 +123,11 @@ pub fn flow_decls() -> Vec<&'static FlowDecl> {
         &payments::DETACH_PAYMENT_METHOD,
         &payments::CHARGE_FILL_IN,
         &payments::REFUND_FILL_IN,
+        &invoices::CREATE_INVOICE_ITEM,
+        &invoices::DELETE_INVOICE_ITEM,
+        &invoices::ONE_OFF_INVOICE,
+        &invoices::UPDATE_INVOICE,
+        &invoices::WEBHOOKS_DELIVERED,
     ]
 }
 
@@ -193,6 +203,38 @@ pub enum Flow {
     RefundFillIn {
         refund: String,
     },
+    /// A pending invoice item of `quantity` of an active one-time price. The customer's
+    /// first item (or invoice) sets its `currency`.
+    CreateInvoiceItem {
+        customer: String,
+        price: String,
+        quantity: u32,
+    },
+    /// Deletes an invoice item that is pending or on a draft; on a draft its line goes too.
+    DeleteInvoiceItem {
+        id: String,
+    },
+    /// A draft invoice, then one item per line (each `(price, quantity)`, active one-time
+    /// prices of one currency, at most 99,999,999 in all), then `outcome`. `outcome: None`
+    /// draws it: paid 0.7, failed then voided 0.1, uncollectible 0.1, deleted draft 0.1. A
+    /// finalized invoice is joined by the customer's pending items in its currency, while
+    /// silent changes are on.
+    OneOffInvoice {
+        customer: String,
+        lines: Vec<(String, u32)>,
+        outcome: Option<InvoiceOutcome>,
+    },
+    /// Sets the invoice's `metadata.note`.
+    UpdateInvoice {
+        id: String,
+        note: String,
+    },
+    /// Internal: sets an invoice's `webhooks_delivered_at`, about 5 s after
+    /// `invoice.finalized` or `invoice.paid`. Only the task queue runs it; `World::run`
+    /// refuses it.
+    WebhooksDelivered {
+        invoice: String,
+    },
 }
 
 impl Flow {
@@ -204,7 +246,10 @@ impl Flow {
     /// Whether the flow only continues a run, queued by the step it completes: such a flow
     /// is run by the task queue alone.
     pub fn is_continuation(&self) -> bool {
-        matches!(self, Flow::ChargeFillIn { .. } | Flow::RefundFillIn { .. })
+        matches!(
+            self,
+            Flow::ChargeFillIn { .. } | Flow::RefundFillIn { .. } | Flow::WebhooksDelivered { .. }
+        )
     }
 
     fn decl(&self) -> &'static FlowDecl {
@@ -224,6 +269,11 @@ impl Flow {
             Flow::DetachPaymentMethod { .. } => &payments::DETACH_PAYMENT_METHOD,
             Flow::ChargeFillIn { .. } => &payments::CHARGE_FILL_IN,
             Flow::RefundFillIn { .. } => &payments::REFUND_FILL_IN,
+            Flow::CreateInvoiceItem { .. } => &invoices::CREATE_INVOICE_ITEM,
+            Flow::DeleteInvoiceItem { .. } => &invoices::DELETE_INVOICE_ITEM,
+            Flow::OneOffInvoice { .. } => &invoices::ONE_OFF_INVOICE,
+            Flow::UpdateInvoice { .. } => &invoices::UPDATE_INVOICE,
+            Flow::WebhooksDelivered { .. } => &invoices::WEBHOOKS_DELIVERED,
         }
     }
 }
@@ -235,6 +285,10 @@ pub struct FlowRun {
     pub run: u64,
     /// The objects the run created, in creation order.
     pub created: Vec<ObjectKey>,
+    /// The declared step (from 1, an index into `FlowDecl::steps`) of each step the run
+    /// took, in order: the run's `i`th step (from 0) is its writes' cause step
+    /// `i + 1` past the step it continues, if it continues one.
+    pub steps: Vec<u32>,
 }
 
 /// Why a flow did not run. A flow fails before its first write.
@@ -289,7 +343,7 @@ pub(crate) struct Continues {
 
 impl World {
     /// Runs `flow` in `scope` under the next run number. A continuation (`ChargeFillIn`,
-    /// `RefundFillIn`) is refused with `FlowError::Continuation`: it completes a step that
+    /// `RefundFillIn`, `WebhooksDelivered`) is refused with `FlowError::Continuation`: it completes a step that
     /// queued it, so only the task queue runs it.
     pub fn run(&mut self, scope: &AccountId, flow: Flow) -> Result<FlowRun, FlowError> {
         if flow.is_continuation() {
@@ -333,6 +387,7 @@ impl World {
             origin,
             requests,
             last_request: None,
+            taken: Vec::new(),
         };
         let result = match flow {
             Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
@@ -360,7 +415,21 @@ impl World {
             Flow::DetachPaymentMethod { id } => payments::detach_payment_method(&mut cx, &id),
             Flow::ChargeFillIn { charge } => payments::charge_fill_in(&mut cx, &charge),
             Flow::RefundFillIn { refund } => payments::refund_fill_in(&mut cx, &refund),
+            Flow::CreateInvoiceItem {
+                customer,
+                price,
+                quantity,
+            } => invoices::create_invoice_item(&mut cx, &customer, &price, quantity),
+            Flow::DeleteInvoiceItem { id } => invoices::delete_invoice_item(&mut cx, &id),
+            Flow::OneOffInvoice {
+                customer,
+                lines,
+                outcome,
+            } => invoices::one_off_invoice(&mut cx, &customer, lines, outcome),
+            Flow::UpdateInvoice { id, note } => invoices::update_invoice(&mut cx, &id, note),
+            Flow::WebhooksDelivered { invoice } => invoices::webhooks_delivered(&mut cx, &invoice),
         };
+        let steps = cx.taken;
         if let Err(e) = result {
             debug_assert!(
                 self.truth.len() == first_seq && self.events.len() == first_event,
@@ -380,6 +449,7 @@ impl World {
             flow: decl.name,
             run,
             created,
+            steps,
         })
     }
 }
@@ -402,12 +472,14 @@ pub(crate) struct Run<'w> {
     requests: bool,
     /// The request ID of the run's last step, which a step declared `SameAsPrevious` carries.
     last_request: Option<String>,
+    /// The declared step of each step taken so far, in order.
+    taken: Vec<u32>,
 }
 
 /// The request ID of step `step` of run `run` in `scope`: `req_` and 14 alphanumerics from a
 /// stream keyed by the run (and, for a later step that is a request of its own, the step),
-/// so it is fixed by the run and draws from no other stream. No flow has such a later step
-/// yet: the one-off payment's confirm is part of its create's request.
+/// so it is fixed by the run and draws from no other stream. The one-off payment's confirm
+/// is part of its create's request; each step of a one-off invoice is a request of its own.
 fn request_id(seed: u64, scope: &AccountId, run: u64, step: u32) -> String {
     let name = match step {
         1 => format!("{}/requests/{run}", scope.as_str()),
@@ -472,14 +544,21 @@ impl Run<'_> {
         new_id(self.rng(&format!("ids/{}", d.object)), d.prefix, 14)
     }
 
-    /// Runs step `n` (from 1) of the flow, then sorts the step's events into the order its
-    /// declaration lists.
+    /// The current states of the scope's live objects of type `T`, in creation order.
+    pub(crate) fn all<T: Model>(&self) -> Vec<&T> {
+        self.world.truth.all_live::<T>(&self.scope)
+    }
+
+    /// Takes the run's next step as declared step `n` (from 1) of the flow, then sorts the
+    /// step's events into the order its declaration lists. The run's steps are numbered in
+    /// the order they are taken, whichever declared steps they are.
     pub(crate) fn step<R>(&mut self, n: u32, f: impl FnOnce(&mut Step<'_>) -> R) -> R {
         let decl = &self.decl.steps[n as usize - 1];
+        self.taken.push(n);
         let cause = Cause {
             flow: self.cause_flow,
             run: self.run,
-            step: self.first_step + n,
+            step: self.first_step + self.taken.len() as u32,
             origin: self.origin.unwrap_or(decl.origin),
         };
         // A run with queued tasks numbers their steps after its last.
@@ -488,7 +567,11 @@ impl Run<'_> {
         }
         let request_id = match decl.request {
             Request::SameAsPrevious => {
-                assert!(n > 1, "{}: step 1 has no previous request", self.decl.name);
+                assert!(
+                    self.taken.len() > 1,
+                    "{}: its first step has no previous request",
+                    self.decl.name
+                );
                 self.last_request.clone()
             }
             Request::Own => (self.requests && cause.origin == Origin::Request)
@@ -703,6 +786,7 @@ mod tests {
             origin: None,
             requests: false,
             last_request: None,
+            taken: Vec::new(),
         }
     }
 

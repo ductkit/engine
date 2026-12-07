@@ -1,8 +1,13 @@
 use std::time::{Duration, Instant};
 
-use ductkit_stripe_world::testing::{Charge, Customer, state};
+use std::collections::BTreeMap;
+
+use ductkit_stripe_world::testing::{
+    Charge, ChargeStatus, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent, state,
+};
 use ductkit_stripe_world::{
-    AccountId, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig,
+    AccountId, Announced, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World,
+    WorldConfig,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -468,22 +473,274 @@ fn pagination_write_on_a_payment_type_runs_a_payment_flow() {
 }
 
 #[test]
-fn pagination_write_on_a_billing_type_runs_nothing_until_its_flows_exist() {
+fn pagination_write_on_a_subscription_type_runs_nothing_until_its_flows_exist() {
     let mut w = World::new(config(7, busy_rates()));
     let scope = w.platform().clone();
     w.advance_to(START.plus(DAY)).unwrap();
     let before = w.truth_len();
     assert!(before > 0);
-    // `update_subscription`, `update_invoice` and `create_invoice_item` arrive with the
-    // billing flows (Tasks 18-19); the children have no pagination write of their own.
+    // `update_subscription` arrives with the subscription flows (Task 19); an invoice's
+    // lines and payments have no pagination write of their own.
     for ty in [
         ObjectType::Subscription,
         ObjectType::SubscriptionItem,
-        ObjectType::Invoice,
         ObjectType::InvoiceLineItem,
-        ObjectType::InvoiceItem,
+        ObjectType::InvoicePayment,
     ] {
         assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
     }
     assert_eq!(w.truth_len(), before);
+}
+
+/// Invoices, invoice items and the payments and catalog they need.
+fn invoice_rates() -> Rates {
+    Rates {
+        one_off_invoice: 6.0,
+        update_invoice: 2.0,
+        create_invoice_item: 4.0,
+        delete_invoice_item: 1.0,
+        ..payment_rates()
+    }
+}
+
+#[test]
+fn same_config_and_seed_give_the_same_invoices() {
+    let a = advanced(config(7, invoice_rates()), DAY);
+    let b = advanced(config(7, invoice_rates()), DAY);
+    let sa = signature(&a);
+    for ty in [
+        ObjectType::Invoice,
+        ObjectType::InvoiceItem,
+        ObjectType::InvoiceLineItem,
+        ObjectType::InvoicePayment,
+    ] {
+        assert!(sa.iter().any(|(_, _, key, ..)| key.ty == ty), "no {ty:?}");
+    }
+    assert_eq!(sa, signature(&b));
+    assert_eq!(a.events(), b.events());
+    let c = advanced(config(8, invoice_rates()), DAY);
+    assert_ne!(sa, signature(&c));
+}
+
+/// Each one-off payment's charge, by when it was made: its amount, currency, customer and
+/// outcome. IDs aside: the invoices' payments draw intent and charge IDs from the same
+/// streams.
+fn one_off_payments(w: &World) -> Vec<(SimTime, i64, String, Option<String>, bool)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.kind == ChangeKind::Created && e.cause.flow == "one_off_payment")
+        .filter_map(|e| {
+            let c = state::<Charge>(e)?;
+            let failed = c.status == ChargeStatus::Failed;
+            Some((
+                e.at,
+                c.amount,
+                c.currency.clone(),
+                c.customer.clone(),
+                failed,
+            ))
+        })
+        .collect()
+}
+
+/// Every product and price entry, `seq` aside.
+fn product_and_price_entries(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| matches!(e.key.ty, ObjectType::Product | ObjectType::Price))
+        .map(|e| (e.at, e.key.clone(), e.version, e.kind))
+        .collect()
+}
+
+/// A customer lane's write: when, which, what change, and the name and email.
+type CustomerWrite = (
+    SimTime,
+    ObjectKey,
+    ChangeKind,
+    Option<String>,
+    Option<String>,
+);
+
+/// Every write of the customer lanes, versions aside (an invoice sets a customer's
+/// currency, which adds versions).
+fn customer_lane_writes(w: &World) -> Vec<CustomerWrite> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.cause.flow.ends_with("_customer"))
+        .map(|e| {
+            let c = state::<Customer>(e).expect("a customer lane writes customers");
+            (e.at, e.key.clone(), e.kind, c.name.clone(), c.email.clone())
+        })
+        .collect()
+}
+
+/// The invoice lanes draw from streams of their own, and an invoice's payment draws its
+/// outcome from the invoice flow's stream: turning them on leaves the one-off payments, the
+/// catalog and the customer lanes as they were. (Refunds and detaches are left out: they
+/// pick among all charges and cards, which the invoices add to.)
+#[test]
+fn invoice_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
+    let base = Rates {
+        create_customer: 30.0,
+        update_customer: 10.0,
+        create_product: 2.0,
+        create_price: 4.0,
+        one_off_payment: 20.0,
+        payment_failure_probability: 0.5,
+        ..Rates::default()
+    };
+    let without = advanced(config(7, base.clone()), DAY);
+    let with = advanced(
+        config(
+            7,
+            Rates {
+                one_off_invoice: 6.0,
+                update_invoice: 2.0,
+                create_invoice_item: 4.0,
+                delete_invoice_item: 1.0,
+                ..base
+            },
+        ),
+        DAY,
+    );
+    assert!(
+        with.entries(0..with.truth_len())
+            .iter()
+            .any(|e| e.cause.flow == "one_off_invoice"),
+        "no invoice"
+    );
+    let payments = one_off_payments(&without);
+    assert!(payments.len() > 100, "{} payments", payments.len());
+    assert!(payments.iter().any(|p| p.4) && payments.iter().any(|p| !p.4));
+    assert_eq!(one_off_payments(&with), payments);
+    assert_eq!(
+        product_and_price_entries(&with),
+        product_and_price_entries(&without)
+    );
+    assert_eq!(customer_lane_writes(&with), customer_lane_writes(&without));
+}
+
+/// The invoice flows run from the generator, in both switch positions; every invoice they
+/// make is within the maximum and in one currency.
+#[test]
+fn every_generated_invoice_flow_runs() {
+    for silent_changes in [true, false] {
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(7, invoice_rates())
+            },
+            2 * DAY,
+        );
+        let entries = w.entries(0..w.truth_len());
+        for flow in [
+            "one_off_invoice",
+            "update_invoice",
+            "create_invoice_item",
+            "delete_invoice_item",
+        ] {
+            assert!(
+                entries.iter().any(|e| e.cause.flow == flow),
+                "{flow} never wrote (silent {silent_changes})"
+            );
+        }
+        let names: Vec<&str> = w.events().iter().map(|e| e.ty).collect();
+        for ty in [
+            "invoice.paid",
+            "invoice.voided",
+            "invoice.marked_uncollectible",
+            "invoice.deleted",
+            "invoiceitem.deleted",
+            "invoice_payment.paid",
+            "payment_intent.canceled",
+        ] {
+            assert!(names.contains(&ty), "no {ty} (silent {silent_changes})");
+        }
+        // Joined items and the delivery time are silent; with the switch off nothing is.
+        let silent = entries.iter().any(|e| e.announced == Announced::Silent);
+        assert_eq!(silent, silent_changes);
+        let joined = entries
+            .iter()
+            .any(|e| e.kind == ChangeKind::Updated && state::<InvoiceItem>(e).is_some());
+        assert_eq!(
+            joined, silent_changes,
+            "pending items join only while silent"
+        );
+        // In range, and one currency per invoice.
+        let invoices: BTreeMap<&str, &Invoice> = entries
+            .iter()
+            .filter_map(|e| state::<Invoice>(e).map(|i| (i.id.as_str(), i)))
+            .collect();
+        for e in entries {
+            if let Some(pi) = state::<PaymentIntent>(e) {
+                assert!((1..=99_999_999).contains(&pi.amount), "{}", pi.amount);
+            }
+            if let Some(line) = state::<InvoiceLineItem>(e) {
+                assert_eq!(line.currency, invoices[line.invoice.as_str()].currency);
+            }
+        }
+    }
+}
+
+/// With nothing to bill or nothing to change, invoice draws do nothing, in both switch
+/// positions.
+#[test]
+fn invoice_draws_in_an_empty_world_do_nothing() {
+    for silent_changes in [true, false] {
+        let rates = Rates {
+            one_off_invoice: 30.0,
+            update_invoice: 30.0,
+            create_invoice_item: 30.0,
+            delete_invoice_item: 30.0,
+            ..Rates::default()
+        };
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(7, rates.clone())
+            },
+            DAY,
+        );
+        assert_eq!(w.truth_len(), 0);
+        // Customers and recurring prices only: still nothing to bill.
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(
+                    7,
+                    Rates {
+                        create_customer: 5.0,
+                        ..rates
+                    },
+                )
+            },
+            DAY,
+        );
+        assert!(
+            w.entries(0..w.truth_len())
+                .iter()
+                .all(|e| e.key.ty == ObjectType::Customer)
+        );
+    }
+}
+
+#[test]
+fn pagination_write_on_an_invoice_type_runs_an_invoice_flow() {
+    let mut w = World::new(config(7, Rates::default()));
+    let scope = w.platform().clone();
+    for ty in [ObjectType::Invoice, ObjectType::InvoiceItem] {
+        assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
+    }
+    assert_eq!(w.truth_len(), 0);
+    w.set_rates(invoice_rates());
+    w.advance_to(START.plus(DAY / 2)).unwrap();
+    w.set_rates(Rates::default());
+    let flow = |w: &mut World, ty| w.pagination_write(&scope, ty).map(|r| r.flow);
+    assert_eq!(flow(&mut w, ObjectType::Invoice), Some("update_invoice"));
+    assert_eq!(w.events().last().unwrap().ty, "invoice.updated");
+    assert_eq!(
+        flow(&mut w, ObjectType::InvoiceItem),
+        Some("create_invoice_item")
+    );
+    assert_eq!(w.events().last().unwrap().ty, "invoiceitem.created");
 }
