@@ -6,8 +6,9 @@ Guidance for Claude Code when working in this repository.
 
 `ductkit/engine` — a Rust (edition 2024) Cargo workspace. All crates live under `crates/` and are picked up automatically by the `crates/*` member glob.
 
-The Stripe mock is being rebuilt as four crates (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4). All four exist:
+The workspace has five crates. The first is the sync engine. The other four are the Stripe mock, which is being rebuilt (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4).
 
+- `crates/engine` (package `ductkit-engine`) — the sync engine. It is scaffolding only. It has three traits that the host implements: `ConfigProvider` and `SecretStore` give `watch` channels of the current `Config` and `Secrets`, and `Observer` receives each `Event` (for logging, the audit trail and billing). `Engine::new` takes the three implementations, and `Engine::start` runs until its `CancellationToken` is cancelled.
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions, their vendored OpenAPI specs (`openapi/`), and the Rust types generated from them (`src/generated/`, shapes shared between versions).
 - `crates/stripe-codegen` (package `ductkit-stripe-codegen`) — generates `stripe-schema`'s `src/generated/` from the specs.
 - `crates/stripe-world` (package `ductkit-stripe-world`) — the simulated Stripe world: the truth log of every object's states, the internal types with their per-version renderers, the type registry, the flows (each a declared sequence of steps and events), scheduled tasks, the random generator and its history, world time, named random streams and IDs, and the behaviour claims behind the assumption report.
@@ -17,7 +18,7 @@ The mock's behaviour tags generate `docs/stripe-mock-v2-assumptions.md` (what is
 
 The first Stripe mock (v1) was removed; it is preserved at git tag `stripe-mock-v1`.
 
-The sync engine is not built yet, and it has no design document.
+The sync engine has no design document yet.
 
 Packages are prefixed `ductkit-` (a bare `core` would clash with Rust's built-in `core` crate); directory names stay short.
 

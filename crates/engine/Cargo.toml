@@ -1,0 +1,11 @@
+[package]
+name = "ductkit-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
