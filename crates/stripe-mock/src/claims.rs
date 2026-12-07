@@ -554,7 +554,9 @@ fn settle_claims() -> Vec<Claim> {
              frozen, so with n fill-ins pending it moves the clock at most 2n + 1 times: each \
              move runs a fill-in or reaches the quiet time, after which the next goes to a \
              fill-in or ends; the clock moves at most to the last fill-in's due time or the \
-             quiet time, whose terms the fault caps bound",
+             quiet time, whose terms the fault caps bound; the 2n + 1 holds when nothing \
+             changes during the settle: each concurrent update_faults widening the stale \
+             window can add a move",
             own,
         ),
         claim(
@@ -570,7 +572,8 @@ fn settle_claims() -> Vec<Claim> {
             "during a settle, the first attempt to a destination that gets no answer (a \
              connection failure or a timeout, not a status) marks it dead until the settle \
              ends: its later attempts are not sent and the final pass gives them up, so a \
-             settle spends at most one slow failure per dead destination",
+             settle spends at most one slow failure per dead destination; a destination \
+             removed during the settle takes its set-aside attempts and its mark with it",
             own,
         ),
         claim(

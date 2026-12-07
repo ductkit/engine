@@ -28,6 +28,7 @@
 //!   later in the settle are set aside unsent, and the final pass gives them up with the rest
 //!   of its deliveries, without a request. So a settle spends at most one `connect_timeout`
 //!   (or `response_timeout`) per dead destination, wherever the first failure happens.
+//!   Removing a destination mid-settle drops its set-aside attempts and its mark with it.
 //! - Everything that decides what is sent when is simulated; the HTTP exchange, its
 //!   `response_timeout` and the signature's `t` are real (spec 10, Timing).
 
@@ -408,11 +409,17 @@ impl Delivery {
         Ok(())
     }
 
-    /// Removes the destination and drops its pending attempts.
+    /// Removes the destination and drops its pending attempts: queued, held, and (while a
+    /// settle runs) set aside as dead, with its dead mark. Ranks are never reused, so no
+    /// destination added later takes up anything of it.
     pub(crate) fn remove(&mut self, name: &str) -> Result<(), MockError> {
         let i = self.find(name)?;
         let d = self.destinations.remove(i);
         self.queue.drop_destination(d.rank);
+        if let Some(settling) = &mut self.settling {
+            settling.dead.remove(&d.rank);
+            settling.parked.retain(|(key, _)| key.rank != d.rank);
+        }
         Ok(())
     }
 
@@ -673,7 +680,8 @@ impl Delivery {
         let who = who(&a.destination, a.key.copy, Some(a.attempt));
         let failed = !matches!(outcome, AttemptOutcome::Delivered { .. });
         // While a settle runs, no answer at all (not a status, not an outage) marks the
-        // destination dead for the rest of it.
+        // destination dead for the rest of it; one removed while the attempt was out has
+        // nothing left to mark.
         if let (
             Some(settling),
             AttemptOutcome::Failed {
@@ -682,6 +690,7 @@ impl Delivery {
             },
         ) = (&mut self.settling, &outcome)
             && reason != "outage"
+            && self.destinations.iter().any(|d| d.rank == a.key.rank)
         {
             settling.dead.insert(a.key.rank);
         }
@@ -856,5 +865,89 @@ mod tests {
         assert_eq!((again.key, again.attempt, again.due), (a.key, 1, a.due));
         assert_eq!(again.body, a.body, "the body rendered first is kept");
         assert!(delivery.log().is_empty());
+    }
+
+    /// A no-answer failure, which marks the destination dead while a settle runs.
+    fn no_answer() -> AttemptOutcome {
+        AttemptOutcome::Failed {
+            status: None,
+            reason: "connection refused".to_string(),
+        }
+    }
+
+    /// `shared()` with a second `customer.created`; inside a settle, destination `a` found
+    /// dead at the first event, its attempt for the second set aside (parked), and both of
+    /// `b`'s attempts delivered.
+    fn settle_with_a_parked_attempt(shared: &Shared) {
+        {
+            let mut sim = shared.lock();
+            let scope = sim.world.platform().clone();
+            sim.world
+                .run(
+                    &scope,
+                    ductkit_stripe_world::Flow::CreateCustomer {
+                        email: None,
+                        name: None,
+                    },
+                )
+                .unwrap();
+        }
+        let mut sim = shared.lock();
+        let crate::handle::Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        let now = world.now();
+        delivery.begin_settle();
+        let a1 = delivery.prepare(world, now, &shared.faults).unwrap();
+        assert_eq!(a1.destination, "a");
+        delivery.record(a1, no_answer(), &shared.faults);
+        for _ in 0..2 {
+            let b = delivery.prepare(world, now, &shared.faults).unwrap();
+            assert_eq!(b.destination, "b", "a's attempt is parked, not sent");
+            delivery.record(b, AttemptOutcome::Delivered { status: 200 }, &shared.faults);
+        }
+        assert!(delivery.prepare(world, now, &shared.faults).is_none());
+        let parked = delivery.settling.as_ref().unwrap().parked.len();
+        assert_eq!(parked, 1);
+    }
+
+    #[test]
+    fn removing_a_dead_destination_drops_its_parked_attempts() {
+        let shared = shared();
+        settle_with_a_parked_attempt(&shared);
+        let mut sim = shared.lock();
+        let crate::handle::Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        let now = world.now();
+        delivery.remove("a").unwrap();
+        // The final pass finds nothing of `a` left to give up, and nothing pending.
+        let logged = delivery.log().len();
+        assert!(delivery.settle_next(world, now).is_none());
+        assert_eq!(delivery.log().len(), logged);
+        let settling = delivery.settling.as_ref().unwrap();
+        assert!(settling.parked.is_empty() && settling.dead.is_empty());
+        assert!(!delivery.pending());
+        delivery.end_settle();
+        assert!(!delivery.pending());
+    }
+
+    #[test]
+    fn removing_a_dead_destination_then_interrupting_the_settle_leaves_nothing_queued() {
+        let shared = shared();
+        settle_with_a_parked_attempt(&shared);
+        let mut sim = shared.lock();
+        let crate::handle::Sim {
+            world, delivery, ..
+        } = &mut *sim;
+        delivery.remove("a").unwrap();
+        // An interrupted settle puts back what is parked: nothing of `a`.
+        delivery.end_settle();
+        let later = world.now().plus(Duration::from_secs(30 * 24 * 3600));
+        assert!(delivery.prepare(world, later, &shared.faults).is_none());
+        assert!(!delivery.pending());
+        // A destination added after it gets a new rank: no dead mark, no parked attempts.
+        delivery.begin_settle();
+        assert!(delivery.settling.as_ref().unwrap().dead.is_empty());
     }
 }

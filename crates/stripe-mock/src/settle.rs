@@ -54,7 +54,11 @@
 //! fill-in, which runs, or to the quiet time when it is earlier: such a move runs no fill-in,
 //! but after it the quiet time is reached, so the next turn goes to a fill-in (whose run may
 //! raise the quiet time again) or ends the loop. So with `n` fill-ins pending there are at
-//! most `2n + 1` moves, and the last turn ends the loop.
+//! most `2n + 1` moves, and the last turn ends the loop. That bound holds when nothing
+//! changes while the settle runs: a concurrent `update_faults` that widens the stale window
+//! (allowed while settling, since settle releases the world lock to send) raises the quiet
+//! time, and each such call can add a move to it. The window stays capped, so the settle
+//! still ends once the calls stop.
 //! The clock ends at most at the latest of: the last fill-in's due time (seconds after the
 //! step that queued it), and the quiet time, whose terms are capped by validation (a stale
 //! lag at most `MAX_STALE_LAG`, a visibility lag and a late tail each at most

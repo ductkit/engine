@@ -721,6 +721,113 @@ async fn settle_with_a_dead_receiver_returns_and_records_abandonment() {
     assert_eq!(m.delivery_log().len(), log.len() + 1);
 }
 
+/// A dead destination ("dead", rank 0: refused) and a live one ("live", 300 ms an answer),
+/// ten customers; started settling, it waits until "dead" was found dead and an attempt of it
+/// set aside (the second request to "live" is prepared after it), then removes "dead".
+struct DeadThenRemoved {
+    m: MockStripe,
+    rx: Receiver,
+}
+
+async fn dead_and_live() -> DeadThenRemoved {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let rx = Receiver::start(|_| (200, Duration::from_millis(300))).await;
+    let mut c = Config::new(7, V);
+    c.webhooks.delivery_delay = Distribution::Fixed { ms: 1_000 };
+    c.destinations
+        .push(snapshot("dead", format!("http://127.0.0.1:{port}/")));
+    c.destinations.push(snapshot("live", rx.url("/")));
+    let m = mock(c).await;
+    for _ in 0..10 {
+        customer(&m);
+    }
+    DeadThenRemoved { m, rx }
+}
+
+impl DeadThenRemoved {
+    /// Waits for "dead" to be found dead with an attempt set aside, then removes it.
+    async fn remove_dead_when_parked(&self) {
+        let found = eventually(Duration::from_secs(30), || {
+            self.rx.requests().len() >= 2
+                && self.m.delivery_log().iter().any(|r| {
+                    r.destination == "dead"
+                        && matches!(r.outcome, AttemptOutcome::Failed { status: None, .. })
+                })
+        })
+        .await;
+        assert!(found, "{:?}", self.m.delivery_log());
+        self.m.remove_destination("dead").unwrap();
+    }
+}
+
+/// Removing a destination found dead during a settle, its attempts set aside: the settle
+/// completes (no panic, the world usable), gives up nothing of it (its deliveries went with
+/// it), and every delivery to the other destination is delivered. Nothing is pending after:
+/// a day's step later sends nothing.
+#[tokio::test]
+async fn removing_a_dead_destination_during_settle() {
+    let t = dead_and_live().await;
+    let (settled, ()) = tokio::join!(t.m.settle(), t.remove_dead_when_parked());
+    settled.unwrap();
+    assert!(t.m.is_settled());
+    let log = t.m.delivery_log();
+    let dead: Vec<_> = log.iter().filter(|r| r.destination == "dead").collect();
+    assert_eq!(
+        dead.len(),
+        1,
+        "only the first attempt, before the removal: {dead:?}"
+    );
+    let live: Vec<_> = log
+        .iter()
+        .filter(|r| r.destination == "live")
+        .cloned()
+        .collect();
+    assert_eq!(every_delivery_ended(&live), Ok(10));
+    assert!(
+        live.iter()
+            .all(|r| r.outcome == AttemptOutcome::Delivered { status: 200 })
+    );
+    assert_eq!(t.rx.requests().len(), 10);
+    t.m.resume().await.unwrap();
+    t.m.step(DAY).await.unwrap();
+    assert_eq!(t.m.delivery_log().len(), log.len());
+    assert!(t.m.settle().await.is_ok());
+}
+
+/// The same removal, then the settle interrupted (its future dropped mid-send): what was set
+/// aside goes back to the queue, and nothing of the removed destination is in it. Stepping on
+/// sends the other destination's deliveries and nothing more.
+#[tokio::test]
+async fn removing_a_dead_destination_then_interrupting_the_settle() {
+    let t = dead_and_live().await;
+    tokio::select! {
+        r = t.m.settle() => panic!("the settle ended before it was interrupted: {r:?}"),
+        () = async {
+            t.remove_dead_when_parked().await;
+            // One more answer, so the settle is past the removal and still sending.
+            let n = t.rx.requests().len();
+            assert!(eventually(Duration::from_secs(10), || t.rx.requests().len() > n).await);
+        } => {}
+    }
+    assert!(!t.m.is_settled());
+    t.m.step(DAY).await.unwrap();
+    let log = t.m.delivery_log();
+    assert_eq!(log.iter().filter(|r| r.destination == "dead").count(), 1);
+    let live: Vec<_> = log
+        .iter()
+        .filter(|r| r.destination == "live")
+        .cloned()
+        .collect();
+    assert_eq!(every_delivery_ended(&live), Ok(10));
+    t.m.step(DAY).await.unwrap();
+    assert_eq!(t.m.delivery_log().len(), log.len());
+    t.m.settle().await.unwrap();
+    assert_eq!(t.m.last_settle().unwrap().abandoned, 0);
+}
+
 /// A receiver that answers 500 is alive: every attempt due inside the window is sent (the
 /// first and five retries a minute apart), then one more in the final pass, after which the
 /// delivery is given up by the pass's rule.
@@ -1063,14 +1170,16 @@ async fn wall_mode_settles_and_the_clock_continues_after_resume() {
     assert!(m.now().0 < resumed.0 + 600_000);
 }
 
-/// The same config and the same handle calls through a busy run, a settle, a resume and a
-/// further step give the same truth, delivery log and fault log.
+/// The same config and the same handle calls through a busy run, a settle, a paused step
+/// that leaves a daily renewal overdue, a resume (which catches it up) and a further step
+/// give the same truth, delivery log, fault log and renewals run at resume.
 #[tokio::test]
 async fn settle_is_deterministic() {
     async fn run() -> (
         Vec<ductkit_stripe_mock::TruthEntry>,
         Vec<DeliveryRecord>,
         Vec<String>,
+        usize,
     ) {
         let rx = Receiver::start(|n| (if n % 5 == 2 { 500 } else { 200 }, Duration::ZERO)).await;
         let mut c = faulty_config();
@@ -1078,21 +1187,35 @@ async fn settle_is_deterministic() {
         c.destinations.push(snapshot("snap", rx.url("/snap")));
         c.destinations.push(thin("thin", rx.url("/thin")));
         let m = mock(c).await;
+        let cus = customer(&m);
+        let daily = price(&m, Interval::Day);
+        subscribe(&m, &cus, &daily);
         m.step(2 * HOUR).await.unwrap();
         m.settle().await.unwrap();
+        // Paused for two days: the daily renewal falls due and waits.
+        m.step(2 * DAY).await.unwrap();
+        let before = steps_named(&m, "renew_subscription");
         m.resume().await.unwrap();
+        let at_resume = steps_named(&m, "renew_subscription") - before;
+        assert!(at_resume >= 1, "no renewal was overdue at resume");
         m.step(HOUR).await.unwrap();
         let faults = m
             .fault_log()
             .iter()
             .map(|r| format!("{:?} {:?} {} {}", r.at, r.kind, r.subject, r.detail))
             .collect();
-        (m.truth_log(V, 0..u64::MAX), m.delivery_log(), faults)
+        (
+            m.truth_log(V, 0..u64::MAX),
+            m.delivery_log(),
+            faults,
+            at_resume,
+        )
     }
-    let (truth, deliveries, faults) = run().await;
+    let (truth, deliveries, faults, at_resume) = run().await;
     assert!(!truth.is_empty() && !deliveries.is_empty() && !faults.is_empty());
     let again = run().await;
     assert!(truth == again.0, "the truth differs");
     assert_eq!(deliveries, again.1);
     assert_eq!(faults, again.2);
+    assert_eq!(at_resume, again.3);
 }
