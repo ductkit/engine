@@ -4,16 +4,25 @@
 //!
 //! - **Config.** `FaultsConfig`, one block per surface; every fault is off by default. It
 //!   starts as the config's and is replaced, validated, by `MockStripe::update_faults`.
+//! - **Ordinals.** Each request that passed the gate's checks takes a `Ticket`: its scope
+//!   and its ordinal, its place among that scope's such requests, counted from 0
+//!   (`Faults::ticket`). The gate takes it before any fault runs and puts it in the
+//!   request's extensions, so a later fault in a handler draws by the same ticket. A
+//!   request the gate refused takes none.
 //! - **Draws.** A fault decides from its own draw, never from a shared random state, so one
-//!   fault's setting cannot change another's draws. A per-request draw is `draw(fault, scope,
-//!   ordinal)`: the world's named-stream mechanism (`RngStreams`: SHA-256 of the seed's 8
+//!   fault's setting cannot change another's draws. A per-request draw is `draw(fault,
+//!   ticket)`: the world's named-stream mechanism (`RngStreams`: SHA-256 of the seed's 8
 //!   little-endian bytes and the stream name, seeding ChaCha8) over the name
-//!   `mock/faults/<fault>/<scope>/<ordinal>`, whose first value is the uniform draw. The
-//!   ordinal is the request's place among its scope's requests that passed the gate's
-//!   checks, counted from 0 (`transport.rs`). So the same seed and request sequence get the
-//!   same draws, whatever the wall clock, the world or other scopes do. A probability of 0
-//!   draws nothing.
-//! - **Log.** Every firing appends a `FaultRecord` (`log.rs`).
+//!   `mock/faults/<fault>/<scope>/<ordinal>`, whose first value is the uniform draw. A
+//!   probability of 0 draws nothing.
+//! - **Reproducibility** holds for requests sent one after another within each scope:
+//!   ordinals follow arrival order, so requests sent in parallel to one scope get faults
+//!   that depend on scheduling. The same seed and the same per-scope request sequence get
+//!   the same draws, whatever the wall clock, the world or other scopes do.
+//! - **Log.** Every firing appends a `FaultRecord` (`log.rs`), stamped with the simulated
+//!   time (`Shared::sim_now`: read without moving the world, though it waits for the world
+//!   lock's holder, such as a `step` moving the world). The stamps never decrease in log
+//!   order: a stamp older than the last record's is raised to it.
 //!
 //! The faults themselves: `transport.rs` (rate limits, 500 and 503, timeouts, resets,
 //! latency), called by the gate after its checks.
@@ -23,6 +32,7 @@ pub(crate) mod transport;
 
 pub use log::{FaultKind, FaultRecord};
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -41,16 +51,23 @@ pub struct FaultsConfig {
     pub webhooks: WebhookFaults,
 }
 
+/// The longest real-time wait a fault may add: the cap of `api.latency` and the most
+/// `api.timeout_hold`. A fault exists to test a consumer's handling, not to hang it.
+pub const MAX_FAULT_WAIT: Duration = Duration::from_secs(60);
+
 /// The faults of the REST API.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiFaults {
-    /// A real-time sleep before the handler, drawn per request; `None` adds none.
+    /// A real-time sleep, drawn per request, added to every response sent after the gate's
+    /// checks (a fault's 429, 500 or 503 included; a dropped connection gets none); `None`
+    /// adds none. Its cap is at most `MAX_FAULT_WAIT`.
     pub latency: Option<Distribution>,
     /// A token bucket per scope, refilled in real time; `None` limits nothing.
     pub rate_limit: Option<RateLimit>,
     /// Per-request probabilities of a drawn error.
     pub errors: ApiErrors,
-    /// How long a timed-out request holds its connection before dropping it, in real time.
+    /// How long a timed-out request holds its connection before dropping it, in real time;
+    /// longer than 0 and at most `MAX_FAULT_WAIT`.
     pub timeout_hold: Duration,
     /// Not built yet: stale reads arrive in task 23. Must stay at its default.
     pub stale_read: StaleRead,
@@ -80,7 +97,11 @@ pub struct RateLimit {
     pub burst: u32,
 }
 
-/// Per-request probabilities, each drawn on its own. Their sum is at most 1.
+/// Per-request probabilities of the drawn errors, whose sum is at most 1. Each has its own
+/// draw; when several fire for one request, precedence decides which applies: reset, then
+/// timeout, then 503, then 500. So the share of requests that see an error is its
+/// probability times the complements of those before it: a 500 is seen with probability
+/// `p500 * (1 - p503) * (1 - timeout) * (1 - reset)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApiErrors {
@@ -118,7 +139,7 @@ impl FaultsConfig {
     pub(crate) fn check(&self) -> Result<(), (String, String)> {
         let fail = |key: &str, message: String| Err((key.to_string(), message));
         let ApiFaults {
-            latency: _,
+            latency,
             rate_limit,
             errors,
             timeout_hold,
@@ -167,8 +188,24 @@ impl FaultsConfig {
                 format!("p500, p503, timeout and reset must sum to at most 1, got {sum}"),
             );
         }
-        if timeout_hold.is_zero() {
-            return fail("api.timeout_hold", "must be longer than 0".to_string());
+        if timeout_hold.is_zero() || *timeout_hold > MAX_FAULT_WAIT {
+            return fail(
+                "api.timeout_hold",
+                format!(
+                    "must be longer than 0 and at most {MAX_FAULT_WAIT:?}, got {timeout_hold:?}"
+                ),
+            );
+        }
+        if let Some(latency) = latency
+            && latency.cap() > MAX_FAULT_WAIT
+        {
+            return fail(
+                "api.latency",
+                format!(
+                    "its cap must be at most {MAX_FAULT_WAIT:?}, got {:?}",
+                    latency.cap()
+                ),
+            );
         }
         if *stale_read != StaleRead::default() {
             return fail(
@@ -196,7 +233,17 @@ pub(crate) struct Faults {
 
 pub(crate) struct State {
     pub(crate) config: FaultsConfig,
+    /// The next ordinal of each scope.
+    ordinals: HashMap<AccountId, u64>,
     pub(crate) transport: transport::State,
+}
+
+/// A request's place for its fault draws: its scope and its ordinal within it. In the
+/// request's extensions from the gate on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket {
+    pub(crate) scope: AccountId,
+    pub(crate) ordinal: u64,
 }
 
 impl Faults {
@@ -206,26 +253,35 @@ impl Faults {
             streams: RngStreams::new(seed),
             state: Mutex::new(State {
                 config,
+                ordinals: HashMap::new(),
                 transport: transport::State::default(),
             }),
             log: Mutex::new(FaultLog::default()),
         }
     }
 
+    /// The state, held only briefly by code that cannot panic while holding it and never
+    /// calls out: a poisoned lock's state is still whole.
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        // Nothing panics while it is held; a poisoned lock's state is whole.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Applies `f` to a copy of the settings and, if the result is valid, puts it in place
-    /// at once; an invalid result changes nothing.
+    /// The settings now.
+    pub(crate) fn config(&self) -> FaultsConfig {
+        self.state().config.clone()
+    }
+
+    /// Applies `f` to a copy of the settings, outside the lock (so `f` may call the handle,
+    /// and requests are not held up), and if the result is valid puts it in place at once;
+    /// an invalid result changes nothing. Of two updates running at once, the later swap
+    /// wins whole.
     pub(crate) fn update(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
-        let mut state = self.state();
-        let mut config = state.config.clone();
+        let mut config = self.config();
         f(&mut config);
         config
             .check()
             .map_err(|(key, message)| MockError::Config { key, message })?;
+        let mut state = self.state();
         let rate_limit_changed = config.api.rate_limit != state.config.api.rate_limit;
         state.config = config;
         if rate_limit_changed {
@@ -234,29 +290,50 @@ impl Faults {
         Ok(())
     }
 
-    /// The stream of `fault`'s draw for the request with `ordinal` in `scope`.
-    pub(crate) fn draw(&self, fault: &str, scope: &AccountId, ordinal: u64) -> SimRng {
-        self.streams
-            .stream(&format!("mock/faults/{fault}/{}/{ordinal}", scope.as_str()))
+    /// The ticket of a request in `scope` that passed the gate: the scope's next ordinal.
+    pub(crate) fn ticket(&self, scope: &AccountId) -> Ticket {
+        let mut state = self.state();
+        let next = state.ordinals.entry(scope.clone()).or_insert(0);
+        let ordinal = *next;
+        *next += 1;
+        Ticket {
+            scope: scope.clone(),
+            ordinal,
+        }
     }
 
-    /// Whether `fault`, at probability `p`, fires for the request with `ordinal` in `scope`.
-    /// Draws nothing when `p <= 0`.
-    pub(crate) fn fires(&self, fault: &str, p: f64, scope: &AccountId, ordinal: u64) -> bool {
-        p > 0.0 && self.draw(fault, scope, ordinal).chance(p)
+    /// How many tickets `scope` has handed out.
+    #[cfg(test)]
+    pub(crate) fn tickets_taken(&self, scope: &AccountId) -> u64 {
+        self.state().ordinals.get(scope).copied().unwrap_or(0)
     }
 
-    /// Appends a firing to the log.
+    /// The stream of `fault`'s draw for the request of `ticket`.
+    pub(crate) fn draw(&self, fault: &str, ticket: &Ticket) -> SimRng {
+        self.streams.stream(&format!(
+            "mock/faults/{fault}/{}/{}",
+            ticket.scope.as_str(),
+            ticket.ordinal
+        ))
+    }
+
+    /// Whether `fault`, at probability `p`, fires for the request of `ticket`. Draws nothing
+    /// when `p <= 0`.
+    pub(crate) fn fires(&self, fault: &str, p: f64, ticket: &Ticket) -> bool {
+        p > 0.0 && self.draw(fault, ticket).chance(p)
+    }
+
+    /// Appends a firing to the log, stamped `at`, or the last record's stamp if that is
+    /// later: stamps never decrease in log order.
     pub(crate) fn record(&self, at: SimTime, kind: FaultKind, subject: &str, detail: String) {
-        self.log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(FaultRecord {
-                at,
-                kind,
-                subject: subject.to_string(),
-                detail,
-            });
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let at = log.records().last().map_or(at, |last| last.at.max(at));
+        log.push(FaultRecord {
+            at,
+            kind,
+            subject: subject.to_string(),
+            detail,
+        });
     }
 
     /// Every firing so far, in firing order.
@@ -273,22 +350,80 @@ impl Faults {
 mod tests {
     use super::*;
 
+    fn platform() -> AccountId {
+        AccountId::parse("acct_1PlatformMock000").unwrap()
+    }
+
     /// The draw is the world's named-stream hash, pinned: a change of the hash would move
     /// every test's failing requests.
     #[test]
     fn a_draw_is_pinned_by_seed_scope_ordinal_and_name() {
         let faults = Faults::new(7, FaultsConfig::default());
-        let scope = AccountId::parse("acct_1PlatformMock000").unwrap();
-        let u = faults.draw("error500", &scope, 3).uniform();
+        let ticket = |ordinal| Ticket {
+            scope: platform(),
+            ordinal,
+        };
+        let u = faults.draw("error500", &ticket(3)).uniform();
         let same = RngStreams::new(7)
             .stream("mock/faults/error500/acct_1PlatformMock000/3")
             .uniform();
         assert_eq!(u, same);
         assert_eq!(u, 0.8628080323420397);
-        assert_ne!(u, faults.draw("error503", &scope, 3).uniform());
-        assert_ne!(u, faults.draw("error500", &scope, 4).uniform());
+        assert_ne!(u, faults.draw("error503", &ticket(3)).uniform());
+        assert_ne!(u, faults.draw("error500", &ticket(4)).uniform());
         // Probability 0 never fires, 1 always does.
-        assert!(!faults.fires("error500", 0.0, &scope, 3));
-        assert!(faults.fires("error500", 1.0, &scope, 3));
+        assert!(!faults.fires("error500", 0.0, &ticket(3)));
+        assert!(faults.fires("error500", 1.0, &ticket(3)));
+    }
+
+    /// A later fault draws by the tickets the framework hands out, under its own name,
+    /// with no change to the transport faults.
+    #[test]
+    fn a_new_fault_draws_by_ticket_under_its_own_name() {
+        let faults = Faults::new(7, FaultsConfig::default());
+        let other = AccountId::parse("acct_1Connected000001").unwrap();
+        let a = faults.ticket(&platform());
+        let b = faults.ticket(&other);
+        let c = faults.ticket(&platform());
+        assert_eq!((a.ordinal, b.ordinal, c.ordinal), (0, 0, 1));
+        let made_up = |t: &Ticket| faults.draw("made-up-fault", t).uniform();
+        let name = |t: &Ticket| {
+            RngStreams::new(7)
+                .stream(&format!(
+                    "mock/faults/made-up-fault/{}/{}",
+                    t.scope.as_str(),
+                    t.ordinal
+                ))
+                .uniform()
+        };
+        assert_eq!(made_up(&c), name(&c));
+        assert_ne!(made_up(&a), made_up(&c));
+        assert_ne!(made_up(&a), made_up(&b));
+        assert_ne!(made_up(&c), faults.draw("error500", &c).uniform());
+    }
+
+    #[test]
+    fn log_stamps_never_decrease() {
+        let faults = Faults::new(7, FaultsConfig::default());
+        faults.record(
+            SimTime(2_000),
+            FaultKind::Error500,
+            "req_a",
+            "a".to_string(),
+        );
+        faults.record(
+            SimTime(1_000),
+            FaultKind::Error500,
+            "req_b",
+            "b".to_string(),
+        );
+        faults.record(
+            SimTime(3_000),
+            FaultKind::Error500,
+            "req_c",
+            "c".to_string(),
+        );
+        let at: Vec<i64> = faults.log().iter().map(|r| r.at.0).collect();
+        assert_eq!(at, [2_000, 2_000, 3_000]);
     }
 }

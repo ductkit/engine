@@ -33,10 +33,10 @@ pub(crate) async fn advance(
     target: impl FnOnce(SimTime) -> SimTime,
     anchor: bool,
 ) -> Result<(), MockError> {
-    if let Some(failure) = shared.driver_failure() {
-        return Err(MockError::Driver(failure));
-    }
+    shared.check_driver()?;
     let _turn = shared.stepping.lock().await;
+    // The driver may have died while this call waited for its turn.
+    shared.check_driver()?;
     let t = {
         let sim = shared.lock();
         let now = sim.world.now();
@@ -108,12 +108,13 @@ impl OutAttempt<'_> {
 }
 
 impl Drop for OutAttempt<'_> {
-    /// Never panics: it may run while a panic unwinds (a payload refused by validation, say),
-    /// and a second panic would abort the process. On a poisoned world the attempt is not
-    /// put back; nothing can read that world any more.
+    /// Must not panic: it may run while a panic unwinds (a payload refused by validation,
+    /// say), and a second panic would abort the process. So it takes the bare world lock and
+    /// only puts the attempt back: no catch-up, scan or publish. On a poisoned world the
+    /// attempt is not put back; nothing can read that world any more.
     fn drop(&mut self) {
         if let Some(a) = self.attempt.take()
-            && let Some(mut sim) = self.shared.lock_if_sound()
+            && let Some(mut sim) = self.shared.raw_if_sound()
         {
             sim.delivery.unsend(&a);
         }

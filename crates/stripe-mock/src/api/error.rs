@@ -181,6 +181,14 @@ impl ApiError {
         }
     }
 
+    /// A 500 `api_error` with its own message.
+    pub(crate) fn server_error_because(message: &str) -> ApiError {
+        ApiError {
+            message: message.to_string(),
+            ..ApiError::server_error()
+        }
+    }
+
     /// A drawn 503: `api_error`, no code (assumed: no 503 was observed).
     pub(crate) fn unavailable() -> ApiError {
         ApiError {

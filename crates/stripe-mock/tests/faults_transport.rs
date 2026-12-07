@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{KEY, eventually, get, get_with, json, mock};
 use ductkit_stripe_mock::{
-    ApiErrors, ApiFaults, ApiVersion, Config, Distribution, FaultKind, MockError, MockStripe,
-    RateLimit,
+    ApiErrors, ApiFaults, ApiVersion, Config, Distribution, FaultKind, MAX_FAULT_WAIT, MockError,
+    MockStripe, RateLimit,
 };
 
 fn config() -> Config {
@@ -119,6 +119,45 @@ async fn turning_on_latency_does_not_change_which_requests_fail() {
 }
 
 #[tokio::test]
+async fn latency_delays_fault_errors_too_but_not_a_dropped_connection() {
+    let mut c = with_p500(1.0);
+    c.api.faults.latency = Some(Distribution::Fixed { ms: 300 });
+    let m = mock(c).await;
+    let start = Instant::now();
+    let r = get(&m, "/v1/customers").await;
+    assert_eq!(r.status(), 500);
+    assert!(
+        start.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        start.elapsed()
+    );
+    let kinds: Vec<FaultKind> = m.fault_log().iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [FaultKind::Error500, FaultKind::Latency]);
+    // A reset sends nothing, so no latency is drawn for it.
+    m.update_faults(|f| {
+        f.api.errors.p500 = 0.0;
+        f.api.errors.reset = 1.0;
+    })
+    .unwrap();
+    assert!(try_get(&m, &[]).await.is_err());
+    let kinds: Vec<FaultKind> = m.fault_log().iter().map(|r| r.kind).collect();
+    assert_eq!(kinds[2..], [FaultKind::Reset]);
+}
+
+#[tokio::test]
+async fn a_disconnected_scope_is_account_invalid_and_draws_nothing() {
+    let mut c = with_p500(1.0);
+    c.api.faults.errors.reset = 0.0;
+    let (m, acct) = connected_mock(c).await;
+    m.disconnect_account(&m.accounts()[1].id).unwrap();
+    m.force_rate_limit(Duration::from_secs(30));
+    let r = get_with(&m, "/v1/customers", &[("Stripe-Account", acct.as_str())]).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(json(r).await["error"]["code"], "account_invalid");
+    assert_eq!(m.fault_log(), Vec::new());
+}
+
+#[tokio::test]
 async fn scopes_draw_independently() {
     let (a, _) = connected_mock(with_p500(0.2)).await;
     let (b, acct) = connected_mock(with_p500(0.2)).await;
@@ -177,7 +216,7 @@ async fn errors_carry_should_retry_and_request_id() {
 #[tokio::test]
 async fn forced_storm_returns_429_with_retry_after() {
     let m = mock(config()).await;
-    m.force_rate_limit(Duration::from_millis(300));
+    m.force_rate_limit(Duration::from_secs(30));
     let r = get(&m, "/v1/customers").await;
     assert_eq!(r.status(), 429);
     assert_eq!(header(&r, "Retry-After"), Some("1"));
@@ -190,18 +229,38 @@ async fn forced_storm_returns_429_with_retry_after() {
     assert_eq!(r.status(), 429);
     assert_eq!(header(&r, "Retry-After"), Some("1"));
     assert_eq!(json(r).await["error"]["code"], "rate_limit");
-    // The storm ends.
-    let start = Instant::now();
-    loop {
-        if get(&m, "/v1/customers").await.status() == 200 {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "the storm never ended"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+}
+
+#[tokio::test]
+async fn a_storm_ends() {
+    let m = mock(config()).await;
+    m.force_rate_limit(Duration::from_millis(100));
+    // Only a lower bound: well past the storm's end.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(get(&m, "/v1/customers").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_storm_too_long_for_the_clock_storms_for_ever() {
+    let m = mock(config()).await;
+    m.force_rate_limit(Duration::MAX);
+    assert_eq!(get(&m, "/v1/customers").await.status(), 429);
+    // A shorter storm does not end it.
+    m.force_rate_limit(Duration::from_millis(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(get(&m, "/v1/customers").await.status(), 429);
+}
+
+#[tokio::test]
+async fn an_update_may_call_the_handle() {
+    let m = mock(config()).await;
+    m.update_faults(|f| {
+        m.force_rate_limit(Duration::from_secs(30));
+        f.api.errors.p500 = 1.0;
+    })
+    .unwrap();
+    // The storm comes first.
+    assert_eq!(get(&m, "/v1/customers").await.status(), 429);
 }
 
 #[tokio::test]
@@ -362,9 +421,10 @@ async fn a_rate_limit_or_storm_does_not_change_which_requests_fail() {
     // A storm in the middle: the requests it refused still took their ordinals.
     let m = mock(with_p500(0.2)).await;
     let mut stormy = statuses(&m, 40, &[]).await;
-    m.force_rate_limit(Duration::from_millis(300));
+    m.force_rate_limit(Duration::from_secs(2));
     stormy.extend(statuses(&m, 20, &[]).await);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Only a lower bound: past the storm's end.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     stormy.extend(statuses(&m, 60, &[]).await);
     same_but_429(&stormy, &free);
     // A bucket emptied, then lifted.
@@ -436,27 +496,28 @@ async fn held_request(
 async fn a_request_held_by_timeout_blocks_no_other_request_nor_a_step() {
     let mut c = config();
     c.api.faults.errors.timeout = 1.0;
-    c.api.faults.timeout_hold = Duration::from_millis(1500);
+    c.api.faults.timeout_hold = Duration::from_secs(3);
     let m = mock(c).await;
     let held = held_request(&m, FaultKind::Timeout).await;
     m.update_faults(|f| f.api.errors.timeout = 0.0).unwrap();
     assert_eq!(get(&m, "/v1/customers").await.status(), 200);
     m.step(Duration::from_secs(60)).await.unwrap();
     assert!(!held.is_finished(), "the held request ended first");
-    assert!(held.await.unwrap().is_err());
+    // That it then fails is `timeout_hangs_about_timeout_hold_then_drops`'s; not waited for.
+    held.abort();
 }
 
 #[tokio::test]
 async fn a_request_held_by_latency_blocks_no_other_request_nor_a_step() {
     let mut c = config();
-    c.api.faults.latency = Some(Distribution::Fixed { ms: 1500 });
+    c.api.faults.latency = Some(Distribution::Fixed { ms: 3000 });
     let m = mock(c).await;
     let held = held_request(&m, FaultKind::Latency).await;
     m.update_faults(|f| f.api.latency = None).unwrap();
     assert_eq!(get(&m, "/v1/customers").await.status(), 200);
     m.step(Duration::from_secs(60)).await.unwrap();
     assert!(!held.is_finished(), "the held request ended first");
-    assert_eq!(held.await.unwrap(), Ok(200));
+    held.abort();
 }
 
 /// The key of a config error.
@@ -473,7 +534,25 @@ fn key_of(r: Result<(), MockError>) -> String {
 #[tokio::test]
 async fn fault_settings_are_validated() {
     type Edit = fn(&mut ApiFaults);
-    let cases: [(Edit, &str); 13] = [
+    let cases: [(Edit, &str); 16] = [
+        (
+            |f| f.latency = Some(Distribution::Fixed { ms: u64::MAX }),
+            "api.latency",
+        ),
+        (
+            |f| {
+                f.latency = Some(Distribution::Lognormal {
+                    median_ms: 10,
+                    p99_ms: 100,
+                    max_ms: 60_001,
+                })
+            },
+            "api.latency",
+        ),
+        (
+            |f| f.timeout_hold = Duration::from_millis(60_001),
+            "api.timeout_hold",
+        ),
         (|f| f.errors.p500 = -0.1, "api.errors.p500"),
         (|f| f.errors.p503 = 1.5, "api.errors.p503"),
         (|f| f.errors.timeout = f64::NAN, "api.errors.timeout"),
@@ -548,6 +627,10 @@ async fn fault_settings_are_validated() {
         timeout: 0.25,
         reset: 0.25,
     };
+    c.api.faults.timeout_hold = MAX_FAULT_WAIT;
+    c.api.faults.latency = Some(Distribution::Fixed {
+        ms: MAX_FAULT_WAIT.as_millis() as u64,
+    });
     c.validate().unwrap();
 }
 

@@ -40,18 +40,27 @@ impl Clock {
     /// Wall mode: moves the world to the simulated time real time has reached. Nothing in
     /// virtual mode.
     pub(crate) fn catch_up(&self, world: &mut World) {
-        let Some(wall) = &self.wall else { return };
+        let target = self.now(world);
+        if target > world.now() {
+            world
+                .advance_to(target)
+                .expect("the target is not in the past");
+        }
+    }
+
+    /// The simulated time now, without moving the world: in wall mode the time real time
+    /// has reached (what `catch_up` moves the world to), in virtual mode the world's.
+    pub(crate) fn now(&self, world: &World) -> SimTime {
+        let Some(wall) = &self.wall else {
+            return world.now();
+        };
         let elapsed = wall.real.elapsed().as_secs_f64() * wall.speed;
         // Never past the world's limit: the generator would run toward it forever.
         let target = wall
             .sim
             .plus(Duration::try_from_secs_f64(elapsed).unwrap_or(Duration::MAX))
             .min(world.time_limit());
-        if target > world.now() {
-            world
-                .advance_to(target)
-                .expect("the target is not in the past");
-        }
+        target.max(world.now())
     }
 
     /// Wall mode: real time maps to `t` from this instant on, after a step moved the world

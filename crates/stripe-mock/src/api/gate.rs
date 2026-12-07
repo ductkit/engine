@@ -63,29 +63,39 @@ pub(crate) async fn gate(
     let mut should_retry = false;
     let mut response = match check(&shared, &req) {
         Err(e) => e.into_response(),
-        Ok(served) => match transport::apply(&shared, served.scope.key(), &request_id).await {
-            Verdict::Pass => {
-                let version = served.version;
-                req.extensions_mut().insert(served);
-                let path = req.uri().path().to_string();
-                let response = next.run(req).await;
-                validate(&shared, version, &path, response).await
+        Ok(served) => {
+            let ticket = shared.faults.ticket(served.scope.key());
+            match transport::apply(&shared, &ticket, &request_id).await {
+                Verdict::Pass => {
+                    let version = served.version;
+                    req.extensions_mut().insert(served);
+                    // A fault inside a handler draws by the same ticket.
+                    req.extensions_mut().insert(ticket);
+                    let path = req.uri().path().to_string();
+                    let response = next.run(req).await;
+                    validate(&shared, version, &path, response).await
+                }
+                Verdict::Refuse(fault) => {
+                    should_retry = true;
+                    retry_after = fault.retry_after;
+                    fault.error.into_response()
+                }
+                Verdict::Drop => match req.extensions().get::<ConnectInfo<Conn>>() {
+                    Some(ConnectInfo(conn)) => {
+                        conn.drop_now();
+                        // Never written: the dropped connection fails the write and closes.
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    // Only a router driven without the mock's listener: say so rather than
+                    // pretend the connection dropped.
+                    None => ApiError::server_error_because(
+                        "A transport fault would have dropped this connection, but the router \
+                         runs without the mock's listener.",
+                    )
+                    .into_response(),
+                },
             }
-            Verdict::Refuse(fault) => {
-                should_retry = true;
-                retry_after = fault.retry_after;
-                fault.error.into_response()
-            }
-            Verdict::Drop => {
-                let ConnectInfo(conn) = req
-                    .extensions()
-                    .get::<ConnectInfo<Conn>>()
-                    .expect("the server's listener gives every connection a Conn");
-                conn.drop_now();
-                // Never written: the dropped connection fails the write and closes.
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
+        }
     };
     if let Some(e) = response.extensions_mut().remove::<ApiError>()
         && v2

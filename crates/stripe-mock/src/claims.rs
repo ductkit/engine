@@ -557,6 +557,22 @@ fn fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.transport",
+            "faults are reproducible for requests sent one after another within each scope: \
+             ordinals follow arrival order, so requests sent in parallel to one scope get \
+             faults that depend on scheduling",
+            Tag::Assumed("the mock's own determinism rule (spec 10, 12.2)"),
+        ),
+        claim(
+            "faults.transport",
+            "a request to a scope already disconnected is account_invalid and draws nothing; \
+             in wall mode, a scope disconnected between the gate's check and the draw can \
+             still draw a fault, which then answers instead of account_invalid",
+            Tag::Assumed(
+                "the mock's own rule; the window is the gate's check and the handler's lock",
+            ),
+        ),
+        claim(
+            "faults.transport",
             "faults apply only to a request that passed the gate's checks: a bad method, key, \
              version, scope or path is answered as without faults and takes no ordinal",
             Tag::Assumed("spec 10's order; the order Stripe checks in is not observed"),
@@ -564,8 +580,8 @@ fn fault_claims() -> Vec<Claim> {
         claim(
             "faults.transport",
             "order per request: forced storm, rate-limit bucket, drawn error, latency, handler; \
-             an error or a dropped connection ends the request, so latency is added only to \
-             requests the handler answers",
+             a 429, 500 or 503 answers instead of the handler, after the latency; a dropped \
+             connection ends the request with no latency",
             Tag::Assumed("the mock's own pipeline (spec 10)"),
         ),
         claim(
@@ -606,10 +622,16 @@ fn fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.transport",
-            "a timeout holds the connection timeout_hold of real time (2 s by default), then \
-             closes it without a response; a reset closes it at once; the client's other \
-             connections keep working",
+            "a timeout holds the connection timeout_hold of real time (2 s by default, at most \
+             60 s), then closes it without a response; the client's other connections keep \
+             working",
             Tag::Assumed("the mock's fault, not a Stripe observation"),
+        ),
+        claim(
+            "faults.transport",
+            "a reset closes the connection at once without a response: an ordinary close (a \
+             FIN, the request having been read), not a TCP RST",
+            Tag::Assumed("the mock's fault, not a Stripe observation; an RST is not sent"),
         ),
         claim(
             "faults.transport",
@@ -619,8 +641,9 @@ fn fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.transport",
-            "latency is a real-time sleep before the handler, drawn per request from its \
-             distribution",
+            "latency is a real-time sleep, drawn per request from its own stream, added to \
+             every response sent after the gate's checks, a fault's 429, 500 or 503 included; \
+             its cap is at most 60 s",
             Tag::Assumed("the mock's fault (spec 10); Stripe's latency is not calibrated"),
         ),
         claim(

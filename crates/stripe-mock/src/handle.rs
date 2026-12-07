@@ -173,19 +173,21 @@ impl Shared {
             .clone()
     }
 
+    /// `MockError::Driver` once the wall-mode driver has died.
+    pub(crate) fn check_driver(&self) -> Result<(), MockError> {
+        match self.driver_failure() {
+            Some(message) => Err(MockError::Driver(message)),
+            None => Ok(()),
+        }
+    }
+
     /// The world, with the clock caught up (wall mode), the catch-up's changes published,
     /// and every event matched to the webhook destinations. A panic while the lock was held
     /// may have left the world half-written, so a poisoned lock is fatal.
     pub(crate) fn lock(&self) -> SimGuard<'_> {
-        self.lock_if_sound().unwrap_or_else(|| {
+        let sim = self.sim.lock().unwrap_or_else(|_| {
             panic!("the mock's world is poisoned: a panic while it was locked may have left it half-written")
-        })
-    }
-
-    /// `lock`, or `None` where the lock is poisoned: for code that must not panic, such as a
-    /// drop guard that may run while a panic unwinds.
-    pub(crate) fn lock_if_sound(&self) -> Option<SimGuard<'_>> {
-        let sim = self.sim.lock().ok()?;
+        });
         let published = sim.world.truth_len();
         let mut guard = SimGuard { sim, published };
         let Sim {
@@ -197,7 +199,23 @@ impl Shared {
         clock.catch_up(world);
         delivery.scan(world);
         guard.publish();
-        Some(guard)
+        guard
+    }
+
+    /// The world lock alone: no catch-up, no delivery scan, no publish, so nothing that can
+    /// panic; `None` where the lock is poisoned. For a drop guard that may run while a panic
+    /// unwinds, and must do no more than put its own state back.
+    pub(crate) fn raw_if_sound(&self) -> Option<MutexGuard<'_, Sim>> {
+        self.sim.lock().ok()
+    }
+
+    /// The simulated time now, without moving the world: in wall mode, the time real time
+    /// has reached, which the next `lock` would catch the world up to. Waits only for the
+    /// world lock's holder (such as a `step` moving the world), never for an attempt being
+    /// sent, and does no world work itself. A poisoned world still tells the time.
+    pub(crate) fn sim_now(&self) -> SimTime {
+        let sim = self.sim.lock().unwrap_or_else(|e| e.into_inner());
+        sim.clock.now(&sim.world)
     }
 
     /// The next `Request-Id`.
@@ -388,6 +406,7 @@ impl MockStripe {
     /// attempts sent by `step` and `advance_to`. A name in use, or an invalid destination,
     /// is a `Config` error naming the key.
     pub fn add_destination(&self, d: DestinationConfig) -> Result<(), MockError> {
+        self.shared.check_driver()?;
         let mut sim = self.shared.lock();
         let Sim {
             world, delivery, ..
@@ -401,6 +420,7 @@ impl MockStripe {
     /// Replaces the settings of the destination `name`; `d.name` must be `name`. Its ID and
     /// pending attempts stay; new `enabled_events` apply to events created from now on.
     pub fn update_destination(&self, name: &str, d: DestinationConfig) -> Result<(), MockError> {
+        self.shared.check_driver()?;
         let mut sim = self.shared.lock();
         let now = sim.world.now();
         sim.delivery.update(now, name, d)?;
@@ -411,6 +431,7 @@ impl MockStripe {
 
     /// Removes the destination `name`; its pending attempts are dropped.
     pub fn remove_destination(&self, name: &str) -> Result<(), MockError> {
+        self.shared.check_driver()?;
         self.shared.lock().delivery.remove(name)?;
         self.shared.wake.notify_one();
         Ok(())
@@ -419,6 +440,7 @@ impl MockStripe {
     /// Makes `new_secret` the signing secret of the destination `name`. Deliveries are
     /// signed with both secrets for 24 simulated hours, then with the new one.
     pub fn rotate_secret(&self, name: &str, new_secret: String) -> Result<(), MockError> {
+        self.shared.check_driver()?;
         let mut sim = self.shared.lock();
         let now = sim.world.now();
         sim.delivery.rotate(now, name, new_secret)?;
@@ -428,9 +450,19 @@ impl MockStripe {
     }
 
     /// Every webhook attempt so far, in the order sent, with a record after the last
-    /// attempt of a delivery given up.
+    /// attempt of a delivery given up. Panics, with the driver's panic message, once the
+    /// wall-mode delivery driver has died: the log would silently stop growing.
     pub fn delivery_log(&self) -> Vec<DeliveryRecord> {
+        if let Err(e) = self.shared.check_driver() {
+            panic!("{e}");
+        }
         self.shared.lock().delivery.log().to_vec()
+    }
+
+    /// The wall-mode delivery driver's panic message, once it has died; always `None` in
+    /// virtual mode.
+    pub fn driver_failure(&self) -> Option<String> {
+        self.shared.driver_failure()
     }
 
     /// Every fault firing so far, in firing order.
@@ -471,5 +503,80 @@ impl Drop for MockStripe {
         if let Some(tx) = self.stop_driver.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+    use crate::config::PayloadFormat;
+
+    /// A request to a scope already disconnected is refused by the gate: it takes no
+    /// ticket, so it reaches no draw; the scopes that passed took theirs.
+    #[tokio::test]
+    async fn a_disconnected_scope_takes_no_ticket() {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        config.accounts.initial = 1;
+        config.api.faults.errors.p500 = 1.0;
+        let m = MockStripe::start(config).await.unwrap();
+        let acct = m.accounts()[1].id.clone();
+        m.disconnect_account(&acct).unwrap();
+        let client = reqwest::Client::new();
+        let get = |scope: Option<&str>| {
+            let mut req = client
+                .get(format!("{}/v1/customers", m.api_url()))
+                .bearer_auth("sk_test_mock");
+            if let Some(s) = scope {
+                req = req.header("Stripe-Account", s);
+            }
+            req.send()
+        };
+        assert_eq!(get(Some(acct.as_str())).await.unwrap().status(), 403);
+        assert_eq!(get(None).await.unwrap().status(), 500);
+        assert_eq!(m.shared.faults.tickets_taken(&acct), 0);
+        assert_eq!(m.shared.faults.tickets_taken(&m.platform()), 1);
+        assert_eq!(m.fault_log().len(), 1);
+    }
+
+    /// Once the wall driver died, every handle call that relies on it says so: `step` and
+    /// `advance_to`, the destination calls, `delivery_log` (by panicking, as it returns no
+    /// `Result`) and `driver_failure`.
+    #[tokio::test]
+    async fn a_dead_wall_driver_is_reported_by_the_handle() {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        config.clock.mode = ClockMode::Wall;
+        let m = MockStripe::start(config).await.unwrap();
+        assert_eq!(m.driver_failure(), None);
+        m.shared.poison();
+        m.shared.wake.notify_one();
+        let start = std::time::Instant::now();
+        while m.driver_failure().is_none() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let failure = m.driver_failure().expect("the driver's panic is kept");
+        let is_driver =
+            |r: Result<(), MockError>| matches!(r, Err(MockError::Driver(ref f)) if *f == failure);
+        assert!(is_driver(m.step(Duration::from_secs(1)).await));
+        assert!(is_driver(m.advance_to(SimTime(0)).await));
+        let d = DestinationConfig {
+            name: "a".to_string(),
+            url: "http://127.0.0.1:9/a".to_string(),
+            payload: PayloadFormat::Snapshot,
+            enabled_events: vec!["*".to_string()],
+            secret: "whsec_test".to_string(),
+            api_version: None,
+            connect: false,
+            events_from: Vec::new(),
+        };
+        assert!(is_driver(m.add_destination(d.clone())));
+        assert!(is_driver(m.update_destination("a", d)));
+        assert!(is_driver(m.remove_destination("a")));
+        assert!(is_driver(m.rotate_secret("a", "whsec_new".to_string())));
+        let log = catch_unwind(AssertUnwindSafe(|| m.delivery_log()));
+        let payload = log.expect_err("delivery_log panics");
+        let message = payload.downcast_ref::<String>().expect("a message");
+        assert!(message.contains(&failure), "{message}");
     }
 }
