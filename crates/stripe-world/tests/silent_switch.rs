@@ -321,7 +321,7 @@ fn assert_every_entry_named(w: &World) {
         if ok
             && !own
             && let Some(p) = &parent
-            && !parent_shows(w, &mut bodies, named.get(p), p, &entry, entry.seq)
+            && !parent_shows(w, &mut bodies, named.get(p), p, entry)
         {
             // The one known gap: an invoice payment created open is announced by its
             // invoice's events only (no event of its own: A.9, B.11), and from dahlia the
@@ -359,7 +359,7 @@ fn assert_every_entry_named(w: &World) {
     println!("invoice payments created open, shown by no event: {open_payments_unseen}");
 }
 
-/// Whether an event of `parent` in the step of the child's write at `seq` shows the child's
+/// Whether an event of `parent` in the step of the child's write shows the child's
 /// change in the parent's default body at the newest version, as of the event: a created or
 /// updated child as it is then, a deleted one gone. `steps` are the `(before_seq, seq]`
 /// ranges of the parent's events; `bodies` caches the parent's rendered bodies.
@@ -369,8 +369,8 @@ fn parent_shows(
     steps: Option<&Vec<(u64, u64)>>,
     parent: &ObjectKey,
     child: &Entry,
-    seq: u64,
 ) -> bool {
+    let seq = child.seq;
     let v = ApiVersion::Endive;
     let lasts: BTreeSet<u64> = steps
         .into_iter()

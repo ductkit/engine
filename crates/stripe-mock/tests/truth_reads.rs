@@ -356,7 +356,7 @@ async fn state_equals_the_api_for_every_object() {
             let m = &m;
             async move {
                 let mut headers = vec![("Stripe-Version", v.as_str().to_owned())];
-                headers.extend(scope.map(|(h, id)| (h, id)));
+                headers.extend(scope);
                 let headers: Vec<(&str, &str)> =
                     headers.iter().map(|(h, x)| (*h, x.as_str())).collect();
                 let r = get_with(m, "/v1/account", &headers).await;
