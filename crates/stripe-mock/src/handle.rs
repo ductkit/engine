@@ -23,7 +23,7 @@ use crate::delivery::{self, Delivery, DeliveryRecord};
 use crate::events::EventInfo;
 use crate::faults::event_visibility::EventIndex;
 use crate::faults::transport::{self, Conn};
-use crate::faults::{FaultRecord, Faults, FaultsConfig};
+use crate::faults::{DestinationStatus, FaultRecord, Faults, FaultsConfig};
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{ClockMode, Config, MockError};
 
@@ -74,8 +74,9 @@ pub(crate) struct Sim {
 }
 
 /// The locked world. Whatever was written while it was held is published to the truth
-/// subscribers when it is released, and the events created while it was held are stored and
-/// their faults logged (`EventIndex::scan`), so no writer can forget to.
+/// subscribers when it is released, and the events created while it was held are matched to
+/// the webhook destinations (`Delivery::scan`) and stored (`EventIndex::scan`), their faults
+/// logged, so no writer can forget to and the records are there when the call returns.
 pub(crate) struct SimGuard<'a> {
     sim: MutexGuard<'a, Sim>,
     /// The truth length up to which the subscribers have been sent the changes.
@@ -114,7 +115,13 @@ impl Drop for SimGuard<'_> {
         // it, and do nothing that could panic a second time while unwinding.
         if !std::thread::panicking() {
             self.publish();
-            let Sim { world, events, .. } = &mut *self.sim;
+            let Sim {
+                world,
+                delivery,
+                events,
+                ..
+            } = &mut *self.sim;
+            delivery.scan(world, self.faults);
             events.scan(world, self.faults);
         }
     }
@@ -133,8 +140,13 @@ impl Shared {
             history: Some(config.history.clone()),
         });
         let clock = Clock::new(&config.clock, world.now());
-        let delivery =
-            Delivery::new(config, &world).expect("a valid config's destinations are valid");
+        let faults = Faults::new(
+            config.seed,
+            config.faults(),
+            config.webhooks.signature_tolerance,
+        );
+        let delivery = Delivery::new(config, &world, &faults)
+            .expect("a valid config's destinations are valid");
         Shared {
             sim: Mutex::new(Sim {
                 world,
@@ -150,7 +162,7 @@ impl Shared {
                 streams: RngStreams::new(config.seed),
                 next: AtomicU64::new(0),
             },
-            faults: Faults::new(config.seed, config.faults()),
+            faults,
             failures: Mutex::new(Vec::new()),
             // A redirect is an answer like any other: a non-2xx one fails the attempt.
             client: reqwest::Client::builder()
@@ -213,7 +225,7 @@ impl Shared {
             ..
         } = &mut *guard.sim;
         clock.catch_up(world);
-        delivery.scan(world);
+        delivery.scan(world, &self.faults);
         events.scan(world, &self.faults);
         guard.publish();
         guard
@@ -467,6 +479,48 @@ impl MockStripe {
         Ok(())
     }
 
+    /// Starts an outage of the destination `destination` now: until `end_outage`, every
+    /// attempt to it fails at its due time without a request, logged as `Failed { status:
+    /// None, reason: "outage" }`, and its retries are scheduled as for any failure. An
+    /// outage already running goes on. An unknown name is a `Config` error.
+    pub fn start_outage(&self, destination: &str) -> Result<(), MockError> {
+        self.shared.check_driver()?;
+        self.shared.lock().delivery.set_outage(destination, true)?;
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Ends the outage of the destination `destination`: the retries built up during it keep
+    /// their schedule and are sent as they fall due. Ending none changes nothing. An unknown
+    /// name is a `Config` error.
+    pub fn end_outage(&self, destination: &str) -> Result<(), MockError> {
+        self.shared.check_driver()?;
+        self.shared.lock().delivery.set_outage(destination, false)?;
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Enables the destination `destination` again after `disable_after` disabled it: the
+    /// attempts held while it was disabled are due again (at once, if their time has
+    /// passed), and it receives the events created from now on; those created while it was
+    /// disabled are never delivered to it. An enabled destination is left as it is; an
+    /// unknown name is a `Config` error.
+    pub fn enable_destination(&self, destination: &str) -> Result<(), MockError> {
+        self.shared.check_driver()?;
+        let mut sim = self.shared.lock();
+        let now = sim.world.now();
+        sim.delivery.enable(now, destination)?;
+        drop(sim);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Whether the destination `destination` is disabled, and whether it is in an outage. An
+    /// unknown name is a `Config` error.
+    pub fn destination_status(&self, destination: &str) -> Result<DestinationStatus, MockError> {
+        self.shared.lock().delivery.status(destination)
+    }
+
     /// Every webhook attempt so far, in the order sent, with a record after the last
     /// attempt of a delivery given up. Panics, with the driver's panic message, once the
     /// wall-mode delivery driver has died: the log would silently stop growing.
@@ -493,7 +547,9 @@ impl MockStripe {
     /// `Config` error naming the TOML key, such as `api.errors.p500`, and changes nothing.
     /// A changed `rate_limit` refills every scope's bucket. New event settings apply to
     /// events created from now on: every event created so far keeps the visibility drawn
-    /// under the settings it was created with.
+    /// under the settings it was created with. New webhook settings apply to deliveries
+    /// scheduled from now on (every event created so far is already matched), but a new
+    /// `disable_after` to every outcome recorded from now on.
     pub fn update_faults(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
         let config = self.shared.faults.prepare(f)?;
         // Locking stores every event created so far under the settings in force (no event

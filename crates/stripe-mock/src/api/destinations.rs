@@ -9,6 +9,10 @@
 //!   field descriptions), and the mock has no create endpoint.
 //! - v2: the webhook URL only with `include=webhook_endpoint.url`, as the spec describes;
 //!   `events_from` in the API's names `self` and `other_accounts` (F.2).
+//! - `status` is `disabled` once `disable_after` disabled the destination, until
+//!   `enable_destination`; an outage shows nowhere. A disabled event destination's
+//!   `status_details` stays null: the spec's disabled reasons (`no_aws_event_source_exists`,
+//!   `no_azure_partner_topic_exists`, `user`) have none for repeated failures.
 
 use std::collections::BTreeSet;
 
@@ -51,7 +55,12 @@ fn webhook_endpoint(d: &Destination) -> Value {
         metadata: Default::default(),
         object: WebhookEndpointObject::WebhookEndpoint,
         secret: None,
-        status: "enabled".to_string(),
+        status: if d.faults.disabled {
+            "disabled"
+        } else {
+            "enabled"
+        }
+        .to_string(),
         url: d.config.url.clone(),
     };
     serde_json::to_value(endpoint).expect("a generated type serializes")
@@ -83,7 +92,11 @@ fn event_destination(d: &Destination, include_url: bool) -> Value {
         name: d.config.name.clone(),
         object: V2CoreEventDestinationObject::V2CoreEventDestination,
         snapshot_api_version: None,
-        status: V2CoreEventDestinationStatus::Enabled,
+        status: if d.faults.disabled {
+            V2CoreEventDestinationStatus::Disabled
+        } else {
+            V2CoreEventDestinationStatus::Enabled
+        },
         status_details: None,
         type_: V2CoreEventDestinationType::WebhookEndpoint,
         updated: d.updated.rfc3339_millis(),

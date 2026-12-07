@@ -18,10 +18,24 @@ fn mac(secret: &str, t: i64, body: &[u8]) -> HmacSha256 {
 
 /// The header value for `body` signed at `t` by each of `secrets`, in their order.
 pub(crate) fn sign(t: i64, body: &[u8], secrets: &[String]) -> String {
+    header(t, body, secrets, false)
+}
+
+/// As `sign`, but every `v1` is wrong (its first byte inverted), so none verifies: the
+/// invalid-signature fault.
+pub(crate) fn sign_wrongly(t: i64, body: &[u8], secrets: &[String]) -> String {
+    header(t, body, secrets, true)
+}
+
+fn header(t: i64, body: &[u8], secrets: &[String], wrong: bool) -> String {
     let mut header = format!("t={t}");
     for secret in secrets {
+        let mut bytes = mac(secret, t, body).finalize().into_bytes();
+        if wrong {
+            bytes[0] ^= 0xff;
+        }
         header.push_str(",v1=");
-        header.push_str(&hex::encode(mac(secret, t, body).finalize().into_bytes()));
+        header.push_str(&hex::encode(bytes));
     }
     header
 }
@@ -130,6 +144,19 @@ mod tests {
             format!("t={T},v1=zz"),
         ] {
             assert!(!ok("whsec_new", &bad, FIVE_MINUTES, T), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_signature_keeps_t_and_never_verifies() {
+        let secrets = vec!["whsec_new".to_string(), "whsec_old".to_string()];
+        let h = sign_wrongly(T, BODY, &secrets);
+        assert!(h.starts_with("t=1700000000,v1="), "{h}");
+        assert_eq!(h.matches("v1=").count(), 2);
+        assert_ne!(h, sign(T, BODY, &secrets));
+        for secret in &secrets {
+            assert!(!ok(secret, &h, FIVE_MINUTES, T));
+            assert!(!ok(secret, &h, Duration::ZERO, T));
         }
     }
 

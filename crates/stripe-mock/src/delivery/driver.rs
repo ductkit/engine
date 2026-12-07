@@ -60,7 +60,7 @@ pub(crate) async fn advance(
             } = &mut *guard;
             loop {
                 let now = world.now();
-                if let Some(a) = delivery.prepare(world, now) {
+                if let Some(a) = delivery.prepare(world, now, &shared.faults) {
                     break Some(a);
                 }
                 if now >= t {
@@ -76,7 +76,7 @@ pub(crate) async fn advance(
                     .filter(|at| *at > now)
                     .fold(t, SimTime::min);
                 world.advance_to(next)?;
-                delivery.scan(world);
+                delivery.scan(world, &shared.faults);
             }
         };
         let Some(attempt) = attempt else {
@@ -103,7 +103,11 @@ struct OutAttempt<'a> {
 impl OutAttempt<'_> {
     fn record(mut self, outcome: AttemptOutcome) {
         let attempt = self.attempt.take().expect("recorded once");
-        self.shared.lock().delivery.record(attempt, outcome);
+        let shared = self.shared;
+        shared
+            .lock()
+            .delivery
+            .record(attempt, outcome, &shared.faults);
     }
 }
 
@@ -192,7 +196,8 @@ fn next_wait(shared: &Shared, speed: f64) -> Duration {
     }
 }
 
-/// With `validate-payloads`: checks a first attempt's body, a snapshot event against
+/// With `validate-payloads`: checks a body when it is first sent (the first attempt sent of
+/// a delivery or its duplicate, an outage's attempts sending none), a snapshot event against
 /// `event` (and its `data.object` against its own schema) at its version, a thin
 /// notification against `v2.core.event`. A violation is recorded and panics, as a served
 /// body's does.
@@ -200,7 +205,7 @@ fn next_wait(shared: &Shared, speed: f64) -> Duration {
 fn validate(shared: &Shared, a: &Attempt) {
     use ductkit_stripe_schema::spec::newest_with;
     use ductkit_stripe_schema::validator::validate_schema;
-    if a.attempt != 1 {
+    if !a.fresh_body {
         return;
     }
     let body: serde_json::Value = serde_json::from_slice(&a.body).expect("a JSON body");
@@ -276,7 +281,9 @@ mod tests {
                 world, delivery, ..
             } = &mut *sim;
             let now = world.now();
-            delivery.prepare(world, now).expect("an attempt is due")
+            delivery
+                .prepare(world, now, &shared.faults)
+                .expect("an attempt is due")
         };
         shared.poison();
         let out = OutAttempt {

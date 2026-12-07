@@ -430,6 +430,7 @@ events_from = ["@self", "@accounts"]
             connect_timeout: Duration::from_millis(500),
             retry_schedule: vec![Duration::from_secs(60), Duration::from_secs(1800)],
             max_retry_duration: Duration::from_secs(86_400),
+            ..WebhooksConfig::default()
         }
     );
     assert_eq!(c.destinations.len(), 2);

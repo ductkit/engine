@@ -6,11 +6,17 @@
 //! - New events are matched to the destinations when the world is locked (`scan`), before
 //!   any destination changes, so a change to a destination applies to later events only.
 //!   A job's first attempt is due at `created + delivery_delay`, drawn in timeline order,
-//!   then destination order, from the stream `mock/webhooks/delivery-delay`.
+//!   then destination order, from the stream `mock/webhooks/delivery-delay`, plus the
+//!   reorder fault's jitter. The webhook faults (`faults/delivery.rs`) are decided there
+//!   too: a duplicate is a second job of the same event and destination, its first attempt
+//!   due `delivery_delay` (drawn on its own stream) after the first job's.
 //! - `advance` moves the clock: it advances the world to each due time in turn (a world
 //!   task, an attempt, or the target), sends each attempt due at that time with the lock
 //!   released, logs its outcome, and only then goes on. Attempts go in the order (due time,
-//!   destination order, event ordinal); a retry due inside the step is sent inside it.
+//!   destination order, event ordinal, the delivery before its duplicate); a retry due
+//!   inside the step is sent inside it. An attempt to a destination in an outage fails at
+//!   its due time without a request; a disabled destination's attempts are held out of the
+//!   queue until it is enabled, and it is matched to no new event meanwhile.
 //! - Everything that decides what is sent when is simulated; the HTTP exchange, its
 //!   `response_timeout` and the signature's `t` are real (spec 10, Timing).
 
@@ -24,6 +30,7 @@ pub(crate) use driver::{advance, spawn_wall_driver};
 pub use log::{AttemptOutcome, DeliveryRecord};
 pub use signing::verify_signature;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +42,10 @@ use crate::delivery::log::DeliveryLog;
 use crate::delivery::queue::{JobKey, JobState, Queue, next_retry};
 use crate::delivery::sender::Attempt;
 use crate::events::{render_snapshot, render_thin, served_at};
+use crate::faults::delivery::{
+    self as faults, DeliveryKey, DestinationState, DestinationStatus, SignatureFault, who,
+};
+use crate::faults::{FaultKind, Faults};
 use crate::{Config, MockError};
 
 /// How long a rotated-out secret keeps signing, in simulated time.
@@ -53,12 +64,26 @@ pub(crate) struct Destination {
     pub(crate) updated: SimTime,
     /// Rotated-out secrets, each signing until its time.
     retiring: Vec<(String, SimTime)>,
+    /// Its outage and disabled state.
+    pub(crate) faults: DestinationState,
+    /// While disabled: its queued attempts, taken out of the send order, with their due
+    /// times.
+    held: Vec<(JobKey, SimTime)>,
 }
 
 impl Destination {
     /// Its place in the order destinations were added.
     pub(crate) fn rank(&self) -> u64 {
         self.rank
+    }
+
+    /// The ID of `rec` as this destination receives it: the snapshot event's, or the thin
+    /// twin's.
+    fn event_id(&self, rec: &EventRecord) -> String {
+        match self.config.payload {
+            PayloadFormat::Snapshot => rec.id.clone(),
+            PayloadFormat::Thin => rec.thin_id.clone().expect("a thin job's event has a twin"),
+        }
     }
 
     /// The version its snapshot events are rendered at.
@@ -119,6 +144,9 @@ pub(crate) struct Delivery {
     added: u64,
     /// The timeline length up to which events have been matched to destinations.
     scanned: u64,
+    /// How many of the scanned events each scope has: an event's place in its scope, the
+    /// key of its webhook fault draws (as `EventIndex` counts it).
+    counts: HashMap<AccountId, u64>,
     queue: Queue,
     log: DeliveryLog,
 }
@@ -126,7 +154,7 @@ pub(crate) struct Delivery {
 impl Delivery {
     /// The delivery state of a new world, with the config's destinations added at the
     /// world's start, after its history.
-    pub(crate) fn new(config: &Config, world: &World) -> Result<Delivery, MockError> {
+    pub(crate) fn new(config: &Config, world: &World, f: &Faults) -> Result<Delivery, MockError> {
         let streams = RngStreams::new(config.seed);
         let mut d = Delivery {
             default_version: config.api_version,
@@ -136,10 +164,11 @@ impl Delivery {
             destinations: Vec::new(),
             added: 0,
             scanned: 0,
+            counts: HashMap::new(),
             queue: Queue::default(),
             log: DeliveryLog::default(),
         };
-        d.scan(world);
+        d.scan(world, f);
         for dest in &config.destinations {
             d.add(world, dest.clone())?;
         }
@@ -147,20 +176,72 @@ impl Delivery {
     }
 
     /// Matches the events created since the last scan to the destinations, queueing a job
-    /// per match.
-    pub(crate) fn scan(&mut self, world: &World) {
+    /// per match (and its duplicate, if drawn) under the webhook faults in force, and logs the
+    /// reorder and duplicate firings, stamped with the event's `created`. A disabled
+    /// destination is matched to nothing, though its delay is still drawn, so that disabling
+    /// one destination never moves another's delays.
+    pub(crate) fn scan(&mut self, world: &World, f: &Faults) {
         let events = world.events();
+        if self.scanned as usize == events.len() {
+            return;
+        }
+        let cfg = f.webhooks_config();
         let platform = world.platform();
         for rec in &events[self.scanned as usize..] {
+            let count = self.counts.entry(rec.scope.clone()).or_insert(0);
+            *count += 1;
+            let n = *count;
             for dest in &self.destinations {
-                if dest.takes(rec, platform, self.default_version) {
-                    let delay = self.config.delivery_delay.sample(&mut self.delay);
-                    let key = JobKey {
-                        ordinal: rec.ordinal,
-                        rank: dest.rank,
-                    };
-                    let snapshot = dest.config.payload == PayloadFormat::Snapshot;
-                    self.queue.add(key, snapshot, rec.created.plus(delay));
+                if !dest.takes(rec, platform, self.default_version) {
+                    continue;
+                }
+                let delay = self.config.delivery_delay.sample(&mut self.delay);
+                if dest.faults.disabled {
+                    continue;
+                }
+                let name = &dest.config.name;
+                let draws = DeliveryKey {
+                    scope: &rec.scope,
+                    n,
+                    destination: name,
+                };
+                let decided =
+                    faults::schedule(&cfg, &self.config.delivery_delay, &self.streams, &draws);
+                let key = JobKey {
+                    ordinal: rec.ordinal,
+                    rank: dest.rank,
+                    copy: 0,
+                };
+                let snapshot = dest.config.payload == PayloadFormat::Snapshot;
+                let due = rec.created.plus(delay + decided.jitter);
+                self.queue.add(key, snapshot, due, n, decided.odds);
+                let event_id = dest.event_id(rec);
+                if !decided.jitter.is_zero() {
+                    f.record(
+                        rec.created,
+                        FaultKind::Reorder,
+                        &event_id,
+                        format!(
+                            "{}: first attempt due {} ms later",
+                            who(name, 0, None),
+                            decided.jitter.as_millis()
+                        ),
+                    );
+                }
+                if let Some(after) = decided.duplicate {
+                    let dup = key.sibling();
+                    self.queue
+                        .add(dup, snapshot, due.plus(after), n, decided.odds);
+                    f.record(
+                        rec.created,
+                        FaultKind::Duplicate,
+                        &event_id,
+                        format!(
+                            "{}: a second delivery, due {} ms after the first",
+                            who(name, 0, None),
+                            after.as_millis()
+                        ),
+                    );
                 }
             }
         }
@@ -180,6 +261,47 @@ impl Delivery {
     /// Every destination, in the order added.
     pub(crate) fn destinations(&self) -> impl Iterator<Item = &Destination> {
         self.destinations.iter()
+    }
+
+    /// The outage and disabled state of the destination `name`.
+    pub(crate) fn status(&self, name: &str) -> Result<DestinationStatus, MockError> {
+        let i = self.find(name)?;
+        Ok(self.destinations[i].faults.status())
+    }
+
+    /// Starts (`true`) or ends an outage of the destination `name`: while it lasts, every
+    /// attempt to it fails at its due time without a request. Starting one already started,
+    /// or ending none, changes nothing.
+    pub(crate) fn set_outage(&mut self, name: &str, outage: bool) -> Result<(), MockError> {
+        let i = self.find(name)?;
+        self.destinations[i].faults.outage = outage;
+        Ok(())
+    }
+
+    /// Enables the destination `name` again, if disabled: its held attempts are due again,
+    /// each at its own due time or `now` if that has passed, and it is matched to events
+    /// created from now on. An enabled destination is left as it is.
+    pub(crate) fn enable(&mut self, now: SimTime, name: &str) -> Result<(), MockError> {
+        let i = self.find(name)?;
+        let d = &mut self.destinations[i];
+        if !d.faults.disabled {
+            return Ok(());
+        }
+        d.faults.enable();
+        d.updated = now;
+        for (key, due) in d.held.drain(..) {
+            self.queue.requeue(key, due.max(now));
+        }
+        Ok(())
+    }
+
+    /// Queues the job's next attempt at `due`, or holds it while its destination is
+    /// disabled.
+    fn requeue(&mut self, key: JobKey, due: SimTime) {
+        match self.destinations.iter_mut().find(|d| d.rank == key.rank) {
+            Some(d) if d.faults.disabled => d.held.push((key, due)),
+            _ => self.queue.requeue(key, due),
+        }
     }
 
     fn find(&self, name: &str) -> Result<usize, MockError> {
@@ -224,6 +346,8 @@ impl Delivery {
             created: now,
             updated: now,
             retiring: Vec::new(),
+            faults: DestinationState::default(),
+            held: Vec::new(),
         });
         Ok(())
     }
@@ -290,61 +414,97 @@ impl Delivery {
     }
 
     /// Takes the first attempt due at or before `now` and prepares it: the body is rendered
-    /// at the first attempt and kept for the retries.
-    fn prepare(&mut self, world: &World, now: SimTime) -> Option<Attempt> {
-        let (key, due) = self.queue.pop_due(now)?;
-        let dest = self
-            .destinations
-            .iter()
-            .find(|d| d.rank == key.rank)
-            .expect("a removed destination's jobs are dropped");
-        let rec = &world.events()[key.ordinal as usize - 1];
-        let pending = self.queue.pending_snapshot(key.ordinal);
-        let job = self.queue.job_mut(key).expect("a queued job exists");
-        job.attempts += 1;
-        let version = match dest.config.payload {
-            PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
-            PayloadFormat::Thin => None,
-        };
-        let body = job
-            .body
-            .get_or_insert_with(|| {
-                let body = match version {
-                    Some(v) => render_snapshot(world, rec, v, pending),
-                    None => render_thin(world, rec, false, true, self.default_version),
+    /// at the first attempt sent of the job or its duplicate and kept for both and their
+    /// retries; the signature faults are drawn for the attempt. An attempt due to a
+    /// destination in an outage is failed and recorded here, with no request, and the next
+    /// is taken.
+    fn prepare(&mut self, world: &World, now: SimTime, f: &Faults) -> Option<Attempt> {
+        loop {
+            let (key, due) = self.queue.pop_due(now)?;
+            let dest = self
+                .destinations
+                .iter()
+                .find(|d| d.rank == key.rank)
+                .expect("a removed destination's jobs are dropped");
+            let rec = &world.events()[key.ordinal as usize - 1];
+            let pending = self.queue.pending_snapshot(key.ordinal);
+            let version = match dest.config.payload {
+                PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
+                PayloadFormat::Thin => None,
+            };
+            let job = self.queue.job_mut(key).expect("a queued job exists");
+            job.attempts += 1;
+            let mut attempt = Attempt {
+                key,
+                destination: dest.config.name.clone(),
+                event_id: dest.event_id(rec),
+                attempt: job.attempts,
+                due,
+                sent_at: now,
+                url: dest.config.url.clone(),
+                body: Arc::default(),
+                fresh_body: false,
+                body_seq: rec.seq,
+                secrets: Vec::new(),
+                version,
+                timeout: self.config.response_timeout,
+                signature: SignatureFault::default(),
+            };
+            if dest.faults.outage {
+                let outcome = AttemptOutcome::Failed {
+                    status: None,
+                    reason: "outage".to_string(),
                 };
-                Arc::new(serde_json::to_vec(&body).expect("a body serializes"))
-            })
-            .clone();
-        let event_id = match version {
-            Some(_) => rec.id.clone(),
-            None => rec.thin_id.clone().expect("a thin job's event has a twin"),
-        };
-        Some(Attempt {
-            key,
-            destination: dest.config.name.clone(),
-            event_id,
-            attempt: job.attempts,
-            due,
-            sent_at: now,
-            url: dest.config.url.clone(),
-            body,
-            body_seq: rec.seq,
-            secrets: dest.signing_secrets(now),
-            version,
-            timeout: self.config.response_timeout,
-        })
+                self.record(attempt, outcome, f);
+                continue;
+            }
+            attempt.secrets = dest.signing_secrets(now);
+            attempt.signature = faults::signature(
+                &job.odds,
+                self.config.signature_tolerance,
+                &self.streams,
+                &DeliveryKey {
+                    scope: &rec.scope,
+                    n: job.n,
+                    destination: &dest.config.name,
+                },
+                key.copy,
+                attempt.attempt,
+            );
+            match &job.body {
+                Some(body) => attempt.body = body.clone(),
+                None => {
+                    let body = match version {
+                        Some(v) => render_snapshot(world, rec, v, pending),
+                        None => render_thin(world, rec, false, true, self.default_version),
+                    };
+                    let body = Arc::new(serde_json::to_vec(&body).expect("a body serializes"));
+                    job.body = Some(body.clone());
+                    // The other copy, not sent yet, sends the same bytes.
+                    if let Some(other) = self.queue.job_mut(key.sibling())
+                        && other.state == JobState::Pending
+                        && other.body.is_none()
+                    {
+                        other.body = Some(body.clone());
+                    }
+                    attempt.body = body;
+                    attempt.fresh_body = true;
+                }
+            }
+            return Some(attempt);
+        }
     }
 
     /// Puts back an attempt that was prepared but whose outcome was never recorded (the
     /// step was dropped while it was out): it is due again at its own due time, with its
-    /// number, and its body kept. Nothing is logged for it.
+    /// number, and its body kept. Nothing is logged for it, and its signature faults are
+    /// drawn again, the same, when it is prepared again.
     fn unsend(&mut self, a: &Attempt) {
         if let Some(job) = self.queue.job_mut(a.key)
             && job.state == JobState::Pending
         {
             job.attempts -= 1;
-            self.queue.requeue(a.key, a.due);
+            self.requeue(a.key, a.due);
         }
     }
 
@@ -353,9 +513,11 @@ impl Delivery {
         self.queue.next_due()
     }
 
-    /// Logs the attempt's outcome and queues the retry, or gives the job up. A job whose
-    /// destination was removed while the attempt was out is only logged.
-    fn record(&mut self, a: Attempt, outcome: AttemptOutcome) {
+    /// Logs the attempt's outcome and its fault firings (an outage, a skewed or invalid
+    /// signature), queues the retry or gives the job up, and counts the outcome towards
+    /// disabling the destination under the `disable_after` in force. A job whose destination
+    /// was removed while the attempt was out is only logged.
+    fn record(&mut self, a: Attempt, outcome: AttemptOutcome, f: &Faults) {
         let record = |outcome| DeliveryRecord {
             destination: a.destination.clone(),
             event_id: a.event_id.clone(),
@@ -364,9 +526,26 @@ impl Delivery {
             sent_at: a.sent_at,
             outcome,
             body_seq: a.body_seq,
-            duplicate: false,
+            duplicate: a.key.copy == 1,
         };
         self.log.push(record(outcome.clone()));
+        let who = who(&a.destination, a.key.copy, Some(a.attempt));
+        let failed = !matches!(outcome, AttemptOutcome::Delivered { .. });
+        if matches!(&outcome, AttemptOutcome::Failed { reason, .. } if reason == "outage") {
+            let detail = format!("{who}: failed without a request (outage)");
+            f.record(a.sent_at, FaultKind::Outage, &a.event_id, detail);
+        }
+        if let Some(secs) = a.signature.skew_secs {
+            let detail = format!(
+                "{who}: t shifted {secs} s into the past (tolerance {} s)",
+                self.config.signature_tolerance.as_secs()
+            );
+            f.record(a.sent_at, FaultKind::SignatureSkew, &a.event_id, detail);
+        }
+        if a.signature.invalid {
+            let detail = format!("{who}: every v1 is wrong");
+            f.record(a.sent_at, FaultKind::InvalidSignature, &a.event_id, detail);
+        }
         let Some(job) = self.queue.job_mut(a.key) else {
             return;
         };
@@ -384,7 +563,7 @@ impl Delivery {
                     self.config.max_retry_duration,
                 );
                 match retry {
-                    Some(due) => self.queue.requeue(a.key, due),
+                    Some(due) => self.requeue(a.key, due),
                     None => {
                         job.state = JobState::Abandoned;
                         job.body = None;
@@ -392,6 +571,20 @@ impl Delivery {
                     }
                 }
             }
+        }
+        let rule = f.webhooks_config().disable_after;
+        let Some(d) = self.destinations.iter_mut().find(|d| d.rank == a.key.rank) else {
+            return;
+        };
+        if d.faults.note(failed, a.sent_at, rule) {
+            d.updated = a.sent_at;
+            d.held.extend(self.queue.hold_destination(d.rank));
+            let rule = rule.expect("only a rule disables");
+            let detail = format!(
+                "destination {}: disabled after {} consecutive failed attempts within {:?}",
+                a.destination, rule.failures, rule.within
+            );
+            f.record(a.sent_at, FaultKind::Disabled, &a.event_id, detail);
         }
     }
 }
@@ -456,14 +649,14 @@ mod tests {
             world, delivery, ..
         } = &mut *sim;
         let now = world.now();
-        let a = delivery.prepare(world, now).unwrap();
-        let b = delivery.prepare(world, now).unwrap();
+        let a = delivery.prepare(world, now, &shared.faults).unwrap();
+        let b = delivery.prepare(world, now, &shared.faults).unwrap();
         let (ka, kb) = (a.key, b.key);
-        delivery.record(a, AttemptOutcome::Delivered { status: 200 });
+        delivery.record(a, AttemptOutcome::Delivered { status: 200 }, &shared.faults);
         assert!(delivery.queue.job_mut(ka).unwrap().body.is_none());
         // A failed attempt keeps the body for its retry; given up, it lets go.
         delivery.config.max_retry_duration = Duration::ZERO;
-        delivery.record(b, failed());
+        delivery.record(b, failed(), &shared.faults);
         let job = delivery.queue.job_mut(kb).unwrap();
         assert_eq!(job.state, JobState::Abandoned);
         assert!(job.body.is_none());
@@ -480,10 +673,10 @@ mod tests {
             world, delivery, ..
         } = &mut *sim;
         let now = world.now();
-        let a = delivery.prepare(world, now).unwrap();
+        let a = delivery.prepare(world, now, &shared.faults).unwrap();
         assert_eq!(a.attempt, 1);
         delivery.unsend(&a);
-        let again = delivery.prepare(world, now).unwrap();
+        let again = delivery.prepare(world, now, &shared.faults).unwrap();
         assert_eq!((again.key, again.attempt, again.due), (a.key, 1, a.due));
         assert_eq!(again.body, a.body, "the body rendered first is kept");
         assert!(delivery.log().is_empty());

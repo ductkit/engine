@@ -15,8 +15,10 @@ use serde_path_to_error::Segment;
 
 use crate::MockError;
 use crate::events::thin_event_types;
+use crate::faults::delivery::check_tolerance;
 use crate::faults::{
-    ApiErrors, ApiFaults, EventsConfig, FaultsConfig, LateTail, RateLimit, StaleRead,
+    ApiErrors, ApiFaults, ClockSkew, DisableAfter, EventsConfig, FaultsConfig, LateTail, RateLimit,
+    StaleRead, WebhookFaults,
 };
 
 /// The largest `clock.speed`: simulated seconds per real second.
@@ -61,7 +63,8 @@ pub struct Config {
     /// retention; changed later by `MockStripe::update_faults`.
     #[serde(default)]
     pub events: EventsConfig,
-    /// Webhook delivery (spec 9.5).
+    /// Webhook delivery (spec 9.5), and the webhook faults (spec 10), changed later by
+    /// `MockStripe::update_faults`.
     #[serde(default)]
     pub webhooks: WebhooksConfig,
     /// The webhook destinations present from the start, added at the clock's start: history
@@ -332,27 +335,130 @@ impl std::fmt::Debug for DestinationConfig {
     }
 }
 
-/// Webhook delivery settings (spec 12.3). Fault settings arrive with the faults.
+/// The `[webhooks]` block (spec 12.3): webhook delivery settings, and the webhook faults,
+/// whose keys sit in the same block in TOML (`duplicate_probability`, `reorder_window`,
+/// `disable_after`, `clock_skew`, `invalid_signature_probability`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "WebhooksToml")]
 pub struct WebhooksConfig {
     /// From an event's `created` to its first attempt, in simulated time.
     pub delivery_delay: Distribution,
     /// How long an attempt waits for the response, in real time (F.6).
-    #[serde(deserialize_with = "duration")]
     pub response_timeout: Duration,
     /// How long an attempt waits for the connection, in real time; within
     /// `response_timeout`, which bounds the whole exchange. A connection not made by then
     /// is a connection failure.
-    #[serde(deserialize_with = "duration")]
     pub connect_timeout: Duration,
     /// The simulated wait after the `n`th failed attempt before the next; the last entry
     /// repeats. Empty: no retries.
-    #[serde(deserialize_with = "durations")]
     pub retry_schedule: Vec<Duration>,
     /// No retry is due later than this after the first attempt was due.
-    #[serde(deserialize_with = "duration")]
     pub max_retry_duration: Duration,
+    /// The tolerance a consumer verifies `Stripe-Signature` with (the age of `t` it accepts),
+    /// which `faults.clock_skew` must exceed; the mock itself verifies nothing. At least 1 s,
+    /// at most `MAX_SIGNATURE_TOLERANCE`; 5 minutes by default.
+    pub signature_tolerance: Duration,
+    /// The webhook faults, all off by default; changed later by `MockStripe::update_faults`
+    /// (delivery reads them from there, never from here).
+    pub faults: WebhookFaults,
+}
+
+/// The `[webhooks]` block as TOML spells it: flat, durations as strings such as `"5s"`,
+/// `disable_after` and `clock_skew` as tables with every key required.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WebhooksToml {
+    delivery_delay: Distribution,
+    #[serde(deserialize_with = "duration")]
+    response_timeout: Duration,
+    #[serde(deserialize_with = "duration")]
+    connect_timeout: Duration,
+    #[serde(deserialize_with = "durations")]
+    retry_schedule: Vec<Duration>,
+    #[serde(deserialize_with = "duration")]
+    max_retry_duration: Duration,
+    #[serde(deserialize_with = "duration")]
+    signature_tolerance: Duration,
+    duplicate_probability: f64,
+    #[serde(deserialize_with = "duration")]
+    reorder_window: Duration,
+    disable_after: Option<DisableAfterToml>,
+    clock_skew: Option<ClockSkewToml>,
+    invalid_signature_probability: f64,
+}
+
+/// `[webhooks.disable_after]`: every key required.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisableAfterToml {
+    failures: u32,
+    #[serde(deserialize_with = "duration")]
+    within: Duration,
+}
+
+/// `[webhooks.clock_skew]`: every key required.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockSkewToml {
+    probability: f64,
+    #[serde(deserialize_with = "duration")]
+    max: Duration,
+}
+
+impl Default for WebhooksToml {
+    fn default() -> WebhooksToml {
+        let WebhooksConfig {
+            delivery_delay,
+            response_timeout,
+            connect_timeout,
+            retry_schedule,
+            max_retry_duration,
+            signature_tolerance,
+            faults,
+        } = WebhooksConfig::default();
+        WebhooksToml {
+            delivery_delay,
+            response_timeout,
+            connect_timeout,
+            retry_schedule,
+            max_retry_duration,
+            signature_tolerance,
+            duplicate_probability: faults.duplicate_probability,
+            reorder_window: faults.reorder_window,
+            disable_after: faults.disable_after.map(|d| DisableAfterToml {
+                failures: d.failures,
+                within: d.within,
+            }),
+            clock_skew: None,
+            invalid_signature_probability: faults.invalid_signature_probability,
+        }
+    }
+}
+
+impl From<WebhooksToml> for WebhooksConfig {
+    fn from(t: WebhooksToml) -> WebhooksConfig {
+        WebhooksConfig {
+            delivery_delay: t.delivery_delay,
+            response_timeout: t.response_timeout,
+            connect_timeout: t.connect_timeout,
+            retry_schedule: t.retry_schedule,
+            max_retry_duration: t.max_retry_duration,
+            signature_tolerance: t.signature_tolerance,
+            faults: WebhookFaults {
+                duplicate_probability: t.duplicate_probability,
+                reorder_window: t.reorder_window,
+                disable_after: t.disable_after.map(|d| DisableAfter {
+                    failures: d.failures,
+                    within: d.within,
+                }),
+                clock_skew: t.clock_skew.map_or_else(ClockSkew::default, |c| ClockSkew {
+                    probability: c.probability,
+                    max: c.max,
+                }),
+                invalid_signature_probability: t.invalid_signature_probability,
+            },
+        }
+    }
 }
 
 impl Default for WebhooksConfig {
@@ -371,6 +477,8 @@ impl Default for WebhooksConfig {
                 minutes(600),
             ],
             max_retry_duration: Duration::from_secs(3 * 86_400),
+            signature_tolerance: Duration::from_secs(300),
+            faults: WebhookFaults::default(),
         }
     }
 }
@@ -499,7 +607,7 @@ impl Config {
         FaultsConfig {
             api: self.api.faults.clone(),
             events: self.events.clone(),
-            ..FaultsConfig::default()
+            webhooks: self.webhooks.faults.clone(),
         }
     }
 
@@ -628,7 +736,10 @@ impl Config {
         if self.api.keys.is_empty() {
             return invalid("api.keys", "must hold at least one key".to_string());
         }
-        if let Err((key, message)) = self.faults().check() {
+        if let Err(message) = check_tolerance(self.webhooks.signature_tolerance) {
+            return invalid("webhooks.signature_tolerance", message);
+        }
+        if let Err((key, message)) = self.faults().check(self.webhooks.signature_tolerance) {
             return invalid(&key, message);
         }
         if self.payloads.nested_list_page_size == 0 {

@@ -28,14 +28,21 @@
 //! latency), called by the gate after its checks; `pagination_write.rs` and `stale_read.rs`,
 //! called by the object handlers through `reading`, which gives a handler the view its
 //! request reads; `event_visibility.rs` (visibility lag, late tail, same-second shuffle,
-//! retention), drawn per event rather than per request and read by the event handlers.
+//! retention), drawn per event rather than per request and read by the event handlers;
+//! `delivery.rs` (duplicates, reorder window, outages, disabling, signature skew and invalid
+//! signatures), drawn per delivery and per attempt and asked by webhook delivery.
 
+pub(crate) mod delivery;
 pub(crate) mod event_visibility;
 mod log;
 pub(crate) mod pagination_write;
 pub(crate) mod stale_read;
 pub(crate) mod transport;
 
+pub use delivery::{
+    ClockSkew, DestinationStatus, DisableAfter, MAX_CLOCK_SKEW, MAX_DISABLE_WITHIN,
+    MAX_REORDER_WINDOW, MAX_SIGNATURE_TOLERANCE, WebhookFaults,
+};
 pub use event_visibility::{EventsConfig, LateTail, MAX_EVENT_DELAY};
 pub use log::{FaultKind, FaultRecord};
 
@@ -56,7 +63,8 @@ use crate::faults::log::FaultLog;
 use crate::handle::Shared;
 
 /// Every fault's settings (spec 12.3). In TOML the API faults sit in the `[api]` block, next
-/// to `keys`, and the event faults in `[events]`; the webhook block arrives with its faults.
+/// to `keys`, the event faults in `[events]`, and the webhook faults in `[webhooks]`, next to
+/// the delivery settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FaultsConfig {
     pub api: ApiFaults,
@@ -145,16 +153,11 @@ pub struct StaleRead {
     pub max_lag: Duration,
 }
 
-/// The webhook faults (duplicates, reorder window, disabling, outages, signature skew): task
-/// 25 fills this block. Empty until then; the delivery settings that exist are in
-/// `WebhooksConfig`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WebhookFaults {}
-
 impl FaultsConfig {
-    /// Checks the values; the error is the TOML key path, such as `api.errors.p500`, and a
-    /// message.
-    pub(crate) fn check(&self) -> Result<(), (String, String)> {
+    /// Checks the values, `signature_tolerance` being the config's
+    /// `webhooks.signature_tolerance`; the error is the TOML key path, such as
+    /// `api.errors.p500`, and a message.
+    pub(crate) fn check(&self, signature_tolerance: Duration) -> Result<(), (String, String)> {
         let fail = |key: &str, message: String| Err((key.to_string(), message));
         let ApiFaults {
             latency,
@@ -253,7 +256,8 @@ impl FaultsConfig {
                 format!("must be between 0 and 1, got {pagination_writes}"),
             );
         }
-        self.events.check()
+        self.events.check()?;
+        self.webhooks.check(signature_tolerance)
     }
 }
 
@@ -331,6 +335,8 @@ pub(crate) fn reading<'w>(
 /// these, never the reverse: code holding `state` or `log` never takes the world lock.
 pub(crate) struct Faults {
     streams: RngStreams,
+    /// `webhooks.signature_tolerance`, fixed at start: a clock skew must fall outside it.
+    signature_tolerance: Duration,
     state: Mutex<State>,
     log: Mutex<FaultLog>,
 }
@@ -351,10 +357,11 @@ pub(crate) struct Ticket {
 }
 
 impl Faults {
-    /// The faults of a valid config, at its seed.
-    pub(crate) fn new(seed: u64, config: FaultsConfig) -> Faults {
+    /// The faults of a valid config, at its seed, with its `webhooks.signature_tolerance`.
+    pub(crate) fn new(seed: u64, config: FaultsConfig, signature_tolerance: Duration) -> Faults {
         Faults {
             streams: RngStreams::new(seed),
+            signature_tolerance,
             state: Mutex::new(State {
                 config,
                 ordinals: HashMap::new(),
@@ -380,6 +387,11 @@ impl Faults {
         self.state().config.events.clone()
     }
 
+    /// The webhook faults' settings now.
+    pub(crate) fn webhooks_config(&self) -> WebhookFaults {
+        self.state().config.webhooks.clone()
+    }
+
     /// Applies `f` to a copy of the settings, outside every lock (so `f` may call the handle,
     /// and requests are not held up), and checks the result; an invalid result is the
     /// `Config` error naming its key. `install` puts it in place.
@@ -390,7 +402,7 @@ impl Faults {
         let mut config = self.config();
         f(&mut config);
         config
-            .check()
+            .check(self.signature_tolerance)
             .map_err(|(key, message)| MockError::Config { key, message })?;
         Ok(config)
     }
@@ -475,7 +487,7 @@ mod tests {
     /// every test's failing requests.
     #[test]
     fn a_draw_is_pinned_by_seed_scope_ordinal_and_name() {
-        let faults = Faults::new(7, FaultsConfig::default());
+        let faults = Faults::new(7, FaultsConfig::default(), Duration::from_secs(300));
         let ticket = |ordinal| Ticket {
             scope: platform(),
             ordinal,
@@ -497,7 +509,7 @@ mod tests {
     /// with no change to the transport faults.
     #[test]
     fn a_new_fault_draws_by_ticket_under_its_own_name() {
-        let faults = Faults::new(7, FaultsConfig::default());
+        let faults = Faults::new(7, FaultsConfig::default(), Duration::from_secs(300));
         let other = AccountId::parse("acct_1Connected000001").unwrap();
         let a = faults.ticket(&platform());
         let b = faults.ticket(&other);
@@ -521,7 +533,7 @@ mod tests {
 
     #[test]
     fn log_stamps_never_decrease() {
-        let faults = Faults::new(7, FaultsConfig::default());
+        let faults = Faults::new(7, FaultsConfig::default(), Duration::from_secs(300));
         faults.record(
             SimTime(2_000),
             FaultKind::Error500,

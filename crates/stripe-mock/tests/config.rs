@@ -49,12 +49,11 @@ fn unknown_key_is_an_error() {
         error_key(Config::from_toml_str(&format!("{v}[clock]\nnope = 1\n"))),
         "clock.nope"
     );
-    // Sections whose behaviour does not exist yet are unknown too.
     assert_eq!(
         error_key(Config::from_toml_str(&format!(
-            "{v}[webhooks]\nduplicate_probability = 0.1\n"
+            "{v}[webhooks.clock_skew]\nnope = 0.1\n"
         ))),
-        "webhooks.duplicate_probability"
+        "webhooks.clock_skew.nope"
     );
     assert_eq!(
         error_key(Config::from_toml_str(&format!("{v}[events]\nnope = 1\n"))),

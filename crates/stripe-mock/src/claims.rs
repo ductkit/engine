@@ -656,7 +656,110 @@ fn fault_claims() -> Vec<Claim> {
     .into_iter()
     .chain(consistency_claims())
     .chain(event_fault_claims())
+    .chain(webhook_fault_claims())
     .collect()
+}
+
+/// The claims of the webhook faults (spec 10): duplicates, the reorder window, outages,
+/// disabling, signature skew and invalid signatures.
+fn webhook_fault_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "faults.webhooks",
+            "with webhooks.duplicate_probability, a delivery is followed by a second delivery of the same event to the same destination, its first attempt due delivery_delay (drawn on its own) after the first's, with its own retries; off by default",
+            Tag::Assumed(
+                "F.4 saw no duplicate in 72 deliveries, and one caused by a response slower than the timeout (F.6); the rate is configured, not measured",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "a duplicate is the same request: the same event ID and body bytes, pending_webhooks included (the body is rendered once for both); only the delivery log flags it",
+            Tag::Assumed(
+                "F.8 saw a retry's pending_webhooks differ from the first attempt's; a duplicate's body was not observed",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "a duplicate is not another destination: pending_webhooks does not count it",
+            Tag::Assumed("not observed; F.13 shows the count lags anyway"),
+        ),
+        claim(
+            "faults.webhooks",
+            "deliveries can arrive in another order than their events' created, two updates of one object swapped",
+            Tag::Calibrated("F.5"),
+        ),
+        claim(
+            "faults.webhooks",
+            "with webhooks.reorder_window, each delivery's first attempt is due a further jitter uniform in whole milliseconds from 0 to the window, never before its event's created; its duplicate's is due after it; off by default",
+            Tag::Assumed(
+                "F.5 saw inversions within about 1 s; the mechanism and the window are the mock's",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "during an outage (start_outage to end_outage) every attempt to the destination fails at its due time without a request, logged Failed with reason outage, and its retry is scheduled as for any failure; after end_outage the retries keep their schedule, the backlog sent as it falls due, in due order",
+            Tag::Assumed(
+                "the mock's fault, a consumer's server down; F.6 did not test a connection failure",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "with webhooks.disable_after, a destination whose last `failures` attempts all failed (a refusal, a timeout, a connection failure or an outage), the first sent at most `within` of simulated time before the last, is disabled; a delivered attempt ends the run; off by default, and a destination is then never disabled",
+            Tag::Assumed(
+                "F.9 not run (N.4): the endpoint stayed enabled after repeated failures within the hour; Stripe's rule is not recorded",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "a disabled destination gets no attempt and is matched to no new event; enable_destination makes its held attempts due again (at once if their time has passed) and delivers events created from then on, never those created while it was disabled",
+            Tag::Assumed("not observed (F.9, N.4); resuming the held retries is the mock's choice"),
+        ),
+        claim(
+            "webhooks.view",
+            "a disabled destination shows status disabled in /v1/webhook_endpoints and /v2/core/event_destinations, with status_details null, until enable_destination; an outage shows nowhere",
+            Tag::Assumed(
+                "the spec's status enums; no disabled endpoint was observed (F.9), and the spec's disabled reasons have none for repeated failures",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "webhooks.signature_tolerance, the consumer's, defaults to 5 minutes; the mock verifies nothing and uses it only to put a skew outside it",
+            Tag::Assumed(
+                "the default of Stripe's libraries as we know it; their source not re-read",
+            ),
+        ),
+        claim(
+            "faults.webhooks",
+            "with webhooks.clock_skew, an attempt is signed, validly, for a t shifted into the past by a whole number of seconds from just past signature_tolerance to max, so a verifying consumer refuses it as too old; always into the past, as a future t passes the libraries' check; the body is unchanged; off by default",
+            Tag::Assumed("the mock's fault; F.10 saw t is the delivery time"),
+        ),
+        claim(
+            "faults.webhooks",
+            "with webhooks.invalid_signature_probability, every v1 of an attempt's signature is wrong and t is the true time; the body is unchanged; off by default",
+            Tag::Assumed("the mock's fault, not a Stripe observation"),
+        ),
+        claim(
+            "faults.webhooks",
+            "the signature faults are drawn per attempt, so a refused attempt can be followed by a clean retry",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.webhooks",
+            "the webhook faults draw from streams named by the fault, the event's scope, its place among that scope's events and the destination's name (and for a signature fault the copy and the attempt's number): one fault, destination or scope never changes another's draws, nor the request or event faults'; a delivery's duplicate, jitter and signature odds are decided when it is scheduled, under the settings then in force; disable_after applies as in force when each outcome is recorded",
+            Tag::Assumed("the mock's own determinism rule (spec 10)"),
+        ),
+        claim(
+            "faults.webhooks",
+            "the fault log records a Duplicate and a Reorder (a non-zero jitter) once per delivery, stamped with the event's created, before the call that created the event returns; an Outage, a SignatureSkew and an InvalidSignature per attempt, stamped with its send time; a Disabled once when it happens; the subject is the event ID the delivery carries, the detail names the destination and the values drawn",
+            Tag::Assumed("the mock's own record (spec 10)"),
+        ),
+        claim(
+            "faults.webhooks",
+            "a connected account's deliveries take the webhook faults as the platform's; after a disconnect its deliveries already scheduled, their duplicates and retries still go out",
+            Tag::Assumed("F.12 not run"),
+        ),
+    ]
 }
 
 /// The claims of the event faults (spec 10): visibility lag, late tail, same-second shuffle
@@ -1196,9 +1299,10 @@ fn webhook_claims() -> Vec<Claim> {
         ),
         claim(
             "webhooks",
-            "attempts are sent one at a time in due order, ties by destination then event: \
-             deliveries arrive in created order unless delays differ",
-            Tag::Assumed("F.5 saw occasional reordering, which a fault setting will add"),
+            "attempts are sent one at a time in due order, ties by destination, then event, then \
+             the delivery before its duplicate: deliveries arrive in created order unless delays \
+             differ",
+            Tag::Assumed("F.5 saw occasional reordering, which webhooks.reorder_window adds"),
         ),
         claim(
             "webhooks",

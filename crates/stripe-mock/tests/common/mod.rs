@@ -107,8 +107,9 @@ impl Received {
     }
 }
 
-/// What a receiver answers its `n`th request (from 0): a status, after a real delay.
-type Script = dyn Fn(usize) -> (u16, Duration) + Send + Sync;
+/// What a receiver answers its `n`th request (from 0), given the request: a status, after a
+/// real delay.
+type Script = dyn Fn(usize, &Received) -> (u16, Duration) + Send + Sync;
 
 #[derive(Clone)]
 struct ReceiverState {
@@ -132,16 +133,17 @@ async fn receive(
     body: Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let received = Received {
+        path: uri.path().to_string(),
+        headers,
+        body: body.to_vec(),
+    };
     let n = {
         let mut got = s.got.lock().unwrap();
-        got.push(Received {
-            path: uri.path().to_string(),
-            headers,
-            body: body.to_vec(),
-        });
+        got.push(received.clone());
         got.len() - 1
     };
-    let (status, delay) = (s.script)(n);
+    let (status, delay) = (s.script)(n, &received);
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
@@ -157,12 +159,26 @@ impl Receiver {
     pub async fn start(
         script: impl Fn(usize) -> (u16, Duration) + Send + Sync + 'static,
     ) -> Receiver {
-        Receiver::serve(Arc::new(script), None).await
+        Receiver::serve(Arc::new(move |n, _: &Received| script(n)), None).await
+    }
+
+    /// A receiver answering each request at once with the status `judge` gives it: one that
+    /// checks the signature, say.
+    pub async fn judging(judge: impl Fn(&Received) -> u16 + Send + Sync + 'static) -> Receiver {
+        Receiver::serve(
+            Arc::new(move |_, r: &Received| (judge(r), Duration::ZERO)),
+            None,
+        )
+        .await
     }
 
     /// A receiver answering every request `status` with `Location: to`.
     pub async fn redirecting(status: u16, to: String) -> Receiver {
-        Receiver::serve(Arc::new(move |_| (status, Duration::ZERO)), Some(to)).await
+        Receiver::serve(
+            Arc::new(move |_, _: &Received| (status, Duration::ZERO)),
+            Some(to),
+        )
+        .await
     }
 
     async fn serve(script: Arc<Script>, location: Option<String>) -> Receiver {

@@ -10,7 +10,8 @@ use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 
 use crate::delivery::log::AttemptOutcome;
 use crate::delivery::queue::JobKey;
-use crate::delivery::signing::sign;
+use crate::delivery::signing::{sign, sign_wrongly};
+use crate::faults::delivery::SignatureFault;
 
 /// F.10: snapshot deliveries come from `Stripe/1.0`, thin ones from `Stripe/2.0`.
 const USER_AGENT_SNAPSHOT: &str = "Stripe/1.0 (+https://stripe.com/docs/webhooks)";
@@ -28,14 +29,19 @@ pub(crate) struct Attempt {
     pub(crate) due: SimTime,
     pub(crate) sent_at: SimTime,
     pub(crate) url: String,
-    /// Rendered at the first attempt; every retry sends the same bytes.
+    /// Rendered at the first attempt sent; every retry, and a duplicate, sends the same
+    /// bytes. Empty for an attempt failed by an outage, which sends nothing.
     pub(crate) body: Arc<Vec<u8>>,
+    /// Whether `body` was rendered for this attempt: the one payload validation checks.
+    pub(crate) fresh_body: bool,
     pub(crate) body_seq: u64,
     /// The secrets that sign at `sent_at`, the current one first.
     pub(crate) secrets: Vec<String>,
     /// The snapshot body's version; `None` for a thin notification.
     pub(crate) version: Option<ApiVersion>,
     pub(crate) timeout: Duration,
+    /// What the signature faults make of this attempt's signature.
+    pub(crate) signature: SignatureFault,
 }
 
 impl std::fmt::Debug for Attempt {
@@ -55,6 +61,7 @@ impl std::fmt::Debug for Attempt {
             )
             .field("version", &self.version)
             .field("timeout", &self.timeout)
+            .field("signature", &self.signature)
             .finish_non_exhaustive()
     }
 }
@@ -66,9 +73,16 @@ fn real_unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// POSTs the attempt, signed at the real time, and waits at most its timeout.
+/// POSTs the attempt, signed at the real time (less its skew, if one was drawn; with wrong
+/// `v1` values, if that was drawn), and waits at most its timeout.
 pub(crate) async fn send(client: &reqwest::Client, a: &Attempt) -> AttemptOutcome {
-    let signature = sign(real_unix_now(), &a.body, &a.secrets);
+    let skew = a.signature.skew_secs.map_or(0, |s| s as i64);
+    let t = real_unix_now() - skew;
+    let signature = if a.signature.invalid {
+        sign_wrongly(t, &a.body, &a.secrets)
+    } else {
+        sign(t, &a.body, &a.secrets)
+    };
     let agent = match a.version {
         Some(_) => USER_AGENT_SNAPSHOT,
         None => USER_AGENT_THIN,
@@ -118,6 +132,7 @@ mod tests {
             key: JobKey {
                 ordinal: 1,
                 rank: 0,
+                copy: 0,
             },
             destination: "d".into(),
             event_id: "evt_1".into(),
@@ -126,10 +141,12 @@ mod tests {
             sent_at: SimTime(0),
             url: "http://127.0.0.1/".into(),
             body: Arc::new(b"{}".to_vec()),
+            fresh_body: true,
             body_seq: 1,
             secrets: vec!["whsec_very_secret".into(), "whsec_old_secret".into()],
             version: None,
             timeout: Duration::from_secs(1),
+            signature: SignatureFault::default(),
         };
         let shown = format!("{a:?}");
         assert!(!shown.contains("whsec_"), "{shown}");

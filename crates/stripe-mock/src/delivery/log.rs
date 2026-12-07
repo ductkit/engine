@@ -8,8 +8,8 @@ pub enum AttemptOutcome {
     /// A 2xx answer.
     Delivered { status: u16 },
     /// Any other answer (`status`), a connection failure or no answer within
-    /// `response_timeout` (`status: None`). `reason` is `status <n>`, `connection failed`
-    /// or `timeout`.
+    /// `response_timeout` (`status: None`), or an outage, which sends no request (`status:
+    /// None`). `reason` is `status <n>`, `connection failed`, `timeout` or `outage`.
     Failed { status: Option<u16>, reason: String },
     /// Still failing when `settle` attempted it (spec 11.2). Not produced yet: `settle`
     /// arrives later.
@@ -37,7 +37,9 @@ pub struct DeliveryRecord {
     pub outcome: AttemptOutcome,
     /// The truth `seq` the body shows its object as of: the event's `seq`.
     pub body_seq: u64,
-    /// Whether the attempt was a duplicate delivery (a fault, not built yet): always false.
+    /// Whether the attempt belongs to a duplicate delivery (the fault
+    /// `webhooks.duplicate_probability`): the second delivery of the same event to the same
+    /// destination. The request itself does not say so.
     pub duplicate: bool,
 }
 
