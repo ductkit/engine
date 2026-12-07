@@ -101,7 +101,11 @@ fn every_lookup_is_a_filter() {
 /// `expand` with no target.
 /// A reason must hold for real Stripe or for what the mock models; entries are not added
 /// to make a test pass.
-const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[];
+const NOT_EXPANDABLE: &[(ObjectType, &str, &str)] = &[(
+    ObjectType::Charge,
+    "balance_transaction",
+    "balance transactions are not modelled in the core",
+)];
 
 #[test]
 fn every_expandable_field_expands_or_is_excused() {

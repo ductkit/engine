@@ -827,8 +827,8 @@ impl Run<'_> {
 /// Sorts the events step `n` emitted (from `first_event` on; its writes are from `first_seq`
 /// on) into the order of the step's declaration and renumbers them, keeping the truth's
 /// references to them. The events must fit one of the step's outcomes; the first that fits
-/// gives the order, and its name is returned. In debug and test builds, panics if they fit
-/// none: `One` exactly once, `Opt` zero or once, `Each` zero or more.
+/// gives the order, and its name is returned. Panics, in every build, if they fit none:
+/// `One` exactly once, `Opt` zero or once, `Each` zero or more.
 ///
 /// The events of one name keep their emission order: they fill that name's slots in
 /// declaration order, an earlier event never in a later slot than a later event. An `Opt`
@@ -851,31 +851,25 @@ fn order_step_events(
                 fitted = Some((slots, outcome.name));
                 break;
             }
-            Err((slots, why)) => misfits.push((slots, outcome, why)),
+            Err((_, why)) => misfits.push((outcome, why)),
         }
     }
     let (slots, name) = match fitted {
         Some(fitted) => fitted,
-        None => {
-            if cfg!(debug_assertions) {
-                match &misfits[..] {
-                    [(_, _, why)] => panic!("{} step {n} {why}", flow.name),
-                    _ => {
-                        let whys: Vec<String> = misfits
-                            .iter()
-                            .map(|(_, o, why)| format!("{}: {why}", o.name))
-                            .collect();
-                        panic!(
-                            "{} step {n} fits none of its outcomes: {}",
-                            flow.name,
-                            whys.join("; ")
-                        )
-                    }
-                }
+        None => match &misfits[..] {
+            [(_, why)] => panic!("{} step {n} {why}", flow.name),
+            _ => {
+                let whys: Vec<String> = misfits
+                    .iter()
+                    .map(|(o, why)| format!("{}: {why}", o.name))
+                    .collect();
+                panic!(
+                    "{} step {n} fits none of its outcomes: {}",
+                    flow.name,
+                    whys.join("; ")
+                )
             }
-            let (slots, outcome, _) = misfits.swap_remove(0);
-            (slots, outcome.name)
-        }
+        },
     };
     let mut order: Vec<usize> = (0..slots.len()).collect();
     order.sort_by_key(|&i| slots[i]);

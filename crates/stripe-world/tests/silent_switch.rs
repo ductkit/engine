@@ -73,8 +73,8 @@ fn config(silent_changes: bool, rates: Rates) -> WorldConfig {
     }
 }
 
-/// The generated world: the platform and one connected account, connected at the start,
-/// each with its own generator at every rate.
+/// The generated world at every rate: the platform and, with the switch off only, one
+/// connected account, connected at the start; each scope has its own generator.
 fn busy_world(silent_changes: bool, days: u32) -> World {
     let mut c = config(silent_changes, every_rate());
     // The switch-off run names every entry, a connected account's included; the mirror

@@ -338,14 +338,12 @@ impl<'w> Step<'w> {
                  Silent with its evidence"
             );
         }
-        if cfg!(debug_assertions) {
-            let declared = descriptor(ty).events;
-            if let Some(name) = names.iter().find(|n| !declared.contains(n)) {
-                panic!(
-                    "event {name:?} announced on a {ty:?} write, but the {ty:?} descriptor \
-                     does not declare it"
-                );
-            }
+        let declared = descriptor(ty).events;
+        if let Some(name) = names.iter().find(|n| !declared.contains(n)) {
+            panic!(
+                "event {name:?} announced on a {ty:?} write, but the {ty:?} descriptor \
+                 does not declare it"
+            );
         }
         Some(match how {
             Announce::Events(names) => Resolved::Events(names),

@@ -593,3 +593,96 @@ async fn slow_subscriber_is_told_it_lagged() {
     let mut again = m.subscribe(v, SubscribeFilter::default());
     assert_eq!(snapshot(&mut again).len(), 2_001);
 }
+
+/// The seam of `subscribe`: an entry is the rendering of its own object at that entry, and
+/// an object embedding a changed one gets no entry of its own. After a price update a
+/// subscription (which embeds the price in its items) sends nothing, while its body in
+/// `state(v)` carries the new price: a verifier accumulating `subscribe` messages holds a
+/// stale embedded price and must compare against `state(v)`.
+#[tokio::test]
+async fn an_embedded_change_sends_no_entry_for_the_embedding_object() {
+    let m = mock(config()).await;
+    let customer = create_customer(&m);
+    let product = create_product(&m, "Plan");
+    let created = |flow: Flow, ty: ObjectType| {
+        m.run(&m.platform(), flow)
+            .expect("flow runs")
+            .created
+            .iter()
+            .find(|k| k.ty == ty)
+            .expect("created")
+            .id
+            .clone()
+    };
+    let price = created(
+        Flow::CreatePrice {
+            product,
+            unit_amount: 900,
+            currency: "usd".into(),
+            recurring: Some(ductkit_stripe_world::Recurring {
+                interval: ductkit_stripe_world::Interval::Month,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let sub = created(
+        Flow::StartSubscription {
+            customer,
+            items: vec![(price.clone(), 1)],
+            fail: Some(false),
+        },
+        ObjectType::Subscription,
+    );
+    // Let the subscription's follow-ups (fill-ins, the first invoice's payment) run out.
+    m.step(Duration::from_secs(3600)).await.unwrap();
+
+    let v = ApiVersion::Endive;
+    let sub_key = key(&m, ObjectType::Subscription, &sub);
+    let embedded_nickname = |m: &MockStripe| match m.state(v).remove(&sub_key) {
+        Some(TruthState::Live(s)) => s["items"]["data"][0]["price"]["nickname"].clone(),
+        other => panic!("the subscription is not live: {other:?}"),
+    };
+    let mut s = m.subscribe(v, SubscribeFilter::default());
+    let snap = snapshot(&mut s);
+    let held = snap
+        .iter()
+        .find(|e| e.key == sub_key)
+        .expect("the subscription in the snapshot")
+        .state
+        .clone();
+    let TruthState::Live(held) = held else {
+        panic!("the subscription is deleted")
+    };
+    assert_eq!(held["items"]["data"][0]["price"]["id"], price.as_str());
+    assert_eq!(held["items"]["data"][0]["price"]["nickname"], Value::Null);
+    assert_eq!(ready(&mut s), Vec::new());
+
+    m.run(
+        &m.platform(),
+        Flow::UpdatePrice {
+            id: price.clone(),
+            nickname: "Monthly".into(),
+        },
+    )
+    .expect("price updated");
+
+    let live = updates(&mut s);
+    assert!(
+        live.iter()
+            .any(|e| e.key == key(&m, ObjectType::Price, &price)),
+        "the price's own entry arrives: {live:?}"
+    );
+    assert!(
+        live.iter()
+            .all(|e| e.key.ty != ObjectType::Subscription
+                && e.key.ty != ObjectType::SubscriptionItem),
+        "no subscription or item entry for the price change: {live:?}"
+    );
+    // The subscription's latest state embeds the updated price; the held message does not.
+    assert_eq!(embedded_nickname(&m), "Monthly");
+    assert_ne!(
+        embedded_nickname(&m),
+        held["items"]["data"][0]["price"]["nickname"]
+    );
+}

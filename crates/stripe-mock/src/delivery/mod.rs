@@ -5,9 +5,10 @@
 //!   at or after that simulated time, and never history (F.11).
 //! - New events are matched to the destinations when the world is locked (`scan`), before
 //!   any destination changes, so a change to a destination applies to later events only.
-//!   A job's first attempt is due at `created + delivery_delay`, drawn in timeline order,
-//!   then destination order, from the stream `mock/webhooks/delivery-delay`, plus the
-//!   reorder fault's jitter. The webhook faults (`faults/delivery.rs`) are decided there
+//!   A job's first attempt is due at `created + delivery_delay`, drawn in timeline order
+//!   from the destination's own stream `mock/webhooks/delivery-delay/{name}` (so adding or
+//!   removing a destination moves no other destination's delays), plus the reorder fault's
+//!   jitter. The webhook faults (`faults/delivery.rs`) are decided there
 //!   too: a duplicate is a second job of the same event and destination, its first attempt
 //!   due `delivery_delay` (drawn on its own stream) after the first job's.
 //! - `advance` moves the clock: it advances the world to each due time in turn (a world
@@ -81,6 +82,8 @@ pub(crate) struct Destination {
     /// While disabled: its queued attempts, taken out of the send order, with their due
     /// times.
     held: VecDeque<(JobKey, SimTime)>,
+    /// Its own stream of first-attempt delays, `mock/webhooks/delivery-delay/{name}`.
+    delay: SimRng,
 }
 
 impl Destination {
@@ -148,7 +151,6 @@ pub(crate) struct Delivery {
     default_version: ApiVersion,
     config: WebhooksConfig,
     streams: RngStreams,
-    delay: SimRng,
     /// In the order added.
     destinations: Vec<Destination>,
     /// How many destinations were ever added: the next rank, and the name of the next ID's
@@ -182,7 +184,6 @@ impl Delivery {
         let mut d = Delivery {
             default_version: config.api_version,
             config: config.webhooks.clone(),
-            delay: streams.stream("mock/webhooks/delivery-delay"),
             streams,
             destinations: Vec::new(),
             added: 0,
@@ -215,11 +216,11 @@ impl Delivery {
             let count = self.counts.entry(rec.scope.clone()).or_insert(0);
             *count += 1;
             let n = *count;
-            for dest in &self.destinations {
+            for dest in &mut self.destinations {
                 if !dest.takes(rec, platform, self.default_version) {
                     continue;
                 }
-                let delay = self.config.delivery_delay.sample(&mut self.delay);
+                let delay = self.config.delivery_delay.sample(&mut dest.delay);
                 if dest.faults.disabled {
                     continue;
                 }
@@ -362,6 +363,9 @@ impl Delivery {
             PayloadFormat::Thin => new_id(&mut rng, "ed_test_", 44),
         };
         let now = world.now();
+        let delay = self
+            .streams
+            .stream(&format!("mock/webhooks/delivery-delay/{}", config.name));
         self.destinations.push(Destination {
             rank,
             id,
@@ -372,6 +376,7 @@ impl Delivery {
             retiring: Vec::new(),
             faults: DestinationState::default(),
             held: VecDeque::new(),
+            delay,
         });
         Ok(())
     }

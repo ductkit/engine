@@ -36,6 +36,11 @@ pub enum TruthState {
 }
 
 /// One truth log entry (spec 8.1), its state rendered at one API version.
+///
+/// The state is the entry's own object as of the entry. An object embedding another (a
+/// subscription or subscription item embedding its price; at acacia also `plan` and invoice
+/// lines) gets no entry of its own when the embedded object changes, so the last entry of
+/// such an object may carry a stale embedded body; `MockStripe::state` renders it afresh.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TruthEntry {
     /// Global, gap-free, from 1.

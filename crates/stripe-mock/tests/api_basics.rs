@@ -880,7 +880,6 @@ async fn payment_lists_judge_their_filters_on_empty_lists() {
         "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_1",
         "/v1/invoice_payments?payment[type]=payment_record",
         "/v1/charges?expand[]=data.refunds.data.payment_intent",
-        "/v1/charges?expand[]=data.balance_transaction",
         "/v1/payment_intents?expand[]=data.latest_charge.invoice",
         "/v1/invoice_payments?expand[]=data.payment.payment_intent",
     ] {
@@ -1021,5 +1020,41 @@ async fn invoice_payments_are_not_served_at_acacia() {
     ] {
         assert_eq!(get_with(&m, path, &acacia).await.status(), 200, "{path}");
     }
+    assert_valid(&m);
+}
+
+/// A repeated /v1/ list parameter: a paging parameter or a `created` bound takes its last
+/// value; a repeated filter applies each value, so two different values list nothing. An
+/// empty filter value (`email=`) is 400 naming the filter.
+#[tokio::test]
+async fn repeated_list_parameters_and_an_empty_email() {
+    let m = mock(config()).await;
+    let a = create_customer(&m, Some("a@example.com"));
+    let b = create_customer(&m, Some("b@example.com"));
+    let ids = |body: &Value| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let body = json(get(&m, "/v1/customers?limit=1&limit=2").await).await;
+    assert_eq!(ids(&body), vec![b.clone(), a.clone()]);
+    let body = json(get(&m, "/v1/customers?limit=2&limit=1").await).await;
+    assert_eq!(ids(&body), vec![b.clone()]);
+    let body = json(get(&m, "/v1/customers?created[gt]=0&created[gt]=99999999999").await).await;
+    assert_eq!(ids(&body), Vec::<String>::new());
+    let body = json(get(&m, "/v1/customers?email=a@example.com&email=a@example.com").await).await;
+    assert_eq!(ids(&body), vec![a.clone()]);
+    let body = json(get(&m, "/v1/customers?email=a@example.com&email=b@example.com").await).await;
+    assert_eq!(ids(&body), Vec::<String>::new());
+    let r = get(&m, "/v1/customers?email=").await;
+    assert_eq!(r.status(), 400);
+    let body = json(r).await;
+    let error = error_of(&body);
+    assert_eq!(error["type"], "invalid_request_error");
+    assert_eq!(error["param"], "email");
+    assert_eq!(error["code"], Value::Null);
     assert_valid(&m);
 }

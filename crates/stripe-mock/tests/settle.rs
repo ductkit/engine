@@ -362,6 +362,18 @@ async fn after_settle_every_event_is_listed() {
 async fn after_settle_no_delivery_is_pending() {
     let b = busy().await;
     let m = &b.m;
+    // A duplicate pending when the settle begins: whether the busy run leaves one pending
+    // depends on its delay draws, so one is made here.
+    m.update_faults(|f| f.webhooks.duplicate_probability = 1.0)
+        .unwrap();
+    m.run(
+        &m.platform(),
+        Flow::CreateCustomer {
+            email: None,
+            name: None,
+        },
+    )
+    .unwrap();
     let before = m.delivery_log().len();
     m.settle().await.unwrap();
     let log = m.delivery_log();

@@ -196,3 +196,57 @@ async fn expanding_a_field_the_mock_never_sets_is_a_no_op() {
     }
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
+
+/// A charge's `balance_transaction` is a `txn_` ID once its fill-in has run, and no endpoint
+/// serves balance transactions: expanding it is refused with the standard expand 400 (spec
+/// 5.1), nested paths under it too, on retrieve and on the list.
+#[tokio::test]
+async fn expanding_a_charge_balance_transaction_is_400() {
+    let m = mock(config()).await;
+    let charge = m
+        .run(
+            &m.platform(),
+            Flow::OneOffPayment {
+                customer: None,
+                amount: 500,
+                currency: "usd".into(),
+                fail: Some(false),
+            },
+        )
+        .expect("payment runs")
+        .created
+        .iter()
+        .find(|k| k.ty == ductkit_stripe_mock::ObjectType::Charge)
+        .expect("a charge")
+        .id
+        .clone();
+    m.step(std::time::Duration::from_secs(60)).await.unwrap();
+    let body = json(get(&m, &format!("/v1/charges/{charge}")).await).await;
+    assert!(
+        body["balance_transaction"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("txn_")),
+        "the fill-in has not run: {body}"
+    );
+    for path in [
+        format!("/v1/charges/{charge}?expand[]=balance_transaction"),
+        format!("/v1/charges/{charge}?expand[]=balance_transaction.source"),
+        "/v1/charges?expand[]=data.balance_transaction".to_owned(),
+        "/v1/charges?expand[]=data.balance_transaction.source".to_owned(),
+        "/v1/charges?expand[]=balance_transaction".to_owned(),
+    ] {
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let body = json(r).await;
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{path}");
+        assert_eq!(body["error"]["param"], "expand", "{path}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid expand path: "),
+            "{path}: {body}"
+        );
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

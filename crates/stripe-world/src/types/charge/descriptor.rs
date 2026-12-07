@@ -59,11 +59,10 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             target: Some(ObjectType::Invoice),
         },
         // Accepted, never expanded: Connect applications and their fees, reviews and
-        // transfers are not modelled (always null), and the balance transaction is an ID no
-        // endpoint serves (spec 5.1).
+        // transfers are not modelled (always null). The balance transaction is not declared:
+        // it is a `txn_` ID no endpoint serves, so expanding it is refused (spec 5.1).
         never_set("application"),
         never_set("application_fee"),
-        never_set("balance_transaction"),
         never_set("failure_balance_transaction"),
         never_set("on_behalf_of"),
         never_set("review"),

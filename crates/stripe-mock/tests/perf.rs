@@ -7,7 +7,7 @@
 //! ```
 //!
 //! A debug build is several times slower and proves nothing about the target, so the test
-//! passes there without measuring.
+//! fails there, saying it must be run with `--release`.
 
 use std::time::{Duration, Instant};
 
@@ -81,8 +81,10 @@ fn config() -> Config {
 #[ignore = "a release-build timing: cargo test --release --test perf -- --ignored"]
 async fn thirty_days_of_history_starts_quickly() {
     if cfg!(debug_assertions) {
-        eprintln!("thirty_days_of_history_starts_quickly: not measured in a debug build");
-        return;
+        panic!(
+            "thirty_days_of_history_starts_quickly measures a release build: run it with \
+             cargo test -p ductkit-stripe-mock --release --test perf -- --ignored"
+        );
     }
     let began = Instant::now();
     let m = MockStripe::start(config()).await.expect("start");

@@ -720,3 +720,41 @@ async fn delivery_is_reproducible() {
     assert_eq!(a, b);
     assert_eq!(a_bodies, b_bodies);
 }
+
+/// Each destination draws its delivery delays from its own stream: adding a second
+/// destination leaves the first's first-attempt times as they were (spec 6, independent
+/// streams).
+#[tokio::test]
+async fn adding_a_destination_leaves_another_destinations_delays_unchanged() {
+    async fn first_attempts(with_second: bool) -> Vec<(String, SimTime)> {
+        let rx = Receiver::ok().await;
+        let mut c = config();
+        c.rates.create_customer = 12.0;
+        c.rates.update_customer = 6.0;
+        c.webhooks.delivery_delay = Distribution::Lognormal {
+            median_ms: 300,
+            p99_ms: 10_000,
+            max_ms: 60_000,
+        };
+        c.destinations
+            .push(snapshot("first", rx.url("/first"), &["*"]));
+        if with_second {
+            c.destinations
+                .push(snapshot("second", rx.url("/second"), &["*"]));
+        }
+        let m = mock(c).await;
+        m.step(hours(2)).await.unwrap();
+        let log = m.delivery_log();
+        if with_second {
+            assert!(log.iter().any(|r| r.destination == "second"));
+        }
+        log.into_iter()
+            .filter(|r| r.destination == "first" && r.attempt == 1)
+            .map(|r| (r.event_id, r.due))
+            .collect()
+    }
+    let alone = first_attempts(false).await;
+    let beside = first_attempts(true).await;
+    assert!(alone.len() > 5, "{alone:?}");
+    assert_eq!(alone, beside);
+}

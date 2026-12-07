@@ -68,9 +68,16 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.expand",
-            "expanding a field the mock never sets is accepted as a no-op; nested paths under it are not checked",
+            "expanding a field the mock never sets (one that always renders null, such as a charge's review or a customer's test_clock) is accepted as a no-op; nested paths under it are not checked",
             Tag::Assumed(
                 "Stripe can expand the field; the mock never sets it, so it renders null either way",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "expanding a charge's balance_transaction is 400 with the standard expand error, nested paths under it too, on retrieve and on lists, although the charge carries a txn_ ID once its fill-in has run",
+            Tag::Assumed(
+                "known deviation: Stripe expands it to a balance transaction object; balance transactions are not modelled in the core (spec 5.1)",
             ),
         ),
         claim(
@@ -101,6 +108,16 @@ pub fn claims() -> Vec<Claim> {
             Tag::Assumed(
                 "not observed; H.8 saw refunds?charge= naming no charge answer 404, and T.8 a required parent parameter",
             ),
+        ),
+        claim(
+            "rest.list",
+            "on /v1/ a repeated paging parameter or created bound (limit, starting_after, ending_before, created[gt]) takes its last value; a repeated filter applies every value, so two different values list nothing",
+            Tag::Assumed("Stripe's answer to a repeated v1 query parameter is unchecked"),
+        ),
+        claim(
+            "rest.list",
+            "an empty filter value (email=, customer=) is 400 invalid_request_error naming the filter, with no code",
+            Tag::Assumed("Stripe's answer to an empty filter value is unchecked"),
         ),
         claim(
             "rest.list",
@@ -1397,7 +1414,7 @@ fn webhook_claims() -> Vec<Claim> {
             "webhooks",
             "the first attempt is due delivery_delay after the event, 0 by default",
             Tag::Assumed(
-                "known deviation: F.5 and F.7 saw the first attempt about 1 s after the event; the mock's default is 0, and delivery_delay sets another",
+                "known deviation: F.5 recorded arrival minus the event's created at a median of 0.2 to 0.3 s, at most 1.0 s (F.7's +1 s is a retry time, not the first attempt's); the mock's default is 0, and delivery_delay sets another",
             ),
         ),
         claim(

@@ -465,6 +465,12 @@ impl MockStripe {
     /// The latest state of every object matching `filter`, in key order (deleted ones as
     /// `Deleted`), then `Synced`, then every matching change in `seq` order, rendered at `v`.
     /// Up to 1,024 changes wait for the consumer; past that the stream ends with `Lagged`.
+    ///
+    /// Each change is its own object's rendering at that entry. An object that embeds
+    /// another (a subscription or subscription item embedding its price; at acacia also
+    /// `plan` and invoice lines) gets no entry when only the embedded object changes, so a
+    /// consumer that keeps the last message per object holds stale embedded bodies:
+    /// compare against `state(v)`, not the accumulated messages.
     pub fn subscribe(
         &self,
         v: ApiVersion,
