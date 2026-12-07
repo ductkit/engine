@@ -543,9 +543,9 @@ async fn the_handle_refuses_a_continuation() {
     );
 }
 
-/// A payment is two requests (A.13): `payment_intent.created` shows the intent as created,
-/// `requires_payment_method` with no charge, and `payment_intent.succeeded` as confirmed.
-/// Each request has its own ID.
+/// A payment is one request (A.13, L.1), modelled as a create step and a confirm step:
+/// `payment_intent.created` shows the intent as created, `requires_payment_method` with no
+/// charge, and `payment_intent.succeeded` as confirmed. All its events carry one request ID.
 #[tokio::test]
 async fn payment_intent_created_shows_the_intent_before_its_confirm() {
     let m = mock(config()).await;
@@ -572,7 +572,10 @@ async fn payment_intent_created_shows_the_intent_before_its_confirm() {
             succeeded["data"]["object"]["latest_charge"],
             paid.charge.as_str()
         );
-        assert_ne!(created["request"]["id"], succeeded["request"]["id"]);
+        let charged = event("charge.succeeded").await;
+        assert_eq!(charged["data"]["object"]["id"], paid.charge.as_str());
+        assert_eq!(created["request"]["id"], succeeded["request"]["id"]);
+        assert_eq!(created["request"]["id"], charged["request"]["id"]);
         assert!(
             created["request"]["id"]
                 .as_str()

@@ -510,9 +510,9 @@ fn continuations_cannot_be_run_directly() {
     assert_eq!((w.truth_len(), w.events().len()), before);
 }
 
-/// A payment is two requests at one instant (A.13): the create, whose
-/// `payment_intent.created` shows the intent before it is confirmed, then the confirm. Each
-/// is its own request.
+/// A payment is one request (A.13, L.1) modelled as two steps at one instant: the create,
+/// whose `payment_intent.created` shows the intent before it is confirmed, then the
+/// confirm. Every event carries the one request ID.
 #[test]
 fn a_payment_is_created_then_confirmed() {
     let mut w = world();
@@ -541,12 +541,20 @@ fn a_payment_is_created_then_confirmed() {
     assert_eq!(created["latest_charge"], Value::Null);
     let succeeded = rendered(&w, ObjectType::PaymentIntent, &pi, events[2].seq);
     assert_eq!(succeeded["status"], "succeeded");
-    let (create, confirm) = (
-        events[0].request_id.clone().unwrap(),
-        events[1].request_id.clone().unwrap(),
+    let request = events[0].request_id.clone().unwrap();
+    assert!(request.starts_with("req_"), "{request}");
+    for e in &events {
+        assert_eq!(e.request_id.as_deref(), Some(request.as_str()), "{}", e.ty);
+    }
+    // The run's request ID is the one a one-step run would have: the next run's differs.
+    run(&mut w, pay(None, 100, Some(true))).unwrap();
+    let next = w.events()[3].request_id.clone().unwrap();
+    assert_ne!(next, request);
+    assert!(
+        w.events()[3..]
+            .iter()
+            .all(|e| e.request_id.as_deref() == Some(next.as_str()))
     );
-    assert_ne!(create, confirm);
-    assert_eq!(events[2].request_id.as_deref(), Some(confirm.as_str()));
     // With the switch off, the card is attached in the create step.
     let mut w = world_with(false);
     let cus = customer(&mut w);

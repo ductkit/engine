@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike};
 
-use super::{Ev, Flow, FlowDecl, FlowError, Outcome, Run, StepDecl};
+use super::{Ev, Flow, FlowDecl, FlowError, Outcome, Request, Run, StepDecl};
 use crate::id::new_id;
 use crate::registry::ObjectType;
 use crate::tags::{Claim, Tag};
@@ -29,14 +29,17 @@ pub(crate) const MAX_AMOUNT: i64 = 99_999_999;
 /// With the switch off, a payment attaches a card to its customer first, if it has none.
 const ATTACHED: Ev = Ev::Opt("payment_method.attached");
 
-/// Two requests at one instant, as A.13 made it: create the intent (so that
-/// `payment_intent.created` shows it `requires_payment_method`), then confirm it.
+/// One request (A.13, L.1: create and confirm in one call), modelled as two steps so that
+/// `payment_intent.created`, rendered at the end of its step (D.2), shows the intent
+/// `requires_payment_method`: the create, then the confirm, which carries the create's
+/// request ID.
 pub(crate) static ONE_OFF_PAYMENT: FlowDecl = FlowDecl {
     name: "one_off_payment",
     steps: &[
         StepDecl {
             name: "create",
             origin: Origin::Request,
+            request: Request::Own,
             events: &[ATTACHED, Ev::One("payment_intent.created")],
             tag: Tag::Calibrated("A.13"),
             otherwise: &[],
@@ -44,6 +47,7 @@ pub(crate) static ONE_OFF_PAYMENT: FlowDecl = FlowDecl {
         StepDecl {
             name: "confirm (succeeded)",
             origin: Origin::Request,
+            request: Request::SameAsPrevious,
             events: &[
                 Ev::One("charge.succeeded"),
                 Ev::One("payment_intent.succeeded"),
@@ -71,6 +75,7 @@ pub(crate) static REFUND: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "refund",
         origin: Origin::Request,
+        request: Request::Own,
         events: &[Ev::One("refund.created"), Ev::One("charge.refunded")],
         tag: Tag::Calibrated("A.14"),
         otherwise: &[],
@@ -82,6 +87,7 @@ pub(crate) static DETACH_PAYMENT_METHOD: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "detach",
         origin: Origin::Request,
+        request: Request::Own,
         events: &[Ev::One("payment_method.detached")],
         tag: Tag::Calibrated("A.17"),
         otherwise: &[],
@@ -94,6 +100,7 @@ pub(crate) static CHARGE_FILL_IN: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "fill in the balance transaction",
         origin: Origin::Time,
+        request: Request::Own,
         events: &[Ev::One("charge.updated")],
         tag: Tag::Calibrated("B.6"),
         otherwise: &[],
@@ -106,6 +113,7 @@ pub(crate) static REFUND_FILL_IN: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "fill in the network reference",
         origin: Origin::Time,
+        request: Request::Own,
         events: &[Ev::One("refund.updated"), Ev::One("charge.refund.updated")],
         tag: Tag::Calibrated("A.14"),
         otherwise: &[],
@@ -119,8 +127,18 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "one_off_payment",
             what: "payment_intent.created shows the intent requires_payment_method, with no \
-                   latest_charge: the payment is two requests, create then confirm",
-            tag: Tag::Calibrated("A.13"),
+                   latest_charge, though create and confirm are one call",
+            tag: Tag::Calibrated("A.13, L.1"),
+        },
+        Claim {
+            area: "one_off_payment",
+            what: "the payment is two steps of one request, create then confirm, every event \
+                   carrying its request ID",
+            tag: Tag::Assumed(
+                "a modelling device, not an observation: Stripe's one call is split so that \
+                 payment_intent.created, rendered at the end of its step (D.2), shows the \
+                 intent before its confirm; one request ID, as one call has",
+            ),
         },
         Claim {
             area: "one_off_payment",

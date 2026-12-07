@@ -1,7 +1,7 @@
 //! The product and price flows. Archiving sets `active: false`; the object stays listed.
 //! A change that leaves the object as it was emits nothing.
 
-use super::{Ev, FROM_V1, FlowDecl, FlowError, Run, StepDecl};
+use super::{Ev, FROM_V1, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::tags::Tag;
 use crate::truth::Origin;
@@ -14,6 +14,7 @@ const fn request(name: &'static str, events: &'static [Ev], tag: Tag) -> [StepDe
     [StepDecl {
         name,
         origin: Origin::Request,
+        request: Request::Own,
         events,
         tag,
         otherwise: &[],

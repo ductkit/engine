@@ -46,6 +46,8 @@ impl Ev {
 pub struct StepDecl {
     pub name: &'static str,
     pub origin: Origin,
+    /// Which request a request-caused step's events carry.
+    pub request: Request,
     /// The step's events, in the order Stripe lists them.
     pub events: &'static [Ev],
     /// The evidence for that order.
@@ -53,6 +55,16 @@ pub struct StepDecl {
     /// The step's other outcomes (a declined payment), each with its own events and
     /// evidence. A run of the step emits what `events` or exactly one of these declares.
     pub otherwise: &'static [Outcome],
+}
+
+/// Which request a request-caused step is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// A request of its own, with its own request ID.
+    Own,
+    /// Part of the previous step's request, with its request ID: one Stripe call the mock
+    /// models as several steps, so that an event can show the state part-way through it.
+    SameAsPrevious,
 }
 
 /// One outcome of a step: what it is called, its events in the order Stripe lists them, and
@@ -320,6 +332,7 @@ impl World {
             first_step,
             origin,
             requests,
+            last_request: None,
         };
         let result = match flow {
             Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
@@ -384,14 +397,17 @@ pub(crate) struct Run<'w> {
     first_step: u32,
     /// Overrides the declared origin: a queued task's steps are caused by time.
     origin: Option<Origin>,
-    /// Whether the run's request-caused steps are requests, each with its own request ID
-    /// that its events carry; `false` for a task.
+    /// Whether the run's request-caused steps are requests, whose request IDs their events
+    /// carry; `false` for a task.
     requests: bool,
+    /// The request ID of the run's last step, which a step declared `SameAsPrevious` carries.
+    last_request: Option<String>,
 }
 
 /// The request ID of step `step` of run `run` in `scope`: `req_` and 14 alphanumerics from a
-/// stream keyed by the run (and, after step 1, the step), so it is fixed by the run and
-/// draws from no other stream.
+/// stream keyed by the run (and, for a later step that is a request of its own, the step),
+/// so it is fixed by the run and draws from no other stream. No flow has such a later step
+/// yet: the one-off payment's confirm is part of its create's request.
 fn request_id(seed: u64, scope: &AccountId, run: u64, step: u32) -> String {
     let name = match step {
         1 => format!("{}/requests/{run}", scope.as_str()),
@@ -470,8 +486,15 @@ impl Run<'_> {
         if let Some(Continued { last_step, .. }) = self.world.continued.get_mut(&self.run) {
             *last_step = (*last_step).max(cause.step);
         }
-        let request_id = (self.requests && cause.origin == Origin::Request)
-            .then(|| request_id(self.world.config.seed, &self.scope, self.run, cause.step));
+        let request_id = match decl.request {
+            Request::SameAsPrevious => {
+                assert!(n > 1, "{}: step 1 has no previous request", self.decl.name);
+                self.last_request.clone()
+            }
+            Request::Own => (self.requests && cause.origin == Origin::Request)
+                .then(|| request_id(self.world.config.seed, &self.scope, self.run, cause.step)),
+        };
+        self.last_request.clone_from(&request_id);
         let first_event = self.world.events.len();
         let first_seq = self.world.truth.len();
         let r = self
@@ -635,6 +658,7 @@ mod tests {
             StepDecl {
                 name: "setup",
                 origin: Origin::Request,
+                request: Request::Own,
                 events: &[Ev::Each("customer.created")],
                 tag: FROM_V1,
                 otherwise: &[],
@@ -642,6 +666,7 @@ mod tests {
             StepDecl {
                 name: "mixed",
                 origin: Origin::Time,
+                request: Request::Own,
                 events: &[
                     Ev::One("customer.created"),
                     Ev::Opt("customer.deleted"),
@@ -677,6 +702,7 @@ mod tests {
             first_step: 0,
             origin: None,
             requests: false,
+            last_request: None,
         }
     }
 
@@ -830,6 +856,7 @@ mod tests {
             steps: Box::leak(Box::new([StepDecl {
                 name: "create",
                 origin: Origin::Request,
+                request: Request::Own,
                 events,
                 tag: FROM_V1,
                 otherwise: &[],

@@ -296,9 +296,18 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "request.id is the step's request ID for request-caused events and null for \
+            "request {id, idempotency_key} is filled for API-caused events and empty for \
              time-caused ones; livemode false",
             Tag::Calibrated("D.5"),
+        ),
+        claim(
+            "events.snapshot",
+            "a request-caused event's request.id is its step's request ID: one per request \
+             step of a run, shared by a step that continues the previous step's request",
+            Tag::Assumed(
+                "the mock's model of which events one request causes; D.5 records only that \
+                 the ID is filled",
+            ),
         ),
         claim(
             "events.snapshot",

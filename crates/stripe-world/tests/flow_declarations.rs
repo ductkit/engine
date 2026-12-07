@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use ductkit_stripe_world::testing::{Announce, PaymentMethod, run_unchecked, with_step};
 use ductkit_stripe_world::{
     AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, ObjectType, Rates,
-    Recurring, SimTime, Tag, World, WorldConfig, claims, flow_decls,
+    Recurring, Request, SimTime, Tag, World, WorldConfig, claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -362,10 +362,33 @@ fn a_payment_declares_its_create_and_both_outcomes_of_its_confirm() {
     // A mix of the two fits neither.
     let mixed = ["charge.succeeded", "payment_intent.payment_failed"];
     assert!(!fits_an_outcome(&decl.steps[1], &mixed));
-    // What `payment_intent.created` shows is a claim of its own.
-    assert!(claims().iter().any(|c| c.area == "one_off_payment"
+    // The confirm continues the create's request: one call, modelled as two steps.
+    assert_eq!(decl.steps[0].request, Request::Own);
+    assert_eq!(decl.steps[1].request, Request::SameAsPrevious);
+    // What `payment_intent.created` shows is calibrated; the two steps are a modelling device.
+    let claims = claims();
+    assert!(claims.iter().any(|c| c.area == "one_off_payment"
         && c.what.starts_with("payment_intent.created shows")
-        && c.tag == Tag::Calibrated("A.13")));
+        && c.tag == Tag::Calibrated("A.13, L.1")));
+    assert!(claims.iter().any(|c| {
+        c.area == "one_off_payment"
+            && c.what
+                .starts_with("the payment is two steps of one request")
+            && matches!(c.tag, Tag::Assumed(_))
+    }));
+}
+
+/// Only the one-off payment's confirm continues a request; every other step is its own
+/// request (or, time caused, none), so their request IDs are as before.
+#[test]
+fn only_the_payment_confirm_continues_a_request() {
+    let continuing: Vec<(&str, &str)> = flow_decls()
+        .iter()
+        .flat_map(|d| d.steps.iter().map(move |s| (d.name, s)))
+        .filter(|(_, s)| s.request == Request::SameAsPrevious)
+        .map(|(d, s)| (d, s.name))
+        .collect();
+    assert_eq!(continuing, [("one_off_payment", "confirm (succeeded)")]);
 }
 
 /// Each outcome of each step has its claim: its flow, its name and its tag.

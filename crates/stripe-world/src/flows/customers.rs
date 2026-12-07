@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Ev, FROM_V1, FlowDecl, FlowError, Run, StepDecl};
+use super::{Ev, FROM_V1, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::rng::SimRng;
 use crate::truth::Origin;
@@ -14,6 +14,7 @@ pub(crate) static CREATE_CUSTOMER: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "create",
         origin: Origin::Request,
+        request: Request::Own,
         events: &[Ev::One("customer.created")],
         tag: FROM_V1,
         otherwise: &[],
@@ -26,6 +27,7 @@ pub(crate) static UPDATE_CUSTOMER: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "update",
         origin: Origin::Request,
+        request: Request::Own,
         events: &[Ev::Opt("customer.updated")],
         tag: FROM_V1,
         otherwise: &[],
@@ -38,6 +40,7 @@ pub(crate) static DELETE_CUSTOMER: FlowDecl = FlowDecl {
     steps: &[StepDecl {
         name: "delete",
         origin: Origin::Request,
+        request: Request::Own,
         events: &[Ev::One("customer.deleted")],
         tag: FROM_V1,
         otherwise: &[],

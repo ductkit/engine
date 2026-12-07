@@ -162,6 +162,7 @@ async fn every_declared_event_type_is_served_and_delivered() {
         "the scenario emits exactly the declared types"
     );
     let got = rx.requests();
+    let twins: BTreeSet<String> = thin_event_types().into_iter().collect();
     for ty in &declared {
         for v in ApiVersion::ALL {
             let r = get_with(
@@ -188,7 +189,11 @@ async fn every_declared_event_type_is_served_and_delivered() {
             );
             assert!(delivered.iter().all(|b| b["api_version"] == v.as_str()));
         }
-        let has_twin = timeline.iter().any(|e| e.ty == *ty && e.thin_id.is_some());
+        // Whether the type has a twin is the mock's list, and every record agrees with it.
+        let has_twin = twins.contains(&format!("v1.{ty}"));
+        for e in timeline.iter().filter(|e| e.ty == *ty) {
+            assert_eq!(e.thin_id.is_some(), has_twin, "{ty} {}", e.id);
+        }
         if has_twin {
             let thin = format!("v1.{ty}");
             let listed = page_all(&m, &format!("/v2/core/events?types={thin}")).await;
