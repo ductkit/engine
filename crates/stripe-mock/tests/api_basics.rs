@@ -225,6 +225,10 @@ async fn filters_and_created_ranges() {
     let b_created = json(get(&m, &format!("/v1/customers/{b}")).await).await["created"]
         .as_i64()
         .unwrap();
+    let a_created = json(get(&m, &format!("/v1/customers/{a}")).await).await["created"]
+        .as_i64()
+        .unwrap();
+    assert!(a_created < b_created);
     let cases = [
         (format!("created[gte]={b_created}"), vec![b.clone()]),
         (format!("created[gt]={b_created}"), vec![]),
@@ -236,6 +240,40 @@ async fn filters_and_created_ranges() {
         // A bare integer means equality (calibration T.13).
         (format!("created={b_created}"), vec![b.clone()]),
         ("created=1".to_string(), vec![]),
+        // A bare integer mixed with bracket forms, and repeated bounds, intersect, in
+        // either order.
+        (
+            format!("created={b_created}&created[gte]={a_created}"),
+            vec![b.clone()],
+        ),
+        (
+            format!("created[gte]={a_created}&created={b_created}"),
+            vec![b.clone()],
+        ),
+        (
+            format!("created={b_created}&created[lte]={a_created}"),
+            vec![],
+        ),
+        (
+            format!("created[lte]={a_created}&created={b_created}"),
+            vec![],
+        ),
+        (
+            format!("created[gte]={a_created}&created[gte]={b_created}"),
+            vec![b.clone()],
+        ),
+        (
+            format!("created[gte]={b_created}&created[gte]={a_created}"),
+            vec![b.clone()],
+        ),
+        (
+            format!("created[lt]={b_created}&created[lt]={a_created}"),
+            vec![],
+        ),
+        (
+            format!("created[gt]={a_created}&created[gt]={}", a_created - 1),
+            vec![b.clone()],
+        ),
     ];
     for (query, want) in cases {
         let page = json(get(&m, &format!("/v1/customers?{query}")).await).await;

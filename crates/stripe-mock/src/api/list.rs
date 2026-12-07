@@ -110,16 +110,17 @@ impl Paging {
             "starting_after" => self.after = Some(cursor(key, value)?),
             "ending_before" => self.before = Some(cursor(key, value)?),
             // A bare integer means equality (calibration T.13; the specs type `created` as
-            // an integer or a range object).
+            // an integer or a range object). Every bound given is kept, whatever the order:
+            // a lower bound raises the lower bound, an upper one lowers the upper.
             "created" if with_created => {
                 let t = integer()?;
-                self.created.gte = Some(t);
-                self.created.lte = Some(t);
+                raise(&mut self.created.gte, t);
+                lower(&mut self.created.lte, t);
             }
-            "created[gt]" if with_created => self.created.gt = Some(integer()?),
-            "created[gte]" if with_created => self.created.gte = Some(integer()?),
-            "created[lt]" if with_created => self.created.lt = Some(integer()?),
-            "created[lte]" if with_created => self.created.lte = Some(integer()?),
+            "created[gt]" if with_created => raise(&mut self.created.gt, integer()?),
+            "created[gte]" if with_created => raise(&mut self.created.gte, integer()?),
+            "created[lt]" if with_created => lower(&mut self.created.lt, integer()?),
+            "created[lte]" if with_created => lower(&mut self.created.lte, integer()?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -453,6 +454,16 @@ fn take_front<T>(mut listed: Vec<T>, limit: usize) -> (Vec<T>, bool) {
 fn created_at(world: &World, obj: &Obj) -> i64 {
     let seq = obj.created_ordinal();
     world.entries(seq - 1..seq)[0].at.unix_seconds()
+}
+
+/// Sets a lower bound to `t`, unless it is already higher.
+fn raise(bound: &mut Option<i64>, t: i64) {
+    *bound = Some(bound.map_or(t, |b| b.max(t)));
+}
+
+/// Sets an upper bound to `t`, unless it is already lower.
+fn lower(bound: &mut Option<i64>, t: i64) {
+    *bound = Some(bound.map_or(t, |b| b.min(t)));
 }
 
 #[cfg(test)]
