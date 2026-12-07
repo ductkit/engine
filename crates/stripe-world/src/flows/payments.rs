@@ -356,10 +356,8 @@ pub(crate) fn ensure_attached_card(step: &mut Step, customer: &str) -> String {
 
 /// The customer's attached card: the oldest, if it has several.
 fn attached_card(step: &Step, customer: &str) -> Option<String> {
-    step.live_ids(ObjectType::PaymentMethod)
-        .iter()
-        .filter_map(|id| step.get::<PaymentMethod>(id))
-        .filter(|pm| pm.customer.as_deref() == Some(customer))
+    step.all_by::<PaymentMethod>("customer", customer)
+        .into_iter()
         .min_by_key(|pm| (pm.created, pm.id.clone()))
         .map(|pm| pm.id.clone())
 }

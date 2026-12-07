@@ -795,9 +795,8 @@ fn live_invoice(step: &Step, invoice: &str) -> Invoice {
 
 /// The invoice's live lines, in creation order.
 fn lines_of(step: &Step, invoice: &str) -> Vec<InvoiceLineItem> {
-    step.all::<InvoiceLineItem>()
+    step.all_by::<InvoiceLineItem>("invoice", invoice)
         .into_iter()
-        .filter(|l| l.invoice == invoice)
         .cloned()
         .collect()
 }
@@ -809,9 +808,8 @@ fn subtotal(step: &Step, invoice: &str) -> i64 {
 
 /// The invoice's live invoice payments, in creation order.
 fn payments_of(step: &Step, invoice: &str) -> Vec<InvoicePayment> {
-    step.all::<InvoicePayment>()
+    step.all_by::<InvoicePayment>("invoice", invoice)
         .into_iter()
-        .filter(|p| p.invoice == invoice)
         .cloned()
         .collect()
 }
@@ -825,9 +823,9 @@ fn next_number(step: &Step, customer: &str) -> String {
         .map(|c| c.invoice_prefix.clone())
         .unwrap_or_else(|| panic!("numbering an invoice of {customer}, which never existed"));
     let numbered = step
-        .all::<Invoice>()
+        .all_by::<Invoice>("customer", customer)
         .into_iter()
-        .filter(|i| i.customer == customer && i.number.is_some())
+        .filter(|i| i.number.is_some())
         .count();
     format!("{prefix}-{:04}", numbered + 1)
 }
@@ -921,7 +919,7 @@ fn join_pending(step: &mut Step, invoice: &str) {
     let inv = live_invoice(step, invoice);
     let subtotal = subtotal(step, invoice);
     let items: Vec<InvoiceItem> = joining(
-        step.all::<InvoiceItem>(),
+        step.all_by::<InvoiceItem>("customer", &inv.customer),
         &inv.customer,
         &inv.currency,
         subtotal,
@@ -999,9 +997,8 @@ fn add_item(step: &mut Step, invoice: &str, price: &str, quantity: u64) {
 /// the invoice), then the invoice.
 fn delete_draft(step: &mut Step, invoice: &str) {
     let items: Vec<String> = step
-        .all::<InvoiceItem>()
+        .all_by::<InvoiceItem>("invoice", invoice)
         .into_iter()
-        .filter(|i| i.invoice.as_deref() == Some(invoice))
         .map(|i| i.id.clone())
         .collect();
     for id in items {
@@ -1138,10 +1135,15 @@ pub(crate) fn one_off_invoice(
     // A finalized invoice is joined by the customer's pending items, while the switch is on.
     let joins = run.silent_on() && outcome != InvoiceOutcome::DeletedDraft;
     let joined: i64 = if joins {
-        joining(run.all::<InvoiceItem>(), customer, &currency, total)
-            .iter()
-            .map(|i| i.amount)
-            .sum()
+        joining(
+            run.all_by::<InvoiceItem>("customer", customer),
+            customer,
+            &currency,
+            total,
+        )
+        .iter()
+        .map(|i| i.amount)
+        .sum()
     } else {
         0
     };

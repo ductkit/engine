@@ -714,6 +714,11 @@ impl Run<'_> {
         self.world.truth.all_live::<T>(&self.scope)
     }
 
+    /// `all`, filtered to those whose field `link` is `owner` (`Truth::live_owned`).
+    pub(crate) fn all_by<T: Model>(&self, link: &'static str, owner: &str) -> Vec<&T> {
+        self.world.truth.live_owned::<T>(&self.scope, link, owner)
+    }
+
     /// Takes the run's next step as declared step `n` (from 1) of the flow, then sorts the
     /// step's events into the order its declaration lists. The run's steps are numbered in
     /// the order they are taken, whichever declared steps they are.

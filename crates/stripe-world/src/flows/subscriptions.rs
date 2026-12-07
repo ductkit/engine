@@ -753,9 +753,9 @@ pub(crate) fn start_in(s: &mut Step, new: &NewSubscription) -> Started {
     // The card the first invoice was paid with: none for a free one.
     let card = (*default_card && paid)
         .then(|| {
-            s.all::<PaymentIntent>()
+            s.all_by::<PaymentIntent>("invoice", &invoice)
                 .into_iter()
-                .find(|pi| pi.invoice.as_deref() == Some(invoice.as_str()))
+                .next()
                 .and_then(|pi| pi.payment_method.clone())
         })
         .flatten();
@@ -828,7 +828,7 @@ pub(crate) fn renew(run: &mut Run, sub: &str) -> Result<(), FlowError> {
         return Err(FlowError::Stale("the subscription ends at its period end"));
     }
     live_customer(run, &s.customer)?;
-    let items = items_of(run.all::<SubscriptionItem>(), sub);
+    let items = items_of(run.all_by::<SubscriptionItem>("subscription", sub), sub);
     let start = period_end(&items);
     let now = run.now();
     if now < start {
@@ -936,11 +936,10 @@ pub(crate) fn collect(run: &mut Run, invoice: &str) -> Result<(), FlowError> {
 /// the invoices that made it delinquent and their subscription past due. A declined first
 /// invoice of an incomplete subscription is not one: it set neither.
 fn failed_invoices(st: &Step, customer: &str) -> Vec<Invoice> {
-    st.all::<Invoice>()
+    st.all_by::<Invoice>("customer", customer)
         .into_iter()
         .filter(|i| {
-            i.customer == customer
-                && i.billing_reason == BillingReason::SubscriptionCycle
+            i.billing_reason == BillingReason::SubscriptionCycle
                 && i.status == InvStatus::Open
                 && i.attempt_count > 0
         })
@@ -1057,7 +1056,10 @@ pub(crate) fn cancel(run: &mut Run, id: &str, at_period_end: bool) -> Result<(),
             "the subscription already cancels at its period end",
         ));
     }
-    let end = period_end(&items_of(run.all::<SubscriptionItem>(), id));
+    let end = period_end(&items_of(
+        run.all_by::<SubscriptionItem>("subscription", id),
+        id,
+    ));
     let now = run.now();
     run.step(1, |st| {
         if at_period_end {
@@ -1101,9 +1103,9 @@ pub(crate) fn cancel(run: &mut Run, id: &str, at_period_end: bool) -> Result<(),
 /// uncollectible instead: A.3.)
 fn stop_drafts(st: &mut Step, sub: &str) {
     let drafts: Vec<String> = st
-        .all::<Invoice>()
+        .all_by::<Invoice>("subscription", sub)
         .into_iter()
-        .filter(|i| i.subscription.as_deref() == Some(sub) && i.status == InvStatus::Draft)
+        .filter(|i| i.status == InvStatus::Draft)
         .map(|i| i.id.clone())
         .collect();
     for draft in drafts {
@@ -1126,7 +1128,11 @@ pub(crate) fn end_at_period_end(run: &mut Run, sub: &str) -> Result<(), FlowErro
     if !s.cancel_at_period_end {
         return Err(FlowError::Stale("the subscription no longer cancels"));
     }
-    let end = period_end(&items_of(run.all::<SubscriptionItem>(), sub)).min(run.now());
+    let end = period_end(&items_of(
+        run.all_by::<SubscriptionItem>("subscription", sub),
+        sub,
+    ))
+    .min(run.now());
     run.step(1, |st| {
         stop_drafts(st, sub);
         st.update::<Subscription>(
@@ -1160,9 +1166,9 @@ pub(crate) fn update(run: &mut Run, id: &str, note: String) -> Result<(), FlowEr
 /// The customer's subscriptions that have not ended, in creation order: what deleting it
 /// ends. Read before its deletion's first step.
 pub(crate) fn to_end_with(run: &Run, customer: &str) -> Vec<Subscription> {
-    run.all::<Subscription>()
+    run.all_by::<Subscription>("customer", customer)
         .into_iter()
-        .filter(|s| s.customer == customer && !s.status.ended())
+        .filter(|s| !s.status.ended())
         .cloned()
         .collect()
 }
@@ -1171,9 +1177,9 @@ pub(crate) fn to_end_with(run: &Run, customer: &str) -> Vec<Subscription> {
 /// uncollectible, then it is canceled, or, incomplete, expires. Its open invoices stay open.
 pub(crate) fn end_with_customer(st: &mut Step, sub: &Subscription) {
     let drafts: Vec<String> = st
-        .all::<Invoice>()
+        .all_by::<Invoice>("subscription", &sub.id)
         .into_iter()
-        .filter(|i| i.subscription.as_deref() == Some(&sub.id) && i.status == InvStatus::Draft)
+        .filter(|i| i.status == InvStatus::Draft)
         .map(|i| i.id.clone())
         .collect();
     for draft in drafts {

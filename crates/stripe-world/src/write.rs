@@ -295,14 +295,10 @@ impl<'w> Step<'w> {
         new_id(self.rng(&format!("ids/{}", d.object)), d.prefix, 14)
     }
 
-    /// The current states of the scope's live objects of type `T`, in creation order.
-    pub(crate) fn all<T: Model>(&self) -> Vec<&T> {
-        self.world.truth.all_live::<T>(&self.scope)
-    }
-
-    /// The IDs of the scope's live objects of type `ty`.
-    pub(crate) fn live_ids(&self, ty: ObjectType) -> &[String] {
-        self.world.truth.live_ids(&self.scope, ty)
+    /// The current states of the scope's live objects of type `T` whose field `link` is
+    /// `owner`, in creation order (`Truth::live_owned`).
+    pub(crate) fn all_by<T: Model>(&self, link: &'static str, owner: &str) -> Vec<&T> {
+        self.world.truth.live_owned::<T>(&self.scope, link, owner)
     }
 
     /// The generator's rates in force.

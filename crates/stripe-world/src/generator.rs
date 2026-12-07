@@ -24,7 +24,7 @@ use crate::config::{AccountsConfig, Rates};
 use crate::flows::MAX_AMOUNT;
 use crate::flows::{CustomerChange, Flow, FlowError, FlowRun};
 use crate::id::AccountId;
-use crate::registry::{Model, ObjectKey, ObjectType};
+use crate::registry::{Model, ObjectType};
 use crate::rng::SimRng;
 use crate::tasks::{Slot, SlotKind};
 use crate::time::SimTime;
@@ -483,18 +483,7 @@ impl<'a> Pick<'a> {
     /// The live objects of type `T`, in the order of `Truth::live_ids`.
     fn states<T: Model>(&self) -> Vec<&'a T> {
         let truth: &'a Truth = self.truth;
-        truth
-            .live_ids(self.scope, T::TYPE)
-            .iter()
-            .filter_map(|id| {
-                let key = ObjectKey {
-                    scope: self.scope.clone(),
-                    ty: T::TYPE,
-                    id: id.clone(),
-                };
-                truth.live(&key).and_then(T::of)
-            })
-            .collect()
+        truth.live_states::<T>(self.scope)
     }
 
     /// A tag no earlier value from any source has: the source's mark and its next count.
