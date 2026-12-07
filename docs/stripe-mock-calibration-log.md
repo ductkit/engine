@@ -222,3 +222,16 @@ Side finding about the mock itself: with the spec's example config, 45 days of h
 Payloads for T.1 to T.4 were captured with the Stripe CLI at `Stripe-Version: 2026-11-18.endive` and saved under `crates/stripe-schema/fixtures/calibration/`.
 
 - T.3: the `customer.updated` sent before a customer's first pending item's `invoiceitem.created` has `previous_attributes: {"currency": null}` and the customer's `currency` `eur`: the change is the currency being set, as the mock assumed.
+
+## Audit fix wave (2026-12-07, Stripe CLI, test sandbox, `Stripe-Version: 2026-11-18.endive` unless said)
+
+Made for the fixes after the audit of the v2 mock. Rows T.9 to T.15.
+
+- T.9 (one-off invoice and pending items): a customer with one pending invoice item (eur 1200); `POST /v1/invoices -d customer=…` with no other parameter. The draft: `lines.total_count: 0`, `subtotal: 0`, `amount_due: 0`; the item stays pending (`invoice: null`). A one-off invoice does not take up pending items by default (the mock joined them: DIFFERS). The draft showed `auto_advance: false`, `period_start == period_end == created`, and `webhooks_delivered_at` equal to `created` (the sandbox has no webhook endpoint).
+- T.10 (mixed currencies): (a) a customer whose only pending invoice item is eur accepted a second invoice item in usd (200; the item has `currency: usd`). (b) A customer with an active eur subscription was refused a usd subscription: 400, message "You cannot combine currencies on a single customer. This customer has an active subscription, subscription schedule, discount, quote, or invoice item with currency eur."
+- T.11 (a draft follows its customer): after `POST /v1/customers/{id} -d name=…`, a retrieve of the customer's existing draft invoice showed the new `customer_name`. Whether an `invoice.updated` was sent was not read.
+- T.12 (always-empty expandable arrays): `expand[]=discounts` on an invoice retrieve: 200, `discounts: []`. `expand[]=account_tax_ids`: 200, `account_tax_ids: null`.
+- T.13 (bare `created`): `GET /v1/customers?created=1&limit=1`: 200, an empty list; a bare integer `created` is accepted and means equality.
+- T.14 (`cancel_at`): new subscription `cancel_at: null`. After `POST … -d cancel_at_period_end=true`: `cancel_at` equals the item's `current_period_end`, `canceled_at` is the time of the request, `cancel_at_period_end: true`. The same subscription read at `2025-02-24.acacia` shows the same `cancel_at` (and the top-level `current_period_end`). After `cancel_at_period_end=false`: `cancel_at: null` and `canceled_at: null`.
+- T.15 (renewal invoice period; test clock advanced past one monthly renewal, card pays): the renewal invoice (`billing_reason: subscription_cycle`) has `created` = the old period's end, `period_start` = the old period's start, `period_end` = the old period's end (the period just ended). The first invoice (`subscription_create`): `period_start == period_end == created`. Both paid invoices show `auto_advance: false`. The subscription after renewal: `status: active`, `latest_invoice` the renewal invoice, item period moved on by one month.
+- Not observed: a past-due subscription whose later invoice is paid (the sandbox's retry schedule ends dunning within the period); a Connect destination (the sandbox is not a Connect platform).
