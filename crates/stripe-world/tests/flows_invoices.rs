@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
-    Announce, CancellationReason, Charge, ChargeStatus, Customer, InpayStatus, InvStatus, Invoice,
-    InvoiceItem, InvoiceLineItem, InvoicePayment, NewLine, PaymentIntent, PiStatus, draft_invoice,
-    finalize, pay, queue, state, with_step,
+    Announce, CancellationReason, Charge, ChargeStatus, Customer, Finalized, InpayStatus,
+    InvStatus, Invoice, InvoiceItem, InvoiceLineItem, InvoicePayment, NewLine, PaymentIntent,
+    PiStatus, draft_invoice, finalize, mark_uncollectible, pay, queue, state, void, with_step,
 };
 use ductkit_stripe_world::{
     AccountId, Announced, ChangeKind, Entry, ExpandTree, Flow, FlowError, FlowRun, Found,
@@ -1343,23 +1343,102 @@ fn a_second_attempt_reuses_the_intent_with_a_new_charge() {
     assert_eq!(count, 1);
 }
 
-/// A deleted customer's draft stays a draft (A.3) and can still be finalized: numbered with
-/// the customer's last prefix, its customer email and name as taken at creation.
+/// A deleted customer's draft stays a draft (A.3) and can still be finalized: the number
+/// prefix, email and name come from the customer's last state. Its open invoice can be
+/// voided or marked uncollectible (see the unit tests of `payable` for paying).
 #[test]
-fn a_deleted_customer_s_draft_is_finalized_with_its_last_prefix() {
+fn a_deleted_customer_s_draft_is_finalized_from_its_last_state() {
     let mut w = world();
     let cus = customer(&mut w);
     let p = price(&mut w, 400, "usd");
     let prefix = latest!(w, Customer, &cus).invoice_prefix;
-    let inv = with_step(&mut w, |s| {
-        draft_invoice(s, &cus, None, "usd", vec![new_line(&p)], false)
+    let pending = item(&mut w, &cus, &p, 1);
+    let drafts: Vec<String> = (0..3)
+        .map(|_| {
+            with_step(&mut w, |s| {
+                draft_invoice(s, &cus, None, "usd", Vec::new(), false)
+            })
+        })
+        .collect();
+    // The customer changes after the drafts were made, then is deleted.
+    run(
+        &mut w,
+        Flow::UpdateCustomer {
+            id: cus.clone(),
+            change: ductkit_stripe_world::CustomerChange {
+                name: Some(Some("Jo Renamed".into())),
+                email: Some(Some("renamed@example.com".into())),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    // Each draft bills the pending item's amount through a joined line, so it is not zero.
+    with_step(&mut w, |s| {
+        let item = s.get::<InvoiceItem>(&pending).unwrap().clone();
+        for (i, d) in drafts.iter().enumerate() {
+            let line = InvoiceLineItem {
+                id: format!("il_test{i}"),
+                invoice: d.clone(),
+                amount: item.amount,
+                currency: "usd".into(),
+                description: None,
+                quantity: 1,
+                unit_amount: item.amount,
+                price: item.price.clone(),
+                subscription_item: None,
+                invoice_item: Some(item.id.clone()),
+                period_start: START,
+                period_end: START,
+            };
+            s.create(line.id.clone(), line, Announce::ByParent);
+            s.touch(
+                ObjectType::Invoice,
+                d,
+                Announce::Events(&["invoice.updated"]),
+            );
+        }
     });
     run(&mut w, Flow::DeleteCustomer { id: cus.clone() }).unwrap();
-    assert_eq!(latest!(w, Invoice, &inv).status, InvStatus::Draft);
-    with_step(&mut w, |s| finalize(s, &inv));
-    let open = latest!(w, Invoice, &inv);
-    assert_eq!(open.status, InvStatus::Open);
-    assert_eq!(open.number, Some(format!("{prefix}-0001")));
-    assert_eq!(open.customer_email.as_deref(), Some("jo@example.com"));
-    assert_eq!(open.customer_name.as_deref(), Some("Jo"));
+    for d in &drafts {
+        assert_eq!(latest!(w, Invoice, d).status, InvStatus::Draft);
+        let finalized = with_step(&mut w, |s| finalize(s, d));
+        assert_eq!(finalized, Finalized::Open);
+    }
+    for (n, d) in drafts.iter().enumerate() {
+        let open = latest!(w, Invoice, d);
+        assert_eq!(open.status, InvStatus::Open);
+        assert_eq!(open.number, Some(format!("{prefix}-{:04}", n + 1)));
+        assert_eq!(open.customer_email.as_deref(), Some("renamed@example.com"));
+        assert_eq!(open.customer_name.as_deref(), Some("Jo Renamed"));
+    }
+    // Voided and marked uncollectible, though the customer is deleted.
+    with_step(&mut w, |s| void(s, &drafts[0]));
+    with_step(&mut w, |s| mark_uncollectible(s, &drafts[1]));
+    assert_eq!(latest!(w, Invoice, &drafts[0]).status, InvStatus::Void);
+    assert_eq!(
+        latest!(w, Invoice, &drafts[1]).status,
+        InvStatus::Uncollectible
+    );
+    // Paying it is a bug in the caller, which must check first: no card is attached.
+    let third = drafts[2].clone();
+    let attached = w
+        .events()
+        .iter()
+        .filter(|e| e.ty == "payment_method.attached")
+        .count();
+    let paid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_step(&mut w, |s| pay(s, &third, Some(false)))
+    }));
+    assert!(
+        paid.is_err(),
+        "paying a deleted customer's invoice must panic"
+    );
+    assert_eq!(
+        w.events()
+            .iter()
+            .filter(|e| e.ty == "payment_method.attached")
+            .count(),
+        attached
+    );
 }

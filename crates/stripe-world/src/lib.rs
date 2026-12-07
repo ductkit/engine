@@ -110,7 +110,7 @@ pub mod testing {
         world.run_as(&scope, flow, None)
     }
 
-    pub use crate::flows::NewLine;
+    pub use crate::flows::{Finalized, NewLine};
 
     /// The invoice primitives of `flows::invoices`, for tests that need a state no flow
     /// leaves (a draft, an open invoice between attempts); each writes in `step`.
@@ -126,8 +126,8 @@ pub mod testing {
     }
 
     /// See `draft_invoice`.
-    pub fn finalize(step: &mut Step<'_>, invoice: &str) {
-        crate::flows::finalize(step, invoice);
+    pub fn finalize(step: &mut Step<'_>, invoice: &str) -> Finalized {
+        crate::flows::finalize(step, invoice)
     }
 
     /// See `draft_invoice`.

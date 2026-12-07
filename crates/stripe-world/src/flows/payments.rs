@@ -234,8 +234,11 @@ pub(crate) fn create_intent(
 /// `card_declined`, and the intent loses its payment method and names the card in
 /// `last_payment_error` (A.6).
 ///
-/// Panics if the intent is not live and `requires_payment_method`, or if `attach_card` is
-/// set and the intent has no customer.
+/// The caller must have checked that the intent's customer, if it has one, is live: a
+/// deleted customer pays nothing (see `invoices::payable`).
+///
+/// Panics if the intent is not live and `requires_payment_method`, if `attach_card` is set
+/// and the intent has no customer, or if its customer is not live.
 pub(crate) fn attempt_payment(
     step: &mut Step,
     intent: &str,
@@ -251,6 +254,12 @@ pub(crate) fn attempt_payment(
         "a payment attempt on {intent}, which is {:?}",
         pi.status
     );
+    if let Some(customer) = &pi.customer {
+        assert!(
+            step.get::<Customer>(customer).is_some(),
+            "a payment attempt on {intent}, whose customer {customer} is not live"
+        );
+    }
     let card = if attach_card {
         let customer = pi
             .customer
@@ -332,7 +341,13 @@ pub(crate) fn attempt_payment(
 
 /// The customer's attached card, attaching a new one (`payment_method.attached`) if it has
 /// none.
+///
+/// Panics if the customer is not live: a deleted customer gets no card.
 fn ensure_attached_card(step: &mut Step, customer: &str) -> String {
+    assert!(
+        step.get::<Customer>(customer).is_some(),
+        "attaching a card to {customer}, which is not live"
+    );
     match attached_card(step, customer) {
         Some(card) => card,
         None => new_card(step, Some(customer), PM_ATTACHED),

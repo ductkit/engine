@@ -24,9 +24,9 @@ pub use customers::CustomerChange;
 pub use invoices::InvoiceOutcome;
 // The invoice primitives, which the subscription flows will share; until then only the
 // `testing` module calls them from outside `invoices`.
-#[cfg(feature = "testing")]
-pub use invoices::NewLine;
 pub(crate) use invoices::claims as invoice_claims;
+#[cfg(feature = "testing")]
+pub use invoices::{Finalized, NewLine};
 #[cfg(feature = "testing")]
 pub(crate) use invoices::{draft_invoice, finalize, mark_uncollectible, pay, void};
 pub(crate) use payments::{MAX_AMOUNT, claims as payment_claims};

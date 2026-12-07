@@ -127,7 +127,7 @@ pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
                 tag: Tag::Assumed(
                     "A.12 recorded a zero-total invoice paid directly when finalized \
                      (invoice.updated, invoice.paid, invoice.payment_succeeded, no payment \
-                     objects); the place of invoice.finalized was not recorded",
+                     objects); whether invoice.finalized is sent, and where, was not recorded",
                 ),
             }],
         },
@@ -293,12 +293,22 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "one_off_invoice",
-            what: "a deleted customer's draft can still be finalized: its number uses the \
-                   customer's last invoice prefix, and the customer email and name taken at \
-                   creation stay",
+            what: "a deleted customer's draft can still be finalized, its number prefix, \
+                   email and name taken from the customer's last state; its open invoices can \
+                   be voided or marked uncollectible but not paid: a request to pay one is \
+                   refused and a queued attempt is dropped, and no card is attached to a \
+                   deleted customer",
             tag: Tag::Assumed(
-                "A.3 saw a hand-made draft stay a draft when its customer was deleted; \
-                 finalizing it was not tried",
+                "A.3 recorded only that a hand-made draft stays a draft when its customer is \
+                 deleted; finalizing or paying it was not tried",
+            ),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "an invoice's customer email and name follow the customer until it is \
+                   finalized, then are frozen",
+            tag: Tag::Documented(
+                "https://docs.stripe.com/api/invoices/object#invoice_object-customer_email",
             ),
         },
         Claim {
@@ -471,20 +481,29 @@ pub(crate) fn draft_invoice(
     id
 }
 
-/// Draft to open: numbers the invoice, refreshes the customer's email and name (kept as
-/// they were if the customer is deleted), creates its payment intent
-/// (`payment_intent.created`) and an open invoice payment, announced by the invoice (B.11).
-/// A zero-amount invoice is paid instead, with no payment objects (A.12): it is never open.
-/// Queues `WebhooksDelivered` 5 s later.
+/// What finalizing left: an open invoice to pay, or a zero-amount invoice already paid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Finalized {
+    Open,
+    Paid,
+}
+
+/// Draft to open: numbers the invoice, copies the customer's email and name, which are
+/// frozen from then on (they follow the customer while a draft: Stripe's API reference),
+/// creates its payment intent (`payment_intent.created`) and an open invoice payment,
+/// announced by the invoice (B.11). A zero-amount invoice is paid instead, with no payment
+/// objects (A.12): it is never open, and the caller must not `pay` it, which the result
+/// says. A deleted customer's draft is finalized too, the prefix, email and name taken from
+/// the customer's last state (see `claims`). Queues `WebhooksDelivered` 5 s later.
 ///
 /// Panics if the invoice is not a live draft, or its customer never existed.
-pub(crate) fn finalize(step: &mut Step, invoice: &str) {
+pub(crate) fn finalize(step: &mut Step, invoice: &str) -> Finalized {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Draft, "finalizing {invoice}");
     let total = subtotal(step, invoice);
     let number = next_number(step, &inv.customer);
     let copies = step
-        .get::<Customer>(&inv.customer)
+        .last::<Customer>(&inv.customer)
         .map(|c| (c.email.clone(), c.name.clone()));
     let now = step.now();
     // The invoice is written before its intent and payment: an event of this step still
@@ -534,6 +553,39 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) {
         step.create(id, payment, Announce::ByParent);
     }
     queue_webhooks_delivered(step, invoice);
+    if total == 0 {
+        Finalized::Paid
+    } else {
+        Finalized::Open
+    }
+}
+
+/// Whether the open invoice may be paid now: its customer is live. A deleted customer pays
+/// nothing (see `claims`): `Refused` before any write, for a request; a queued task maps it
+/// with `when_queued`, so the queue drops it. Every caller of `pay` checks this first.
+// The subscription flows' collect and retry steps call these (Task 19); until then only the
+// unit tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn payable(run: &Run, invoice: &str) -> Result<(), FlowError> {
+    let inv = run.live::<Invoice>(invoice)?;
+    if inv.status != InvStatus::Open {
+        return Err(FlowError::Refused("the invoice is not open"));
+    }
+    match run.live::<Customer>(&inv.customer) {
+        Ok(_) => Ok(()),
+        Err(FlowError::Deleted(_)) => Err(FlowError::Refused("the invoice's customer is deleted")),
+        Err(e) => Err(e),
+    }
+}
+
+/// A refusal met by a queued task: the world moved on since it was queued, so the task is
+/// `Stale`, which the queue drops.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn when_queued(e: FlowError) -> FlowError {
+    match e {
+        FlowError::Refused(why) => FlowError::Stale(why),
+        other => other,
+    }
 }
 
 /// One attempt to pay an open invoice; whether it is paid. The customer pays with its
@@ -543,11 +595,19 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) {
 /// (`invoice_payment.paid`) and `WebhooksDelivered` is queued 5 s later. `fail: None` draws
 /// from `payment_failure_probability`, on the stream of the calling flow.
 ///
-/// Panics if the invoice is not live and open, or has no open invoice payment (an open
-/// invoice always has one: a zero-amount invoice is paid when finalized).
+/// The caller must have checked `payable` before its first write: the customer is live.
+///
+/// Panics if the invoice is not live and open, its customer is not live, or it has no open
+/// invoice payment (an open invoice always has one: a zero-amount invoice is paid when
+/// finalized).
 pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Open, "paying {invoice}");
+    assert!(
+        step.get::<Customer>(&inv.customer).is_some(),
+        "paying {invoice}, whose customer {} is not live: check `payable` first",
+        inv.customer
+    );
     let now = step.now();
     let payment = payments_of(step, invoice)
         .into_iter()
@@ -572,7 +632,7 @@ pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
     attempt.succeeded
 }
 
-/// Open (or uncollectible) to void. Cancels the intent of each of its payments that is not
+/// Open (or uncollectible) to void, whether or not its customer is live. Cancels the intent of each of its payments that is not
 /// paid (`payment_intent.canceled`); the invoice payments stay open (A.11).
 ///
 /// Panics if the invoice is not live, or neither open nor uncollectible.
@@ -610,7 +670,8 @@ pub(crate) fn void(step: &mut Step, invoice: &str) {
     );
 }
 
-/// Open to uncollectible; its invoice payment and intent stay open (A.11).
+/// Open to uncollectible, whether or not its customer is live; its invoice payment and
+/// intent stay open (A.11).
 ///
 /// Panics if the invoice is not live and open.
 pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
@@ -1045,15 +1106,24 @@ pub(crate) fn one_off_invoice(
         return Ok(());
     }
     // Pending items join at finalization, after the invoice's own lines (see `claims`).
-    run.step(FINALIZE, |s| {
+    let finalized = run.step(FINALIZE, |s| {
         if joins {
             join_pending(s, &invoice);
         }
-        finalize(s, &invoice);
+        finalize(s, &invoice)
     });
+    // The prediction above decided the refusals; `finalize` decides the rest.
+    debug_assert_eq!(
+        finalized == Finalized::Paid,
+        zero,
+        "{invoice}: predicted zero {zero}"
+    );
+    if finalized == Finalized::Paid {
+        // Finalizing paid a zero-amount invoice: no outcome asks for an open one any more.
+        debug_assert_eq!(outcome, InvoiceOutcome::Paid);
+        return Ok(());
+    }
     match outcome {
-        // Finalizing paid a zero-amount invoice.
-        InvoiceOutcome::Paid if zero => {}
         InvoiceOutcome::Paid => {
             let paid = run.step(PAY, |s| pay(s, &invoice, Some(false)));
             debug_assert!(paid);
@@ -1101,4 +1171,189 @@ pub(crate) fn webhooks_delivered(run: &mut Run, invoice: &str) -> Result<(), Flo
         s.update::<Invoice>(invoice, |i| i.webhooks_delivered_at = Some(now), DELIVERED)
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Rates, WorldConfig};
+    use crate::id::AccountId;
+    use crate::truth::Cause;
+    use crate::world::World;
+
+    fn world() -> World {
+        World::new(WorldConfig {
+            seed: 7,
+            start: SimTime(1_767_225_600_000),
+            silent_changes: true,
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            nested_list_page_size: 10,
+            rates: Rates::default(),
+            history: None,
+        })
+    }
+
+    fn created(w: &mut World, flow: Flow, ty: ObjectType) -> String {
+        let scope = w.platform().clone();
+        let run = w.run(&scope, flow).unwrap();
+        run.created.iter().find(|k| k.ty == ty).unwrap().id.clone()
+    }
+
+    /// An open invoice of a customer that is then deleted.
+    fn open_invoice_of_a_deleted_customer(w: &mut World) -> String {
+        let customer = created(
+            w,
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+            ObjectType::Customer,
+        );
+        let product = created(
+            w,
+            Flow::CreateProduct { name: "P".into() },
+            ObjectType::Product,
+        );
+        let price = created(
+            w,
+            Flow::CreatePrice {
+                product,
+                unit_amount: 500,
+                currency: "usd".into(),
+                recurring: None,
+            },
+            ObjectType::Price,
+        );
+        created(
+            w,
+            Flow::CreateInvoiceItem {
+                customer: customer.clone(),
+                price,
+                quantity: 1,
+            },
+            ObjectType::InvoiceItem,
+        );
+        let scope = w.platform().clone();
+        let cause = Cause {
+            flow: "test",
+            run: 0,
+            step: 0,
+            origin: Origin::Request,
+        };
+        let invoice = w.step(&scope, cause, None, |s| {
+            let invoice = draft_invoice(s, &customer, None, "usd", Vec::new(), true);
+            assert_eq!(finalize(s, &invoice), Finalized::Open);
+            invoice
+        });
+        let scope = w.platform().clone();
+        w.run(&scope, Flow::DeleteCustomer { id: customer })
+            .unwrap();
+        invoice
+    }
+
+    /// A direct run, as a flow or a queued task would make one.
+    fn run_of(w: &mut World) -> Run<'_> {
+        let scope = w.platform().clone();
+        Run {
+            world: w,
+            scope,
+            decl: &ONE_OFF_INVOICE,
+            cause_flow: "test",
+            run: 1,
+            first_step: 0,
+            origin: None,
+            requests: false,
+            last_request: None,
+            taken: Vec::new(),
+        }
+    }
+
+    /// A deleted customer's open invoice is not payable: a request is refused, a queued task
+    /// is stale (which the queue drops), and nothing is written.
+    #[test]
+    fn a_deleted_customer_s_open_invoice_is_not_payable() {
+        let mut w = world();
+        let invoice = open_invoice_of_a_deleted_customer(&mut w);
+        let before = (w.truth_len(), w.events().len());
+        let run = run_of(&mut w);
+        let refused = payable(&run, &invoice);
+        assert_eq!(
+            refused,
+            Err(FlowError::Refused("the invoice's customer is deleted"))
+        );
+        assert_eq!(
+            refused.map_err(when_queued),
+            Err(FlowError::Stale("the invoice's customer is deleted"))
+        );
+        drop(run);
+        assert_eq!((w.truth_len(), w.events().len()), before);
+    }
+
+    #[test]
+    fn a_live_customer_s_open_invoice_is_payable_and_others_are_not() {
+        let mut w = world();
+        let customer = created(
+            &mut w,
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+            ObjectType::Customer,
+        );
+        let product = created(
+            &mut w,
+            Flow::CreateProduct { name: "P".into() },
+            ObjectType::Product,
+        );
+        let price = created(
+            &mut w,
+            Flow::CreatePrice {
+                product,
+                unit_amount: 500,
+                currency: "usd".into(),
+                recurring: None,
+            },
+            ObjectType::Price,
+        );
+        let scope = w.platform().clone();
+        let paid = created(
+            &mut w,
+            Flow::OneOffInvoice {
+                customer: customer.clone(),
+                lines: vec![(price.clone(), 1)],
+                outcome: Some(InvoiceOutcome::Paid),
+            },
+            ObjectType::Invoice,
+        );
+        created(
+            &mut w,
+            Flow::CreateInvoiceItem {
+                customer: customer.clone(),
+                price,
+                quantity: 1,
+            },
+            ObjectType::InvoiceItem,
+        );
+        let cause = Cause {
+            flow: "test",
+            run: 0,
+            step: 0,
+            origin: Origin::Request,
+        };
+        let open = w.step(&scope, cause, None, |s| {
+            let invoice = draft_invoice(s, &customer, None, "usd", Vec::new(), true);
+            finalize(s, &invoice);
+            invoice
+        });
+        let run = run_of(&mut w);
+        assert_eq!(payable(&run, &open), Ok(()));
+        assert_eq!(
+            payable(&run, &paid),
+            Err(FlowError::Refused("the invoice is not open"))
+        );
+        assert!(matches!(
+            payable(&run, "in_none"),
+            Err(FlowError::NoSuchObject(_))
+        ));
+    }
 }
