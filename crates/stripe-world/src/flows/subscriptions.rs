@@ -401,8 +401,11 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "retry_payment",
             what: "with several failed invoices, a successful retry clears delinquent only \
-                   when the customer has no other open invoice whose collection failed, and \
-                   makes the subscription active only when it has no other such invoice",
+                   when the customer has no other open renewal invoice whose collection \
+                   failed, and makes the subscription active only when it has no other such \
+                   invoice; a declined first invoice of an incomplete subscription made the \
+                   customer neither delinquent nor its subscription past due, and does not \
+                   count",
             tag: Tag::Assumed("A.7 recorded one failed invoice"),
         },
         Claim {
@@ -840,11 +843,18 @@ pub(crate) fn collect(run: &mut Run, invoice: &str) -> Result<(), FlowError> {
     Ok(())
 }
 
-/// The customer's open invoices whose collection failed (attempted, still open).
+/// The customer's open renewal invoices whose collection failed (attempted, still open):
+/// the invoices that made it delinquent and their subscription past due. A declined first
+/// invoice of an incomplete subscription is not one: it set neither.
 fn failed_invoices(st: &Step, customer: &str) -> Vec<Invoice> {
     st.all::<Invoice>()
         .into_iter()
-        .filter(|i| i.customer == customer && i.status == InvStatus::Open && i.attempt_count > 0)
+        .filter(|i| {
+            i.customer == customer
+                && i.billing_reason == BillingReason::SubscriptionCycle
+                && i.status == InvStatus::Open
+                && i.attempt_count > 0
+        })
         .cloned()
         .collect()
 }
@@ -872,7 +882,7 @@ pub(crate) fn retry_payment(run: &mut Run, invoice: &str, attempt: u32) -> Resul
         if pay_as(st, invoice, None, PayEvents::Updated) {
             // Recovery clears what no other failed invoice still holds (see `claims`).
             let failed = failed_invoices(st, &inv.customer);
-            if failed.iter().all(|i| i.customer != inv.customer) {
+            if failed.is_empty() {
                 st.update::<Customer>(&inv.customer, |c| c.delinquent = false, CUSTOMER_UPDATED);
             }
             if failed

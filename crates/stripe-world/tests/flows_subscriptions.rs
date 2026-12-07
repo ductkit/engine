@@ -1425,6 +1425,44 @@ fn a_recovery_leaves_the_customer_delinquent_while_another_subscription_is_in_du
     assert!(!latest!(w, Customer, &cus).delinquent);
 }
 
+/// A declined first invoice of an incomplete subscription never made the customer
+/// delinquent, so it does not hold the flag back: when another subscription's renewal
+/// recovers, `delinquent` is cleared while the incomplete subscription is still open, and
+/// stays clear after it expires.
+#[test]
+fn an_incomplete_subscription_s_first_invoice_does_not_keep_the_customer_delinquent() {
+    let mut w = failing_world(vec![DAY]);
+    let (cus, a) = paid_subscription(&mut w);
+    let collected = day(2026, 2, 1).plus(HOUR);
+    w.advance_to(collected).unwrap();
+    assert_eq!(sub(&w, &a).status, SubStatus::PastDue);
+    assert!(latest!(w, Customer, &cus).delinquent);
+    // B's first payment is declined: it is incomplete, its first invoice open and attempted.
+    w.advance_to(collected.plus(11 * HOUR)).unwrap();
+    let price = monthly(&mut w, 700);
+    let b = one(
+        &start(&mut w, &cus, &[(&price, 1)], Some(true)).created,
+        ObjectType::Subscription,
+    );
+    assert_eq!(sub(&w, &b).status, SubStatus::Incomplete);
+    let first = invoices_of(&w, &b)[0].clone();
+    assert_eq!((first.status, first.attempt_count), (InvStatus::Open, 1));
+    w.set_rates(Rates {
+        payment_failure_probability: 0.0,
+        retry_schedule: vec![DAY],
+        ..Rates::default()
+    });
+    // A's retry, a day after its collection, is paid while B is still incomplete.
+    w.advance_to(collected.plus(DAY)).unwrap();
+    assert_eq!(sub(&w, &a).status, SubStatus::Active);
+    assert_eq!(sub(&w, &b).status, SubStatus::Incomplete);
+    assert!(!latest!(w, Customer, &cus).delinquent);
+    // B expires; the flag stays clear.
+    w.advance_to(collected.plus(2 * DAY)).unwrap();
+    assert_eq!(sub(&w, &b).status, SubStatus::IncompleteExpired);
+    assert!(!latest!(w, Customer, &cus).delinquent);
+}
+
 /// One subscription with two failed renewals: the older one's recovery leaves it past due;
 /// the newer one's makes it active.
 #[test]
