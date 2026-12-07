@@ -81,10 +81,16 @@ struct OwnerKey {
 /// An object's owners: `(link, owner)` pairs.
 type Owners = Vec<(&'static str, String)>;
 
-fn owned(state: &Object) -> Owners {
+fn owned(ty: ObjectType, state: &Object) -> Owners {
     owners(state)
         .into_iter()
-        .map(|(link, owner)| (link, owner.to_owned()))
+        .map(|(link, owner)| {
+            debug_assert!(
+                indexed(ty, link),
+                "owners gives {link} for a type INDEXED does not list it for"
+            );
+            (link, owner.to_owned())
+        })
         .collect()
 }
 
@@ -379,12 +385,12 @@ impl Truth {
             ChangeKind::Created => Owners::new(),
             ChangeKind::Updated | ChangeKind::Deleted => self
                 .latest(&key)
-                .map(|e| owned(&e.state))
+                .map(|e| owned(key.ty, &e.state))
                 .unwrap_or_default(),
         };
         let after = match kind {
             ChangeKind::Deleted => Owners::new(),
-            ChangeKind::Created | ChangeKind::Updated => owned(&state),
+            ChangeKind::Created | ChangeKind::Updated => owned(key.ty, &state),
         };
         let history = self.history.entry(key.clone()).or_default();
         let version = history.last().map_or(1, |&(_, v, _)| v + 1);
@@ -405,19 +411,25 @@ impl Truth {
     }
 }
 
+/// The `(type, link)` pairs `owners` produces: the one list `live_owned` accepts. `owned`
+/// asserts (in debug and test builds) that `owners` produces no other, and
+/// `live_owned_is_all_live_filtered_by_its_owner` that it produces each of these.
+const INDEXED: &[(ObjectType, &str)] = &[
+    (ObjectType::InvoiceLineItem, "invoice"),
+    (ObjectType::InvoicePayment, "invoice"),
+    (ObjectType::Invoice, "customer"),
+    (ObjectType::Invoice, "subscription"),
+    (ObjectType::InvoiceItem, "customer"),
+    (ObjectType::InvoiceItem, "invoice"),
+    (ObjectType::SubscriptionItem, "subscription"),
+    (ObjectType::PaymentIntent, "invoice"),
+    (ObjectType::Subscription, "customer"),
+    (ObjectType::PaymentMethod, "customer"),
+];
+
 /// Whether `owners` indexes objects of `ty` by `link`.
 fn indexed(ty: ObjectType, link: &str) -> bool {
-    matches!(
-        (ty, link),
-        (ObjectType::InvoiceLineItem, "invoice")
-            | (ObjectType::InvoicePayment, "invoice")
-            | (ObjectType::Invoice, "customer" | "subscription")
-            | (ObjectType::InvoiceItem, "customer" | "invoice")
-            | (ObjectType::SubscriptionItem, "subscription")
-            | (ObjectType::PaymentIntent, "invoice")
-            | (ObjectType::Subscription, "customer")
-            | (ObjectType::PaymentMethod, "customer")
-    )
+    INDEXED.contains(&(ty, link))
 }
 
 #[cfg(test)]
@@ -474,14 +486,14 @@ mod tests {
             let mut checked = 0;
             let mut seen = std::collections::BTreeSet::new();
             for o in &all {
-                for (l, owner) in owned(&(*o).clone().into()) {
+                for (l, owner) in owned(T::TYPE, &(*o).clone().into()) {
                     if l != link || !seen.insert(owner.clone()) {
                         continue;
                     }
                     let want: Vec<Object> = all
                         .iter()
                         .map(|&x| x.clone().into())
-                        .filter(|x: &Object| owned(x).contains(&(link, owner.clone())))
+                        .filter(|x: &Object| owned(T::TYPE, x).contains(&(link, owner.clone())))
                         .collect();
                     let got: Vec<Object> = t
                         .live_owned::<T>(scope, link, &owner)
@@ -494,20 +506,71 @@ mod tests {
             }
             checked
         }
-        let mut checked = 0;
+        // Owners checked per `INDEXED` pair, over every scope: each pair is checked, and
+        // each one checked is in `INDEXED`.
+        let mut checked: BTreeMap<(ObjectType, &str), usize> = BTreeMap::new();
         for (scope, _) in w.scopes() {
             let t = &w.truth;
-            checked += check::<InvoiceLineItem>(t, &scope, "invoice");
-            checked += check::<InvoicePayment>(t, &scope, "invoice");
-            checked += check::<Invoice>(t, &scope, "customer");
-            checked += check::<Invoice>(t, &scope, "subscription");
-            checked += check::<InvoiceItem>(t, &scope, "customer");
-            checked += check::<InvoiceItem>(t, &scope, "invoice");
-            checked += check::<SubscriptionItem>(t, &scope, "subscription");
-            checked += check::<PaymentIntent>(t, &scope, "invoice");
-            checked += check::<Subscription>(t, &scope, "customer");
-            checked += check::<PaymentMethod>(t, &scope, "customer");
+            let mut add = |ty: ObjectType, link: &'static str, n: usize| {
+                *checked.entry((ty, link)).or_default() += n;
+            };
+            add(
+                ObjectType::InvoiceLineItem,
+                "invoice",
+                check::<InvoiceLineItem>(t, &scope, "invoice"),
+            );
+            add(
+                ObjectType::InvoicePayment,
+                "invoice",
+                check::<InvoicePayment>(t, &scope, "invoice"),
+            );
+            add(
+                ObjectType::Invoice,
+                "customer",
+                check::<Invoice>(t, &scope, "customer"),
+            );
+            add(
+                ObjectType::Invoice,
+                "subscription",
+                check::<Invoice>(t, &scope, "subscription"),
+            );
+            add(
+                ObjectType::InvoiceItem,
+                "customer",
+                check::<InvoiceItem>(t, &scope, "customer"),
+            );
+            add(
+                ObjectType::InvoiceItem,
+                "invoice",
+                check::<InvoiceItem>(t, &scope, "invoice"),
+            );
+            add(
+                ObjectType::SubscriptionItem,
+                "subscription",
+                check::<SubscriptionItem>(t, &scope, "subscription"),
+            );
+            add(
+                ObjectType::PaymentIntent,
+                "invoice",
+                check::<PaymentIntent>(t, &scope, "invoice"),
+            );
+            add(
+                ObjectType::Subscription,
+                "customer",
+                check::<Subscription>(t, &scope, "customer"),
+            );
+            add(
+                ObjectType::PaymentMethod,
+                "customer",
+                check::<PaymentMethod>(t, &scope, "customer"),
+            );
         }
-        assert!(checked > 100, "only {checked} owners checked");
+        let pairs: Vec<(ObjectType, &str)> = checked.keys().copied().collect();
+        let mut indexed = INDEXED.to_vec();
+        indexed.sort();
+        assert_eq!(pairs, indexed);
+        for (pair, n) in &checked {
+            assert!(*n > 0, "no owner of {pair:?} checked");
+        }
     }
 }
