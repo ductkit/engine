@@ -23,9 +23,9 @@ pub use config::{
 pub use delivery::{AttemptOutcome, DeliveryRecord, verify_signature};
 pub use ductkit_stripe_schema::ApiVersion;
 pub use ductkit_stripe_world::{
-    AccountId, AccountsConfig, Cause, ChangeKind, CheckoutMode, Claim, ClockError, Distribution,
-    Flow, FlowError, FlowRun, HistoryConfig, Interval, InvoiceOutcome, ObjectKey, ObjectType,
-    Origin, Rates, Recurring, SimTime, StepRecord, Tag,
+    AccountId, AccountsConfig, Cause, ChangeKind, CheckoutMode, Claim, ClockError, CustomerChange,
+    Distribution, Flow, FlowError, FlowRun, HistoryConfig, Interval, InvoiceOutcome, ObjectKey,
+    ObjectType, Origin, Rates, Recurring, SimTime, StepRecord, Tag,
 };
 pub use events::{EventInfo, thin_event_types};
 pub use faults::{
