@@ -413,7 +413,7 @@ async fn v1_account_can_be_stale() {
     let m = mock(c).await;
     let leaving = m.accounts()[1].id.clone();
     m.step(PAST_LAG).await.unwrap();
-    let joined = m.connect_account();
+    let joined = m.connect_account().unwrap();
     let connected_at = truth_len(&m) as u64;
     let mine = customer_in(&m, &joined, "mine@example.com");
     m.disconnect_account(&leaving).unwrap();
@@ -617,7 +617,7 @@ async fn pagination_write_on_a_sub_list_runs_the_flow_of_its_listed_type() {
     )
     .unwrap();
     let refund = first_of(ObjectType::Refund);
-    let account = m.connect_account();
+    let account = m.connect_account().unwrap();
     m.update_faults(|f| f.api.pagination_writes = 1.0).unwrap();
     for (path, flows) in [
         (

@@ -198,7 +198,7 @@ async fn state_equals_the_api_for_every_object() {
     c.accounts.initial = 2;
     let m = mock(c).await;
     m.step(Duration::from_secs(2 * 3600)).await.unwrap();
-    let gone = m.connect_account();
+    let gone = m.connect_account().unwrap();
     m.step(Duration::from_secs(3600)).await.unwrap();
     m.disconnect_account(&gone).unwrap();
     let mut scopes_seen = BTreeSet::new();

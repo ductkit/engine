@@ -7,6 +7,7 @@
 //! (a caller's timeout, a `select!`), a guard puts the attempt back as due, with its number
 //! and body, and logs nothing for it: the next advance sends it again.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,19 +27,30 @@ const MIN_WAIT: Duration = Duration::from_millis(1);
 
 /// Moves the clock to `target(now)`, interleaving the world's activity with the attempts
 /// that fall due on the way; returns once every attempt due by then has been sent and
-/// logged. One advance runs at a time. `anchor`: map real time to where the clock ended
-/// (wall mode; a `step` jumped it ahead).
+/// logged. One advance runs at a time: it takes the stepping turn, which `settle` and
+/// `resume` take too. `by_handle`: a handle's `step` or `advance_to`, which ends a settled
+/// state (`crate::settle`) once its target is valid, and maps real time to where the clock
+/// ended (wall mode; the step jumped it ahead); the wall-mode driver does neither.
 pub(crate) async fn advance(
     shared: &Shared,
     target: impl FnOnce(SimTime) -> SimTime,
-    anchor: bool,
+    by_handle: bool,
 ) -> Result<(), MockError> {
     shared.check_driver()?;
     let _turn = shared.stepping.lock().await;
     // The driver may have died while this call waited for its turn.
     shared.check_driver()?;
+    advance_turn(shared, target, by_handle).await
+}
+
+/// `advance`, for a caller that holds the stepping turn already (`settle`).
+pub(crate) async fn advance_turn(
+    shared: &Shared,
+    target: impl FnOnce(SimTime) -> SimTime,
+    by_handle: bool,
+) -> Result<(), MockError> {
     let t = {
-        let sim = shared.lock();
+        let mut sim = shared.lock();
         let now = sim.world.now();
         let t = target(now);
         if t < now {
@@ -46,6 +58,9 @@ pub(crate) async fn advance(
         }
         if t > sim.world.time_limit() {
             return Err(ClockError::TooFar { now, target: t }.into());
+        }
+        if by_handle {
+            sim.settle.end_by_step();
         }
         t
     };
@@ -64,7 +79,7 @@ pub(crate) async fn advance(
                     break Some(a);
                 }
                 if now >= t {
-                    if anchor {
+                    if by_handle {
                         clock.anchor(now);
                     }
                     break None;
@@ -89,6 +104,42 @@ pub(crate) async fn advance(
         let attempt = out.attempt.as_ref().expect("just set");
         validate(shared, attempt);
         let outcome = sender::send(&shared.client, attempt).await;
+        out.record(outcome);
+    }
+}
+
+/// `settle`'s final pass (module doc of `delivery`): sends every pending delivery's next
+/// attempt now, one at a time with the world lock released, until nothing is pending; a
+/// failure gives the delivery up. A destination whose attempt got no answer (a connection
+/// failure or a timeout, `status: None`) is sent nothing more in the pass: its remaining
+/// deliveries are given up without a request. The caller holds the stepping turn. Returns the
+/// number of attempts sent.
+pub(crate) async fn settle_pass(shared: &Shared) -> u64 {
+    let mut dead = BTreeSet::new();
+    let mut sent = 0;
+    loop {
+        let attempt = {
+            let mut guard = shared.lock();
+            let Sim {
+                world, delivery, ..
+            } = &mut *guard;
+            let now = world.now();
+            delivery.settle_next(world, now, &dead)
+        };
+        let Some(attempt) = attempt else {
+            return sent;
+        };
+        let out = OutAttempt {
+            shared,
+            attempt: Some(attempt),
+        };
+        let attempt = out.attempt.as_ref().expect("just set");
+        validate(shared, attempt);
+        let outcome = sender::send(&shared.client, attempt).await;
+        if let AttemptOutcome::Failed { status: None, .. } = outcome {
+            dead.insert(attempt.key.rank);
+        }
+        sent += 1;
         out.record(outcome);
     }
 }

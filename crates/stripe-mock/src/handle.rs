@@ -24,6 +24,7 @@ use crate::events::EventInfo;
 use crate::faults::event_visibility::EventIndex;
 use crate::faults::transport::{self, Conn};
 use crate::faults::{DestinationStatus, FaultRecord, Faults, FaultsConfig};
+use crate::settle::{self, SettleReport, SettleState};
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{ClockMode, Config, MockError};
 
@@ -53,8 +54,8 @@ pub(crate) struct Shared {
     pub(crate) failures: Mutex<Vec<String>>,
     /// Sends webhook attempts.
     pub(crate) client: reqwest::Client,
-    /// Held by the one `step` or `advance_to` running: they release the world lock while
-    /// sending, and must not interleave.
+    /// Held by the one `step`, `advance_to`, `settle`, `resume` or wall-driver advance
+    /// running: they release the world lock while sending, and must not interleave.
     pub(crate) stepping: tokio::sync::Mutex<()>,
     /// Wakes the wall-mode delivery driver after a handle call changed what is due.
     pub(crate) wake: tokio::sync::Notify,
@@ -63,14 +64,18 @@ pub(crate) struct Shared {
     pub(crate) driver_failure: Mutex<Option<String>>,
 }
 
-/// The world, its clock, the truth subscribers, webhook delivery and the events' stored
-/// visibility and order, behind one lock.
+/// The world, its clock, the truth subscribers, webhook delivery, the events' stored
+/// visibility and order, and the settle state, behind one lock.
 pub(crate) struct Sim {
     pub(crate) world: World,
     pub(crate) clock: Clock,
     pub(crate) subscribers: Subscribers,
     pub(crate) delivery: Delivery,
     pub(crate) events: EventIndex,
+    /// Where the mock stands with respect to `settle` (`settle.rs`).
+    pub(crate) settle: SettleState,
+    /// What the last `settle` did.
+    pub(crate) last_settle: Option<SettleReport>,
 }
 
 /// The locked world. Whatever was written while it was held is published to the truth
@@ -154,6 +159,8 @@ impl Shared {
                 subscribers: Subscribers::default(),
                 delivery,
                 events: EventIndex::new(config.seed),
+                settle: SettleState::Running,
+                last_settle: None,
             }),
             keys: config.api.keys.clone(),
             api_version: config.api_version,
@@ -324,13 +331,15 @@ impl MockStripe {
 
     /// Moves the clock ahead by `d`, running everything due on the way: world tasks, and
     /// webhook attempts, each at its due time. Returns once every attempt due by then has
-    /// been sent and its outcome logged.
+    /// been sent and its outcome logged. After `settle` it ends the settled state and leaves
+    /// activity off: nothing is generated and scheduled tasks stay frozen until `resume`.
     pub async fn step(&self, d: Duration) -> Result<(), MockError> {
         delivery::advance(&self.shared, |now| now.plus(d), true).await
     }
 
-    /// Moves the clock to `t`, running everything due on the way, as `step` does. Earlier
-    /// than now is an error; now sends the attempts due now.
+    /// Moves the clock to `t`, running everything due on the way, as `step` does (a settled
+    /// state ends the same way). Earlier than now is an error; now sends the attempts due
+    /// now.
     pub async fn advance_to(&self, t: SimTime) -> Result<(), MockError> {
         delivery::advance(&self.shared, |_| t, true).await
     }
@@ -342,20 +351,59 @@ impl MockStripe {
 
     /// Connects a new account now: its account object is written in the platform's scope,
     /// `account.application.authorized` is emitted in its own, and its generator runs at the
-    /// config's rates from now. Its ID is new, never a disconnected account's.
-    pub fn connect_account(&self) -> AccountId {
-        let id = self.shared.lock().world.connect_account();
+    /// config's rates from now. Its ID is new, never a disconnected account's. Refused with
+    /// `MockError::Settled` while settling or settled.
+    pub fn connect_account(&self) -> Result<AccountId, MockError> {
+        let mut sim = self.shared.lock();
+        sim.settle.refuse_activity()?;
+        let id = sim.world.connect_account();
+        drop(sim);
         self.shared.wake.notify_one();
-        id
+        Ok(id)
+    }
+
+    /// Brings the mock to a quiet, fully visible state (spec 11.2; `settle.rs` has the
+    /// algorithm): activity off, then simulated time moves forward until every pending
+    /// fill-in has run, every event is listed, every read equals the truth even when stale,
+    /// and every webhook delivery has been delivered or given up (logged
+    /// `AttemptOutcome::AbandonedAtSettle`; `last_settle` counts them). Returns `Ok` when
+    /// settled, deliveries given up included; settled already, it does nothing. Waits for a
+    /// running `step`, `advance_to` or `settle`. `MockError::Driver` once the wall-mode
+    /// driver has died.
+    pub async fn settle(&self) -> Result<(), MockError> {
+        settle::settle(&self.shared).await
+    }
+
+    /// Turns activity back on after `settle`, whether still settled or stepped since: the
+    /// generator draws from now and the scheduled tasks that fell due run at once, in due
+    /// order. `MockError::NotSettled` when activity is on: a mock never settled, or resumed
+    /// already.
+    pub async fn resume(&self) -> Result<(), MockError> {
+        settle::resume(&self.shared).await
+    }
+
+    /// Whether the mock is settled: `settle` returned, and no `step`, `advance_to` or
+    /// `resume` came since.
+    pub fn is_settled(&self) -> bool {
+        self.shared.lock().settle == SettleState::Settled
+    }
+
+    /// What the last `settle` that ran did; `None` before the first.
+    pub fn last_settle(&self) -> Option<SettleReport> {
+        self.shared.lock().last_settle.clone()
     }
 
     /// Disconnects the connected account `id` now: `account.application.deauthorized` is
     /// emitted in its scope, its generator and queued tasks are dropped, and its scope
     /// answers `account_invalid` from now on. Its objects stay in the truth, and its events
     /// already emitted are still delivered. The platform, an unknown account and one already
-    /// disconnected are refused before anything is written.
+    /// disconnected are refused before anything is written; so is every account while
+    /// settling or settled (`MockError::Settled`).
     pub fn disconnect_account(&self, id: &AccountId) -> Result<(), MockError> {
-        self.shared.lock().world.disconnect_account(id)?;
+        let mut sim = self.shared.lock();
+        sim.settle.refuse_activity()?;
+        sim.world.disconnect_account(id)?;
+        drop(sim);
         self.shared.wake.notify_one();
         Ok(())
     }
@@ -376,14 +424,19 @@ impl MockStripe {
             .collect()
     }
 
-    /// Runs `flow` in `scope` now.
+    /// Runs `flow` in `scope` now. Refused with `MockError::Settled` while settling or
+    /// settled.
     pub fn run(&self, scope: &AccountId, flow: Flow) -> Result<FlowRun, MockError> {
-        let run = self.shared.lock().world.run(scope, flow)?;
+        let mut sim = self.shared.lock();
+        sim.settle.refuse_activity()?;
+        let run = sim.world.run(scope, flow)?;
+        drop(sim);
         self.shared.wake.notify_one();
         Ok(run)
     }
 
-    /// Replaces the generator's rates from now on.
+    /// Replaces the generator's rates from now on; while activity is off (after `settle`),
+    /// from `resume` on.
     pub fn update_rates(&self, rates: Rates) {
         self.shared.lock().world.set_rates(rates);
         self.shared.wake.notify_one();
@@ -549,12 +602,20 @@ impl MockStripe {
     /// events created from now on: every event created so far keeps the visibility drawn
     /// under the settings it was created with. New webhook settings apply to deliveries
     /// scheduled from now on (every event created so far is already matched), but a new
-    /// `disable_after` to every outcome recorded from now on.
+    /// `disable_after` to every outcome recorded from now on. While settled, settings under
+    /// which a stale read could reach before the last truth change (a `stale_read.max_lag`
+    /// longer than the time since it) are `MockError::Settled`, and change nothing: reads
+    /// stay the latest truth while settled.
     pub fn update_faults(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
         let config = self.shared.faults.prepare(f)?;
         // Locking stores every event created so far under the settings in force (no event
         // is created while the lock is held); the new ones go in place under the same lock.
         let sim = self.shared.lock();
+        if sim.settle == SettleState::Settled
+            && !settle::reads_stay_current(&sim.world, &config.api.stale_read)
+        {
+            return Err(MockError::Settled);
+        }
         self.shared.faults.install(config);
         drop(sim);
         Ok(())
@@ -642,6 +703,7 @@ mod tests {
             |r: Result<(), MockError>| matches!(r, Err(MockError::Driver(ref f)) if *f == failure);
         assert!(is_driver(m.step(Duration::from_secs(1)).await));
         assert!(is_driver(m.advance_to(SimTime(0)).await));
+        assert!(is_driver(m.settle().await));
         let d = DestinationConfig {
             name: "a".to_string(),
             url: "http://127.0.0.1:9/a".to_string(),

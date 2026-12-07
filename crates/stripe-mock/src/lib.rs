@@ -11,6 +11,7 @@ mod delivery;
 mod events;
 mod faults;
 mod handle;
+mod settle;
 mod truth;
 
 use std::fmt;
@@ -34,6 +35,7 @@ pub use faults::{
     StaleRead, WebhookFaults,
 };
 pub use handle::{AccountInfo, MockStripe};
+pub use settle::SettleReport;
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};
 
 /// Errors of the mock's Rust API.

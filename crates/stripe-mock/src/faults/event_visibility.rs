@@ -322,7 +322,6 @@ impl EventIndex {
     /// The latest `visible_at` of the events stored so far; `None` before the first. Every
     /// event is listed once the clock reaches it (unless it expired first): what `settle`
     /// waits for.
-    #[cfg_attr(not(test), allow(dead_code))] // For `settle`, which is not built yet.
     pub(crate) fn latest_visible_at(&self) -> Option<SimTime> {
         self.latest_visible_at
     }

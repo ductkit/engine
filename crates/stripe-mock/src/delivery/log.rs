@@ -11,8 +11,12 @@ pub enum AttemptOutcome {
     /// `response_timeout` (`status: None`), or an outage, which sends no request (`status:
     /// None`). `reason` is `status <n>`, `connection failed`, `timeout` or `outage`.
     Failed { status: Option<u16>, reason: String },
-    /// Still failing when `settle` attempted it (spec 11.2). Not produced yet: `settle`
-    /// arrives later.
+    /// Given up by `settle`'s final pass (spec 11.2): its attempt there failed (recorded
+    /// after that attempt, with its number and times), or it got no request, its destination
+    /// being in an outage, disabled, or dead (an earlier attempt of the pass got no answer).
+    /// Without a request, `attempt` is the number of the last attempt made (0 if none was),
+    /// `due` the due time of the attempt it would have made, and `sent_at` when it was given
+    /// up.
     AbandonedAtSettle,
     /// The next retry would fall later than `max_retry_duration` after the first attempt was
     /// due. Recorded after the last failed attempt, with its number and times.

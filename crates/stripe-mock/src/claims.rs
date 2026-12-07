@@ -528,8 +528,73 @@ pub fn claims() -> Vec<Claim> {
     .chain(webhook_claims())
     .chain(connect_claims())
     .chain(fault_claims())
+    .chain(settle_claims())
     .chain(snapshot_only)
     .collect()
+}
+
+/// The claims of `settle` and `resume` (spec 11.2): the mock's own machinery, with no
+/// Stripe counterpart.
+fn settle_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    let own = Tag::Assumed("the mock's own control operation (spec 11.2), not a Stripe behaviour");
+    vec![
+        claim(
+            "settle",
+            "settle turns activity off, then moves simulated time to the next pending fill-in or \
+             the quiet time, whichever is earlier, until no fill-in is pending and the quiet \
+             time is reached: max(last truth change + stale_read.max_lag, the latest stored \
+             visible_at, the latest due time of a queued first attempt) + 1 ms, read again \
+             each turn; with none of these, the clock does not move",
+            own,
+        ),
+        claim(
+            "settle",
+            "settle ends: fill-ins queue nothing and scheduled tasks and the generator are \
+             frozen, so each turn runs a pending fill-in or is the last; the clock moves at \
+             most to the last fill-in's due time or the quiet time, whose terms the fault caps \
+             bound",
+            own,
+        ),
+        claim(
+            "settle",
+            "settle's final pass sends every pending delivery's next attempt at once, in send \
+             order; one that fails is given up as AbandonedAtSettle; a destination in an \
+             outage or disabled gets no request, and one whose attempt got no answer gets no \
+             further request in the pass, their deliveries given up the same way",
+            own,
+        ),
+        claim(
+            "settle",
+            "after settle no fill-in is pending, every event inside retention is listed on \
+             both event APIs of its scope, every read equals the truth though a stale read \
+             fires, no delivery is pending or held, and the fault and delivery logs are \
+             complete",
+            own,
+        ),
+        claim(
+            "settle",
+            "while settling or settled, run, connect_account and disconnect_account are \
+             refused as Settled, and so is a fault update under which a stale read could reach \
+             before the last change; reads, other fault updates, rate and destination changes \
+             are allowed and change no truth",
+            own,
+        ),
+        claim(
+            "settle",
+            "step and advance_to after settle end the settled state and leave activity off; \
+             resume turns activity on whether settled or stepped since, running the scheduled \
+             tasks that fell due; resume with activity on is NotSettled",
+            own,
+        ),
+        claim(
+            "settle",
+            "settle waits for a running step, advance_to, settle or wall-clock delivery, and \
+             a second settle while settled does nothing; in wall-clock mode settle jumps the \
+             clock, which follows real time from there",
+            own,
+        ),
+    ]
 }
 
 /// The claims of the fault framework and the transport faults (spec 10).

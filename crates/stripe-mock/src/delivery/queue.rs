@@ -108,6 +108,28 @@ impl Queue {
         ))
     }
 
+    /// Takes the first queued attempt in send order, however late it is due: the settle pass.
+    pub(crate) fn pop_first(&mut self) -> Option<(JobKey, SimTime)> {
+        self.pop_due(SimTime(i64::MAX))
+    }
+
+    /// The latest due time of a queued first attempt (a job none of whose attempts has been
+    /// made); `None` when every queued attempt is a retry. Walks the queued attempts.
+    pub(crate) fn latest_first_due(&self) -> Option<SimTime> {
+        self.due
+            .iter()
+            .filter(|&&(_, rank, ordinal, copy)| {
+                let key = JobKey {
+                    ordinal,
+                    rank,
+                    copy,
+                };
+                self.jobs.get(&key).is_some_and(|j| j.attempts == 0)
+            })
+            .map(|(due, ..)| *due)
+            .max()
+    }
+
     /// Queues the job's next attempt at `due`.
     pub(crate) fn requeue(&mut self, key: JobKey, due: SimTime) {
         self.due.insert((due, key.rank, key.ordinal, key.copy));
@@ -266,6 +288,28 @@ mod tests {
         let popped: Vec<JobKey> =
             std::iter::from_fn(|| q.pop_due(SimTime(10)).map(|(k, _)| k)).collect();
         assert_eq!(popped, [key(1, 0), dup, key(2, 0)]);
+    }
+
+    /// The settle pass takes attempts in send order however late they are due; the latest
+    /// first attempt ignores retries, whose job has made an attempt.
+    #[test]
+    fn pop_first_ignores_due_times_and_latest_first_due_ignores_retries() {
+        let mut q = Queue::default();
+        add(&mut q, key(1, 0), true, SimTime(10));
+        add(&mut q, key(2, 0), true, SimTime(50));
+        add(&mut q, key(3, 0), true, SimTime(30));
+        assert_eq!(q.latest_first_due(), Some(SimTime(50)));
+        // Job 2's first attempt is made; its retry is due later than every first attempt.
+        assert_eq!(q.pop_due(SimTime(50)).map(|(k, _)| k), Some(key(1, 0)));
+        let (k, _) = q.pop_first().unwrap();
+        assert_eq!(k, key(3, 0));
+        let (k, _) = q.pop_first().unwrap();
+        assert_eq!(k, key(2, 0));
+        q.job_mut(k).unwrap().attempts = 1;
+        q.requeue(k, SimTime(1_000));
+        assert_eq!(q.latest_first_due(), None);
+        assert_eq!(q.pop_first(), Some((key(2, 0), SimTime(1_000))));
+        assert_eq!(q.pop_first(), None);
     }
 
     #[test]

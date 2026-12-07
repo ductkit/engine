@@ -17,6 +17,13 @@
 //!   inside the step is sent inside it. An attempt to a destination in an outage fails at
 //!   its due time without a request; a disabled destination's attempts are held out of the
 //!   queue until it is enabled, and it is matched to no new event meanwhile.
+//! - `settle` (`crate::settle`) ends with one pass (`settle_pass`): every pending delivery's
+//!   next attempt is sent at once, in send order, however late it is due; a failure gives the
+//!   delivery up (`AbandonedAtSettle`) instead of queueing a retry. A destination in an
+//!   outage or disabled gets no request: its pending and held deliveries are given up. A
+//!   destination whose attempt in the pass got no answer (a connection failure or a timeout)
+//!   gets no further request in it either, so a dead receiver costs the pass at most one
+//!   `connect_timeout` or `response_timeout`, not one per delivery.
 //! - Everything that decides what is sent when is simulated; the HTTP exchange, its
 //!   `response_timeout` and the signature's `t` are real (spec 10, Timing).
 
@@ -26,11 +33,11 @@ mod queue;
 mod sender;
 mod signing;
 
-pub(crate) use driver::{advance, spawn_wall_driver};
+pub(crate) use driver::{advance, advance_turn, settle_pass, spawn_wall_driver};
 pub use log::{AttemptOutcome, DeliveryRecord};
 pub use signing::verify_signature;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -413,44 +420,14 @@ impl Delivery {
         Ok(())
     }
 
-    /// Takes the first attempt due at or before `now` and prepares it: the body is rendered
-    /// at the first attempt sent of the job or its duplicate and kept for both and their
-    /// retries; the signature faults are drawn for the attempt. An attempt due to a
-    /// destination in an outage is failed and recorded here, with no request, and the next
-    /// is taken.
+    /// Takes the first attempt due at or before `now` and prepares it (`start`). An attempt
+    /// due to a destination in an outage is failed and recorded here, with no request, and
+    /// the next is taken.
     fn prepare(&mut self, world: &World, now: SimTime, f: &Faults) -> Option<Attempt> {
         loop {
             let (key, due) = self.queue.pop_due(now)?;
-            let dest = self
-                .destinations
-                .iter()
-                .find(|d| d.rank == key.rank)
-                .expect("a removed destination's jobs are dropped");
-            let rec = &world.events()[key.ordinal as usize - 1];
-            let pending = self.queue.pending_snapshot(key.ordinal);
-            let version = match dest.config.payload {
-                PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
-                PayloadFormat::Thin => None,
-            };
-            let job = self.queue.job_mut(key).expect("a queued job exists");
-            job.attempts += 1;
-            let mut attempt = Attempt {
-                key,
-                destination: dest.config.name.clone(),
-                event_id: dest.event_id(rec),
-                attempt: job.attempts,
-                due,
-                sent_at: now,
-                url: dest.config.url.clone(),
-                body: Arc::default(),
-                fresh_body: false,
-                body_seq: rec.seq,
-                secrets: Vec::new(),
-                version,
-                timeout: self.config.response_timeout,
-                signature: SignatureFault::default(),
-            };
-            if dest.faults.outage {
+            if self.destination(key.rank).faults.outage {
+                let attempt = self.start(world, key, due, now, false);
                 let outcome = AttemptOutcome::Failed {
                     status: None,
                     reason: "outage".to_string(),
@@ -458,41 +435,168 @@ impl Delivery {
                 self.record(attempt, outcome, f);
                 continue;
             }
-            attempt.secrets = dest.signing_secrets(now);
-            attempt.signature = faults::signature(
-                &job.odds,
-                self.config.signature_tolerance,
-                &self.streams,
-                &DeliveryKey {
-                    scope: &rec.scope,
-                    n: job.n,
-                    destination: &dest.config.name,
-                },
-                key.copy,
-                attempt.attempt,
-            );
-            match &job.body {
-                Some(body) => attempt.body = body.clone(),
-                None => {
-                    let body = match version {
-                        Some(v) => render_snapshot(world, rec, v, pending),
-                        None => render_thin(world, rec, false, true, self.default_version),
-                    };
-                    let body = Arc::new(serde_json::to_vec(&body).expect("a body serializes"));
-                    job.body = Some(body.clone());
-                    // The other copy, not sent yet, sends the same bytes.
-                    if let Some(other) = self.queue.job_mut(key.sibling())
-                        && other.state == JobState::Pending
-                        && other.body.is_none()
-                    {
-                        other.body = Some(body.clone());
-                    }
-                    attempt.body = body;
-                    attempt.fresh_body = true;
+            return Some(self.start(world, key, due, now, true));
+        }
+    }
+
+    /// The destination of rank `rank`, which has a job taken from the queue: a removed
+    /// destination's jobs are dropped with it.
+    fn destination(&self, rank: u64) -> &Destination {
+        self.destinations
+            .iter()
+            .find(|d| d.rank == rank)
+            .expect("a removed destination's jobs are dropped")
+    }
+
+    /// Starts the job's next attempt, taken from the queue (due at `due`), at `now`: its
+    /// number is counted, and with `request` (a request goes out) its secrets, signature
+    /// faults and body are prepared. The body is rendered at the first attempt sent of the
+    /// job or its duplicate and kept for both and their retries; the signature faults are
+    /// drawn for the attempt.
+    fn start(
+        &mut self,
+        world: &World,
+        key: JobKey,
+        due: SimTime,
+        now: SimTime,
+        request: bool,
+    ) -> Attempt {
+        let dest = self
+            .destinations
+            .iter()
+            .find(|d| d.rank == key.rank)
+            .expect("a removed destination's jobs are dropped");
+        let rec = &world.events()[key.ordinal as usize - 1];
+        let pending = self.queue.pending_snapshot(key.ordinal);
+        let version = match dest.config.payload {
+            PayloadFormat::Snapshot => Some(dest.version(self.default_version)),
+            PayloadFormat::Thin => None,
+        };
+        let job = self.queue.job_mut(key).expect("a queued job exists");
+        job.attempts += 1;
+        let mut attempt = Attempt {
+            key,
+            destination: dest.config.name.clone(),
+            event_id: dest.event_id(rec),
+            attempt: job.attempts,
+            due,
+            sent_at: now,
+            url: dest.config.url.clone(),
+            body: Arc::default(),
+            fresh_body: false,
+            body_seq: rec.seq,
+            secrets: Vec::new(),
+            version,
+            timeout: self.config.response_timeout,
+            signature: SignatureFault::default(),
+            at_settle: false,
+        };
+        if !request {
+            return attempt;
+        }
+        attempt.secrets = dest.signing_secrets(now);
+        attempt.signature = faults::signature(
+            &job.odds,
+            self.config.signature_tolerance,
+            &self.streams,
+            &DeliveryKey {
+                scope: &rec.scope,
+                n: job.n,
+                destination: &dest.config.name,
+            },
+            key.copy,
+            attempt.attempt,
+        );
+        match &job.body {
+            Some(body) => attempt.body = body.clone(),
+            None => {
+                let body = match version {
+                    Some(v) => render_snapshot(world, rec, v, pending),
+                    None => render_thin(world, rec, false, true, self.default_version),
+                };
+                let body = Arc::new(serde_json::to_vec(&body).expect("a body serializes"));
+                job.body = Some(body.clone());
+                // The other copy, not sent yet, sends the same bytes.
+                if let Some(other) = self.queue.job_mut(key.sibling())
+                    && other.state == JobState::Pending
+                    && other.body.is_none()
+                {
+                    other.body = Some(body.clone());
                 }
+                attempt.body = body;
+                attempt.fresh_body = true;
             }
+        }
+        attempt
+    }
+
+    /// Whether any delivery is pending: an attempt queued, or held for a disabled
+    /// destination.
+    pub(crate) fn pending(&self) -> bool {
+        self.queue.next_due().is_some() || self.destinations.iter().any(|d| !d.held.is_empty())
+    }
+
+    /// The latest due time of a queued first attempt; `None` when every delivery has had
+    /// its first attempt (or is held for a disabled destination). What `settle` waits for.
+    pub(crate) fn latest_first_due(&self) -> Option<SimTime> {
+        self.queue.latest_first_due()
+    }
+
+    /// `settle`'s final pass: the next pending delivery to attempt now, whenever its attempt
+    /// is due, prepared and marked `at_settle`; `None` once nothing is pending. Queued
+    /// attempts go in send order, then the attempts held for disabled destinations. A
+    /// delivery to a destination in an outage, disabled, or in `dead` (one whose attempt in
+    /// this pass got no answer) is given up here without a request
+    /// (`AttemptOutcome::AbandonedAtSettle`), and the next is taken.
+    pub(crate) fn settle_next(
+        &mut self,
+        world: &World,
+        now: SimTime,
+        dead: &BTreeSet<u64>,
+    ) -> Option<Attempt> {
+        loop {
+            let (key, due) = match self.queue.pop_first() {
+                Some(next) => next,
+                None => self
+                    .destinations
+                    .iter_mut()
+                    .find(|d| !d.held.is_empty())
+                    .map(|d| d.held.remove(0))?,
+            };
+            let dest = self.destination(key.rank);
+            if dest.faults.outage || dest.faults.disabled || dead.contains(&key.rank) {
+                self.abandon_at_settle(world, key, due, now);
+                continue;
+            }
+            let mut attempt = self.start(world, key, due, now, true);
+            attempt.at_settle = true;
             return Some(attempt);
         }
+    }
+
+    /// Gives the delivery up at `now` without a request: its record names its event and
+    /// destination, the number of the last attempt made (0 if none was) and the due time of
+    /// the attempt it would have made.
+    fn abandon_at_settle(&mut self, world: &World, key: JobKey, due: SimTime, now: SimTime) {
+        let dest = self
+            .destinations
+            .iter()
+            .find(|d| d.rank == key.rank)
+            .expect("a removed destination's jobs are dropped");
+        let rec = &world.events()[key.ordinal as usize - 1];
+        let job = self.queue.job_mut(key).expect("a pending job exists");
+        job.state = JobState::Abandoned;
+        job.body = None;
+        self.log.push(DeliveryRecord {
+            destination: dest.config.name.clone(),
+            event_id: dest.event_id(rec),
+            attempt: job.attempts,
+            due,
+            sent_at: now,
+            outcome: AttemptOutcome::AbandonedAtSettle,
+            body_seq: rec.seq,
+            duplicate: key.copy == 1,
+        });
     }
 
     /// Puts back an attempt that was prepared but whose outcome was never recorded (the
@@ -516,7 +620,9 @@ impl Delivery {
     /// Logs the attempt's outcome and its fault firings (an outage, a skewed or invalid
     /// signature), queues the retry or gives the job up, and counts the outcome towards
     /// disabling the destination under the `disable_after` in force. A job whose destination
-    /// was removed while the attempt was out is only logged.
+    /// was removed while the attempt was out is only logged. An attempt of `settle`'s final
+    /// pass (`at_settle`) that failed gives its job up at once (`AbandonedAtSettle`, after
+    /// the attempt's record), and counts toward no disabling: no attempt follows it.
     fn record(&mut self, a: Attempt, outcome: AttemptOutcome, f: &Faults) {
         let record = |outcome| DeliveryRecord {
             destination: a.destination.clone(),
@@ -554,6 +660,11 @@ impl Delivery {
                 job.state = JobState::Delivered;
                 job.body = None;
             }
+            _ if a.at_settle => {
+                job.state = JobState::Abandoned;
+                job.body = None;
+                self.log.push(record(AttemptOutcome::AbandonedAtSettle));
+            }
             _ => {
                 let retry = next_retry(
                     &self.config.retry_schedule,
@@ -571,6 +682,9 @@ impl Delivery {
                     }
                 }
             }
+        }
+        if a.at_settle {
+            return;
         }
         let rule = f.webhooks_config().disable_after;
         let Some(d) = self.destinations.iter_mut().find(|d| d.rank == a.key.rank) else {

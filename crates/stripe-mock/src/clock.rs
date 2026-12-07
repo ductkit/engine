@@ -1,7 +1,9 @@
-//! The two clocks (spec 11.1). In virtual mode simulated time moves only through `step` and
-//! `advance_to`. In wall mode it follows real elapsed time multiplied by `speed`, caught up
-//! lazily before each request and each handle call; `step` and `advance_to` jump it ahead,
-//! and it follows real time again from there.
+//! The two clocks (spec 11.1). In virtual mode simulated time moves only through `step`,
+//! `advance_to` and `settle`. In wall mode it follows real elapsed time multiplied by
+//! `speed`, caught up lazily before each request and each handle call; `step`, `advance_to`
+//! and `settle` jump it ahead (`anchor`), and it follows real time again from there. While
+//! settled it keeps following real time; with activity off and nothing pending, nothing
+//! changes as it moves.
 //!
 //! The only place in the crate that reads the real clock for world time.
 
@@ -63,8 +65,8 @@ impl Clock {
         target.max(world.now())
     }
 
-    /// Wall mode: real time maps to `t` from this instant on, after a step moved the world
-    /// to `t`. Nothing in virtual mode.
+    /// Wall mode: real time maps to `t` from this instant on, after a step or a settle moved
+    /// the world to `t`. Nothing in virtual mode.
     pub(crate) fn anchor(&mut self, t: SimTime) {
         if let Some(wall) = &mut self.wall {
             wall.real = Instant::now();

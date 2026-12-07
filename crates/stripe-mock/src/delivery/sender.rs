@@ -42,6 +42,8 @@ pub(crate) struct Attempt {
     pub(crate) timeout: Duration,
     /// What the signature faults make of this attempt's signature.
     pub(crate) signature: SignatureFault,
+    /// Sent by `settle`'s final pass: a failure gives the delivery up rather than retry it.
+    pub(crate) at_settle: bool,
 }
 
 impl std::fmt::Debug for Attempt {
@@ -62,6 +64,7 @@ impl std::fmt::Debug for Attempt {
             .field("version", &self.version)
             .field("timeout", &self.timeout)
             .field("signature", &self.signature)
+            .field("at_settle", &self.at_settle)
             .finish_non_exhaustive()
     }
 }
@@ -147,6 +150,7 @@ mod tests {
             version: None,
             timeout: Duration::from_secs(1),
             signature: SignatureFault::default(),
+            at_settle: false,
         };
         let shown = format!("{a:?}");
         assert!(!shown.contains("whsec_"), "{shown}");

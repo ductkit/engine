@@ -517,13 +517,13 @@ async fn every_declared_event_type_is_served_and_delivered() {
 
     // A connected account runs the flows of `every_flow` (and its connect emits
     // `account.application.authorized` in its scope); another connects and disconnects.
-    let acct = m.connect_account();
+    let acct = m.connect_account().unwrap();
     let connected = Scoped {
         m: &m,
         scope: acct.clone(),
     };
     every_flow(&connected);
-    let gone = m.connect_account();
+    let gone = m.connect_account().unwrap();
     m.disconnect_account(&gone).unwrap();
     let platform = Scoped {
         m: &m,

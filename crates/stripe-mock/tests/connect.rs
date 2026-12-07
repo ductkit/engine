@@ -187,8 +187,8 @@ fn thin(name: &str, url: String, from: &[&str]) -> DestinationConfig {
 #[tokio::test]
 async fn objects_lists_and_events_are_scoped() {
     let m = mock(config()).await;
-    let a = m.connect_account();
-    let b = m.connect_account();
+    let a = m.connect_account().unwrap();
+    let b = m.connect_account().unwrap();
     let cus = customer_in(&m, &a, "In A");
     let mine = customer_in(&m, &m.platform(), "Platform's");
     let path_cus = format!("/v1/customers/{cus}");
@@ -253,8 +253,8 @@ async fn objects_lists_and_events_are_scoped() {
 #[tokio::test]
 async fn either_header_selects_the_scope_on_v1() {
     let m = mock(config()).await;
-    let a = m.connect_account();
-    let b = m.connect_account();
+    let a = m.connect_account().unwrap();
+    let b = m.connect_account().unwrap();
     let cus = customer_in(&m, &a, "In A");
     let url = format!("/v1/customers/{cus}");
     let a_path = path(&m, &a);
@@ -312,7 +312,7 @@ async fn either_header_selects_the_scope_on_v1() {
 #[tokio::test]
 async fn header_edge_cases() {
     let m = mock(config()).await;
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let cus = customer_in(&m, &a, "In A");
     let mine = customer_in(&m, &m.platform(), "Platform's");
     let platform = m.platform();
@@ -405,7 +405,7 @@ async fn header_edge_cases() {
 #[tokio::test]
 async fn only_context_selects_on_v2() {
     let m = mock(config()).await;
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     customer_in(&m, &a, "In A");
     customer_in(&m, &m.platform(), "Platform's");
     let types = |events: &[Value]| -> Vec<String> {
@@ -443,7 +443,7 @@ async fn only_context_selects_on_v2() {
 #[tokio::test]
 async fn unknown_and_disconnected_accounts_are_account_invalid_403() {
     let m = mock(config()).await;
-    let gone = m.connect_account();
+    let gone = m.connect_account().unwrap();
     let cus = customer_in(&m, &gone, "Gone");
     m.disconnect_account(&gone).unwrap();
     let paths = [
@@ -510,8 +510,8 @@ async fn unknown_and_disconnected_accounts_are_account_invalid_403() {
 #[tokio::test]
 async fn accounts_endpoints_refuse_scope_headers() {
     let m = mock(config()).await;
-    let a = m.connect_account();
-    let b = m.connect_account();
+    let a = m.connect_account().unwrap();
+    let b = m.connect_account().unwrap();
     // The list's refusal and message are G.3's; the 400, and the same for the retrieve and
     // for any path under /v1/accounts/ (judged before the path: a 400, not a 404), are
     // assumed.
@@ -576,7 +576,7 @@ async fn accounts_endpoints_refuse_scope_headers() {
 #[tokio::test]
 async fn v1_account_returns_the_calling_scope() {
     let m = mock(config()).await;
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let platform = m.platform();
     for v in ApiVersion::ALL {
         let r = get_with(&m, "/v1/account", &[("Stripe-Version", v.as_str())]).await;
@@ -616,7 +616,7 @@ async fn connect_and_disconnect_emit_application_events_in_the_account_scope() {
     let m = mock(config()).await;
     m.add_destination(snapshot("snap", rx.url("/snap"), true))
         .unwrap();
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let headers = [("Stripe-Account", a.as_str())];
     let events = page_all_with(&m, "/v1/events", &headers).await;
     assert_eq!(events.len(), 1);
@@ -668,7 +668,7 @@ async fn connected_events_carry_account_and_context_path() {
     // `/v1/events` renders at the config's version (D.5): a mock per version.
     for v in ApiVersion::ALL {
         let m = mock(Config::new(7, v)).await;
-        let a = m.connect_account();
+        let a = m.connect_account().unwrap();
         let cus = customer_in(&m, &a, "In A");
         let headers = [("Stripe-Account", a.as_str())];
         let events = page_all_with(&m, "/v1/events", &headers).await;
@@ -686,7 +686,7 @@ async fn connected_events_carry_account_and_context_path() {
         assert_valid(&m);
     }
     let m = mock(config()).await;
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let cus = customer_in(&m, &a, "In A");
     let thin = thin_events(&m, &[("Stripe-Context", a.as_str())]).await;
     assert_eq!(thin.len(), 1);
@@ -706,7 +706,7 @@ async fn thin_delivery_context_is_the_bare_id() {
     let m = mock(config()).await;
     m.add_destination(thin("both", rx.url("/both"), &["@self", "@accounts"]))
         .unwrap();
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let in_a = customer_in(&m, &a, "In A");
     let mine = customer_in(&m, &m.platform(), "Platform's");
     m.step(Duration::from_secs(1)).await.unwrap();
@@ -726,7 +726,7 @@ async fn thin_delivery_context_is_the_bare_id() {
 #[tokio::test]
 async fn disconnect_drops_tasks_and_keeps_truth() {
     let m = mock(config()).await;
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     let sub = subscription_in(&m, &a);
     let mine = subscription_in(&m, &m.platform());
     let before = m.state(ApiVersion::Endive);
@@ -774,7 +774,7 @@ async fn connect_true_destination_receives_account_events() {
         &["@accounts"],
     ))
     .unwrap();
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     customer_in(&m, &a, "In A");
     customer_in(&m, &m.platform(), "Platform's");
     m.step(Duration::from_secs(1)).await.unwrap();
@@ -916,7 +916,7 @@ async fn handle_refuses_bad_disconnects_and_lists_accounts() {
             is_platform: true
         }]
     );
-    let a = m.connect_account();
+    let a = m.connect_account().unwrap();
     m.disconnect_account(&a).unwrap();
     for (id, want) in [
         (platform.clone(), "refused"),
@@ -933,7 +933,7 @@ async fn handle_refuses_bad_disconnects_and_lists_accounts() {
             (other, _) => panic!("{id:?}: {other:?}"),
         }
     }
-    let b = m.connect_account();
+    let b = m.connect_account().unwrap();
     assert_ne!(a, b, "a reconnect is a new account");
     assert_eq!(
         m.accounts(),
