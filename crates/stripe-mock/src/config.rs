@@ -62,10 +62,11 @@ pub const MAX_HISTORY_SCALE: f64 = 1_000.0;
 /// Stripe's timestamps are seconds after it.
 pub const MIN_CLOCK_START: SimTime = SimTime(0);
 
-/// The latest `clock.start`: 9999-12-31T23:59:59.999Z, the last instant with a four-digit
-/// year. The clock may run 1,000 years past the start, and every instant up to then renders
-/// (`SimTime::rfc3339_millis`).
-pub const MAX_CLOCK_START: SimTime = SimTime(253_402_300_799_999);
+/// The latest `clock.start`: 9000-08-30T23:59:59.999Z. The clock may run 1,000 years (of
+/// 365 days) past the start, and this start is that span before 9999-12-31T23:59:59.999Z,
+/// the last instant with a four-digit year, so every time the clock reaches renders with
+/// four digits (`SimTime::rfc3339_millis`).
+pub const MAX_CLOCK_START: SimTime = SimTime(253_402_300_799_999 - 1_000 * 365 * 86_400_000);
 
 /// Checks the generator's rates (`rates`), as `Config::validate` does at `start` and
 /// `MockStripe::update_rates` does later. The error is the TOML key path and a message.

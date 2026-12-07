@@ -396,4 +396,12 @@ fn unbounded_values_are_bounded() {
     let mut c = base();
     c.clock.start = MIN_CLOCK_START;
     c.validate().unwrap();
+    // From the latest start, the clock's furthest reach (1,000 years of 365 days) still
+    // renders a four-digit year.
+    let furthest = MAX_CLOCK_START.plus(Duration::from_secs(1_000 * 365 * 86_400));
+    assert!(
+        furthest.rfc3339_millis().starts_with("9999-"),
+        "{}",
+        furthest.rfc3339_millis()
+    );
 }
