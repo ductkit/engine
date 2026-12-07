@@ -187,7 +187,8 @@ pub(crate) fn claims() -> Vec<Claim> {
             what: "in subscription mode invoice_payment.paid is sent in the completing step, \
                    after checkout.session.completed",
             tag: Tag::Assumed(
-                "the A.15 log saw it about 20 s after the rest; the delay is not modelled",
+                "known deviation: the A.15 log saw it about 20 s after the rest; the delay is not \
+                 modelled",
             ),
         },
         Claim {

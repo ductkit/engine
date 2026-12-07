@@ -9,7 +9,7 @@ use std::path::Path;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::event_types;
-use ductkit_stripe_world::{Claim, Evidence, Tag, silent_writes};
+use ductkit_stripe_world::{Claim, Ev, Evidence, Tag, flow_decls, silent_writes};
 
 const REPORT: &str = "docs/stripe-mock-v2-assumptions.md";
 const RECORD: &str = include_str!("../../../docs/stripe-mock-calibration.md");
@@ -60,33 +60,56 @@ fn sentence(what: &str) -> String {
     }
 }
 
+/// What a claim states. A flow step's claim is named by its outcome alone (`retry (paid)`), so
+/// its declared events are added, in order: `retry (paid): customer.updated (optional),
+/// charge.succeeded, ...`; `(each)` marks an event sent once per object, possibly never.
+fn statement(c: &Claim) -> String {
+    let step = flow_decls()
+        .into_iter()
+        .filter(|f| f.name == c.area)
+        .flat_map(|f| f.steps.iter().flat_map(|s| s.outcomes()))
+        .find(|o| o.name == c.what && o.tag == c.tag);
+    let Some(step) = step else {
+        return c.what.to_owned();
+    };
+    let events: Vec<String> = step
+        .events
+        .iter()
+        .map(|e| match e {
+            Ev::One(n) => (*n).to_owned(),
+            Ev::Opt(n) => format!("{n} (optional)"),
+            Ev::Each(n) => format!("{n} (each)"),
+        })
+        .collect();
+    if events.is_empty() {
+        format!("{}: no event", c.what)
+    } else {
+        format!("{}: {}", c.what, events.join(", "))
+    }
+}
+
 /// The report: every claim, grouped by tag (assumed, known deviations, documented,
 /// calibrated), then by area, then by statement.
 fn report() -> String {
     let claims = all_claims();
     let mut groups: [BTreeMap<&str, Vec<(String, String)>>; 4] = Default::default();
     for c in &claims {
+        let what = statement(c);
         let (group, line) = match c.tag {
             Tag::Assumed(note) => match note.strip_prefix(DEVIATION) {
-                Some(why) => (1, format!("- {} *Why:* {}", sentence(c.what), escape(why))),
-                None => (
-                    0,
-                    format!("- {} *Note:* {}", sentence(c.what), escape(note)),
-                ),
+                Some(why) => (1, format!("- {} *Why:* {}", sentence(&what), escape(why))),
+                None => (0, format!("- {} *Note:* {}", sentence(&what), escape(note))),
             },
             Tag::Documented(source) => (
                 2,
-                format!("- {} *Source:* {}", sentence(c.what), escape(source)),
+                format!("- {} *Source:* {}", sentence(&what), escape(source)),
             ),
-            Tag::Calibrated(rows) => (
-                3,
-                format!("- {} *Rows:* {}", sentence(c.what), escape(rows)),
-            ),
+            Tag::Calibrated(rows) => (3, format!("- {} *Rows:* {}", sentence(&what), escape(rows))),
         };
         groups[group]
             .entry(c.area)
             .or_default()
-            .push((c.what.to_owned(), line));
+            .push((what.clone(), line));
     }
     for lines in groups.iter_mut().flat_map(|g| g.values_mut()) {
         lines.sort();

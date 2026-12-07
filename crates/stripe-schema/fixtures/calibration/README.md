@@ -12,7 +12,7 @@ Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for
 
 ## What uses them
 
-`rendering_matches_fixture_shapes` in `crates/stripe-mock/tests/registry.rs` makes the same thing in the mock and compares its rendering, at the fixture's version, with the fixture's top-level keys: an event's envelope, its `data` and its `data.object`; a bare object; an error body's `error`. A difference is either fixed or listed, with its reason, in that test's one list of exceptions. A new fixture is compared once that test is given the mock's counterpart.
+`rendering_matches_fixture_shapes` in `crates/stripe-mock/tests/registry.rs` makes the same thing in the mock and compares its rendering, at the fixture's version, with the fixture's top-level keys: an event's envelope, its `data` and its `data.object`; a bare object; an error body's `error`. A difference is either fixed or listed, with its reason, in that test's one list of exceptions. Every file here but this README and the `VERSION` files must be compared: the test fails on one it does not compare, so a new fixture needs its counterpart in the test.
 
 ## Contents (captured 2026-12-07, `2026-11-18.endive`)
 

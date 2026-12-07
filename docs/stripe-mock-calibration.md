@@ -2,7 +2,7 @@
 
 Status: first run done 2026-12-05 (results in the Result columns) · Mock design: `docs/2026-12-06-stripe-mock-v2-design.md` (the v1 spec this record was first applied to is preserved at git tag `stripe-mock-v1`) · Pinned API version: `2026-11-18.endive`
 
-The mock's object shapes come from Stripe's OpenAPI spec, so field names and types are already tied to Stripe. Its **behaviour** is not: which events an action produces and in what order, which changes produce none, what a deleted object looks like, how lists and expansion behave, how amounts are computed. All of that was written from documentation and judgement, and none of it has been run against Stripe (mock spec section 14, "Calibration").
+The mock's object shapes come from Stripe's OpenAPI spec, so field names and types are already tied to Stripe. Its **behaviour** is not: which events an action produces and in what order, which changes produce none, what a deleted object looks like, how lists and expansion behave, how amounts are computed. All of that was written from documentation and judgement, and none of it had been run against Stripe (section 14, "Calibration", of the v1 mock spec `docs/stripe-mock-spec.md`, preserved at git tag `stripe-mock-v1`). That was the state this record started from; the v2 mock (`docs/2026-12-06-stripe-mock-v2-design.md`) cites its rows.
 
 This document lists every such behaviour, so each can be checked in a Stripe sandbox. A sync engine tested against the mock is only as correct as these claims.
 
@@ -19,7 +19,7 @@ This document lists every such behaviour, so each can be checked in a Stripe san
 
 ## How to read it
 
-- Each row is one claim the mock makes. **Mock** says what the mock does (with the mock spec section). **Check** says what to do in the sandbox.
+- Each row is one claim the mock makes. **Mock** says what the v1 mock did when the record was written, with the section of the v1 spec (`docs/stripe-mock-spec.md`, at git tag `stripe-mock-v1`); "mock spec" in a row means that spec. **Check** says what to do in the sandbox.
 - **Pri** is what a wrong claim costs a sync engine:
   - **1**: the engine would be designed wrong (it would miss, lose or misorder data).
   - **2**: a mapped field or a query would behave differently.

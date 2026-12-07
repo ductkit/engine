@@ -102,7 +102,7 @@ These are the engine's contract. Each is a pure function or a trait contract, te
 | `crates/store-sqlite` | `ductkit-store-sqlite` | SQLite implementations of the datastore, lock and notification store; in-memory SQLite is the ephemeral variant |
 | `crates/sync` | `ductkit-sync` | The `sync` CLI: wires the engine, hub and agent in one process, serves webhooks, status and control |
 
-The engine validates mappings against the vendored OpenAPI specs, of which the one today lives in `crates/stripe-mock/openapi/`. The engine must not depend on the mock crate at runtime. Where the shared spec and schema-reading code move to is left to the builder.
+The engine validates mappings against the vendored OpenAPI specs, which live in `crates/stripe-schema/openapi/` (one per supported API version), with the spec validator in `crates/stripe-schema`. The engine must not depend on the mock crate at runtime.
 
 A default HTTP implementation of the Stripe client trait ships in this repository. Every request for an entity type sends the `Stripe-Version` that type's mapping states (section 8), so fetched shapes match what the mapping was validated against. The repository vendors one OpenAPI spec per supported version; today that is one, `2026-11-18.endive`.
 

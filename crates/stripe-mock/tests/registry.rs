@@ -309,21 +309,47 @@ fn every_type_has_a_retrieve_path_or_a_parent() {
 
 /// The calibration fixtures (spec 13.4): raw payloads captured from Stripe under
 /// `crates/stripe-schema/fixtures/calibration/<row>/`.
-fn fixture(path: &str) -> Value {
-    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../stripe-schema/fixtures/calibration")
-        .join(path);
-    let text = std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{path}: {e}"));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+fn fixtures_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripe-schema/fixtures/calibration")
 }
 
-/// The version a fixture was captured at: its `api_version`, else `2026-11-18.endive`, as the
-/// fixtures' README says of a payload that carries none.
-fn fixture_version(v: &Value) -> ApiVersion {
-    v["api_version"]
-        .as_str()
-        .map(|s| ApiVersion::parse(s).unwrap_or_else(|| panic!("unsupported version {s}")))
-        .unwrap_or(ApiVersion::Endive)
+/// A fixture (`T.1/name.json`) and the version it was captured at: its `api_version`, else
+/// the version its directory's `VERSION` file names, else `2026-11-18.endive`, as the
+/// fixtures' README says.
+fn fixture(path: &str) -> (Value, ApiVersion) {
+    let full = fixtures_dir().join(path);
+    let text = std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let parse =
+        |s: &str| ApiVersion::parse(s).unwrap_or_else(|| panic!("{path}: unsupported version {s}"));
+    let version = match v["api_version"].as_str() {
+        Some(s) => parse(s),
+        None => match std::fs::read_to_string(full.parent().unwrap().join("VERSION")) {
+            Ok(named) => parse(named.trim()),
+            Err(_) => ApiVersion::Endive,
+        },
+    };
+    (v, version)
+}
+
+/// Every fixture file, as `T.1/name.json`: every file under the fixtures directory but its
+/// README and the `VERSION` files.
+fn fixture_files() -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut dirs = vec![(fixtures_dir(), String::new())];
+    while let Some((dir, prefix)) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("{prefix}{name}");
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push((entry.path(), format!("{rel}/")));
+            } else if rel != "README.md" && name != "VERSION" {
+                found.insert(rel);
+            }
+        }
+    }
+    found
 }
 
 fn keys(v: &Value) -> std::collections::BTreeSet<String> {
@@ -422,18 +448,15 @@ async fn rendering_matches_fixture_shapes() {
     m.run(&p, Flow::DeleteProduct { id: doomed.clone() })
         .unwrap();
 
-    let at = |v: &Value| {
-        let version = fixture_version(v);
-        [("Stripe-Version", version.as_str())]
-    };
+    let at = |version: ApiVersion| [("Stripe-Version", version.as_str())];
     let mut compared: Vec<(&str, &str, Value, Value)> = Vec::new();
     for (name, mine) in [
         ("T.3/customer.updated.json", &customer_updated),
         ("T.3/invoiceitem.created.json", &item_created),
         ("T.4/customer.created.json", &customer_created),
     ] {
-        let theirs = fixture(name);
-        assert_eq!(mine["api_version"], theirs["api_version"], "{name}");
+        let (theirs, version) = fixture(name);
+        assert_eq!(mine["api_version"], version.as_str(), "{name}");
         compared.push((name, "event", theirs.clone(), mine.clone()));
         compared.push((name, "data", theirs["data"].clone(), mine["data"].clone()));
         compared.push((
@@ -443,8 +466,8 @@ async fn rendering_matches_fixture_shapes() {
             mine["data"]["object"].clone(),
         ));
     }
-    let theirs = fixture("T.1/invoiceitem_after_customer_deleted.json");
-    let resp = get_with(&m, &format!("/v1/invoiceitems/{item}"), &at(&theirs)).await;
+    let (theirs, version) = fixture("T.1/invoiceitem_after_customer_deleted.json");
+    let resp = get_with(&m, &format!("/v1/invoiceitems/{item}"), &at(version)).await;
     assert_eq!(resp.status(), 200);
     compared.push((
         "T.1/invoiceitem_after_customer_deleted.json",
@@ -452,8 +475,8 @@ async fn rendering_matches_fixture_shapes() {
         theirs,
         json(resp).await,
     ));
-    let theirs = fixture("T.2/deleted_product_404.json");
-    let resp = get_with(&m, &format!("/v1/products/{doomed}"), &at(&theirs)).await;
+    let (theirs, version) = fixture("T.2/deleted_product_404.json");
+    let resp = get_with(&m, &format!("/v1/products/{doomed}"), &at(version)).await;
     assert_eq!(resp.status(), 404);
     compared.push((
         "T.2/deleted_product_404.json",
@@ -479,6 +502,10 @@ async fn rendering_matches_fixture_shapes() {
             }
         }
     }
+    // Every fixture is compared: a new one fails here until the test makes its counterpart.
+    let names: std::collections::BTreeSet<String> =
+        compared.iter().map(|(name, ..)| name.to_string()).collect();
+    assert_eq!(fixture_files(), names, "fixtures not compared");
     // Every exception is used, so the list never keeps a stale entry.
     for (f, w, k, _) in NOT_APPLIED {
         let used = compared.iter().any(|(name, place, theirs, mine)| {

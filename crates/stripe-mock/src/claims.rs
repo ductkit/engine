@@ -1268,7 +1268,7 @@ fn connect_claims() -> Vec<Claim> {
             "rest.accounts",
             "an account has no company, individual or groups",
             Tag::Assumed(
-                "M.1 saw Stripe return company and individual for an account; the mock has no business_type to fill them from",
+                "known deviation: M.1 saw Stripe return company and individual for an account; the mock has no business_type to fill them from",
             ),
         ),
         claim(
@@ -1396,14 +1396,16 @@ fn webhook_claims() -> Vec<Claim> {
         claim(
             "webhooks",
             "the first attempt is due delivery_delay after the event, 0 by default",
-            Tag::Assumed("F.5 and F.7 saw about 1 s; delays are spread by a fault setting"),
+            Tag::Assumed(
+                "known deviation: F.5 and F.7 saw the first attempt about 1 s after the event; the mock's default is 0, and delivery_delay sets another",
+            ),
         ),
         claim(
             "webhooks",
             "a retry is due 1 min, 5 min, 30 min, 2 h, 5 h, then every 10 h after the failed \
              attempt, while it falls within 3 days of the first; then the delivery is given up",
             Tag::Assumed(
-                "F.7 saw only the first 50 minutes of a sandbox: +1 s and about +30 min for snapshot, +1 s, +16 s and +15 min for thin",
+                "known deviation: F.7 saw other retry times in a sandbox's first 50 minutes: +1 s and about +30 min for snapshot, +1 s, +16 s and +15 min for thin; the mock's schedule, configurable as retry_schedule, is its own",
             ),
         ),
         claim(
