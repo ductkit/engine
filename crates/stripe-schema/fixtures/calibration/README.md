@@ -1,6 +1,6 @@
 # Calibration fixtures
 
-Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for rows of the calibration record (`docs/stripe-mock-calibration.md`). They are Stripe's bytes, pretty-printed and otherwise unedited.
+Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for rows of the calibration record (`docs/stripe-mock-calibration.md`). They are Stripe's bytes, pretty-printed, with identifiers of the sandbox replaced by placeholders of the same length: the account ID and the account fragment inside object and event IDs (`A` characters), request IDs, and idempotency keys. Do the same before committing a new fixture; nothing else is edited.
 
 ## Naming
 
