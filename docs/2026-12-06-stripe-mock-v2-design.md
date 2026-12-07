@@ -279,7 +279,7 @@ There is one write interface. Every call passes an announcement, with no default
 - `Skip`: the write does not happen. Allowed only when no event type exists and the flow is correct without the write.
 - Where neither works, this spec decides the case by hand (section 8.6).
 
-A test asserts the guarantee the switch exists for: with it off, every truth entry is named by an event of the object or of its declared parent.
+A test asserts the guarantee the switch exists for: with it off, every truth entry is named by an event of the object or of its declared parent. The guarantee is about announcement, not payload: an event about the object or its parent says it changed, and in every case but one its payload also shows the change. The exception is an invoice payment created `open` (section 8.6): its parent's event names it, but no payload shows it.
 
 **What an event shows.** A flow is divided into steps; a step is what one Stripe API request or one piece of time-driven work would do. An event's `data.object` is its object at the end of the step that emitted it (D.2), so `invoice.created` can already show `paid`. The event stores the object's ID and that truth `seq`. Linked objects in the payload are read as of the same `seq`. `previous_attributes` is the difference between the object before the emitting step (its state when the step began) and `data.object`, both rendered at the event's version, diffed one level deep (D.3), with removed keys included. **[C]**
 
@@ -374,6 +374,8 @@ Writes that are not silent although they emit no event of their own:
 
 - subscription items, invoice lines and invoice payments created `open`: `ByParent`;
 - account objects: `ScopeEvent` (section 5.2).
+
+**Hazard: an open invoice payment is in no payload.** An invoice payment created `open` is announced by its invoice's event, but that event's payload does not show it: `invoice.payments` appears only when `expand[]` names it and never in events (H.12), and the payment has no event of its own until `invoice_payment.paid` (B.11; A.9 is consistent). This is Stripe's behaviour, and the mock keeps it. A consumer that wants open invoice payments must list `/v1/invoice_payments` or retrieve the invoice with `expand[]=payments`; one that reads only event payloads first sees a payment when it is paid, and never sees one that stays open (a voided or uncollectible invoice's, A.11).
 
 ## 9. The projection
 

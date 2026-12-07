@@ -366,18 +366,26 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "start_subscription",
-            what: "a customer with an active or past due subscription in one currency is \
-                   refused a subscription in another, before any write (Stripe: 400, \"You \
-                   cannot combine currencies on a single customer. This customer has an \
-                   active subscription, subscription schedule, discount, quote, or invoice \
-                   item with currency eur.\"); a Checkout session that would do so expires \
-                   instead of completing",
+            what: "a customer with an active subscription in one currency is refused a \
+                   subscription in another, before any write (Stripe: 400, \"You cannot \
+                   combine currencies on a single customer. This customer has an active \
+                   subscription, subscription schedule, discount, quote, or invoice item with \
+                   currency eur.\")",
+            tag: Tag::Calibrated("T.10"),
+        },
+        Claim {
+            area: "create_invoice_item",
+            what: "a customer may hold pending invoice items in two currencies: an item in \
+                   another currency than its pending one is accepted, and the customer's \
+                   currency stays the first item's",
             tag: Tag::Calibrated("T.10"),
         },
         Claim {
             area: "start_subscription",
             what: "a past due subscription counts as active for the currency rule; an \
-                   incomplete one, a pending invoice item and a Checkout session do not",
+                   incomplete one, a pending invoice item and a Checkout session do not; a \
+                   subscription-mode Checkout session that would break the rule when it \
+                   completes buys nothing and expires at its expires_at",
             tag: Tag::Assumed(
                 "T.10 tried an active subscription only; Stripe's message names invoice items, \
                  yet T.10 saw a customer hold pending items of two currencies",
@@ -490,11 +498,16 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "cancel_subscription",
             what: "cancel_at is null until the subscription is set to cancel at its period end; \
-                   then it is the current period's end, at every version, and canceled_at the \
-                   time of the request; that customer.subscription.updated's \
-                   previous_attributes names cancel_at, cancel_at_period_end, canceled_at and \
-                   cancellation_details",
+                   then it is the current period's end, at acacia and the newest version (the \
+                   two T.14 read), and canceled_at the time of the request; that \
+                   customer.subscription.updated's previous_attributes names cancel_at, \
+                   cancel_at_period_end, canceled_at and cancellation_details",
             tag: Tag::Calibrated("T.14, A.8"),
+        },
+        Claim {
+            area: "cancel_subscription",
+            what: "at dahlia, cancel_at is rendered as at the other versions",
+            tag: Tag::Assumed("T.14 read acacia and the newest version; dahlia was not observed"),
         },
         Claim {
             area: "cancel_subscription",
@@ -517,18 +530,40 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "retry_payment",
-            what: "at the end of dunning the open invoice's auto_advance turns false and its \
-                   next_payment_attempt null, announced by the last retry's second \
-                   invoice.updated",
+            what: "at the end of dunning the invoice stays open, its auto_advance turned false \
+                   and its next_payment_attempt null",
             tag: Tag::Calibrated("A.7"),
+        },
+        Claim {
+            area: "retry_payment",
+            what: "the end of dunning's change to the invoice is announced by the last retry's \
+                   second invoice.updated",
+            tag: Tag::Assumed(
+                "A.7's log records the fields' values after the last retry and two \
+                 invoice.updated per retry, not which event carries the change",
+            ),
+        },
+        Claim {
+            area: "retry_payment",
+            what: "a declined retry's two invoice.updated events carry the same body and the \
+                   same previous_attributes (attempt_count and next_payment_attempt together)",
+            tag: Tag::Assumed(
+                "known deviation: A.7's log names one change per event (attempt_count, then \
+                 next_payment_attempt); the mock writes both in one step",
+            ),
         },
         Claim {
             area: "collect_invoice",
             what: "a declined renewal whose retry is queued sets the invoice's \
-                   next_payment_attempt to the retry's time, in the attempt's invoice.updated; \
-                   a declined retry with another queued sets it in a second invoice.updated, \
-                   after the attempt count's",
+                   next_payment_attempt, in the attempt's invoice.updated; a declined retry \
+                   with another queued sets it in a second invoice.updated, after the attempt \
+                   count's",
             tag: Tag::Calibrated("A.6, A.7"),
+        },
+        Claim {
+            area: "collect_invoice",
+            what: "next_payment_attempt, once set, is the queued retry's time",
+            tag: Tag::Assumed("A.6 and A.7 recorded that the field is set, not its value"),
         },
         Claim {
             area: "collect_invoice",

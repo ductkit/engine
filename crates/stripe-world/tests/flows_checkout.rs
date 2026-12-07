@@ -1207,3 +1207,63 @@ fn a_checkout_subscription_reuses_an_attached_card() {
         .count();
     assert_eq!(attached, 1);
 }
+
+/// The currency rule (T.10) at completion: a subscription-mode session whose customer has
+/// started an active subscription in another currency meanwhile buys nothing and expires.
+#[test]
+fn a_subscription_session_in_another_currency_than_an_active_subscription_expires() {
+    let mut w = world(true);
+    let cus = customer(&mut w);
+    // The only recurring price when the session opens: the session bills usd.
+    price(&mut w, 1500, true);
+    let id = one(
+        &open(&mut w, &cus, CheckoutMode::Subscription, true).created,
+        ObjectType::CheckoutSession,
+    );
+    let r = run(
+        &mut w,
+        Flow::CreateProduct {
+            name: "Euro".into(),
+        },
+    )
+    .unwrap();
+    let product = one(&r.created, ObjectType::Product);
+    let r = run(
+        &mut w,
+        Flow::CreatePrice {
+            product,
+            unit_amount: 900,
+            currency: "eur".into(),
+            recurring: Some(Recurring {
+                interval: Interval::Month,
+                interval_count: 1,
+            }),
+        },
+    )
+    .unwrap();
+    let eur = one(&r.created, ObjectType::Price);
+    run(
+        &mut w,
+        Flow::StartSubscription {
+            customer: cus.clone(),
+            items: vec![(eur, 1)],
+            fail: Some(false),
+        },
+    )
+    .unwrap();
+    let subscriptions = |w: &World| -> BTreeSet<String> {
+        all(w, ObjectType::Subscription, state::<Subscription>)
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    };
+    let before = subscriptions(&w);
+    until_done(&mut w);
+    until_done(&mut w);
+    assert_eq!(session(&w, &id).status, CsStatus::Expired);
+    assert_eq!(
+        subscriptions(&w),
+        before,
+        "the session started no subscription"
+    );
+}

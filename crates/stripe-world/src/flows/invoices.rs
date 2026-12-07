@@ -263,10 +263,16 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "renew_subscription",
             what: "a renewal invoice (subscription_cycle) covers the period just ended: \
-                   period_start the old period's start, period_end its end (the invoice's \
-                   created); a first invoice (subscription_create) has period_start == \
-                   period_end == created",
+                   period_start the old period's start, period_end its end, which is the \
+                   invoice's created when the renewal runs on time; a first invoice \
+                   (subscription_create) has period_start == period_end == created",
             tag: Tag::Calibrated("T.15"),
+        },
+        Claim {
+            area: "renew_subscription",
+            what: "a renewal run late (activity was off) is created when it runs, after its \
+                   period_end",
+            tag: Tag::Assumed("spec 8.5 freezes scheduled tasks; T.15's renewal ran on time"),
         },
         Claim {
             area: "one_off_invoice",
@@ -299,12 +305,21 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "one_off_invoice",
+            what: "no event payload shows an open invoice payment: the invoice's payments are \
+                   only expanded, never in events, and the payment's first event is \
+                   invoice_payment.paid; a consumer lists /v1/invoice_payments or expands \
+                   payments to see one (a hazard, as on Stripe)",
+            tag: Tag::Calibrated("B.11, H.12"),
+        },
+        Claim {
+            area: "one_off_invoice",
             what: "the pay step sends invoice_payment.paid in the same step as the rest, after \
                    payment_intent.succeeded and before invoice.updated",
             tag: Tag::Assumed(
                 "known deviation: the A.9 log saw invoice_payment.paid up to 9 s after \
                  invoice.paid (in one run; in the same second in the others), its place \
-                 within that second not recorded; the delay is not modelled",
+                 within that second not recorded (A.5 listed it before invoice.paid); the \
+                 delay is not modelled",
             ),
         },
         Claim {
@@ -365,9 +380,15 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "one_off_invoice",
-            what: "a draft shows its customer's current email and name at once, read as of \
-                   the same moment (a deleted customer's last values)",
+            what: "a draft shows its customer's current email and name: a change to the \
+                   customer shows in the draft at once",
             tag: Tag::Calibrated("T.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a draft's customer email and name are read as of the same moment, and a \
+                   draft whose customer was deleted shows the customer's last values",
+            tag: Tag::Assumed("T.11 renamed a live customer; a deleted one was not tried"),
         },
         Claim {
             area: "one_off_invoice",
@@ -379,14 +400,6 @@ pub(crate) fn claims() -> Vec<Claim> {
             area: "one_off_invoice",
             what: "the pay step attaches a card to the customer first if it has none",
             tag: Tag::Assumed("spec 8.4 pay_invoice; the position was not observed"),
-        },
-        Claim {
-            area: "one_off_invoice",
-            what: "invoice_payment.paid is listed before invoice.updated in the pay step",
-            tag: Tag::Assumed(
-                "A.9's log saw it in the second of invoice.paid or 9 s later; A.5 listed it \
-                 before invoice.paid",
-            ),
         },
         Claim {
             area: "one_off_invoice",
