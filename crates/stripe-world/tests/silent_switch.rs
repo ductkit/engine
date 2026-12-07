@@ -276,7 +276,12 @@ fn joining_world() -> World {
 /// itself has it as `data.object`; an event of the parent only must show the child in the
 /// parent's default (unexpanded) body as of the event, as it is then (a created or updated
 /// child), or no longer show it (a deleted one).
-fn assert_every_entry_named(w: &World) {
+///
+/// Showing is checked at the newest version for every class of write (type, flow, step,
+/// step outcome, kind): for its first `cap` entries and its last one, and, whatever the cap,
+/// for every child entry whose parent's embedded list of that child type holds at least a
+/// page of children then. With `cap` `None`, every entry is checked.
+fn assert_every_entry_named(w: &World, cap: Option<usize>) {
     // Per subject, the steps (as `(before_seq, seq]` ranges) whose events name it.
     let mut named: BTreeMap<&ObjectKey, Vec<(u64, u64)>> = BTreeMap::new();
     // Per connected account, the steps of its application events.
@@ -302,11 +307,24 @@ fn assert_every_entry_named(w: &World) {
     let mut unnamed = Vec::new();
     let mut unseen = Vec::new();
     let mut open_payments_unseen = 0;
-    // How many entries of each class of write have been checked for showing.
-    let mut checked: BTreeMap<(ObjectType, &str, u32, String), usize> = BTreeMap::new();
+    let entries = w.entries(0..w.truth_len());
+    // Each entry's class of write, and the last entry of each class.
+    let classes: Vec<Class> = entries.iter().map(|e| class_of(w, e)).collect();
+    let mut last_of: BTreeMap<&Class, u64> = BTreeMap::new();
+    for (entry, class) in entries.iter().zip(&classes) {
+        last_of.insert(class, entry.seq);
+    }
+    // How many entries of each class have been checked for showing.
+    let mut checked: BTreeMap<&Class, usize> = BTreeMap::new();
+    // The live children per parent and child type, after the entries so far.
+    let mut children: BTreeMap<(ObjectKey, ObjectType), usize> = BTreeMap::new();
+    let page = w
+        .view(w.platform().clone(), ApiVersion::Endive, 0)
+        .page_size();
+    let mut full_pages_checked = 0;
     // A parent's default body as of a step's end, rendered once.
     let mut bodies: BTreeMap<(ObjectKey, u64), Option<Value>> = BTreeMap::new();
-    for entry in w.entries(0..w.truth_len()) {
+    for (entry, class) in entries.iter().zip(&classes) {
         assert_ne!(
             entry.announced,
             Announced::Silent,
@@ -314,6 +332,17 @@ fn assert_every_entry_named(w: &World) {
             entry.key
         );
         let parent = w.parent_of(&entry.key);
+        // The parent's live children of this type, before and after the write.
+        let full_page = parent.as_ref().is_some_and(|p| {
+            let n = children.entry((p.clone(), entry.key.ty)).or_insert(0);
+            let before = *n;
+            match entry.kind {
+                ChangeKind::Created => *n += 1,
+                ChangeKind::Deleted => *n = n.saturating_sub(1),
+                _ => {}
+            }
+            before.max(*n) >= page
+        });
         let own = covers(&entry.key, entry.seq);
         let ok = if entry.key.ty == ObjectType::Account {
             assert_eq!(entry.announced, Announced::ScopeEvent, "{:?}", entry.key);
@@ -329,33 +358,32 @@ fn assert_every_entry_named(w: &World) {
             open_payments_unseen += 1;
             continue;
         }
-        // Showing is checked for the first entries of each class of write (type, flow,
-        // step, kind): rendering every parent for every child took most of the test's time,
-        // and the entries of one class are written by the same code.
+        // Rendering every parent for every child took most of the test's time, and the
+        // entries of one class are written by the same code; see the doc for what is
+        // checked.
+        let seen = checked.entry(class).or_insert(0);
+        *seen += 1;
+        let check = cap.is_none_or(|cap| *seen <= cap)
+            || last_of.get(class) == Some(&entry.seq)
+            || full_page;
+        if ok && !own && full_page && check {
+            full_pages_checked += 1;
+        }
         if ok
             && !own
+            && check
             && let Some(p) = &parent
-            && {
-                let class = (
-                    entry.key.ty,
-                    entry.cause.flow,
-                    entry.cause.step,
-                    format!("{:?}", entry.kind),
-                );
-                let seen = checked.entry(class).or_insert(0);
-                *seen += 1;
-                *seen <= PER_CLASS
-            }
             && !parent_shows(w, &mut bodies, named.get(p), p, entry)
         {
             unseen.push(format!(
-                "seq {} {:?} {} {:?} by {} step {}: its parent's events do not show it",
+                "seq {} {:?} {} {:?} by {} step {} ({}): its parent's events do not show it",
                 entry.seq,
                 entry.kind,
                 entry.key.id,
                 entry.key.ty,
                 entry.cause.flow,
-                entry.cause.step
+                entry.cause.step,
+                class.3
             ));
         }
         if !ok {
@@ -374,14 +402,39 @@ fn assert_every_entry_named(w: &World) {
     assert!(unseen.is_empty(), "entries no event shows: {unseen:#?}");
     // The known gap is real in this world, and the exemption is used.
     println!("invoice payments created open, shown by no event: {open_payments_unseen}");
+    println!(
+        "classes of write: {}; child entries checked at a full embedded page: {full_pages_checked}",
+        last_of.len()
+    );
     assert!(
         open_payments_unseen > 0,
         "no invoice payment was created open"
     );
 }
 
-/// How many entries of each class of write `assert_every_entry_named` checks for showing.
+/// How many of the first entries of each class of write `assert_every_entry_named` checks
+/// for showing in the generated world.
 const PER_CLASS: usize = 3;
+
+/// A class of write: the type, flow, step, the step's outcome and the kind (its `Debug`).
+type Class = (ObjectType, &'static str, u32, &'static str, String);
+
+/// The class of `entry`: its outcome is that of the step record whose range holds it.
+fn class_of(w: &World, entry: &Entry) -> Class {
+    let steps = w.steps();
+    let i = steps.partition_point(|s| s.last_seq < entry.seq);
+    let outcome = steps
+        .get(i)
+        .filter(|s| s.before_seq < entry.seq)
+        .map_or("(no step)", |s| s.outcome);
+    (
+        entry.key.ty,
+        entry.cause.flow,
+        entry.cause.step,
+        outcome,
+        format!("{:?}", entry.kind),
+    )
+}
 
 /// Whether `entry` creates an invoice payment in status `open`: the one exempted class.
 fn open_payment_created(entry: &Entry) -> bool {
@@ -457,8 +510,8 @@ fn outcomes(w: &World) -> BTreeSet<(&'static str, &'static str)> {
 fn silent_switch_off_names_every_truth_entry() {
     let busy = busy_world(false, 45);
     let ending = ending_world();
-    assert_every_entry_named(&busy);
-    assert_every_entry_named(&ending);
+    assert_every_entry_named(&busy, Some(PER_CLASS));
+    assert_every_entry_named(&ending, None);
 
     // A step of every declared flow ran, continuations and fill-ins included.
     let mut taken = outcomes(&busy);
