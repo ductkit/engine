@@ -251,8 +251,10 @@ async fn expanding_a_charge_balance_transaction_is_400() {
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
-/// The arrays of references the mock always leaves empty or null (discounts, an invoice
-/// item's included, and an invoice's account_tax_ids) expand as no-ops (calibration T.12), on retrieve and on lists.
+/// The mock always leaves some arrays of references empty or null: `discounts` (on
+/// invoices, subscriptions, their items and lines, and invoice items) and an invoice's
+/// `account_tax_ids`. To expand them is a no-op (calibration T.12), on retrieve and on
+/// lists.
 #[tokio::test]
 async fn expanding_an_always_empty_reference_array_is_a_no_op() {
     use ductkit_stripe_mock::{Interval, ObjectType, Recurring};
