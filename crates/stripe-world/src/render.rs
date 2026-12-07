@@ -123,6 +123,32 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
     }
 }
 
+/// The payload of `invoice.upcoming` for the subscription: a preview of its next invoice, as
+/// an invoice without an `id`. The preview is the renewal's draft the event's step created,
+/// the subscription's `latest_invoice`, as the view sees it. `None` if the view sees no
+/// such subscription or invoice.
+pub fn render_upcoming(view: &View, subscription: &str) -> Option<Value> {
+    let Some(Found::Live(sub) | Found::Deleted(sub)) =
+        view.find(ObjectType::Subscription, subscription)
+    else {
+        return None;
+    };
+    let Object::Subscription(s) = sub.state() else {
+        unreachable!("a subscription's key holds a subscription");
+    };
+    let invoice = s.latest_invoice.as_deref()?;
+    let Some(Found::Live(inv) | Found::Deleted(inv)) = view.find(ObjectType::Invoice, invoice)
+    else {
+        return None;
+    };
+    let mut preview = render(view, &inv, &ExpandTree::default());
+    preview
+        .as_object_mut()
+        .expect("an invoice renders as an object")
+        .remove("id");
+    Some(preview)
+}
+
 /// The `deleted: true` stub of the object; `None` unless its type deletes to a stub.
 pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
     if descriptor(obj.key().ty).delete != DeleteStyle::Stub {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use ductkit_stripe_world::testing::{
     Announce, BillingReason, CollectionMethod, InvStatus, Invoice, InvoiceItem, InvoiceLineItem,
@@ -250,6 +251,20 @@ const CASES: &[Case] = &[
     ("delete_customer", |w| Flow::DeleteCustomer {
         id: customer(w),
     }),
+    // The cascade: an active subscription with a renewal draft, and an incomplete one.
+    ("delete_customer", |w| {
+        let (cus, _, _) = renewed(w, 500);
+        let price = recurring(w, 700);
+        run(
+            w,
+            Flow::StartSubscription {
+                customer: cus.clone(),
+                items: vec![(price, 1)],
+                fail: Some(true),
+            },
+        );
+        Flow::DeleteCustomer { id: cus }
+    }),
     ("create_product", |_| Flow::CreateProduct {
         name: "Pro plan".into(),
     }),
@@ -345,6 +360,95 @@ const CASES: &[Case] = &[
             note: "Thanks".into(),
         }
     }),
+    // A customer's first subscription: a card is attached and the currency set.
+    ("start_subscription", |w| {
+        let price = recurring(w, 500);
+        Flow::StartSubscription {
+            customer: customer(w),
+            items: vec![(price.clone(), 1), (recurring(w, 250), 3)],
+            fail: Some(false),
+        }
+    }),
+    ("start_subscription", |w| {
+        let price = recurring(w, 500);
+        Flow::StartSubscription {
+            customer: customer(w),
+            items: vec![(price, 2)],
+            fail: Some(true),
+        }
+    }),
+    // A free price: no payment objects (A.12).
+    ("start_subscription", |w| {
+        let price = recurring(w, 0);
+        Flow::StartSubscription {
+            customer: customer(w),
+            items: vec![(price, 1)],
+            fail: None,
+        }
+    }),
+    ("cancel_subscription", |w| Flow::CancelSubscription {
+        id: subscription(w, 500, Some(false)).1,
+        at_period_end: false,
+    }),
+    ("cancel_subscription", |w| Flow::CancelSubscription {
+        id: subscription(w, 500, Some(false)).1,
+        at_period_end: true,
+    }),
+    ("update_subscription", |w| Flow::UpdateSubscription {
+        id: subscription(w, 500, Some(false)).1,
+        note: "vip".into(),
+    }),
+    ("renew_subscription", |w| {
+        let (_, sub) = subscription(w, 500, Some(false));
+        period_ended(w);
+        Flow::Renew { subscription: sub }
+    }),
+    ("collect_invoice", |w| {
+        let (_, _, draft) = renewed(w, 500);
+        rates(w, 0.0, vec![DAY]);
+        Flow::Collect { invoice: draft }
+    }),
+    ("collect_invoice", |w| {
+        let (_, _, draft) = renewed(w, 500);
+        rates(w, 1.0, vec![DAY]);
+        Flow::Collect { invoice: draft }
+    }),
+    ("collect_invoice", |w| {
+        let (_, _, draft) = renewed(w, 0);
+        Flow::Collect { invoice: draft }
+    }),
+    ("retry_payment", |w| {
+        let invoice = past_due(w, vec![DAY]);
+        rates(w, 0.0, vec![DAY]);
+        Flow::RetryPayment {
+            invoice,
+            attempt: 0,
+        }
+    }),
+    // A failure with a retry left, then one with none: the end of dunning.
+    ("retry_payment", |w| Flow::RetryPayment {
+        invoice: past_due(w, vec![DAY, DAY]),
+        attempt: 0,
+    }),
+    ("retry_payment", |w| Flow::RetryPayment {
+        invoice: past_due(w, vec![DAY]),
+        attempt: 0,
+    }),
+    ("expire_incomplete", |w| Flow::ExpireIncomplete {
+        subscription: subscription(w, 500, Some(true)).1,
+    }),
+    ("end_at_period_end", |w| {
+        let (_, sub) = subscription(w, 500, Some(false));
+        run(
+            w,
+            Flow::CancelSubscription {
+                id: sub.clone(),
+                at_period_end: true,
+            },
+        );
+        period_ended(w);
+        Flow::EndAtPeriodEnd { subscription: sub }
+    }),
     // A finalized invoice whose delivery time is not set yet.
     ("webhooks_delivered", |w| {
         let flow = invoice(w, InvoiceOutcome::Uncollectible);
@@ -353,6 +457,91 @@ const CASES: &[Case] = &[
         }
     }),
 ];
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// Runs `flow`, which must succeed.
+fn run(w: &mut World, flow: Flow) -> ductkit_stripe_world::FlowRun {
+    let scope = w.platform().clone();
+    w.run(&scope, flow).expect("setup flow runs")
+}
+
+/// A monthly usd price of `unit_amount`, of a new product.
+fn recurring(w: &mut World, unit_amount: i64) -> String {
+    let product = product(w);
+    let flow = Flow::CreatePrice {
+        product,
+        unit_amount,
+        currency: "usd".into(),
+        recurring: Some(Recurring {
+            interval: Interval::Month,
+            interval_count: 1,
+        }),
+    };
+    created(w, flow, ObjectType::Price)
+}
+
+/// A new customer's subscription of one monthly price of `unit_amount`; (customer,
+/// subscription).
+fn subscription(w: &mut World, unit_amount: i64, fail: Option<bool>) -> (String, String) {
+    let price = recurring(w, unit_amount);
+    let customer = customer(w);
+    let flow = Flow::StartSubscription {
+        customer: customer.clone(),
+        items: vec![(price, 1)],
+        fail,
+    };
+    (customer, created(w, flow, ObjectType::Subscription))
+}
+
+/// Freezes scheduled tasks and moves the clock past the first period's end, so that a case
+/// runs the period's continuation itself.
+fn period_ended(w: &mut World) {
+    w.set_activity(false);
+    w.advance_to(START.plus(31 * DAY)).unwrap();
+}
+
+/// Sets the drawn payment outcome and the retry schedule.
+fn rates(w: &mut World, failure: f64, retry_schedule: Vec<Duration>) {
+    w.set_rates(Rates {
+        payment_failure_probability: failure,
+        retry_schedule,
+        ..Rates::default()
+    });
+}
+
+/// A subscription renewed once, its renewal a draft; (customer, subscription, draft).
+fn renewed(w: &mut World, unit_amount: i64) -> (String, String, String) {
+    let (customer, sub) = subscription(w, unit_amount, Some(false));
+    period_ended(w);
+    let draft = run_unchecked(
+        w,
+        Flow::Renew {
+            subscription: sub.clone(),
+        },
+    )
+    .unwrap()
+    .created
+    .into_iter()
+    .find(|k| k.ty == ObjectType::Invoice)
+    .unwrap()
+    .id;
+    (customer, sub, draft)
+}
+
+/// A renewal whose collection failed, with `retry_schedule`; the open invoice.
+fn past_due(w: &mut World, retry_schedule: Vec<Duration>) -> String {
+    let (_, _, draft) = renewed(w, 500);
+    rates(w, 1.0, retry_schedule);
+    run_unchecked(
+        w,
+        Flow::Collect {
+            invoice: draft.clone(),
+        },
+    )
+    .unwrap();
+    draft
+}
 
 /// The customer of the invoice item `id`.
 fn created_customer_of(w: &World, id: &str) -> String {
@@ -452,9 +641,9 @@ fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
         // The run's events, grouped by the step of the write that emitted them.
         let mut by_step: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
         for e in &w.events()[first_event..] {
-            let seq = e
-                .write_seq
-                .unwrap_or_else(|| panic!("{name}: event {} has no write", e.ty));
+            // The step's last write: an event with no write of its own (`invoice.upcoming`)
+            // has its step's.
+            let seq = e.seq;
             let entry = &w.entries(seq - 1..seq)[0];
             assert_eq!(entry.cause.flow, *name);
             assert_eq!(entry.cause.run, run.run);
@@ -589,17 +778,23 @@ fn a_payment_declares_its_create_and_both_outcomes_of_its_confirm() {
     }));
 }
 
-/// Only the one-off payment's confirm continues a request; every other step is its own
-/// request (or, time caused, none), so their request IDs are as before.
+/// Only the one-off payment's confirm and the customer cascade continue a request; every
+/// other step is its own request (or, time caused, none), so their request IDs are as before.
 #[test]
-fn only_the_payment_confirm_continues_a_request() {
+fn only_the_payment_confirm_and_the_cascade_continue_a_request() {
     let continuing: Vec<(&str, &str)> = flow_decls()
         .iter()
         .flat_map(|d| d.steps.iter().map(move |s| (d.name, s)))
         .filter(|(_, s)| s.request == Request::SameAsPrevious)
         .map(|(d, s)| (d, s.name))
         .collect();
-    assert_eq!(continuing, [("one_off_payment", "confirm (succeeded)")]);
+    assert_eq!(
+        continuing,
+        [
+            ("delete_customer", "cancel a subscription"),
+            ("one_off_payment", "confirm (succeeded)"),
+        ]
+    );
 }
 
 /// Each outcome of each step has its claim: its flow, its name and its tag.
@@ -719,5 +914,232 @@ fn a_one_off_invoice_declares_its_steps_and_outcomes() {
                 .any(|c| c.area == area && c.what.starts_with(starts)),
             "no claim {area}: {starts}..."
         );
+    }
+}
+
+/// The declared steps and outcomes of `flow`: per step, its name and per outcome its name,
+/// events and tag.
+/// A step's name and its outcomes' names, events and tags.
+type DeclaredStep = (&'static str, Vec<(&'static str, &'static [Ev], Tag)>);
+
+fn declared(flow: &str) -> Vec<DeclaredStep> {
+    flow_decls()
+        .into_iter()
+        .find(|d| d.name == flow)
+        .unwrap_or_else(|| panic!("no flow {flow}"))
+        .steps
+        .iter()
+        .map(|s| {
+            (
+                s.name,
+                s.outcomes()
+                    .iter()
+                    .map(|o| (o.name, o.events, o.tag))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The events of each outcome of `flow`, step by step.
+fn declared_events(flow: &str) -> Vec<Vec<&'static [Ev]>> {
+    declared(flow)
+        .into_iter()
+        .map(|(_, outcomes)| outcomes.into_iter().map(|(_, e, _)| e).collect())
+        .collect()
+}
+
+/// The subscription flows' declarations (spec 8.4, A.3-A.8): one step each, the order Stripe
+/// lists the events in, sorted from the write order by the step.
+#[test]
+fn subscription_flows_declare_their_steps_and_outcomes() {
+    use Ev::{Each, One, Opt};
+    assert_eq!(
+        declared_events("start_subscription"),
+        [vec![
+            &[
+                Opt("payment_method.attached"),
+                One("payment_intent.created"),
+                One("charge.succeeded"),
+                One("payment_intent.succeeded"),
+                Opt("customer.updated"),
+                One("invoice.created"),
+                One("invoice.finalized"),
+                One("invoice_payment.paid"),
+                One("invoice.paid"),
+                One("invoice.payment_succeeded"),
+                One("customer.subscription.created"),
+            ][..],
+            &[
+                Opt("payment_method.attached"),
+                One("payment_intent.created"),
+                One("charge.failed"),
+                One("payment_intent.payment_failed"),
+                Opt("customer.updated"),
+                One("invoice.created"),
+                One("invoice.finalized"),
+                One("invoice.payment_failed"),
+                One("customer.subscription.created"),
+            ][..],
+            &[
+                Opt("customer.updated"),
+                One("invoice.created"),
+                One("invoice.finalized"),
+                One("invoice.paid"),
+                One("invoice.payment_succeeded"),
+                One("customer.subscription.created"),
+            ][..],
+        ]]
+    );
+    let start = declared("start_subscription");
+    assert_eq!(start[0].1[0].2, Tag::Calibrated("A.4"));
+    assert!(matches!(start[0].1[1].2, Tag::Assumed(_)));
+    assert!(matches!(start[0].1[2].2, Tag::Assumed(_)));
+    assert_eq!(
+        declared_events("renew_subscription"),
+        [vec![
+            &[
+                One("invoice.upcoming"),
+                One("invoice.created"),
+                One("customer.subscription.updated"),
+            ][..]
+        ]]
+    );
+    assert_eq!(
+        declared("renew_subscription")[0].1[0].2,
+        Tag::Calibrated("A.5")
+    );
+    assert_eq!(
+        declared_events("collect_invoice"),
+        [vec![
+            &[
+                One("invoice.updated"),
+                One("invoice.finalized"),
+                One("payment_intent.created"),
+                Opt("payment_method.attached"),
+                One("charge.succeeded"),
+                One("payment_intent.succeeded"),
+                One("invoice_payment.paid"),
+                One("invoice.paid"),
+                One("invoice.payment_succeeded"),
+            ][..],
+            &[
+                Opt("payment_method.attached"),
+                One("charge.failed"),
+                One("payment_intent.payment_failed"),
+                One("payment_intent.created"),
+                One("invoice.updated"),
+                One("invoice.finalized"),
+                Opt("customer.updated"),
+                Opt("customer.subscription.updated"),
+                One("invoice.updated"),
+                One("invoice.payment_failed"),
+            ][..],
+            &[
+                One("invoice.updated"),
+                One("invoice.finalized"),
+                One("invoice.paid"),
+                One("invoice.payment_succeeded"),
+            ][..],
+        ]]
+    );
+    let collect = declared("collect_invoice");
+    assert_eq!(collect[0].1[0].2, Tag::Calibrated("A.5"));
+    assert_eq!(collect[0].1[1].2, Tag::Calibrated("A.6"));
+    assert!(matches!(collect[0].1[2].2, Tag::Assumed(_)));
+    let failed: &[Ev] = &[
+        Opt("payment_method.attached"),
+        One("charge.failed"),
+        One("payment_intent.payment_failed"),
+        One("invoice.updated"),
+        One("invoice.payment_failed"),
+    ];
+    assert_eq!(
+        declared_events("retry_payment"),
+        [vec![
+            &[
+                Opt("payment_method.attached"),
+                One("charge.succeeded"),
+                One("payment_intent.succeeded"),
+                One("invoice_payment.paid"),
+                One("invoice.updated"),
+                One("invoice.paid"),
+                One("invoice.payment_succeeded"),
+                Opt("customer.updated"),
+                Opt("customer.subscription.updated"),
+            ][..],
+            failed,
+            &[
+                Opt("payment_method.attached"),
+                One("charge.failed"),
+                One("payment_intent.payment_failed"),
+                One("invoice.updated"),
+                One("invoice.payment_failed"),
+                One("customer.subscription.deleted"),
+            ][..],
+        ]]
+    );
+    assert_eq!(declared("retry_payment")[0].1[0].2, Tag::Calibrated("A.7"));
+    assert_eq!(
+        declared_events("expire_incomplete"),
+        [vec![
+            &[
+                One("customer.subscription.updated"),
+                One("invoice.updated"),
+                One("invoice.voided"),
+                One("payment_intent.canceled"),
+            ][..]
+        ]]
+    );
+    assert_eq!(
+        declared_events("cancel_subscription"),
+        [vec![
+            &[One("customer.subscription.deleted")][..],
+            &[One("customer.subscription.updated")][..],
+        ]]
+    );
+    assert_eq!(
+        declared_events("end_at_period_end"),
+        [vec![&[One("customer.subscription.deleted")][..]]]
+    );
+    assert_eq!(
+        declared_events("update_subscription"),
+        [vec![&[Opt("customer.subscription.updated")][..]]]
+    );
+    assert_eq!(
+        declared_events("delete_customer"),
+        [
+            vec![&[One("customer.deleted")][..]],
+            vec![
+                &[
+                    Each("invoice.updated"),
+                    Each("invoice.marked_uncollectible"),
+                    One("customer.subscription.deleted"),
+                ][..],
+                &[
+                    Each("invoice.updated"),
+                    Each("invoice.marked_uncollectible"),
+                    One("customer.subscription.updated"),
+                ][..],
+            ],
+        ]
+    );
+    let delete = declared("delete_customer");
+    assert_eq!(delete[0].1[0].2, Tag::Calibrated("A.3"));
+    assert_eq!(delete[1].1[0].2, Tag::Calibrated("A.3"));
+    // The subscription steps are time caused but for the start, the cancel and the update.
+    let decls = flow_decls();
+    for (flow, origin) in [
+        ("start_subscription", ductkit_stripe_world::Origin::Request),
+        ("cancel_subscription", ductkit_stripe_world::Origin::Request),
+        ("update_subscription", ductkit_stripe_world::Origin::Request),
+        ("renew_subscription", ductkit_stripe_world::Origin::Time),
+        ("collect_invoice", ductkit_stripe_world::Origin::Time),
+        ("retry_payment", ductkit_stripe_world::Origin::Time),
+        ("expire_incomplete", ductkit_stripe_world::Origin::Time),
+        ("end_at_period_end", ductkit_stripe_world::Origin::Time),
+    ] {
+        let d = decls.iter().find(|d| d.name == flow).unwrap();
+        assert!(d.steps.iter().all(|s| s.origin == origin), "{flow}");
     }
 }

@@ -49,27 +49,15 @@ pub enum Object {
     Customer(Customer),
     Product(Product),
     Price(Price),
-    // No flow writes the billing types yet (Tasks 18-19); only this crate's tests do.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Subscription(Subscription),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     SubscriptionItem(SubscriptionItem),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Invoice(Invoice),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     InvoiceLineItem(InvoiceLineItem),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     InvoiceItem(InvoiceItem),
-    // No flow writes the payment types yet (Tasks 17-18); only this crate's tests do.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     PaymentIntent(PaymentIntent),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Charge(Charge),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     Refund(Refund),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     PaymentMethod(PaymentMethod),
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     InvoicePayment(InvoicePayment),
 }
 

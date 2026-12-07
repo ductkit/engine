@@ -6,6 +6,7 @@ mod catalog;
 mod customers;
 mod invoices;
 mod payments;
+mod subscriptions;
 
 use std::fmt;
 
@@ -22,14 +23,13 @@ use crate::write::Step;
 
 pub use customers::CustomerChange;
 pub use invoices::InvoiceOutcome;
-// The invoice primitives, which the subscription flows will share; until then only the
-// `testing` module calls them from outside `invoices`.
 pub(crate) use invoices::claims as invoice_claims;
 #[cfg(feature = "testing")]
 pub use invoices::{Finalized, NewLine};
 #[cfg(feature = "testing")]
 pub(crate) use invoices::{draft_invoice, finalize, mark_uncollectible, pay, void};
 pub(crate) use payments::{MAX_AMOUNT, claims as payment_claims};
+pub(crate) use subscriptions::claims as subscription_claims;
 
 /// One event of a step's declaration.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +134,14 @@ pub fn flow_decls() -> Vec<&'static FlowDecl> {
         &invoices::ONE_OFF_INVOICE,
         &invoices::UPDATE_INVOICE,
         &invoices::WEBHOOKS_DELIVERED,
+        &subscriptions::START_SUBSCRIPTION,
+        &subscriptions::CANCEL_SUBSCRIPTION,
+        &subscriptions::UPDATE_SUBSCRIPTION,
+        &subscriptions::RENEW_SUBSCRIPTION,
+        &subscriptions::COLLECT_INVOICE,
+        &subscriptions::RETRY_PAYMENT,
+        &subscriptions::EXPIRE_INCOMPLETE,
+        &subscriptions::END_AT_PERIOD_END,
     ]
 }
 
@@ -241,6 +249,50 @@ pub enum Flow {
     WebhooksDelivered {
         invoice: String,
     },
+    /// A subscription of `items` (each `(price, quantity)`: distinct active recurring prices
+    /// of one currency and interval, quantities at least 1, at most 99,999,999 in all), its
+    /// first invoice paid in the same request. `fail: None` draws the payment's outcome from
+    /// `payment_failure_probability`; a declined one leaves the subscription incomplete.
+    StartSubscription {
+        customer: String,
+        items: Vec<(String, u32)>,
+        fail: Option<bool>,
+    },
+    /// Cancels an active or past due subscription now, or at its period end.
+    CancelSubscription {
+        id: String,
+        at_period_end: bool,
+    },
+    /// Sets the subscription's `metadata.note`.
+    UpdateSubscription {
+        id: String,
+        note: String,
+    },
+    /// Internal: at the period end, the next period's draft. Only the task queue runs it.
+    Renew {
+        subscription: String,
+    },
+    /// Internal: an hour after a renewal, finalizes and pays its draft. Only the task queue
+    /// runs it.
+    Collect {
+        invoice: String,
+    },
+    /// Internal: retry `attempt` (from 0) of a declined renewal's payment. Only the task
+    /// queue runs it.
+    RetryPayment {
+        invoice: String,
+        attempt: u32,
+    },
+    /// Internal: an incomplete subscription expires 23 hours after it started. Only the task
+    /// queue runs it.
+    ExpireIncomplete {
+        subscription: String,
+    },
+    /// Internal: a subscription set to cancel at its period end ends. Only the task queue
+    /// runs it.
+    EndAtPeriodEnd {
+        subscription: String,
+    },
 }
 
 impl Flow {
@@ -254,7 +306,14 @@ impl Flow {
     pub fn is_continuation(&self) -> bool {
         matches!(
             self,
-            Flow::ChargeFillIn { .. } | Flow::RefundFillIn { .. } | Flow::WebhooksDelivered { .. }
+            Flow::ChargeFillIn { .. }
+                | Flow::RefundFillIn { .. }
+                | Flow::WebhooksDelivered { .. }
+                | Flow::Renew { .. }
+                | Flow::Collect { .. }
+                | Flow::RetryPayment { .. }
+                | Flow::ExpireIncomplete { .. }
+                | Flow::EndAtPeriodEnd { .. }
         )
     }
 
@@ -280,6 +339,14 @@ impl Flow {
             Flow::OneOffInvoice { .. } => &invoices::ONE_OFF_INVOICE,
             Flow::UpdateInvoice { .. } => &invoices::UPDATE_INVOICE,
             Flow::WebhooksDelivered { .. } => &invoices::WEBHOOKS_DELIVERED,
+            Flow::StartSubscription { .. } => &subscriptions::START_SUBSCRIPTION,
+            Flow::CancelSubscription { .. } => &subscriptions::CANCEL_SUBSCRIPTION,
+            Flow::UpdateSubscription { .. } => &subscriptions::UPDATE_SUBSCRIPTION,
+            Flow::Renew { .. } => &subscriptions::RENEW_SUBSCRIPTION,
+            Flow::Collect { .. } => &subscriptions::COLLECT_INVOICE,
+            Flow::RetryPayment { .. } => &subscriptions::RETRY_PAYMENT,
+            Flow::ExpireIncomplete { .. } => &subscriptions::EXPIRE_INCOMPLETE,
+            Flow::EndAtPeriodEnd { .. } => &subscriptions::END_AT_PERIOD_END,
         }
     }
 }
@@ -348,9 +415,10 @@ pub(crate) struct Continues {
 }
 
 impl World {
-    /// Runs `flow` in `scope` under the next run number. A continuation (`ChargeFillIn`,
-    /// `RefundFillIn`, `WebhooksDelivered`) is refused with `FlowError::Continuation`: it completes a step that
-    /// queued it, so only the task queue runs it.
+    /// Runs `flow` in `scope` under the next run number. A continuation (a fill-in, or a
+    /// subscription's renewal, collection, retry, expiry or end; see `Flow::is_continuation`)
+    /// is refused with `FlowError::Continuation`: a step queued it, so only the task queue
+    /// runs it.
     pub fn run(&mut self, scope: &AccountId, flow: Flow) -> Result<FlowRun, FlowError> {
         if flow.is_continuation() {
             return Err(FlowError::Continuation(flow.name()));
@@ -434,6 +502,26 @@ impl World {
             } => invoices::one_off_invoice(&mut cx, &customer, lines, outcome),
             Flow::UpdateInvoice { id, note } => invoices::update_invoice(&mut cx, &id, note),
             Flow::WebhooksDelivered { invoice } => invoices::webhooks_delivered(&mut cx, &invoice),
+            Flow::StartSubscription {
+                customer,
+                items,
+                fail,
+            } => subscriptions::start(&mut cx, &customer, items, fail),
+            Flow::CancelSubscription { id, at_period_end } => {
+                subscriptions::cancel(&mut cx, &id, at_period_end)
+            }
+            Flow::UpdateSubscription { id, note } => subscriptions::update(&mut cx, &id, note),
+            Flow::Renew { subscription } => subscriptions::renew(&mut cx, &subscription),
+            Flow::Collect { invoice } => subscriptions::collect(&mut cx, &invoice),
+            Flow::RetryPayment { invoice, attempt } => {
+                subscriptions::retry_payment(&mut cx, &invoice, attempt)
+            }
+            Flow::ExpireIncomplete { subscription } => {
+                subscriptions::expire_incomplete(&mut cx, &subscription)
+            }
+            Flow::EndAtPeriodEnd { subscription } => {
+                subscriptions::end_at_period_end(&mut cx, &subscription)
+            }
         };
         let steps = cx.taken;
         if let Err(e) = result {
@@ -535,6 +623,11 @@ impl Run<'_> {
     /// Whether silent writes stay silent in this run.
     pub(crate) fn silent_on(&self) -> bool {
         self.world.config.silent_changes
+    }
+
+    /// The generator's rates in force.
+    pub(crate) fn rates(&self) -> &crate::config::Rates {
+        self.world.generator.rates()
     }
 
     /// The run's scope's random stream called `name`: the world's stream `"{scope}/{name}"`.

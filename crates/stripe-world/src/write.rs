@@ -227,8 +227,6 @@ impl<'w> Step<'w> {
     }
 
     /// An event with no write of its own (`invoice.upcoming`, `account.application.*`).
-    // Without the `testing` feature no flow calls this yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub fn emit(&mut self, event: &'static str, subject: Subject) {
         self.push_event(event, subject, None);
     }

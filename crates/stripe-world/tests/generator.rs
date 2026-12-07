@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ductkit_stripe_world::testing::{
     Charge, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent, PaymentMethod, Price,
-    Product, state,
+    Product, SubStatus, Subscription, SubscriptionItem, state,
 };
 use ductkit_stripe_world::{
     AccountId, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime,
@@ -271,7 +271,6 @@ fn every_generated_flow_runs() {
         update_price: 3.0,
         archive_price: 1.0,
         // Flows not built yet are accepted and ignored.
-        start_subscription: 4.0,
         checkout: 4.0,
         ..Rates::default()
     };
@@ -473,21 +472,16 @@ fn pagination_write_on_a_payment_type_runs_a_payment_flow() {
     assert_eq!(last, Some("one_off_payment"));
 }
 
+/// An invoice's lines and payments have no pagination write of their own: no list of theirs
+/// a write could change.
 #[test]
-fn pagination_write_on_a_subscription_type_runs_nothing_until_its_flows_exist() {
+fn pagination_write_on_a_line_or_an_invoice_payment_runs_nothing() {
     let mut w = World::new(config(7, busy_rates()));
     let scope = w.platform().clone();
     w.advance_to(START.plus(DAY)).unwrap();
     let before = w.truth_len();
     assert!(before > 0);
-    // `update_subscription` arrives with the subscription flows (Task 19); an invoice's
-    // lines and payments have no pagination write of their own.
-    for ty in [
-        ObjectType::Subscription,
-        ObjectType::SubscriptionItem,
-        ObjectType::InvoiceLineItem,
-        ObjectType::InvoicePayment,
-    ] {
+    for ty in [ObjectType::InvoiceLineItem, ObjectType::InvoicePayment] {
         assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
     }
     assert_eq!(w.truth_len(), before);
@@ -834,4 +828,260 @@ fn pagination_write_on_an_invoice_type_runs_an_invoice_flow() {
         Some("create_invoice_item")
     );
     assert_eq!(w.events().last().unwrap().ty, "invoiceitem.created");
+}
+
+/// Subscriptions and the catalog and customers they need.
+fn subscription_rates() -> Rates {
+    Rates {
+        create_customer: 2.0,
+        update_customer: 0.5,
+        create_product: 0.5,
+        create_price: 1.0,
+        start_subscription: 2.0,
+        cancel_subscription: 0.2,
+        update_subscription: 0.5,
+        payment_failure_probability: 0.3,
+        retry_schedule: vec![DAY, 2 * DAY],
+        ..Rates::default()
+    }
+}
+
+#[test]
+fn same_config_and_seed_give_the_same_subscriptions() {
+    let a = advanced(config(7, subscription_rates()), 40 * DAY);
+    let b = advanced(config(7, subscription_rates()), 40 * DAY);
+    let sa = signature(&a);
+    for ty in [ObjectType::Subscription, ObjectType::SubscriptionItem] {
+        assert!(sa.iter().any(|(_, _, key, ..)| key.ty == ty), "no {ty:?}");
+    }
+    assert_eq!(sa, signature(&b));
+    assert_eq!(a.events(), b.events());
+    let c = advanced(config(8, subscription_rates()), 40 * DAY);
+    assert_ne!(sa, signature(&c));
+}
+
+/// The subscription flows run from the generator, in both switch positions, and every
+/// lifecycle event appears: renewals, failures, retries, the end of dunning, expiry, both
+/// kinds of cancel, updates and the cascade.
+#[test]
+fn every_generated_subscription_flow_runs() {
+    for silent_changes in [true, false] {
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(
+                    7,
+                    Rates {
+                        delete_customer: 0.2,
+                        ..subscription_rates()
+                    },
+                )
+            },
+            40 * DAY,
+        );
+        let entries = w.entries(0..w.truth_len());
+        for flow in [
+            "start_subscription",
+            "cancel_subscription",
+            "update_subscription",
+        ] {
+            assert!(
+                entries.iter().any(|e| e.cause.flow == flow),
+                "{flow} never wrote (silent {silent_changes})"
+            );
+        }
+        let names: Vec<&str> = w.events().iter().map(|e| e.ty).collect();
+        for ty in [
+            "customer.subscription.created",
+            "customer.subscription.updated",
+            "customer.subscription.deleted",
+            "invoice.upcoming",
+            // `invoice.marked_uncollectible` needs a customer deleted within a renewal
+            // draft's hour: `flows_subscriptions` runs that case by hand.
+            "invoice.payment_failed",
+            "invoice.voided",
+        ] {
+            assert!(names.contains(&ty), "no {ty} (silent {silent_changes})");
+        }
+        let statuses: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter_map(state::<Subscription>)
+            .map(|s| format!("{:?}", s.status))
+            .collect();
+        for status in [
+            SubStatus::Active,
+            SubStatus::PastDue,
+            SubStatus::Canceled,
+            SubStatus::Incomplete,
+            SubStatus::IncompleteExpired,
+        ] {
+            assert!(
+                statuses.contains(&format!("{status:?}")),
+                "no {status:?} subscription (silent {silent_changes})"
+            );
+        }
+        let reasons: Vec<Option<String>> = entries
+            .iter()
+            .filter_map(state::<Subscription>)
+            .map(|s| s.cancellation_reason.clone())
+            .collect();
+        assert!(reasons.contains(&Some("payment_failed".into())));
+        assert!(reasons.contains(&Some("cancellation_requested".into())));
+        // Every item of a subscription shares its currency, and is within the maximum.
+        for e in entries {
+            if let Some(item) = state::<SubscriptionItem>(e) {
+                assert!((1..=5).contains(&item.quantity), "{}", item.quantity);
+            }
+            if let Some(pi) = state::<PaymentIntent>(e) {
+                assert!((1..=99_999_999).contains(&pi.amount), "{}", pi.amount);
+            }
+        }
+    }
+}
+
+#[test]
+fn pagination_write_on_a_subscription_type_runs_update_subscription() {
+    let mut w = World::new(config(7, Rates::default()));
+    let scope = w.platform().clone();
+    for ty in [ObjectType::Subscription, ObjectType::SubscriptionItem] {
+        assert_eq!(w.pagination_write(&scope, ty), None, "{ty:?}");
+    }
+    assert_eq!(w.truth_len(), 0);
+    w.set_rates(subscription_rates());
+    w.advance_to(START.plus(DAY)).unwrap();
+    w.set_rates(Rates::default());
+    let flow = |w: &mut World, ty| w.pagination_write(&scope, ty).map(|r| r.flow);
+    for ty in [ObjectType::Subscription, ObjectType::SubscriptionItem] {
+        assert_eq!(flow(&mut w, ty), Some("update_subscription"), "{ty:?}");
+        assert_eq!(
+            w.events().last().unwrap().ty,
+            "customer.subscription.updated"
+        );
+    }
+}
+
+/// Every customer write of the lanes that write customers on their own (creation, update,
+/// deletion), `currency` and `delinquent` cleared and versions left out: the subscription
+/// flows set a customer's currency and `delinquent`, which adds versions and changes later
+/// states' fields.
+fn customer_writes_but_billing(w: &World) -> Vec<CustomerWrite> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| {
+            e.key.ty == ObjectType::Customer
+                && matches!(
+                    e.cause.flow,
+                    "create_customer" | "update_customer" | "delete_customer"
+                )
+        })
+        .map(|e| {
+            let mut c = state::<Customer>(e).unwrap().clone();
+            c.currency = None;
+            c.delinquent = false;
+            (e.at, e.key.clone(), e.kind, c)
+        })
+        .collect()
+}
+
+/// As `invoice_rates_leave_one_off_payments_and_the_other_lanes_unchanged`, for the
+/// subscription lanes: each lane draws from a stream of its own, a subscription's payments
+/// draw their outcome from the subscription flows' streams, and its renewals and retries
+/// are queued tasks, so turning them on changes no other lane's draws. Compared with and
+/// without them, for one seed:
+///
+/// - the one-off payment lane's every write, IDs of payment objects aside (subscriptions make
+///   intents, charges and cards too, from the same per-type ID streams);
+/// - every product and price entry, IDs included;
+/// - every customer write of the customer lanes, `currency`, `delinquent` and versions
+///   aside, as the subscription flows set those. `delete_customer` now cascades to the
+///   customer's subscriptions: its customer write (the delete) is compared, and the
+///   subscriptions and invoices it writes exist only with the subscription lanes on, so
+///   they are not.
+///
+/// The invoice lanes, the refund and the detach are not run: they pick among existing
+/// invoices, items, charges and cards, which the subscription lanes add to, and a renewal
+/// joins pending items.
+#[test]
+fn subscription_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
+    let base = Rates {
+        create_customer: 30.0,
+        update_customer: 10.0,
+        delete_customer: 2.0,
+        create_product: 2.0,
+        update_product: 1.0,
+        create_price: 4.0,
+        update_price: 1.0,
+        archive_price: 0.5,
+        one_off_payment: 20.0,
+        payment_failure_probability: 0.5,
+        retry_schedule: vec![DAY],
+        ..Rates::default()
+    };
+    let without = advanced(config(7, base.clone()), 3 * DAY);
+    let with = advanced(
+        config(
+            7,
+            Rates {
+                start_subscription: 6.0,
+                cancel_subscription: 1.0,
+                update_subscription: 2.0,
+                ..base
+            },
+        ),
+        3 * DAY,
+    );
+    let entries = with.entries(0..with.truth_len());
+    assert!(
+        entries.iter().any(|e| e.cause.flow == "start_subscription"),
+        "no subscription"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.cause.flow == "delete_customer" && e.key.ty == ObjectType::Subscription),
+        "no cascade"
+    );
+    let payments = one_off_payment_writes(&without);
+    assert!(payments.len() > 100, "{} payment writes", payments.len());
+    assert_eq!(one_off_payment_writes(&with), payments);
+    assert_eq!(
+        product_and_price_entries(&with),
+        product_and_price_entries(&without)
+    );
+    assert_eq!(
+        customer_writes_but_billing(&with),
+        customer_writes_but_billing(&without)
+    );
+    // The subscription flows' customer writes set the currency or `delinquent` and nothing
+    // else.
+    let mut billing_writes = 0;
+    for e in entries.iter().filter(|e| {
+        e.key.ty == ObjectType::Customer
+            && !matches!(
+                e.cause.flow,
+                "create_customer" | "update_customer" | "delete_customer"
+            )
+    }) {
+        let after = state::<Customer>(e).unwrap();
+        let before = entries
+            .iter()
+            .rev()
+            .find(|p| p.key == e.key && p.seq < e.seq)
+            .and_then(state::<Customer>)
+            .unwrap();
+        assert_eq!(
+            Customer {
+                currency: None,
+                delinquent: false,
+                ..after.clone()
+            },
+            Customer {
+                currency: None,
+                delinquent: false,
+                ..before.clone()
+            }
+        );
+        billing_writes += 1;
+    }
+    assert!(billing_writes > 0);
 }

@@ -32,7 +32,9 @@ pub use registry::{
     DeepFilter, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType,
     Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
 };
-pub use render::{ExpandError, ExpandTree, Presence, field_presence, render, render_deleted};
+pub use render::{
+    ExpandError, ExpandTree, Presence, field_presence, render, render_deleted, render_upcoming,
+};
 pub use rng::{RngStreams, SimRng};
 pub use tags::{Claim, Tag, claims};
 pub use tasks::{ClockError, TaskClass};
@@ -143,6 +145,11 @@ pub mod testing {
     /// See `draft_invoice`.
     pub fn mark_uncollectible(step: &mut Step<'_>, invoice: &str) {
         crate::flows::mark_uncollectible(step, invoice);
+    }
+
+    /// The number of tasks queued and not yet run, of both classes.
+    pub fn pending_tasks(world: &World) -> usize {
+        world.tasks.len()
     }
 
     /// The entry's state, if it is a `T`.

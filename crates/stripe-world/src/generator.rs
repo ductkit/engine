@@ -26,6 +26,7 @@ use crate::types::invoice_item::InvoiceItem;
 use crate::types::payment_method::PaymentMethod;
 use crate::types::price::{Interval, Price, Recurring};
 use crate::types::refund::Refund;
+use crate::types::subscription::{SubStatus, Subscription};
 use crate::world::{World, stream};
 
 /// One flow the generator draws: its name (the last part of its stream's name), its rate,
@@ -37,10 +38,8 @@ struct Generated {
 }
 
 /// Every flow the generator draws, in tie order. The rates of flows not built yet are
-/// accepted and ignored until the task that builds the flow adds its line here:
-/// `start_subscription`, `cancel_subscription`, `update_subscription`, `checkout`. A new
-/// line goes
-/// last, so the tie order of the others stays as it was.
+/// accepted and ignored until the task that builds the flow adds its line here: `checkout`.
+/// A new line goes last, so the tie order of the others stays as it was.
 static GENERATED: &[Generated] = &[
     Generated {
         name: "create_customer",
@@ -139,6 +138,21 @@ static GENERATED: &[Generated] = &[
         rate: |r| r.delete_invoice_item,
         pick: delete_invoice_item,
     },
+    Generated {
+        name: "start_subscription",
+        rate: |r| r.start_subscription,
+        pick: start_subscription,
+    },
+    Generated {
+        name: "cancel_subscription",
+        rate: |r| r.cancel_subscription,
+        pick: cancel_subscription,
+    },
+    Generated {
+        name: "update_subscription",
+        rate: |r| r.update_subscription,
+        pick: update_subscription,
+    },
 ];
 
 /// The generator's state: the configured rates, the current multiplier (history's `scale`,
@@ -215,9 +229,9 @@ impl World {
     /// is none); for a product or a price, an update of a random live one; for a payment
     /// intent or a charge, a one-off payment; for a refund, a refund; for a payment method,
     /// a detach if one is attached, else a one-off payment; for an invoice, a metadata update
-    /// of a random live one; for an invoice item, a new pending one. `None` while activity is
-    /// off, when there is nothing to change, or when the flow is refused. A subscription's
-    /// types get `update_subscription` once it exists (Task 19).
+    /// of a random live one; for an invoice item, a new pending one; for a subscription or
+    /// its item, a metadata update of a random subscription that has not ended. `None` while
+    /// activity is off, when there is nothing to change, or when the flow is refused.
     pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
         if !self.activity {
             return None;
@@ -244,12 +258,12 @@ impl World {
             }
             ObjectType::Invoice => update_invoice(&mut pick),
             ObjectType::InvoiceItem => create_invoice_item(&mut pick),
-            // Their flows arrive in Task 19; an invoice's lines and payments have no list of
-            // their own a write of theirs could change.
-            ObjectType::Subscription
-            | ObjectType::SubscriptionItem
-            | ObjectType::InvoiceLineItem
-            | ObjectType::InvoicePayment => None,
+            ObjectType::Subscription | ObjectType::SubscriptionItem => {
+                update_subscription(&mut pick)
+            }
+            // An invoice's lines and payments have no list of their own a write of theirs
+            // could change.
+            ObjectType::InvoiceLineItem | ObjectType::InvoicePayment => None,
             _ => None,
         }?;
         self.run(scope, flow).ok()
@@ -652,6 +666,87 @@ fn delete_invoice_item(p: &mut Pick<'_>) -> Option<Flow> {
     }
     Some(Flow::DeleteInvoiceItem {
         id: p.rng.pick(&deletable).clone(),
+    })
+}
+
+/// A subscription of a random live customer: a random active recurring price, and with
+/// probability 0.5 a second of the same currency and interval, each of a quantity of 1 to 5,
+/// lowered (or the second dropped) until the total is at most 99,999,999. The payment's
+/// outcome is drawn by the flow. `None` with no customer or no such price.
+fn start_subscription(p: &mut Pick<'_>) -> Option<Flow> {
+    let prices: Vec<(String, i64, String, Recurring)> = p
+        .states::<Price>()
+        .into_iter()
+        .filter(|price| price.active && price.unit_amount >= 0)
+        .filter_map(|price| {
+            let every = price.recurring?;
+            Some((
+                price.id.clone(),
+                price.unit_amount,
+                price.currency.clone(),
+                every,
+            ))
+        })
+        .collect();
+    if prices.is_empty() {
+        return None;
+    }
+    let customer = p.live(ObjectType::Customer)?;
+    let (first, unit, currency, every) = p.rng.pick(&prices).clone();
+    let quantity = quantity_within(p, unit, MAX_AMOUNT)?;
+    let mut items = vec![(first.clone(), quantity)];
+    let others: Vec<(String, i64)> = prices
+        .into_iter()
+        .filter(|(id, _, c, e)| *id != first && *c == currency && *e == every)
+        .map(|(id, unit, _, _)| (id, unit))
+        .collect();
+    if !others.is_empty() && p.rng.chance(0.5) {
+        let (second, unit2) = p.rng.pick(&others).clone();
+        let room = MAX_AMOUNT - unit * i64::from(quantity);
+        if let Some(q) = quantity_within(p, unit2, room) {
+            items.push((second, q));
+        }
+    }
+    Some(Flow::StartSubscription {
+        customer,
+        items,
+        fail: None,
+    })
+}
+
+/// A cancel of a random active or past due subscription, at its period end with probability
+/// 0.5.
+fn cancel_subscription(p: &mut Pick<'_>) -> Option<Flow> {
+    let cancelable: Vec<String> = p
+        .states::<Subscription>()
+        .into_iter()
+        .filter(|s| matches!(s.status, SubStatus::Active | SubStatus::PastDue))
+        .map(|s| s.id.clone())
+        .collect();
+    if cancelable.is_empty() {
+        return None;
+    }
+    let id = p.rng.pick(&cancelable).clone();
+    Some(Flow::CancelSubscription {
+        id,
+        at_period_end: p.rng.chance(0.5),
+    })
+}
+
+/// A new note on a random subscription that has not ended.
+fn update_subscription(p: &mut Pick<'_>) -> Option<Flow> {
+    let running: Vec<String> = p
+        .states::<Subscription>()
+        .into_iter()
+        .filter(|s| !s.status.ended())
+        .map(|s| s.id.clone())
+        .collect();
+    if running.is_empty() {
+        return None;
+    }
+    Some(Flow::UpdateSubscription {
+        id: p.rng.pick(&running).clone(),
+        note: format!("Note {}", p.serial()),
     })
 }
 

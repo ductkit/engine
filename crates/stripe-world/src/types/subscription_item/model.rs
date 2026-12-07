@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use crate::registry::{Model, Object, ObjectType};
 use crate::time::SimTime;
 
-// No flow creates an item yet (Task 19); only this crate's tests do.
-#[cfg_attr(not(feature = "testing"), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SubscriptionItem {
     pub id: String,

@@ -384,6 +384,16 @@ const INVOICE_PAID: Announce = Announce::Events(&[
 ]);
 const INVOICE_PAYMENT_FAILED: Announce =
     Announce::Events(&["invoice.updated", "invoice.payment_failed"]);
+// The same, without `invoice.updated`: the steps whose recorded order lists none (A.4, A.5).
+const INVOICE_FINALIZED_BARE: Announce = Announce::Events(&["invoice.finalized"]);
+const INVOICE_FINALIZED_PAID_BARE: Announce = Announce::Events(&[
+    "invoice.finalized",
+    "invoice.paid",
+    "invoice.payment_succeeded",
+]);
+const INVOICE_PAID_BARE: Announce =
+    Announce::Events(&["invoice.paid", "invoice.payment_succeeded"]);
+const INVOICE_PAYMENT_FAILED_BARE: Announce = Announce::Events(&["invoice.payment_failed"]);
 const INVOICE_VOIDED: Announce = Announce::Events(&["invoice.updated", "invoice.voided"]);
 const INVOICE_UNCOLLECTIBLE: Announce =
     Announce::Events(&["invoice.updated", "invoice.marked_uncollectible"]);
@@ -437,6 +447,34 @@ pub(crate) fn draft_invoice(
     lines: Vec<NewLine>,
     join: bool,
 ) -> String {
+    let reason = match subscription {
+        Some(_) => BillingReason::SubscriptionCycle,
+        None => BillingReason::Manual,
+    };
+    draft_invoice_as(
+        step,
+        customer,
+        subscription,
+        currency,
+        lines,
+        join,
+        reason,
+        None,
+    )
+}
+
+/// `draft_invoice` with its billing reason and `automatically_finalizes_at` given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draft_invoice_as(
+    step: &mut Step,
+    customer: &str,
+    subscription: Option<&str>,
+    currency: &str,
+    lines: Vec<NewLine>,
+    join: bool,
+    billing_reason: BillingReason,
+    automatically_finalizes_at: Option<SimTime>,
+) -> String {
     let c = step
         .get::<Customer>(customer)
         .unwrap_or_else(|| panic!("a draft invoice for {customer}, which is not live"))
@@ -454,7 +492,7 @@ pub(crate) fn draft_invoice(
         currency: currency.to_owned(),
         collection_method: CollectionMethod::ChargeAutomatically,
         auto_advance: subscription.is_some(),
-        automatically_finalizes_at: None,
+        automatically_finalizes_at,
         finalized_at: None,
         paid_at: None,
         voided_at: None,
@@ -463,10 +501,7 @@ pub(crate) fn draft_invoice(
         attempt_count: 0,
         period_start: now,
         period_end: now,
-        billing_reason: match subscription {
-            Some(_) => BillingReason::SubscriptionCycle,
-            None => BillingReason::Manual,
-        },
+        billing_reason,
         metadata: BTreeMap::new(),
         customer_email: c.email,
         customer_name: c.name,
@@ -498,6 +533,12 @@ pub enum Finalized {
 ///
 /// Panics if the invoice is not a live draft, or its customer never existed.
 pub(crate) fn finalize(step: &mut Step, invoice: &str) -> Finalized {
+    finalize_as(step, invoice, true)
+}
+
+/// `finalize`, its invoice write announced with `invoice.updated` or, without `updated`,
+/// with only `invoice.finalized` (and `invoice.paid`, `invoice.payment_succeeded`).
+pub(crate) fn finalize_as(step: &mut Step, invoice: &str, updated: bool) -> Finalized {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Draft, "finalizing {invoice}");
     let total = subtotal(step, invoice);
@@ -524,10 +565,11 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) -> Finalized {
                 i.status = InvStatus::Open;
             }
         },
-        if total == 0 {
-            INVOICE_FINALIZED_PAID
-        } else {
-            INVOICE_FINALIZED
+        match (total == 0, updated) {
+            (true, true) => INVOICE_FINALIZED_PAID,
+            (true, false) => INVOICE_FINALIZED_PAID_BARE,
+            (false, true) => INVOICE_FINALIZED,
+            (false, false) => INVOICE_FINALIZED_BARE,
         },
     );
     if total > 0 {
@@ -563,9 +605,6 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) -> Finalized {
 /// Whether the open invoice may be paid now: its customer is live. A deleted customer pays
 /// nothing (see `claims`): `Refused` before any write, for a request; a queued task maps it
 /// with `when_queued`, so the queue drops it. Every caller of `pay` checks this first.
-// The subscription flows' collect and retry steps call these (Task 19); until then only the
-// unit tests do.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn payable(run: &Run, invoice: &str) -> Result<(), FlowError> {
     let inv = run.live::<Invoice>(invoice)?;
     if inv.status != InvStatus::Open {
@@ -580,7 +619,6 @@ pub(crate) fn payable(run: &Run, invoice: &str) -> Result<(), FlowError> {
 
 /// A refusal met by a queued task: the world moved on since it was queued, so the task is
 /// `Stale`, which the queue drops.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn when_queued(e: FlowError) -> FlowError {
     match e {
         FlowError::Refused(why) => FlowError::Stale(why),
@@ -601,6 +639,28 @@ pub(crate) fn when_queued(e: FlowError) -> FlowError {
 /// invoice payment (an open invoice always has one: a zero-amount invoice is paid when
 /// finalized).
 pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
+    pay_as(step, invoice, fail, PayEvents::Updated)
+}
+
+/// Which of a payment attempt's invoice writes `invoice.updated` announces: the recorded
+/// orders differ (A.4 lists none, A.5 none for a paid renewal, A.6 one for a declined one).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PayEvents {
+    /// Both outcomes.
+    Updated,
+    /// Neither.
+    Bare,
+    /// A declined attempt's only.
+    UpdatedOnFailure,
+}
+
+/// `pay`, announcing the invoice as `events` says.
+pub(crate) fn pay_as(
+    step: &mut Step,
+    invoice: &str,
+    fail: Option<bool>,
+    events: PayEvents,
+) -> bool {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Open, "paying {invoice}");
     assert!(
@@ -625,9 +685,17 @@ pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
             },
             INPAY_PAID,
         );
-        mark_paid(step, invoice);
+        let how = match events {
+            PayEvents::Updated => INVOICE_PAID,
+            PayEvents::Bare | PayEvents::UpdatedOnFailure => INVOICE_PAID_BARE,
+        };
+        mark_paid(step, invoice, how);
     } else {
-        step.update::<Invoice>(invoice, |i| i.attempt_count += 1, INVOICE_PAYMENT_FAILED);
+        let how = match events {
+            PayEvents::Updated | PayEvents::UpdatedOnFailure => INVOICE_PAYMENT_FAILED,
+            PayEvents::Bare => INVOICE_PAYMENT_FAILED_BARE,
+        };
+        step.update::<Invoice>(invoice, |i| i.attempt_count += 1, how);
     }
     attempt.succeeded
 }
@@ -670,16 +738,17 @@ pub(crate) fn void(step: &mut Step, invoice: &str) {
     );
 }
 
-/// Open to uncollectible, whether or not its customer is live; its invoice payment and
-/// intent stay open (A.11).
+/// Open (or, in the customer-delete cascade, a subscription's draft: A.3) to
+/// uncollectible, whether or not its customer is live; its invoice payment and intent stay
+/// open (A.11).
 ///
-/// Panics if the invoice is not live and open.
+/// Panics if the invoice is not live, or neither open nor a draft.
 pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
     let inv = live_invoice(step, invoice);
-    assert_eq!(
-        inv.status,
-        InvStatus::Open,
-        "marking {invoice} uncollectible"
+    assert!(
+        matches!(inv.status, InvStatus::Open | InvStatus::Draft),
+        "marking {invoice} uncollectible, which is {:?}",
+        inv.status
     );
     let now = step.now();
     step.update::<Invoice>(
@@ -694,7 +763,7 @@ pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
 
 /// The open invoice paid by a charge, which counts as an attempt: `invoice.paid`,
 /// `invoice.payment_succeeded`.
-fn mark_paid(step: &mut Step, invoice: &str) {
+fn mark_paid(step: &mut Step, invoice: &str, how: Announce) {
     let now = step.now();
     step.update::<Invoice>(
         invoice,
@@ -703,7 +772,7 @@ fn mark_paid(step: &mut Step, invoice: &str) {
             i.paid_at = Some(now);
             i.attempt_count += 1;
         },
-        INVOICE_PAID,
+        how,
     );
     queue_webhooks_delivered(step, invoice);
 }

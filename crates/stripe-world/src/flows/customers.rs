@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use super::{Ev, FROM_V1, FlowDecl, FlowError, Request, Run, StepDecl};
+use super::subscriptions::{end_with_customer, to_end_with};
+use super::{Ev, FROM_V1, FlowDecl, FlowError, Outcome, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::rng::SimRng;
+use crate::tags::Tag;
 use crate::truth::Origin;
 use crate::types::customer::Customer;
 use crate::write::Announce;
@@ -34,17 +36,44 @@ pub(crate) static UPDATE_CUSTOMER: FlowDecl = FlowDecl {
     }],
 };
 
-/// The cascade to the customer's subscriptions and invoices is added with them.
+/// A.3: `customer.deleted`, then, in the same request, one step per subscription that has
+/// not ended: its drafts become uncollectible and it is canceled, or, incomplete, expires.
+/// Its open invoices, its one-off drafts, its pending invoice items (T.1) and its payment
+/// methods are left as they are.
 pub(crate) static DELETE_CUSTOMER: FlowDecl = FlowDecl {
     name: "delete_customer",
-    steps: &[StepDecl {
-        name: "delete",
-        origin: Origin::Request,
-        request: Request::Own,
-        events: &[Ev::One("customer.deleted")],
-        tag: FROM_V1,
-        otherwise: &[],
-    }],
+    steps: &[
+        StepDecl {
+            name: "delete",
+            origin: Origin::Request,
+            request: Request::Own,
+            events: &[Ev::One("customer.deleted")],
+            tag: Tag::Calibrated("A.3"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "cancel a subscription",
+            origin: Origin::Request,
+            request: Request::SameAsPrevious,
+            events: &[
+                Ev::Each("invoice.updated"),
+                Ev::Each("invoice.marked_uncollectible"),
+                Ev::One("customer.subscription.deleted"),
+            ],
+            tag: Tag::Calibrated("A.3"),
+            otherwise: &[Outcome {
+                name: "expire an incomplete subscription",
+                events: &[
+                    Ev::Each("invoice.updated"),
+                    Ev::Each("invoice.marked_uncollectible"),
+                    Ev::One("customer.subscription.updated"),
+                ],
+                tag: Tag::Assumed(
+                    "A.3 deleted a customer with an active subscription only; an incomplete                      one expiring is assumed",
+                ),
+            }],
+        },
+    ],
 };
 
 const CREATED: Announce = Announce::Events(&["customer.created"]);
@@ -113,7 +142,11 @@ pub(crate) fn update(run: &mut Run, id: &str, change: CustomerChange) -> Result<
 
 pub(crate) fn delete(run: &mut Run, id: &str) -> Result<(), FlowError> {
     run.live::<Customer>(id)?;
+    let subscriptions = to_end_with(run, id);
     run.step(1, |s| s.delete(ObjectType::Customer, id, DELETED));
+    for sub in &subscriptions {
+        run.step(2, |s| end_with_customer(s, sub));
+    }
     Ok(())
 }
 

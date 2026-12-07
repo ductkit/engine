@@ -142,6 +142,12 @@ impl TaskQueue {
         self.heap(class).push(Reverse(task));
     }
 
+    /// The number of tasks queued and not yet run.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) fn len(&self) -> usize {
+        self.fill_in.len() + self.scheduled.len()
+    }
+
     fn heap(&mut self, class: TaskClass) -> &mut BinaryHeap<Reverse<Task>> {
         match class {
             TaskClass::FillIn => &mut self.fill_in,
