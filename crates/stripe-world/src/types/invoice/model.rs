@@ -35,7 +35,8 @@ pub struct Invoice {
     pub period_end: SimTime,
     pub billing_reason: BillingReason,
     pub metadata: BTreeMap<String, String>,
-    /// Copies of the customer's, taken at finalization and frozen from then on (spec 6.1):
+    /// Copies of the customer's, taken when the invoice leaves `draft` (finalized, or marked
+    /// uncollectible from a draft) and frozen from then on (spec 6.1):
     /// a later change to the customer does not show. `None` while a draft, which renders
     /// its customer's current values instead (T.11).
     pub customer_email: Option<String>,

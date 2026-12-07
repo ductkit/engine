@@ -355,6 +355,15 @@ pub(crate) fn claims() -> Vec<Claim> {
             ),
         },
         Claim {
+            area: "delete_customer",
+            what: "a draft marked uncollectible by the customer-delete cascade freezes its \
+                   customer email and name from the customer's last state, so its \
+                   invoice.updated does not list them",
+            tag: Tag::Assumed(
+                "A.3 did not read the copies; finalize's deleted-customer ruling is applied",
+            ),
+        },
+        Claim {
             area: "one_off_invoice",
             what: "a draft shows its customer's current email and name at once, read as of \
                    the same moment (a deleted customer's last values)",
@@ -564,8 +573,8 @@ pub(crate) fn draft_invoice_as(
         period_end,
         billing_reason,
         metadata: BTreeMap::new(),
-        // A draft renders its customer's current values (T.11); the copies are taken at
-        // finalization.
+        // A draft renders its customer's current values (T.11); the copies are taken when it
+        // leaves `draft`.
         customer_email: None,
         customer_name: None,
     };
@@ -606,9 +615,7 @@ pub(crate) fn finalize_as(step: &mut Step, invoice: &str, updated: bool) -> Fina
     assert_eq!(inv.status, InvStatus::Draft, "finalizing {invoice}");
     let total = subtotal(step, invoice);
     let number = next_number(step, &inv.customer);
-    let copies = step
-        .last::<Customer>(&inv.customer)
-        .map(|c| (c.email.clone(), c.name.clone()));
+    let copies = customer_copies(step, &inv.customer);
     let now = step.now();
     // The invoice is written before its intent and payment: an event of this step still
     // shows them, as it shows the state at the end of its step (D.2).
@@ -827,14 +834,29 @@ pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
         inv.status
     );
     let now = step.now();
+    // A draft leaving `draft` freezes its customer copies, as finalizing does.
+    let copies = (inv.status == InvStatus::Draft)
+        .then(|| customer_copies(step, &inv.customer))
+        .flatten();
     step.update::<Invoice>(
         invoice,
         |i| {
             i.status = InvStatus::Uncollectible;
             i.marked_uncollectible_at = Some(now);
+            if let Some((email, name)) = copies {
+                i.customer_email = email;
+                i.customer_name = name;
+            }
         },
         INVOICE_UNCOLLECTIBLE,
     );
+}
+
+/// The customer's email and name, as a draft leaving `draft` freezes them: from its last
+/// state, so a customer deleted in the same step still gives them (see `claims`).
+fn customer_copies(step: &Step, customer: &str) -> Option<(Option<String>, Option<String>)> {
+    step.last::<Customer>(customer)
+        .map(|c| (c.email.clone(), c.name.clone()))
 }
 
 /// The open invoice paid by a charge, which counts as an attempt: `invoice.paid`,

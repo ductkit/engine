@@ -366,3 +366,54 @@ async fn cancel_at_is_the_period_end_once_set_to_cancel() {
     );
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
+
+/// A draft that leaves `draft` without being finalized freezes its customer copies too: the
+/// customer-delete cascade marks a renewal's draft uncollectible (A.3), and the invoice keeps
+/// the customer's last name and email; its `invoice.updated` does not list them.
+#[tokio::test]
+async fn a_draft_marked_uncollectible_keeps_its_customer_copies() {
+    let m = mock(Config::new(7, ApiVersion::Endive)).await;
+    let cus = customer(&m);
+    let price = monthly(&m, 1000);
+    let sub = start(&m, &cus, &[(&price, 1)], false);
+    let end = json(get(&m, &format!("/v1/subscriptions/{sub}")).await).await["items"]["data"][0]
+        ["current_period_end"]
+        .as_i64()
+        .unwrap();
+    let wait = (end - m.now().unix_seconds()) as u64 + 1;
+    m.step(Duration::from_secs(wait)).await.unwrap();
+    let drafts =
+        json(get(&m, &format!("/v1/invoices?subscription={sub}&status=draft")).await).await;
+    let draft = drafts["data"][0]["id"]
+        .as_str()
+        .expect("a renewal draft")
+        .to_owned();
+    m.run(&m.platform(), Flow::DeleteCustomer { id: cus.clone() })
+        .unwrap();
+    for v in ApiVersion::ALL {
+        let body = json(
+            get_with(
+                &m,
+                &format!("/v1/invoices/{draft}"),
+                &[("Stripe-Version", v.as_str())],
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["status"], "uncollectible", "{v:?}");
+        assert_eq!(body["customer_name"], "Jo", "{v:?}");
+        assert_eq!(body["customer_email"], "jo@example.com", "{v:?}");
+    }
+    let events = json(get(&m, "/v1/events?type=invoice.updated&limit=100").await).await;
+    let update = events["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["data"]["object"]["id"] == draft.as_str())
+        .expect("the draft's invoice.updated");
+    let prev = update["data"]["previous_attributes"].as_object().unwrap();
+    assert_eq!(prev.get("status"), Some(&Value::from("draft")), "{prev:?}");
+    assert!(!prev.contains_key("customer_name"), "{prev:?}");
+    assert!(!prev.contains_key("customer_email"), "{prev:?}");
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

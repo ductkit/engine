@@ -139,8 +139,9 @@ fn effective_at(i: &Invoice) -> Option<i64> {
 }
 
 /// The invoice's `customer_email` and `customer_name`: a draft's are its customer's current
-/// values, as of the view (T.11; a deleted customer's last state); from finalization on, the
-/// copies frozen then (spec 6.1).
+/// values, as of the view (T.11; a deleted customer's last state); once it leaves `draft`
+/// (finalized, or marked uncollectible in the customer-delete cascade), the copies frozen
+/// then (spec 6.1).
 struct CustomerCopies {
     email: Option<String>,
     name: Option<String>,
