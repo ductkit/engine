@@ -19,7 +19,7 @@
 use std::time::Duration;
 
 use super::payments::{MAX_AMOUNT, attempt_payment, create_intent, ensure_attached_card};
-use super::subscriptions::{NewSubscription, check_items, start_in};
+use super::subscriptions::{NewSubscription, check_currency, check_items, start_in};
 use super::{Ev, Flow, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::tags::{Claim, Tag};
@@ -458,7 +458,7 @@ fn still_open(run: &Run, session: &CheckoutSession) -> Result<(), FlowError> {
 
 /// Whether the session can still be paid for: its customer live, each line's price live,
 /// active and of its amount when the session opened, its total within the maximum, and, in
-/// subscription mode, its prices able to start a subscription.
+/// subscription mode, its prices able to start a subscription for its customer (T.10).
 fn can_complete(run: &Run, session: &CheckoutSession) -> bool {
     if run.live::<Customer>(&session.customer).is_err() {
         return false;
@@ -472,7 +472,9 @@ fn can_complete(run: &Run, session: &CheckoutSession) -> bool {
     }
     match session.mode {
         CheckoutMode::Payment => true,
-        CheckoutMode::Subscription => check_items(run, &items_of(session)).is_ok(),
+        CheckoutMode::Subscription => check_items(run, &items_of(session))
+            .and_then(|c| check_currency(run, &session.customer, &c.currency))
+            .is_ok(),
     }
 }
 

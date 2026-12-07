@@ -35,10 +35,14 @@
 //!    changes the subscription's body, and no event of the subscription says so. So a hint
 //!    about an object is also a hint about every stored object that embeds it, in the same
 //!    scope, and those are fetched again too.
+//! 8. **A draft invoice shows its customer as it is now.** A draft's `customer_email` and
+//!    `customer_name` are the customer's current values (calibration T.11) and no invoice
+//!    event says when they change. So a hint about a customer is also a hint about every
+//!    stored draft invoice of that customer, fetched again too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ductkit_stripe_mock::{AccountId, ObjectKey};
+use ductkit_stripe_mock::{AccountId, ObjectKey, ObjectType};
 use serde_json::Value;
 
 use crate::client::{Client, Scope};
@@ -79,8 +83,9 @@ impl Careful {
         }
     }
 
-    /// Rules 2 to 4 and 7: takes the thin events received, and fetches once each object they
-    /// name and each stored object that embeds one of those.
+    /// Rules 2 to 4, 7 and 8: takes the thin events received, and fetches once each object
+    /// they name, each stored object that embeds one of those, and each stored draft invoice
+    /// of a customer they name.
     pub async fn tick(&mut self, c: &Client) {
         let mut hinted = BTreeSet::new();
         let mut fetch = Vec::new();
@@ -108,6 +113,7 @@ impl Careful {
             if embedded(body)
                 .into_iter()
                 .any(|id| hinted.contains(&(key.scope.clone(), id)))
+                || draft_of(key, body).is_some_and(|c| hinted.contains(&(key.scope.clone(), c)))
             {
                 fetch.push((key.clone(), retrieve_path(key)));
             }
@@ -161,6 +167,17 @@ pub fn embedded(body: &Value) -> Vec<String> {
     let mut out = Vec::new();
     walk(body, true, &mut out);
     out
+}
+
+/// The customer of a stored draft invoice: its ID, expanded or not.
+fn draft_of(key: &ObjectKey, body: &Value) -> Option<String> {
+    if key.ty != ObjectType::Invoice || body["status"] != "draft" {
+        return None;
+    }
+    match &body["customer"] {
+        Value::String(id) => Some(id.clone()),
+        other => other["id"].as_str().map(str::to_owned),
+    }
 }
 
 /// The retrieve path of a compared object.

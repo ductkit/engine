@@ -323,3 +323,46 @@ async fn invoice_upcoming_renders_a_preview_without_an_id_at_every_version() {
         );
     }
 }
+
+/// `cancel_at` (calibration T.14): null on a new subscription; set to the current period's
+/// end, at every version, when it is set to cancel at its period end, and named in that
+/// `customer.subscription.updated`'s `previous_attributes`.
+#[tokio::test]
+async fn cancel_at_is_the_period_end_once_set_to_cancel() {
+    let m = mock(Config::new(7, ApiVersion::Endive)).await;
+    let cus = customer(&m);
+    let price = monthly(&m, 1000);
+    let sub = start(&m, &cus, &[(&price, 1)], false);
+    let path = format!("/v1/subscriptions/{sub}");
+    for v in ApiVersion::ALL {
+        let body = json(get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await).await;
+        assert_eq!(body["cancel_at"], Value::Null, "{v:?}");
+    }
+    m.step(HOUR).await.unwrap();
+    m.run(
+        &m.platform(),
+        Flow::CancelSubscription {
+            id: sub.clone(),
+            at_period_end: true,
+        },
+    )
+    .unwrap();
+    let now = m.now().unix_seconds();
+    let end = json(get(&m, &path).await).await["items"]["data"][0]["current_period_end"]
+        .as_i64()
+        .unwrap();
+    for v in ApiVersion::ALL {
+        let body = json(get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await).await;
+        assert_eq!(body["cancel_at"], end, "{v:?}");
+        assert_eq!(body["canceled_at"], now, "{v:?}");
+        assert_eq!(body["cancel_at_period_end"], true, "{v:?}");
+    }
+    let events = json(get(&m, "/v1/events?type=customer.subscription.updated").await).await;
+    let prev = &events["data"][0]["data"]["previous_attributes"];
+    assert_eq!(prev["cancel_at"], Value::Null, "{prev}");
+    assert!(
+        prev.as_object().unwrap().contains_key("cancel_at"),
+        "{prev}"
+    );
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

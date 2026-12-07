@@ -15,11 +15,12 @@ use super::model::{BillingReason, CollectionMethod, InvStatus, Invoice};
 use crate::registry::{Model, ObjectType};
 use crate::render::{ExpandTree, embedded_list, included_list, link, link_opt, linked, to_value};
 use crate::time::SimTime;
+use crate::types::customer::Customer;
 use crate::types::invoice_line_item::{self, InvoiceLineItem};
 use crate::types::invoice_payment::{self, InvoicePayment};
 use crate::types::payment_intent::PaymentIntent;
 use crate::types::subscription::render::issuer;
-use crate::view::View;
+use crate::view::{Found, View};
 
 /// The account the mock's invoices name (carried from v1).
 const ACCOUNT_COUNTRY: &str = "US";
@@ -137,6 +138,33 @@ fn effective_at(i: &Invoice) -> Option<i64> {
     secs(i.finalized_at)
 }
 
+/// The invoice's `customer_email` and `customer_name`: a draft's are its customer's current
+/// values, as of the view (T.11; a deleted customer's last state); from finalization on, the
+/// copies frozen then (spec 6.1).
+struct CustomerCopies {
+    email: Option<String>,
+    name: Option<String>,
+}
+
+impl CustomerCopies {
+    fn of(view: &View, i: &Invoice) -> CustomerCopies {
+        if i.status == InvStatus::Draft
+            && let Some(Found::Live(c) | Found::Deleted(c)) =
+                view.find(ObjectType::Customer, &i.customer)
+            && let Some(c) = Customer::of(c.state())
+        {
+            return CustomerCopies {
+                email: c.email.clone(),
+                name: c.name.clone(),
+            };
+        }
+        CustomerCopies {
+            email: i.customer_email.clone(),
+            name: i.customer_name.clone(),
+        }
+    }
+}
+
 fn ending_balance(i: &Invoice) -> Option<i64> {
     i.finalized_at.map(|_| 0)
 }
@@ -154,6 +182,7 @@ fn acacia(
         SubscriptionDetailsData,
     };
     let a = amounts(view, i);
+    let copies = CustomerCopies::of(view, i);
     acacia::Invoice {
         account_country: Some(Some(ACCOUNT_COUNTRY.into())),
         account_name: Some(Some(ACCOUNT_NAME.into())),
@@ -189,8 +218,8 @@ fn acacia(
         custom_fields: Some(None),
         customer: Some(Some(customer)),
         customer_address: Some(None),
-        customer_email: Some(i.customer_email.clone()),
-        customer_name: Some(i.customer_name.clone()),
+        customer_email: Some(copies.email.clone()),
+        customer_name: Some(copies.name.clone()),
         customer_phone: Some(None),
         customer_shipping: Some(None),
         customer_tax_exempt: Some(Some(InvoiceCustomerTaxExempt::None)),
@@ -215,7 +244,7 @@ fn acacia(
         lines: lines(view, i, invoice_line_item::render::acacia),
         livemode: false,
         metadata: Some(Some(i.metadata.clone())),
-        next_payment_attempt: Some(None),
+        next_payment_attempt: Some(i.next_payment_attempt.map(|t| t.unix_seconds())),
         number: Some(i.number.clone()),
         object: InvoiceObject::Invoice,
         on_behalf_of: Some(None),
@@ -278,6 +307,7 @@ fn dahlia(
         InvoiceCustomerTaxExempt, InvoiceObject, InvoiceStatus as Status, InvoicesPaymentSettings,
     };
     let a = amounts(view, i);
+    let copies = CustomerCopies::of(view, i);
     dahlia::Invoice {
         account_country: Some(Some(ACCOUNT_COUNTRY.into())),
         account_name: Some(Some(ACCOUNT_NAME.into())),
@@ -310,8 +340,8 @@ fn dahlia(
         customer,
         customer_account: Some(None),
         customer_address: Some(None),
-        customer_email: Some(i.customer_email.clone()),
-        customer_name: Some(i.customer_name.clone()),
+        customer_email: Some(copies.email.clone()),
+        customer_name: Some(copies.name.clone()),
         customer_phone: Some(None),
         customer_shipping: Some(None),
         customer_tax_exempt: Some(Some(InvoiceCustomerTaxExempt::None)),
@@ -335,7 +365,7 @@ fn dahlia(
         lines: lines(view, i, invoice_line_item::render::dahlia_endive),
         livemode: false,
         metadata: Some(Some(i.metadata.clone())),
-        next_payment_attempt: Some(None),
+        next_payment_attempt: Some(i.next_payment_attempt.map(|t| t.unix_seconds())),
         number: Some(i.number.clone()),
         object: InvoiceObject::Invoice,
         on_behalf_of: Some(None),
@@ -389,6 +419,7 @@ fn endive(
         InvoiceCustomerTaxExempt, InvoiceObject, InvoiceStatus as Status, InvoicesPaymentSettings,
     };
     let a = amounts(view, i);
+    let copies = CustomerCopies::of(view, i);
     endive::Invoice {
         account_country: Some(Some(ACCOUNT_COUNTRY.into())),
         account_name: Some(Some(ACCOUNT_NAME.into())),
@@ -421,8 +452,8 @@ fn endive(
         customer,
         customer_account: Some(None),
         customer_address: Some(None),
-        customer_email: Some(i.customer_email.clone()),
-        customer_name: Some(i.customer_name.clone()),
+        customer_email: Some(copies.email.clone()),
+        customer_name: Some(copies.name.clone()),
         customer_phone: Some(None),
         customer_shipping: Some(None),
         customer_tax_exempt: Some(Some(InvoiceCustomerTaxExempt::None)),
@@ -446,7 +477,7 @@ fn endive(
         lines: lines(view, i, invoice_line_item::render::dahlia_endive),
         livemode: false,
         metadata: Some(Some(i.metadata.clone())),
-        next_payment_attempt: Some(None),
+        next_payment_attempt: Some(i.next_payment_attempt.map(|t| t.unix_seconds())),
         number: Some(i.number.clone()),
         object: InvoiceObject::Invoice,
         on_behalf_of: Some(None),

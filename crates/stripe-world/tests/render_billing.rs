@@ -108,6 +108,7 @@ fn subscription(id: &str, customer: &str) -> Subscription {
         currency: "usd".into(),
         status: SubStatus::Active,
         cancel_at_period_end: false,
+        cancel_at: None,
         canceled_at: None,
         cancellation_reason: None,
         billing_cycle_anchor: START,
@@ -124,6 +125,7 @@ fn full_subscription(id: &str, customer: &str, latest_invoice: &str) -> Subscrip
     Subscription {
         status: SubStatus::Canceled,
         cancel_at_period_end: true,
+        cancel_at: Some(at(30)),
         canceled_at: Some(at(20)),
         cancellation_reason: Some("cancellation_requested".into()),
         latest_invoice: Some(latest_invoice.into()),
@@ -166,6 +168,7 @@ fn invoice(id: &str, customer: &str) -> Invoice {
         marked_uncollectible_at: None,
         webhooks_delivered_at: None,
         attempt_count: 0,
+        next_payment_attempt: None,
         period_start: START,
         period_end: START,
         billing_reason: BillingReason::Manual,
@@ -188,6 +191,7 @@ fn full_invoice(id: &str, customer: &str, sub: &str) -> Invoice {
         marked_uncollectible_at: Some(at(2)),
         webhooks_delivered_at: Some(at(1)),
         attempt_count: 1,
+        next_payment_attempt: Some(at(3)),
         period_end: at(30),
         billing_reason: BillingReason::SubscriptionCycle,
         metadata: BTreeMap::from([("order".to_owned(), "42".to_owned())]),
@@ -330,9 +334,24 @@ fn billing() -> Billing {
             ),
         ],
     );
+    // A draft renders its customer's current email and name (T.11): the plain invoice's
+    // customer has neither.
+    let scope = w.platform().clone();
+    let plain_customer = w
+        .run(
+            &scope,
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+        )
+        .unwrap()
+        .created[0]
+        .id
+        .clone();
     create_invoice(
         &mut w,
-        invoice("in_plain", &c.customer),
+        invoice("in_plain", &plain_customer),
         vec![InvoiceLineItem {
             description: None,
             ..line(
@@ -569,6 +588,7 @@ const MODEL_OPTIONAL: &[(ObjectType, &[&str])] = &[
     (
         ObjectType::Subscription,
         &[
+            "cancel_at",
             "canceled_at",
             "ended_at",
             "latest_invoice",
@@ -592,6 +612,7 @@ const MODEL_OPTIONAL: &[(ObjectType, &[&str])] = &[
             "ending_balance",
             "customer_email",
             "customer_name",
+            "next_payment_attempt",
         ],
     ),
     (
@@ -822,7 +843,10 @@ fn invoice_amounts_are_the_sum_of_live_lines() {
 fn line_unit_amount_and_invoice_customer_copies_are_frozen() {
     let mut w = world(10);
     let c = catalog(&mut w);
+    // Finalized: its copies are frozen (a draft's follow the customer, T.11).
     let inv = Invoice {
+        status: InvStatus::Open,
+        finalized_at: Some(START),
         customer_email: Some("jo@example.com".into()),
         ..invoice("in_1", &c.customer)
     };
@@ -1137,9 +1161,10 @@ fn invoices_list_by_status_customer_and_subscription() {
         listed(&view, ty, &[("subscription", "sub_plain")]),
         ["in_full"]
     );
+    // The plain invoice belongs to another customer.
     assert_eq!(
-        listed(&view, ty, &[("customer", b.c.customer.as_str())]).len(),
-        2
+        listed(&view, ty, &[("customer", b.c.customer.as_str())]),
+        ["in_full"]
     );
     assert!(!(descriptor(ty).filter_value)("status", "deleted"));
 }

@@ -314,7 +314,7 @@ async fn invoiceitems_created_filter_reads_date() {
     let m = &m;
     let at = async move |path: String| ok_at(m, &path, ApiVersion::Endive).await;
     let all = at("/v1/invoiceitems".into()).await;
-    // `b`'s pending item joined the invoice; `a`'s stays pending.
+    // Both pending items stay pending: a one-off invoice takes up none (T.9).
     assert_eq!(
         ids(&all["data"]),
         [own.clone(), late.clone(), early.clone()]
@@ -329,9 +329,12 @@ async fn invoiceitems_created_filter_reads_date() {
     let exact = at(format!("/v1/invoiceitems?created={}", date(1))).await;
     assert_eq!(ids(&exact["data"]), [own.clone(), late.clone()]);
     for (query, want) in [
-        ("pending=true".to_string(), vec![early.clone()]),
-        ("pending=false".to_string(), vec![own.clone(), late.clone()]),
-        (format!("invoice={inv}"), vec![own.clone(), late.clone()]),
+        (
+            "pending=true".to_string(),
+            vec![late.clone(), early.clone()],
+        ),
+        ("pending=false".to_string(), vec![own.clone()]),
+        (format!("invoice={inv}"), vec![own.clone()]),
         (format!("customer={a}"), vec![early.clone()]),
     ] {
         let page = at(format!("/v1/invoiceitems?{query}")).await;

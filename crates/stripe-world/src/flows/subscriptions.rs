@@ -223,13 +223,15 @@ pub(crate) static RETRY_PAYMENT: FlowDecl = FlowDecl {
                     CARD_ATTACHED,
                     Ev::One("charge.failed"),
                     Ev::One("payment_intent.payment_failed"),
+                    // The attempt count, then the next attempt's time (absent only for a
+                    // retry run off its schedule, whose next attempt's time is unchanged).
                     Ev::One("invoice.updated"),
+                    Ev::Opt("invoice.updated"),
                     Ev::One("invoice.payment_failed"),
                 ],
-                tag: Tag::Assumed(
-                    "the pay step's declined order (A.6's, the subscription events aside); \
-                     A.7 recorded a successful retry",
-                ),
+                // The log of A.7's end of dunning records each declined retry, event for
+                // event (the optional card attach first aside, as for the paid retry).
+                tag: Tag::Calibrated("A.7"),
             },
             Outcome {
                 name: "retry (declined, end of dunning)",
@@ -237,14 +239,20 @@ pub(crate) static RETRY_PAYMENT: FlowDecl = FlowDecl {
                     CARD_ATTACHED,
                     Ev::One("charge.failed"),
                     Ev::One("payment_intent.payment_failed"),
+                    // The attempt count, then auto_advance false and no next attempt
+                    // (absent if neither changes).
                     Ev::One("invoice.updated"),
+                    Ev::Opt("invoice.updated"),
                     Ev::One("invoice.payment_failed"),
                     DRAFTS_STOPPED,
                     Ev::One("customer.subscription.deleted"),
                 ],
                 tag: Tag::Assumed(
-                    "A.7 recorded the end of dunning canceling the subscription; its place \
-                     after the last declined retry's events is assumed",
+                    "A.7 recorded each retry's events, the open invoice's auto_advance turning \
+                     false with next_payment_attempt null, and the end of dunning canceling \
+                     the subscription after the last; that the last retry's second \
+                     invoice.updated carries the auto_advance change, and the place of the \
+                     drafts' updates and the cancel after its events, are assumed",
                 ),
             },
         ],
@@ -358,6 +366,25 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "start_subscription",
+            what: "a customer with an active or past due subscription in one currency is \
+                   refused a subscription in another, before any write (Stripe: 400, \"You \
+                   cannot combine currencies on a single customer. This customer has an \
+                   active subscription, subscription schedule, discount, quote, or invoice \
+                   item with currency eur.\"); a Checkout session that would do so expires \
+                   instead of completing",
+            tag: Tag::Calibrated("T.10"),
+        },
+        Claim {
+            area: "start_subscription",
+            what: "a past due subscription counts as active for the currency rule; an \
+                   incomplete one, a pending invoice item and a Checkout session do not",
+            tag: Tag::Assumed(
+                "T.10 tried an active subscription only; Stripe's message names invoice items, \
+                 yet T.10 saw a customer hold pending items of two currencies",
+            ),
+        },
+        Claim {
+            area: "start_subscription",
             what: "a subscription of free prices has no payment objects and its invoices are \
                    paid when finalized; a named declined payment of one is refused",
             tag: Tag::Assumed("follows from A.12: a zero-amount invoice is never open"),
@@ -461,6 +488,21 @@ pub(crate) fn claims() -> Vec<Claim> {
             ),
         },
         Claim {
+            area: "cancel_subscription",
+            what: "cancel_at is null until the subscription is set to cancel at its period end; \
+                   then it is the current period's end, at every version, and canceled_at the \
+                   time of the request; that customer.subscription.updated's \
+                   previous_attributes names cancel_at, cancel_at_period_end, canceled_at and \
+                   cancellation_details",
+            tag: Tag::Calibrated("T.14, A.8"),
+        },
+        Claim {
+            area: "cancel_subscription",
+            what: "no flow clears cancel_at_period_end, so cancel_at is never cleared once set \
+                   (Stripe clears it and canceled_at when cancel_at_period_end is cleared, T.14)",
+            tag: Tag::Assumed("the mock has no flow that undoes a cancel at the period end"),
+        },
+        Claim {
             area: "end_at_period_end",
             what: "a subscription set to cancel at its period end ends at the period end: run \
                    late (activity was off), ended_at is still the period end",
@@ -472,6 +514,39 @@ pub(crate) fn claims() -> Vec<Claim> {
                    cancellation_details.reason payment_failed; the invoice stays open and the \
                    customer delinquent",
             tag: Tag::Calibrated("A.7"),
+        },
+        Claim {
+            area: "retry_payment",
+            what: "at the end of dunning the open invoice's auto_advance turns false and its \
+                   next_payment_attempt null, announced by the last retry's second \
+                   invoice.updated",
+            tag: Tag::Calibrated("A.7"),
+        },
+        Claim {
+            area: "collect_invoice",
+            what: "a declined renewal whose retry is queued sets the invoice's \
+                   next_payment_attempt to the retry's time, in the attempt's invoice.updated; \
+                   a declined retry with another queued sets it in a second invoice.updated, \
+                   after the attempt count's",
+            tag: Tag::Calibrated("A.6, A.7"),
+        },
+        Claim {
+            area: "collect_invoice",
+            what: "next_payment_attempt is null until a declined attempt queues a retry (it is \
+                   not set at finalization), and null again once the invoice is paid; an \
+                   invoice no retry is queued for (a first invoice, a one-off invoice, an empty \
+                   retry_schedule) never has one",
+            tag: Tag::Assumed(
+                "A.6 and A.7 recorded the invoice.updated that sets it and its null at the end \
+                 of dunning; its value before the first attempt and after payment were not read",
+            ),
+        },
+        Claim {
+            area: "cancel_subscription",
+            what: "an open renewal invoice in dunning whose subscription ends otherwise (a \
+                   cancel, its period end, its customer's deletion) keeps next_payment_attempt \
+                   and auto_advance, though no retry follows",
+            tag: Tag::Assumed("not observed; the mock writes nothing to the open invoice"),
         },
         Claim {
             area: "retry_payment",
@@ -614,6 +689,7 @@ pub(crate) fn start(
 ) -> Result<(), FlowError> {
     run.live::<Customer>(customer)?;
     let checked = check_items(run, &items)?;
+    check_currency(run, customer, &checked.currency)?;
     let zero = checked.total == 0;
     if zero && fail == Some(true) {
         return Err(FlowError::Refused(
@@ -630,6 +706,23 @@ pub(crate) fn start(
         };
     let new = NewSubscription::draw(run, customer, items, checked, failed, false);
     run.step(1, |s| start_in(s, &new));
+    Ok(())
+}
+
+/// `Refused` if the customer has an active or past due subscription in a currency other
+/// than `currency`: Stripe does not combine currencies on a customer's subscriptions (T.10).
+pub(crate) fn check_currency(run: &Run, customer: &str, currency: &str) -> Result<(), FlowError> {
+    let other = run
+        .all_by::<Subscription>("customer", customer)
+        .into_iter()
+        .any(|s| {
+            matches!(s.status, SubStatus::Active | SubStatus::PastDue) && s.currency != currency
+        });
+    if other {
+        return Err(FlowError::Refused(
+            "the customer has an active subscription in another currency",
+        ));
+    }
     Ok(())
 }
 
@@ -782,12 +875,13 @@ pub(crate) fn start_in(s: &mut Step, new: &NewSubscription) -> Started {
         false,
         BillingReason::SubscriptionCreate,
         None,
+        None,
     );
     // A.4 lists no invoice.updated: the finalize and the payment announce the invoice
     // with their own events only.
     let paid = match finalize_as(s, &invoice, false) {
         Finalized::Paid => true,
-        Finalized::Open => pay_as(s, &invoice, Some(*failed), PayEvents::Bare),
+        Finalized::Open => pay_as(s, &invoice, Some(*failed), PayEvents::Bare, None),
     };
     debug_assert_eq!(paid, !failed);
     // The card the first invoice was paid with: none for a free one.
@@ -810,6 +904,7 @@ pub(crate) fn start_in(s: &mut Step, new: &NewSubscription) -> Started {
             SubStatus::Incomplete
         },
         cancel_at_period_end: false,
+        cancel_at: None,
         canceled_at: None,
         cancellation_reason: None,
         billing_cycle_anchor: now,
@@ -870,6 +965,11 @@ pub(crate) fn renew(run: &mut Run, sub: &str) -> Result<(), FlowError> {
     live_customer(run, &s.customer)?;
     let items = items_of(run.all_by::<SubscriptionItem>("subscription", sub), sub);
     let start = period_end(&items);
+    let ended_from = items
+        .iter()
+        .map(|i| i.period_start)
+        .min()
+        .expect("a subscription has an item");
     let now = run.now();
     if now < start {
         return Err(FlowError::Stale("the period has not ended"));
@@ -916,6 +1016,8 @@ pub(crate) fn renew(run: &mut Run, sub: &str) -> Result<(), FlowError> {
             true,
             BillingReason::SubscriptionCycle,
             Some(now.plus(DRAFT_WAIT)),
+            // The period just ended (T.15).
+            Some((ended_from, start)),
         );
         st.update::<Subscription>(
             sub,
@@ -951,13 +1053,16 @@ pub(crate) fn collect(run: &mut Run, invoice: &str) -> Result<(), FlowError> {
     }
     live_customer(run, &inv.customer)?;
     run.step(1, |st| {
+        // A declined attempt's invoice.updated sets the retry's time (A.6).
+        let retry = st.rates().retry_schedule.first().copied();
+        let next = retry.map(|wait| st.now().plus(wait));
         let paid = match finalize_as(st, invoice, true) {
             Finalized::Paid => true,
-            Finalized::Open => pay_as(st, invoice, None, PayEvents::UpdatedOnFailure),
+            Finalized::Open => pay_as(st, invoice, None, PayEvents::UpdatedOnFailure, next),
         };
         if !paid {
             fall_past_due(st, &inv.customer, &sub);
-            if let Some(&wait) = st.rates().retry_schedule.first() {
+            if let Some(wait) = retry {
                 st.queue(
                     wait,
                     TaskClass::Scheduled,
@@ -1007,7 +1112,7 @@ pub(crate) fn retry_payment(run: &mut Run, invoice: &str, attempt: u32) -> Resul
         return Err(FlowError::Stale("the subscription is incomplete"));
     }
     run.step(1, |st| {
-        if pay_as(st, invoice, None, PayEvents::Updated) {
+        if pay_as(st, invoice, None, PayEvents::Updated, None) {
             // Recovery clears what no other failed invoice still holds (see `claims`).
             let failed = failed_invoices(st, &inv.customer);
             if failed.is_empty() {
@@ -1024,6 +1129,20 @@ pub(crate) fn retry_payment(run: &mut Run, invoice: &str, attempt: u32) -> Resul
         let next = usize::try_from(attempt)
             .ok()
             .and_then(|a| st.rates().retry_schedule.get(a + 1).copied());
+        // A.7: a second invoice.updated after the attempt's: the next attempt's time, or at
+        // the end of dunning no next attempt and no more advancing (only auto_advance turns
+        // false; the invoice stays open).
+        let at = next.map(|wait| st.now().plus(wait));
+        st.update::<Invoice>(
+            invoice,
+            |i| {
+                i.next_payment_attempt = at;
+                if at.is_none() {
+                    i.auto_advance = false;
+                }
+            },
+            INVOICE_UPDATED,
+        );
         match next {
             Some(wait) => st.queue(
                 wait,
@@ -1107,6 +1226,7 @@ pub(crate) fn cancel(run: &mut Run, id: &str, at_period_end: bool) -> Result<(),
                 id,
                 |x| {
                     x.cancel_at_period_end = true;
+                    x.cancel_at = Some(end);
                     x.canceled_at = Some(now);
                     x.cancellation_reason = Some(REQUESTED.to_owned());
                 },

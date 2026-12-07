@@ -316,9 +316,9 @@ async fn script_resurrections(m: &MockStripe, v: ApiVersion) -> Vec<ObjectKey> {
 /// attempt within a second, so that it fetches the invoice before its
 /// `webhooks_delivered_at` is set, five seconds later: silently, unless silent changes are
 /// off. So the run ends with one known change after the consumer's last hint for the
-/// object. Reordering and duplicates are paused for these deliveries (a later attempt would
-/// be one more hint), and the invoice is made again until no thin event of it is one the
-/// endpoint fails first. Returns the invoice. The caller lets the consumers tick next.
+/// object. Reordering and duplicates are paused for these deliveries and its price's (a
+/// later attempt would be one more hint), and the price and the invoice are each made again
+/// until no thin event of it is one the endpoint fails first. Returns the invoice. The caller lets the consumers tick next.
 async fn script_silent_lag(m: &MockStripe) -> ObjectKey {
     let platform = m.platform();
     let created = |flow: Flow, ty: ObjectType| -> ObjectKey {
@@ -328,6 +328,21 @@ async fn script_silent_lag(m: &MockStripe) -> ObjectKey {
             .into_iter()
             .find(|k| k.ty == ty)
             .unwrap_or_else(|| panic!("no {ty:?} created"))
+    };
+    let mut saved = None;
+    m.update_faults(|f| {
+        saved = Some(f.clone());
+        f.webhooks.reorder_window = Duration::ZERO;
+        f.webhooks.duplicate_probability = 0.0;
+    })
+    .expect("valid fault settings");
+    let saved = saved.expect("the settings were read");
+    let no_thin_event_fails_first = |key: &ObjectKey| {
+        m.event_timeline()
+            .iter()
+            .filter(|e| e.object.as_ref() == Some(key))
+            .filter_map(|e| e.thin_id.as_deref())
+            .all(|id| !fails_first(id))
     };
     let customer = created(
         Flow::CreateCustomer {
@@ -344,24 +359,24 @@ async fn script_silent_lag(m: &MockStripe) -> ObjectKey {
         ObjectType::Product,
     )
     .id;
-    let price = created(
-        Flow::CreatePrice {
-            product,
-            unit_amount: 1_500,
-            currency: "usd".to_string(),
-            recurring: None,
-        },
-        ObjectType::Price,
-    )
-    .id;
-    let mut saved = None;
-    m.update_faults(|f| {
-        saved = Some(f.clone());
-        f.webhooks.reorder_window = Duration::ZERO;
-        f.webhooks.duplicate_probability = 0.0;
-    })
-    .expect("valid fault settings");
-    let saved = saved.expect("the settings were read");
+    // The invoice embeds its price (acacia's lines): a later hint for the price would make
+    // the consumer fetch the invoice again, after the silent change. So the price's events
+    // are delivered with the invoice's, at once.
+    let price = (0..400)
+        .map(|_| {
+            created(
+                Flow::CreatePrice {
+                    product: product.clone(),
+                    unit_amount: 1_500,
+                    currency: "usd".to_string(),
+                    recurring: None,
+                },
+                ObjectType::Price,
+            )
+        })
+        .find(|key| no_thin_event_fails_first(key))
+        .expect("a price none of whose thin events fails first, in 400")
+        .id;
     let invoice = (0..400)
         .map(|_| {
             created(
@@ -373,13 +388,7 @@ async fn script_silent_lag(m: &MockStripe) -> ObjectKey {
                 ObjectType::Invoice,
             )
         })
-        .find(|key| {
-            m.event_timeline()
-                .iter()
-                .filter(|e| e.object.as_ref() == Some(key))
-                .filter_map(|e| e.thin_id.as_deref())
-                .all(|id| !fails_first(id))
-        })
+        .find(|key| no_thin_event_fails_first(key))
         .expect("an invoice none of whose thin events fails first, in 400");
     m.step(SEC).await.expect("the clock steps");
     m.update_faults(|f| *f = saved)

@@ -28,12 +28,16 @@ pub struct Invoice {
     pub marked_uncollectible_at: Option<SimTime>,
     pub webhooks_delivered_at: Option<SimTime>,
     pub attempt_count: u32,
+    /// When the next automatic payment attempt is due: set when a declined attempt queues a
+    /// retry (A.6, A.7), cleared when it is paid or dunning ends.
+    pub next_payment_attempt: Option<SimTime>,
     pub period_start: SimTime,
     pub period_end: SimTime,
     pub billing_reason: BillingReason,
     pub metadata: BTreeMap<String, String>,
-    /// Frozen copies of the customer's (spec 6.1): a later change to the customer does not
-    /// show here.
+    /// Copies of the customer's, taken at finalization and frozen from then on (spec 6.1):
+    /// a later change to the customer does not show. `None` while a draft, which renders
+    /// its customer's current values instead (T.11).
     pub customer_email: Option<String>,
     pub customer_name: Option<String>,
 }

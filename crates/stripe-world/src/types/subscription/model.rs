@@ -15,6 +15,9 @@ pub struct Subscription {
     pub currency: String,
     pub status: SubStatus,
     pub cancel_at_period_end: bool,
+    /// When it is set to cancel: its period's end while `cancel_at_period_end` is set
+    /// (calibration T.14); `None` otherwise.
+    pub cancel_at: Option<SimTime>,
     pub canceled_at: Option<SimTime>,
     /// `cancellation_details.reason`: `cancellation_requested`, `payment_disputed` or
     /// `payment_failed`.

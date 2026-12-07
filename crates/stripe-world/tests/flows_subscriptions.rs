@@ -361,6 +361,23 @@ fn renewal_draft_waits_one_hour_then_collects() {
     assert_eq!(renewal.status, InvStatus::Draft);
     assert_eq!(renewal.billing_reason, BillingReason::SubscriptionCycle);
     assert_eq!(renewal.automatically_finalizes_at, Some(end.plus(HOUR)));
+    // T.15: a renewal invoice covers the period just ended; the first invoice's period is
+    // its creation time.
+    let first = invoices[0].clone();
+    assert_eq!(first.billing_reason, BillingReason::SubscriptionCreate);
+    assert_eq!(
+        (first.period_start, first.period_end),
+        (first.created, first.created)
+    );
+    assert_eq!(
+        (renewal.period_start, renewal.period_end),
+        (first.created, end)
+    );
+    let body = rendered_at(&w, ApiVersion::Endive, ObjectType::Invoice, &renewal.id);
+    assert_eq!(body["period_start"], first.created.unix_seconds());
+    assert_eq!(body["period_end"], end.unix_seconds());
+    // T.15: a paid invoice no longer advances.
+    assert!(!first.auto_advance);
     assert_eq!(
         sub(&w, &id).latest_invoice.as_deref(),
         Some(renewal.id.as_str())
@@ -489,6 +506,16 @@ fn failed_renewal_makes_customer_delinquent_and_subscription_past_due() {
     let renewal = invoices_of(&w, &id)[1].clone();
     assert_eq!(renewal.status, InvStatus::Open);
     assert_eq!(renewal.attempt_count, 1);
+    // A.6: the declined attempt's invoice.updated sets next_payment_attempt to the retry.
+    assert_eq!(
+        renewal.next_payment_attempt,
+        Some(end.plus(HOUR).plus(3 * DAY))
+    );
+    let body = rendered_at(&w, ApiVersion::Endive, ObjectType::Invoice, &renewal.id);
+    assert_eq!(
+        body["next_payment_attempt"],
+        end.plus(HOUR).plus(3 * DAY).unix_seconds()
+    );
     // The retry waits for the schedule.
     let from = w.events().len();
     w.advance_to(end.plus(HOUR).plus(3 * DAY).minus(SECOND))
@@ -529,6 +556,9 @@ fn successful_retry_clears_both() {
     let renewal = invoices_of(&w, &id)[1].clone();
     assert_eq!(renewal.status, InvStatus::Paid);
     assert_eq!(renewal.attempt_count, 2);
+    // Paid: no next attempt, and no longer advancing (T.15).
+    assert_eq!(renewal.next_payment_attempt, None);
+    assert!(!renewal.auto_advance);
     let charges: Vec<Charge> = all(&w, ObjectType::Charge, state::<Charge>)
         .into_iter()
         .filter(|c| c.invoice.as_deref() == Some(renewal.id.as_str()))
@@ -547,13 +577,18 @@ fn end_of_dunning_cancels_with_payment_failed_and_leaves_the_invoice_open() {
     let (cus, id) = paid_subscription(&mut w);
     let collected = day(2026, 2, 1).plus(HOUR);
     w.advance_to(collected.plus(DAY)).unwrap();
-    // The first retry fails and waits for the next.
+    // The first retry fails and waits for the next: A.7's two invoice.updated, the
+    // attempt count and then the next attempt.
     let retry_failed = [
         "charge.failed",
         "payment_intent.payment_failed",
         "invoice.updated",
+        "invoice.updated",
         "invoice.payment_failed",
     ];
+    let renewal = invoices_of(&w, &id)[1].clone();
+    assert_eq!(renewal.next_payment_attempt, Some(collected.plus(3 * DAY)));
+    assert!(renewal.auto_advance);
     let from = w.events().len();
     w.advance_to(collected.plus(3 * DAY).minus(SECOND)).unwrap();
     assert_eq!(names(&w, from), Vec::<&str>::new());
@@ -572,6 +607,9 @@ fn end_of_dunning_cancels_with_payment_failed_and_leaves_the_invoice_open() {
     let renewal = invoices_of(&w, &id)[1].clone();
     assert_eq!(renewal.status, InvStatus::Open);
     assert_eq!(renewal.attempt_count, 3);
+    // A.7: only auto_advance turns false, next_payment_attempt null.
+    assert!(!renewal.auto_advance);
+    assert_eq!(renewal.next_payment_attempt, None);
     let payment = all(&w, ObjectType::InvoicePayment, state::<InvoicePayment>)
         .into_iter()
         .find(|p| p.invoice == renewal.id)
@@ -1575,6 +1613,7 @@ fn the_end_of_dunning_stops_a_renewal_draft() {
             "charge.failed",
             "payment_intent.payment_failed",
             "invoice.updated",
+            "invoice.updated",
             "invoice.payment_failed",
             "invoice.updated",
             "customer.subscription.deleted",
@@ -1648,4 +1687,50 @@ fn an_end_due_while_activity_is_off_ends_at_the_period_end() {
     assert_eq!(s.ended_at, Some(day(2026, 2, 1)));
     let entry = latest_entry(&w, ObjectType::Subscription, &id);
     assert_eq!(entry.at, day(2026, 2, 10), "written on resume");
+}
+
+/// A customer with an active or past due subscription in one currency cannot start one in
+/// another (T.10), refused before any write; an ended one does not count.
+#[test]
+fn a_customer_s_subscriptions_share_a_currency() {
+    let mut w = world();
+    let cus = customer(&mut w);
+    let eur = price_of(&mut w, 500, "eur", Some(Interval::Month));
+    let usd = monthly(&mut w, 700);
+    let first = one(
+        &start(&mut w, &cus, &[(&eur, 1)], Some(false)).created,
+        ObjectType::Subscription,
+    );
+    let before = (w.truth_len(), w.events().len());
+    assert_eq!(
+        run(&mut w, start_flow(&cus, &[(&usd, 1)], Some(false))),
+        Err(FlowError::Refused(
+            "the customer has an active subscription in another currency"
+        ))
+    );
+    assert_eq!((w.truth_len(), w.events().len()), before);
+    // Another eur subscription is fine.
+    let eur2 = price_of(&mut w, 300, "eur", Some(Interval::Month));
+    start(&mut w, &cus, &[(&eur2, 1)], Some(false));
+    // Once both have ended, a usd one starts.
+    for id in [first]
+        .into_iter()
+        .chain(
+            all(&w, ObjectType::Subscription, state::<Subscription>)
+                .into_iter()
+                .filter(|s| s.customer == cus)
+                .map(|s| s.id),
+        )
+        .collect::<BTreeSet<_>>()
+    {
+        run(
+            &mut w,
+            Flow::CancelSubscription {
+                id,
+                at_period_end: false,
+            },
+        )
+        .unwrap();
+    }
+    start(&mut w, &cus, &[(&usd, 1)], Some(false));
 }

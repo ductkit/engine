@@ -239,23 +239,56 @@ pub(crate) fn claims() -> Vec<Claim> {
             tag: Tag::Assumed("spec 8.4 and 8.6: the delay is assumed, the switch rule decided"),
         },
         Claim {
-            area: "one_off_invoice",
+            area: "renew_subscription",
             what: "a joined item's invoice is set with no event (no invoiceitem.updated exists)",
             tag: Tag::Calibrated("B.10"),
         },
         Claim {
-            area: "one_off_invoice",
+            area: "renew_subscription",
             what: "with silent changes off, pending items do not join invoices",
             tag: Tag::Assumed("spec 8.6 decides it by hand"),
         },
         Claim {
             area: "one_off_invoice",
-            what: "the customer's pending items in the invoice's currency join a one-off \
-                   invoice when it is finalized, after its own lines, so their lines list \
-                   first; oldest first, until the next would take the total above 99,999,999",
+            what: "a one-off invoice takes up none of the customer's pending invoice items: \
+                   they stay pending, and its total is its own lines'",
+            tag: Tag::Calibrated("T.9"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a one-off draft has auto_advance false and period_start == period_end == \
+                   created",
+            tag: Tag::Calibrated("T.9"),
+        },
+        Claim {
+            area: "renew_subscription",
+            what: "a renewal invoice (subscription_cycle) covers the period just ended: \
+                   period_start the old period's start, period_end its end (the invoice's \
+                   created); a first invoice (subscription_create) has period_start == \
+                   period_end == created",
+            tag: Tag::Calibrated("T.15"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a paid invoice has auto_advance false, a subscription's included",
+            tag: Tag::Calibrated("T.15"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a subscription invoice's auto_advance turns false in the write that pays it \
+                   (announced with invoice.paid, or invoice.finalized for a zero amount)",
             tag: Tag::Assumed(
-                "K.10 saw a renewal's pending item join and list first; a one-off invoice was \
-                 not run, nor an item above the maximum",
+                "T.15 read the paid invoices afterwards, not when the change happens",
+            ),
+        },
+        Claim {
+            area: "renew_subscription",
+            what: "pending items in the invoice's currency join a renewal's draft when it is \
+                   created, after its own lines, so their lines list first; oldest first, \
+                   until the next would take the total above 99,999,999",
+            tag: Tag::Assumed(
+                "K.10 saw a renewal's pending item join and list first; several items and an \
+                 item above the maximum were not run",
             ),
         },
         Claim {
@@ -263,6 +296,16 @@ pub(crate) fn claims() -> Vec<Claim> {
             what: "the payment intent is created at finalization, and the invoice payment \
                    open with no event of its own",
             tag: Tag::Calibrated("A.9, B.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "the pay step sends invoice_payment.paid in the same step as the rest, after \
+                   payment_intent.succeeded and before invoice.updated",
+            tag: Tag::Assumed(
+                "known deviation: the A.9 log saw invoice_payment.paid up to 9 s after \
+                 invoice.paid (in one run; in the same second in the others), its place \
+                 within that second not recorded; the delay is not modelled",
+            ),
         },
         Claim {
             area: "one_off_invoice",
@@ -310,6 +353,18 @@ pub(crate) fn claims() -> Vec<Claim> {
             tag: Tag::Documented(
                 "https://docs.stripe.com/api/invoices/object#invoice_object-customer_email",
             ),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a draft shows its customer's current email and name at once, read as of \
+                   the same moment (a deleted customer's last values)",
+            tag: Tag::Calibrated("T.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a customer change that changes a draft's customer_name or customer_email \
+                   sends no invoice.updated, with silent changes on or off",
+            tag: Tag::Assumed("T.11 did not read whether an invoice.updated was sent"),
         },
         Claim {
             area: "one_off_invoice",
@@ -460,10 +515,13 @@ pub(crate) fn draft_invoice(
         join,
         reason,
         None,
+        None,
     )
 }
 
-/// `draft_invoice` with its billing reason and `automatically_finalizes_at` given.
+/// `draft_invoice` with its billing reason, `automatically_finalizes_at` and period given: a
+/// renewal's invoice covers the period just ended (T.15); with `None`, `period_start` and
+/// `period_end` are its creation time, as a first or one-off invoice's are (T.9, T.15).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draft_invoice_as(
     step: &mut Step,
@@ -474,14 +532,16 @@ pub(crate) fn draft_invoice_as(
     join: bool,
     billing_reason: BillingReason,
     automatically_finalizes_at: Option<SimTime>,
+    period: Option<(SimTime, SimTime)>,
 ) -> String {
-    let c = step
-        .get::<Customer>(customer)
-        .unwrap_or_else(|| panic!("a draft invoice for {customer}, which is not live"))
-        .clone();
+    assert!(
+        step.get::<Customer>(customer).is_some(),
+        "a draft invoice for {customer}, which is not live"
+    );
     set_customer_currency(step, customer, currency);
     let id = step.new_id(ObjectType::Invoice);
     let now = step.now();
+    let (period_start, period_end) = period.unwrap_or((now, now));
     let invoice = Invoice {
         id: id.clone(),
         created: now,
@@ -499,12 +559,15 @@ pub(crate) fn draft_invoice_as(
         marked_uncollectible_at: None,
         webhooks_delivered_at: None,
         attempt_count: 0,
-        period_start: now,
-        period_end: now,
+        next_payment_attempt: None,
+        period_start,
+        period_end,
         billing_reason,
         metadata: BTreeMap::new(),
-        customer_email: c.email,
-        customer_name: c.name,
+        // A draft renders its customer's current values (T.11); the copies are taken at
+        // finalization.
+        customer_email: None,
+        customer_name: None,
     };
     step.create(id.clone(), invoice, INVOICE_CREATED);
     for line in lines {
@@ -561,6 +624,7 @@ pub(crate) fn finalize_as(step: &mut Step, invoice: &str, updated: bool) -> Fina
             if total == 0 {
                 i.status = InvStatus::Paid;
                 i.paid_at = Some(now);
+                i.auto_advance = false;
             } else {
                 i.status = InvStatus::Open;
             }
@@ -639,7 +703,7 @@ pub(crate) fn when_queued(e: FlowError) -> FlowError {
 /// invoice payment (an open invoice always has one: a zero-amount invoice is paid when
 /// finalized).
 pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
-    pay_as(step, invoice, fail, PayEvents::Updated)
+    pay_as(step, invoice, fail, PayEvents::Updated, None)
 }
 
 /// Which of a payment attempt's invoice writes `invoice.updated` announces: the recorded
@@ -654,12 +718,15 @@ pub(crate) enum PayEvents {
     UpdatedOnFailure,
 }
 
-/// `pay`, announcing the invoice as `events` says.
+/// `pay`, announcing the invoice as `events` says. A declined attempt's invoice write also
+/// sets `next_payment_attempt` to `next` when it is given (the retry the caller queues, A.6);
+/// otherwise it leaves it as it is.
 pub(crate) fn pay_as(
     step: &mut Step,
     invoice: &str,
     fail: Option<bool>,
     events: PayEvents,
+    next: Option<SimTime>,
 ) -> bool {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Open, "paying {invoice}");
@@ -695,7 +762,16 @@ pub(crate) fn pay_as(
             PayEvents::Updated | PayEvents::UpdatedOnFailure => INVOICE_PAYMENT_FAILED,
             PayEvents::Bare => INVOICE_PAYMENT_FAILED_BARE,
         };
-        step.update::<Invoice>(invoice, |i| i.attempt_count += 1, how);
+        step.update::<Invoice>(
+            invoice,
+            |i| {
+                i.attempt_count += 1;
+                if next.is_some() {
+                    i.next_payment_attempt = next;
+                }
+            },
+            how,
+        );
     }
     attempt.succeeded
 }
@@ -771,6 +847,9 @@ fn mark_paid(step: &mut Step, invoice: &str, how: Announce) {
             i.status = InvStatus::Paid;
             i.paid_at = Some(now);
             i.attempt_count += 1;
+            // Paid: nothing left to attempt or advance (T.15).
+            i.next_payment_attempt = None;
+            i.auto_advance = false;
         },
         how,
     );
@@ -1132,24 +1211,11 @@ pub(crate) fn one_off_invoice(
         Some(o) => o,
         None => draw_outcome(run.rng("one_off_invoice/outcome")),
     };
-    // A finalized invoice is joined by the customer's pending items, while the switch is on.
-    let joins = run.silent_on() && outcome != InvoiceOutcome::DeletedDraft;
-    let joined: i64 = if joins {
-        joining(
-            run.all_by::<InvoiceItem>("customer", customer),
-            customer,
-            &currency,
-            total,
-        )
-        .iter()
-        .map(|i| i.amount)
-        .sum()
-    } else {
-        0
-    };
     // Finalizing a zero-amount invoice pays it (A.12): it is never open, so it can be
     // neither failed and voided nor marked uncollectible.
-    let zero = total + joined == 0;
+    // The customer's pending items do not join a one-off invoice (T.9): its total is its
+    // own lines'.
+    let zero = total == 0;
     if zero
         && matches!(
             outcome,
@@ -1176,13 +1242,7 @@ pub(crate) fn one_off_invoice(
         run.step(DELETE_DRAFT, |s| delete_draft(s, &invoice));
         return Ok(());
     }
-    // Pending items join at finalization, after the invoice's own lines (see `claims`).
-    let finalized = run.step(FINALIZE, |s| {
-        if joins {
-            join_pending(s, &invoice);
-        }
-        finalize(s, &invoice)
-    });
+    let finalized = run.step(FINALIZE, |s| finalize(s, &invoice));
     // The prediction above decided the refusals; `finalize` decides the rest.
     debug_assert_eq!(
         finalized == Finalized::Paid,

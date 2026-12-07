@@ -328,21 +328,20 @@ fn one_off_invoice_lists_invoice_created_before_its_items() {
     assert_eq!(customer_updates, 1);
 }
 
+/// A one-off invoice takes up none of the customer's pending items (T.9): they stay pending
+/// for the customer's next subscription invoice.
 #[test]
-fn pending_items_join_the_next_invoice_oldest_first_and_list_before_own_lines() {
+fn a_one_off_invoice_takes_up_no_pending_items() {
     let mut w = world();
     let cus = customer(&mut w);
     let a = price(&mut w, 100, "usd");
     let b = price(&mut w, 300, "usd");
-    let e = price(&mut w, 700, "eur");
     let first = item(&mut w, &cus, &a, 1);
     advance(&mut w, SECOND);
     let second = item(&mut w, &cus, &b, 2);
-    let euro = item(&mut w, &cus, &e, 1);
     let from = w.events().len();
     let paid = invoice_run(&mut w, &cus, &[(&a, 5)], InvoiceOutcome::Paid);
     let inv = one(&paid.created, ObjectType::Invoice);
-    // Joining sends no event: the run's events are a one-line invoice's.
     assert_eq!(
         event_names(&w, from),
         [
@@ -363,34 +362,20 @@ fn pending_items_join_the_next_invoice_oldest_first_and_list_before_own_lines() 
     );
     for id in [&first, &second] {
         assert_eq!(
-            latest!(w, InvoiceItem, id).invoice.as_deref(),
-            Some(inv.as_str())
+            latest!(w, InvoiceItem, id).invoice,
+            None,
+            "{id} stays pending"
         );
-        let entry = latest_entry(&w, ObjectType::InvoiceItem, id);
-        assert_eq!(entry.announced, Announced::Silent, "{id} joins silently");
-        assert_eq!(entry.kind, ChangeKind::Updated);
     }
-    // The euro item stays pending: another currency.
-    assert_eq!(latest!(w, InvoiceItem, &euro).invoice, None);
     let own = one(&paid.created, ObjectType::InvoiceItem);
-    // Newest first: the joined lines, which were created after the invoice's own, list
-    // before it; they joined oldest first.
-    assert_eq!(listed_items(&w, &inv), [second, first, own]);
-    let body = rendered(&w, ObjectType::Invoice, &inv);
-    assert_eq!(body["total"], 500 + 100 + 600);
+    assert_eq!(listed_items(&w, &inv), [own]);
+    assert_eq!(rendered(&w, ObjectType::Invoice, &inv)["total"], 500);
     let pi = latest!(
         w,
         PaymentIntent,
         &one(&paid.created, ObjectType::PaymentIntent)
     );
-    assert_eq!(pi.amount, 1200);
-    // The euro item joins the customer's next euro invoice.
-    let euro_invoice = invoice_run(&mut w, &cus, &[(&e, 1)], InvoiceOutcome::Uncollectible);
-    let euro_inv = one(&euro_invoice.created, ObjectType::Invoice);
-    assert_eq!(
-        latest!(w, InvoiceItem, &euro).invoice.as_deref(),
-        Some(euro_inv.as_str())
-    );
+    assert_eq!(pi.amount, 500);
 }
 
 #[test]
@@ -402,15 +387,22 @@ fn item_that_would_exceed_the_maximum_stays_pending() {
     let small = price(&mut w, 100, "usd");
     let joins = item(&mut w, &cus, &fifty, 1);
     let too_much = item(&mut w, &cus, &thirty, 1);
+    let too_much_again = item(&mut w, &cus, &fifty, 1);
     let later = item(&mut w, &cus, &small, 1);
-    let paid = invoice_run(&mut w, &cus, &[(&thirty, 1)], InvoiceOutcome::Paid);
-    let inv = one(&paid.created, ObjectType::Invoice);
+    // A subscription invoice's draft joins them (`draft_invoice` with `join`).
+    let inv = with_step(&mut w, |s| {
+        draft_invoice(s, &cus, None, "usd", Vec::new(), true)
+    });
     assert_eq!(
         latest!(w, InvoiceItem, &joins).invoice.as_deref(),
         Some(inv.as_str())
     );
-    // 30M + 50M + 30M is above 99,999,999: joining stops there, oldest first.
-    assert_eq!(latest!(w, InvoiceItem, &too_much).invoice, None);
+    assert_eq!(
+        latest!(w, InvoiceItem, &too_much).invoice.as_deref(),
+        Some(inv.as_str())
+    );
+    // 50M + 30M + 50M is above 99,999,999: joining stops there, oldest first.
+    assert_eq!(latest!(w, InvoiceItem, &too_much_again).invoice, None);
     assert_eq!(latest!(w, InvoiceItem, &later).invoice, None);
     assert_eq!(rendered(&w, ObjectType::Invoice, &inv)["total"], 80_000_000);
     // An invoice whose own lines are above the maximum is refused before any write.
@@ -732,7 +724,7 @@ fn zero_amount_invoice_creates_no_payment_objects() {
 }
 
 /// A drawn outcome that needs an open invoice is drawn as paid for a zero-amount invoice,
-/// and the joined pending items count: a zero-amount invoice joined by an item is not zero.
+/// and pending items do not count: they never join a one-off invoice (T.9).
 #[test]
 fn a_zero_amount_invoice_drawn_to_fail_or_be_uncollectible_is_paid() {
     let mut w = world();
@@ -771,17 +763,20 @@ fn a_zero_amount_invoice_drawn_to_fail_or_be_uncollectible_is_paid() {
         }
     }
     assert!(converted > 0, "no draw needed converting");
-    // Joined, it is no longer zero: it may be marked uncollectible.
+    // A pending item does not join it (T.9): it stays zero, and a named outcome that needs
+    // an open invoice is refused.
     let p = price(&mut w, 300, "usd");
     let pending = item(&mut w, &cus, &p, 1);
-    let r = invoice_run(&mut w, &cus, &[(&free, 1)], InvoiceOutcome::Uncollectible);
-    let inv = latest!(w, Invoice, &one(&r.created, ObjectType::Invoice));
-    assert_eq!(inv.status, InvStatus::Uncollectible);
     assert_eq!(
-        latest!(w, InvoiceItem, &pending).invoice,
-        Some(inv.id.clone())
+        run(
+            &mut w,
+            invoice_flow(&cus, &[(&free, 1)], InvoiceOutcome::Uncollectible)
+        ),
+        Err(FlowError::Refused(
+            "a zero-amount invoice is paid when it is finalized"
+        ))
     );
-    assert_eq!(rendered(&w, ObjectType::Invoice, &inv.id)["total"], 300);
+    assert_eq!(latest!(w, InvoiceItem, &pending).invoice, None);
 }
 
 #[test]
@@ -1025,6 +1020,7 @@ fn draft_with_item(w: &mut World, customer: &str, price: &str) -> (String, Strin
             marked_uncollectible_at: None,
             webhooks_delivered_at: None,
             attempt_count: 0,
+            next_payment_attempt: None,
             period_start: now,
             period_end: now,
             billing_reason: ductkit_stripe_world::testing::BillingReason::Manual,
@@ -1444,4 +1440,49 @@ fn a_deleted_customer_s_draft_is_finalized_from_its_last_state() {
             .count(),
         attached
     );
+}
+
+/// A draft's customer_name and customer_email are its customer's current values, with no
+/// invoice event (T.11); finalizing freezes them.
+#[test]
+fn a_draft_follows_its_customer_until_finalized() {
+    let mut w = world();
+    let cus = customer(&mut w);
+    let inv = with_step(&mut w, |s| {
+        draft_invoice(s, &cus, None, "usd", Vec::new(), false)
+    });
+    let rename = |w: &mut World, name: &str| {
+        run(
+            w,
+            Flow::UpdateCustomer {
+                id: cus.clone(),
+                change: ductkit_stripe_world::CustomerChange {
+                    name: Some(Some(name.into())),
+                    email: Some(Some(format!("{}@example.com", name.to_lowercase()))),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    };
+    let from = w.events().len();
+    rename(&mut w, "Renamed");
+    assert_eq!(event_names(&w, from), ["customer.updated"]);
+    for v in ApiVersion::ALL {
+        let body = rendered_at(&w, v, ObjectType::Invoice, &inv);
+        assert_eq!(body["customer_name"], "Renamed", "{v:?}");
+        assert_eq!(body["customer_email"], "renamed@example.com", "{v:?}");
+    }
+    // A read as of before the rename shows the old values: the same `as_of`.
+    let before = w.view(w.platform().clone(), ApiVersion::Endive, w.truth_len() - 1);
+    let Some(Found::Live(obj)) = before.find(ObjectType::Invoice, &inv) else {
+        panic!("{inv} is live");
+    };
+    let old = render(&before, &obj, &ExpandTree::default());
+    assert_ne!(old["customer_name"], "Renamed");
+    with_step(&mut w, |s| finalize(s, &inv));
+    rename(&mut w, "Later");
+    let body = rendered(&w, ObjectType::Invoice, &inv);
+    assert_eq!(body["customer_name"], "Renamed", "frozen at finalization");
+    assert_eq!(body["customer_email"], "renamed@example.com");
 }

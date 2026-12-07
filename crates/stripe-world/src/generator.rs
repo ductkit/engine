@@ -758,10 +758,12 @@ fn delete_invoice_item(p: &mut Pick<'_>) -> Option<Flow> {
     })
 }
 
-/// A subscription of a random live customer: a random active recurring price, and with
+/// A subscription of a random live customer: a random active recurring price (of the
+/// currency of the customer's active or past due subscriptions, if it has any: T.10), and with
 /// probability 0.5 a second of the same currency and interval, each of a quantity of 1 to 5,
 /// lowered (or the second dropped) until the total is at most 99,999,999. The payment's
 /// outcome is drawn by the flow. `None` with no customer or no such price.
+/// The stream draws the same values as before the currency rule; only the candidates differ.
 fn start_subscription(p: &mut Pick<'_>) -> Option<Flow> {
     let prices: Vec<(String, i64, String, Recurring)> = p
         .states::<Price>()
@@ -781,6 +783,25 @@ fn start_subscription(p: &mut Pick<'_>) -> Option<Flow> {
         return None;
     }
     let customer = p.live(ObjectType::Customer)?;
+    // A customer's subscriptions share one currency (T.10): with an active or past due one,
+    // only its currency's prices are candidates.
+    let held: Option<String> = p
+        .states::<Subscription>()
+        .into_iter()
+        .find(|s| {
+            s.customer == customer && matches!(s.status, SubStatus::Active | SubStatus::PastDue)
+        })
+        .map(|s| s.currency.clone());
+    let prices: Vec<_> = match held {
+        Some(held) => prices
+            .into_iter()
+            .filter(|(_, _, c, _)| *c == held)
+            .collect(),
+        None => prices,
+    };
+    if prices.is_empty() {
+        return None;
+    }
     let (first, unit, currency, every) = p.rng.pick(&prices).clone();
     let quantity = quantity_within(p, unit, MAX_AMOUNT)?;
     let mut items = vec![(first.clone(), quantity)];
@@ -873,5 +894,97 @@ mod tests {
         for name in names {
             assert!(declared.contains(&name), "{name} is not a declared flow");
         }
+    }
+
+    /// A subscription is drawn in the currency of the customer's active subscription (T.10),
+    /// so the flow does not refuse it.
+    #[test]
+    fn start_subscription_picks_the_customer_s_currency() {
+        use crate::config::{AccountsConfig, WorldConfig};
+        use crate::id::AccountId;
+        use crate::rng::RngStreams;
+        use crate::time::SimTime;
+        use crate::types::price::{Interval, Recurring};
+        use crate::world::World;
+
+        let mut w = World::new(WorldConfig {
+            seed: 7,
+            start: SimTime(1_767_225_600_000),
+            silent_changes: true,
+            accounts: AccountsConfig {
+                platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+                ..AccountsConfig::default()
+            },
+            nested_list_page_size: 10,
+            rates: Rates::default(),
+            history: None,
+        });
+        let scope = w.platform().clone();
+        let created = |w: &mut World, flow: Flow, ty: ObjectType| {
+            let r = w.run(&scope, flow).unwrap();
+            r.created.iter().find(|k| k.ty == ty).unwrap().id.clone()
+        };
+        let product = created(
+            &mut w,
+            Flow::CreateProduct {
+                name: "Plan".into(),
+            },
+            ObjectType::Product,
+        );
+        let mut prices = Vec::new();
+        for currency in ["eur", "usd", "gbp"] {
+            let id = created(
+                &mut w,
+                Flow::CreatePrice {
+                    product: product.clone(),
+                    unit_amount: 500,
+                    currency: currency.into(),
+                    recurring: Some(Recurring {
+                        interval: Interval::Month,
+                        interval_count: 1,
+                    }),
+                },
+                ObjectType::Price,
+            );
+            prices.push((id, currency));
+        }
+        let customer = created(
+            &mut w,
+            Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+            ObjectType::Customer,
+        );
+        created(
+            &mut w,
+            Flow::StartSubscription {
+                customer: customer.clone(),
+                items: vec![(prices[0].0.clone(), 1)],
+                fail: Some(false),
+            },
+            ObjectType::Subscription,
+        );
+        let mut picked = 0;
+        for seed in 0..40 {
+            let mut rng = RngStreams::new(seed).stream("pick");
+            let mut serial = 0;
+            let mut p = Pick {
+                rng: &mut rng,
+                truth: &w.truth,
+                scope: &scope,
+                mark: "",
+                serial: &mut serial,
+            };
+            let Some(Flow::StartSubscription { items, .. }) = start_subscription(&mut p) else {
+                panic!("no subscription drawn");
+            };
+            for (price, _) in &items {
+                let currency = prices.iter().find(|(id, _)| id == price).unwrap().1;
+                assert_eq!(currency, "eur", "seed {seed}");
+            }
+            picked += 1;
+        }
+        assert_eq!(picked, 40);
     }
 }

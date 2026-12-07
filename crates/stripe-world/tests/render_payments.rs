@@ -93,6 +93,7 @@ fn invoice(id: &str, customer: &str, status: InvStatus) -> Invoice {
         marked_uncollectible_at: None,
         webhooks_delivered_at: None,
         attempt_count: 1,
+        next_payment_attempt: None,
         period_start: START,
         period_end: START,
         billing_reason: BillingReason::Manual,

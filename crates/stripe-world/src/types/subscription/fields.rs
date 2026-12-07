@@ -1,6 +1,6 @@
 //! Which subscription fields the default rendering carries (spec 13.2).
 //!
-//! Convention: a field the model may leave unset (`canceled_at`, `ended_at`,
+//! Convention: a field the model may leave unset (`cancel_at`, `canceled_at`, `ended_at`,
 //! `latest_invoice`, `default_payment_method`) is `Present`, as for a subscription with every
 //! model field set. `Null` fields are null for every one.
 
@@ -23,7 +23,7 @@ const ACACIA: &[(&str, Presence)] = &[
     ("billing_cycle_anchor", Present),
     ("billing_cycle_anchor_config", Null),
     ("billing_thresholds", Null),
-    ("cancel_at", Null),
+    ("cancel_at", Present),
     ("cancel_at_period_end", Present),
     ("canceled_at", Present),
     ("cancellation_details", Present),
@@ -74,7 +74,7 @@ const DAHLIA: &[(&str, Presence)] = &[
     ("billing_mode", Present),
     ("billing_schedules", Present),
     ("billing_thresholds", Null),
-    ("cancel_at", Null),
+    ("cancel_at", Present),
     ("cancel_at_period_end", Present),
     ("canceled_at", Present),
     ("cancellation_details", Present),
@@ -126,7 +126,7 @@ const ENDIVE: &[(&str, Presence)] = &[
     ("billing_mode", Present),
     ("billing_schedules", Present),
     ("billing_thresholds", Null),
-    ("cancel_at", Null),
+    ("cancel_at", Present),
     ("cancel_at_period_end", Present),
     ("canceled_at", Present),
     ("cancellation_details", Present),

@@ -205,6 +205,65 @@ fn ending_world() -> World {
     w
 }
 
+/// A world with the switch on and no generator in which a pending invoice item joins a
+/// subscription's renewal draft.
+fn joining_world() -> World {
+    let mut w = World::new(config(true, Rates::default()));
+    let product = created(
+        &mut w,
+        Flow::CreateProduct {
+            name: "Plan".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = |w: &mut World, recurring| {
+        created(
+            w,
+            Flow::CreatePrice {
+                product: product.clone(),
+                unit_amount: 1000,
+                currency: "usd".into(),
+                recurring,
+            },
+            ObjectType::Price,
+        )
+    };
+    let monthly = price(
+        &mut w,
+        Some(Recurring {
+            interval: Interval::Month,
+            interval_count: 1,
+        }),
+    );
+    let once = price(&mut w, None);
+    let customer = created(
+        &mut w,
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("Joins".into()),
+        },
+        ObjectType::Customer,
+    );
+    run(
+        &mut w,
+        Flow::StartSubscription {
+            customer: customer.clone(),
+            items: vec![(monthly, 1)],
+            fail: Some(false),
+        },
+    );
+    run(
+        &mut w,
+        Flow::CreateInvoiceItem {
+            customer,
+            price: once,
+            quantity: 1,
+        },
+    );
+    w.advance_to(START.plus(31 * DAY)).unwrap();
+    w
+}
+
 /// Every truth entry of `w` is named by an event of its object or of its declared parent,
 /// in its own step and at or after it; an account (a scope object) by the
 /// `account.application.*` event of its own scope in its step. None is silent.
@@ -376,8 +435,9 @@ fn silent_switch_off_names_every_truth_entry() {
     }
     let dunned = steps("retry_payment", "retry (declined, end of dunning)");
     assert_eq!(dunned.len(), 1);
-    // The declined attempt's write and the draft's.
-    assert_eq!(invoice_writes(dunned[0]), 2);
+    // The declined attempt's write, the end of dunning's (auto_advance false, no next
+    // attempt: A.7) and the draft's.
+    assert_eq!(invoice_writes(dunned[0]), 3);
     assert_eq!(
         steps("delete_customer", "expire an incomplete subscription").len(),
         1
@@ -403,10 +463,17 @@ fn silent_switch_on_keeps_the_declared_silent_writes_silent() {
             .any(|e| state::<Invoice>(e).is_some_and(|i| i.webhooks_delivered_at.is_some())),
         "no silent invoice write"
     );
-    // `ITEM_JOINED`: a pending item joining an invoice (no `invoiceitem.updated` exists).
+    // `ITEM_JOINED`: a pending item joining a renewal's draft (no `invoiceitem.updated`
+    // exists). The generated world may renew no subscription of a customer with a pending
+    // item, so a hand-driven one does it.
+    let joined = joining_world();
     assert!(
-        silent.iter().any(|e| e.kind == ChangeKind::Updated
-            && state::<InvoiceItem>(e).is_some_and(|i| i.invoice.is_some())),
+        joined
+            .entries(0..joined.truth_len())
+            .iter()
+            .any(|e| e.announced == Announced::Silent
+                && e.kind == ChangeKind::Updated
+                && state::<InvoiceItem>(e).is_some_and(|i| i.invoice.is_some())),
         "no item joined silently"
     );
     // `PM_UNATTACHED`: an unattached card for a payment without a customer.

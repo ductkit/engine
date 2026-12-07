@@ -160,6 +160,7 @@ fn item_on_a_draft(w: &mut World) -> String {
             marked_uncollectible_at: None,
             webhooks_delivered_at: None,
             attempt_count: 0,
+            next_payment_attempt: None,
             period_start: now,
             period_end: now,
             billing_reason: BillingReason::Manual,
@@ -1011,7 +1012,8 @@ fn a_one_off_invoice_declares_its_steps_and_outcomes() {
     let claims = claims();
     for (area, starts) in [
         ("webhooks_delivered", "webhooks_delivered_at is set"),
-        ("one_off_invoice", "a joined item's invoice is set"),
+        ("renew_subscription", "a joined item's invoice is set"),
+        ("one_off_invoice", "a one-off invoice takes up none"),
         ("one_off_invoice", "voiding leaves the invoice payment open"),
         ("one_off_invoice", "a zero-amount invoice"),
     ] {
@@ -1159,6 +1161,7 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
         One("charge.failed"),
         One("payment_intent.payment_failed"),
         One("invoice.updated"),
+        Opt("invoice.updated"),
         One("invoice.payment_failed"),
     ];
     assert_eq!(
@@ -1181,6 +1184,7 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
                 One("charge.failed"),
                 One("payment_intent.payment_failed"),
                 One("invoice.updated"),
+                Opt("invoice.updated"),
                 One("invoice.payment_failed"),
                 Each("invoice.updated"),
                 One("customer.subscription.deleted"),
@@ -1188,8 +1192,9 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
         ]]
     );
     // A.7's logged recovery order, event for event; the optional card attach before it has
-    // its own claim.
+    // its own claim. A.7's log of the end of dunning records each declined retry too.
     assert_eq!(declared("retry_payment")[0].1[0].2, Tag::Calibrated("A.7"));
+    assert_eq!(declared("retry_payment")[0].1[1].2, Tag::Calibrated("A.7"));
     assert_eq!(
         declared_events("expire_incomplete"),
         [vec![

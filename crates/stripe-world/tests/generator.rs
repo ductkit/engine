@@ -745,16 +745,14 @@ fn every_generated_invoice_flow_runs() {
         ] {
             assert!(names.contains(&ty), "no {ty} (silent {silent_changes})");
         }
-        // Joined items and the delivery time are silent; with the switch off nothing is.
+        // The delivery time is silent; with the switch off nothing is.
         let silent = entries.iter().any(|e| e.announced == Announced::Silent);
         assert_eq!(silent, silent_changes);
+        // No subscription runs here, and a one-off invoice takes up no pending item (T.9).
         let joined = entries
             .iter()
             .any(|e| e.kind == ChangeKind::Updated && state::<InvoiceItem>(e).is_some());
-        assert_eq!(
-            joined, silent_changes,
-            "pending items join only while silent"
-        );
+        assert!(!joined, "a pending item joined a one-off invoice");
         // In range, and one currency per invoice.
         let invoices: BTreeMap<&str, &Invoice> = entries
             .iter()

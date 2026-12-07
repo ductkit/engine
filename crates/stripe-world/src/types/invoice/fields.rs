@@ -1,7 +1,8 @@
 //! Which invoice fields the default rendering carries (spec 13.2).
 //!
 //! Convention: a field the model may leave unset (`number`, the subscription, the
-//! status times, the customer copies, acacia's paying intent and charge) is `Present`, as for
+//! status times, the customer copies, the next payment attempt, acacia's paying intent and
+//! charge) is `Present`, as for
 //! a finalized subscription invoice with every model field set and a payment. `Null` fields
 //! are null for every one.
 
@@ -66,7 +67,7 @@ const ACACIA: &[(&str, Presence)] = &[
     ("lines", Present),
     ("livemode", Present),
     ("metadata", Present),
-    ("next_payment_attempt", Null),
+    ("next_payment_attempt", Present),
     ("number", Present),
     ("object", Present),
     ("on_behalf_of", Null),
@@ -157,7 +158,7 @@ const DAHLIA: &[(&str, Presence)] = &[
     ("lines", Present),
     ("livemode", Present),
     ("metadata", Present),
-    ("next_payment_attempt", Null),
+    ("next_payment_attempt", Present),
     ("number", Present),
     ("object", Present),
     ("on_behalf_of", Null),
@@ -241,7 +242,7 @@ const ENDIVE: &[(&str, Presence)] = &[
     ("lines", Present),
     ("livemode", Present),
     ("metadata", Present),
-    ("next_payment_attempt", Null),
+    ("next_payment_attempt", Present),
     ("number", Present),
     ("object", Present),
     ("on_behalf_of", Null),
