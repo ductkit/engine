@@ -381,6 +381,30 @@ fn completed_subscription_session_links_subscription_and_invoice() {
     assert_eq!(invoice.status, InvStatus::Paid);
     assert_eq!(invoice.subscription.as_deref(), Some(sub.id.as_str()));
     assert_eq!(sub.latest_invoice.as_deref(), Some(invoice.id.as_str()));
+    // A.15: as sent, the invoice events show the invoice paid and
+    // customer.subscription.created shows the subscription active.
+    for e in &w.events()[from..] {
+        let (ty, obj_id, want) = match e.ty {
+            "invoice.created"
+            | "invoice.finalized"
+            | "invoice.paid"
+            | "invoice.payment_succeeded" => (ObjectType::Invoice, invoice.id.as_str(), "paid"),
+            "customer.subscription.created" => {
+                (ObjectType::Subscription, sub.id.as_str(), "active")
+            }
+            _ => continue,
+        };
+        let view = w.view(w.platform().clone(), ApiVersion::Endive, e.seq);
+        let Some(Found::Live(obj)) = view.find(ty, obj_id) else {
+            panic!("{} has no live object", e.ty);
+        };
+        let body = render(
+            &view,
+            &obj,
+            &ExpandTree::parse(ty, &Vec::<String>::new(), false).unwrap(),
+        );
+        assert_eq!(body["status"], want, "{}", e.ty);
+    }
     // The card that paid is the subscription's default, attached to the customer.
     let card = sub.default_payment_method.clone().expect("a default card");
     assert_eq!(
@@ -769,23 +793,37 @@ fn checkout_refuses_what_it_cannot_sell() {
         completes: Some(true),
     };
     let truth = w.truth_len();
-    assert!(matches!(
-        run(&mut w, flow(Some(CheckoutMode::Payment))),
-        Err(FlowError::Refused(_))
-    ));
+    let before: Vec<String> = streams(&w);
+    // With nothing to sell, every refusal draws nothing: not even the mode.
+    for mode in [
+        None,
+        Some(CheckoutMode::Payment),
+        Some(CheckoutMode::Subscription),
+    ] {
+        assert!(
+            matches!(run(&mut w, flow(mode)), Err(FlowError::Refused(_))),
+            "{mode:?}"
+        );
+    }
+    assert_eq!(streams(&w), before, "a refusal draws nothing");
+    assert_eq!(w.truth_len(), truth);
     price(&mut w, 1500, false);
     let truth_with_price = w.truth_len();
     assert!(truth_with_price > truth);
+    let before: Vec<String> = streams(&w);
     assert!(matches!(
         run(&mut w, flow(Some(CheckoutMode::Subscription))),
         Err(FlowError::Refused(_))
     ));
-    // A drawn mode with no recurring price is payment.
+    assert_eq!(streams(&w), before, "a refusal draws nothing");
+    // A mode not named, with no recurring price, is payment, and is not drawn.
     for _ in 0..20 {
         let r = run(&mut w, flow(None)).unwrap();
         let id = one(&r.created, ObjectType::CheckoutSession);
         assert_eq!(session(&w, &id).mode, CheckoutMode::Payment);
     }
+    let mode_stream = format!("{}/checkout/mode", w.platform().as_str());
+    assert!(!streams(&w).contains(&mode_stream));
     // A free or archived price is not sold.
     let free = price(&mut w, 0, true);
     assert!(matches!(
@@ -1042,4 +1080,72 @@ fn a_customer_with_a_session_can_still_be_deleted_and_its_session_stays_listed()
     );
     assert_eq!(body["customer"]["deleted"], true);
     valid(ApiVersion::Endive, &body);
+}
+
+/// A mode not named, with only recurring prices to sell, is subscription, and is not drawn.
+#[test]
+fn an_unnamed_mode_with_only_recurring_prices_is_subscription() {
+    let mut w = world(true);
+    let cus = customer(&mut w);
+    price(&mut w, 900, true);
+    for _ in 0..10 {
+        let r = run(
+            &mut w,
+            Flow::Checkout {
+                customer: cus.clone(),
+                mode: None,
+                completes: Some(false),
+            },
+        )
+        .unwrap();
+        let id = one(&r.created, ObjectType::CheckoutSession);
+        assert_eq!(session(&w, &id).mode, CheckoutMode::Subscription);
+    }
+    let mode_stream = format!("{}/checkout/mode", w.platform().as_str());
+    assert!(!streams(&w).contains(&mode_stream));
+}
+
+/// With silent changes off a session is first written when it completes or expires, so it
+/// lists by that time, not by `created`: here the session opened first lists last. With
+/// them on, sessions list by when they opened.
+#[test]
+fn with_the_switch_off_sessions_list_by_when_they_ended() {
+    for silent_changes in [true, false] {
+        let mut w = world(silent_changes);
+        let cus = customer(&mut w);
+        price(&mut w, 1500, false);
+        let flow = |completes| Flow::Checkout {
+            customer: cus.clone(),
+            mode: Some(CheckoutMode::Payment),
+            completes: Some(completes),
+        };
+        // Abandoned: it expires 24 hours on.
+        run(&mut w, flow(false)).unwrap();
+        let abandoned = queued(&w).1;
+        advance(&mut w, MINUTE);
+        // Paid within 30 minutes.
+        run(&mut w, flow(true)).unwrap();
+        let paid = pending_flows(&w)
+            .into_iter()
+            .find_map(|(_, _, f)| match f {
+                Flow::CompleteCheckout { session } => Some(*session),
+                _ => None,
+            })
+            .expect("the paid session's completion");
+        assert!(abandoned.created < paid.created);
+        w.advance_to(START.plus(DAY + HOUR)).unwrap();
+        let view = w.view(w.platform().clone(), ApiVersion::Endive, w.truth_len());
+        let listed: Vec<String> = view
+            .all(ObjectType::CheckoutSession)
+            .iter()
+            .map(|o| o.key().id)
+            .collect();
+        let expected = if silent_changes {
+            [abandoned.id.clone(), paid.id.clone()]
+        } else {
+            [paid.id.clone(), abandoned.id.clone()]
+        };
+        assert_eq!(listed, expected, "silent changes {silent_changes}");
+        assert_eq!(session(&w, &abandoned.id).created, abandoned.created);
+    }
 }

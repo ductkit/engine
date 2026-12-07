@@ -35,9 +35,21 @@ impl SimTime {
     }
 }
 
+/// The wait from `now` until `t`; none if `t` has passed.
+pub(crate) fn until(now: SimTime, t: SimTime) -> Duration {
+    Duration::from_millis(u64::try_from(t.0.saturating_sub(now.0)).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn until_waits_for_the_future_only() {
+        assert_eq!(until(SimTime(10), SimTime(25)), Duration::from_millis(15));
+        assert_eq!(until(SimTime(25), SimTime(10)), Duration::ZERO);
+        assert_eq!(until(SimTime(10), SimTime(10)), Duration::ZERO);
+    }
 
     #[test]
     fn rfc3339_has_millis() {

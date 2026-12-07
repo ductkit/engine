@@ -155,7 +155,14 @@ async fn session_filters() {
     let created = sessions[0]["created"].as_i64().unwrap();
     assert_eq!(listed(format!("created[gte]={created}")).await.len(), 3);
     assert!(listed(format!("created[gt]={created}")).await.is_empty());
-    for bad in ["status=paid", "status=", "created[gt]=soon"] {
+    for bad in [
+        "status=paid",
+        "status=",
+        "created[gt]=soon",
+        "customer=",
+        "payment_intent=",
+        "subscription=",
+    ] {
         let r = get(&m, &format!("/v1/checkout/sessions?{bad}")).await;
         assert_eq!(r.status(), 400, "{bad}");
     }

@@ -28,7 +28,7 @@ use crate::events::Subject;
 use crate::registry::ObjectType;
 use crate::tags::{Claim, Tag};
 use crate::tasks::TaskClass;
-use crate::time::SimTime;
+use crate::time::{SimTime, until};
 use crate::truth::Origin;
 use crate::types::customer::Customer;
 use crate::types::invoice::{BillingReason, InvStatus, Invoice};
@@ -526,11 +526,6 @@ fn period_end_after(anchor: SimTime, every: Recurring, t: SimTime) -> SimTime {
         .map(|k| nth_period_end(anchor, every, k))
         .find(|&end| end > t)
         .expect("periods end ever later")
-}
-
-/// The wait from `now` until `t`; none if `t` has passed.
-fn until(now: SimTime, t: SimTime) -> Duration {
-    Duration::from_millis(u64::try_from(t.0 - now.0).unwrap_or(0))
 }
 
 /// The subscription's live items, in creation order.

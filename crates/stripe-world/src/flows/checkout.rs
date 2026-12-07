@@ -24,7 +24,7 @@ use super::{Ev, Flow, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::tags::{Claim, Tag};
 use crate::tasks::TaskClass;
-use crate::time::SimTime;
+use crate::time::until;
 use crate::truth::Origin;
 use crate::types::checkout_session::{
     CheckoutLine, CheckoutMode, CheckoutSession, CsPaymentStatus, CsStatus, CustomerDetails,
@@ -63,9 +63,10 @@ pub(crate) static CHECKOUT: FlowDecl = FlowDecl {
     }],
 };
 
-/// Queued by `checkout`, 1 to 30 minutes after it opened. Payment mode is two steps, so that
-/// `payment_intent.created` shows the intent `requires_payment_method`, as A.15 saw it;
-/// subscription mode is one, as the subscription start is.
+/// Queued by `checkout`, 1 to 30 minutes after it opened. Payment mode is two steps, as
+/// `one_off_payment` is (A.13, L.1), so that `payment_intent.created` shows the intent
+/// `requires_payment_method`; A.15's row records the events' order, not that status.
+/// Subscription mode is one step, as the subscription start is.
 pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
     name: "complete_checkout",
     steps: &[
@@ -74,7 +75,13 @@ pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
             origin: Origin::Time,
             request: Request::Own,
             events: &[ATTACHED, Ev::One("payment_intent.created")],
-            tag: Tag::Calibrated("A.15"),
+            tag: Tag::Assumed(
+                "two steps of one payment, as one_off_payment's (A.13, L.1), so that \
+                 payment_intent.created shows the intent requires_payment_method: A.15's row \
+                 records payment_intent.created first, not the intent's status; \
+                 payment_method.attached happens only with silent changes off (see the \
+                 switch-off claim), where A.15 saw no card attached",
+            ),
             otherwise: &[],
         },
         StepDecl {
@@ -107,7 +114,17 @@ pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
                 Ev::One("customer.subscription.created"),
                 Ev::One("checkout.session.completed"),
             ],
-            tag: Tag::Calibrated("A.15"),
+            tag: Tag::Assumed(
+                "the subscription start's order (A.4), then checkout.session.completed. \
+                 A.15 recorded payment_intent.created, charge.succeeded, \
+                 payment_method.attached, payment_intent.succeeded, invoice.created, \
+                 invoice.finalized, invoice.paid, invoice.payment_succeeded, \
+                 customer.subscription.created, checkout.session.completed, and \
+                 invoice_payment.paid about 20 s later. The mock differs: \
+                 payment_method.attached comes first, customer.updated (the currency set, \
+                 which A.15 did not see) may come before invoice.created, and \
+                 invoice_payment.paid comes in the same step, before invoice.paid",
+            ),
             otherwise: &[],
         },
         StepDecl {
@@ -143,46 +160,73 @@ pub(crate) fn claims() -> Vec<Claim> {
     vec![
         Claim {
             area: "checkout",
-            what: "an open session has no payment intent, url set, status open, payment \
-                   status unpaid; expires_at is 24 hours after created",
+            what: "opening a session sends no event and creates no payment intent; \
+                   expires_at is 24 hours after created",
             tag: Tag::Calibrated("A.15, B.12"),
         },
         Claim {
             area: "checkout",
-            what: "a completed session is complete and paid, url null, customer_details \
-                   copied from the customer; payment mode links payment_intent, subscription \
-                   mode links subscription and invoice with payment_intent null",
-            tag: Tag::Calibrated("A.15, L.5"),
+            what: "an open session has status open, payment_status unpaid and its hosted \
+                   page's url",
+            tag: Tag::Assumed("A.15's row does not record an open session's fields"),
         },
         Claim {
             area: "checkout",
-            what: "an expired session is expired and unpaid, url null",
+            what: "payment mode emits payment_intent.created, charge.succeeded, \
+                   payment_intent.succeeded, checkout.session.completed, in that order, and \
+                   does not attach the card to the customer",
             tag: Tag::Calibrated("A.15"),
         },
         Claim {
             area: "checkout",
-            what: "in payment mode the card is created unattached and silently, as a one-off \
-                   payment's; neither mode's first payment takes the customer's pending \
-                   invoice items",
-            tag: Tag::Calibrated("A.15, K.10"),
+            what: "subscription mode emits checkout.session.completed last; by then \
+                   customer.subscription.created shows the subscription active and the \
+                   invoice events show the invoice paid",
+            tag: Tag::Calibrated("A.15"),
+        },
+        Claim {
+            area: "checkout",
+            what: "a completed session is complete and paid, url null; payment mode links \
+                   payment_intent, subscription mode links subscription and invoice with \
+                   payment_intent null",
+            tag: Tag::Calibrated("A.15, L.5"),
+        },
+        Claim {
+            area: "checkout",
+            what: "a completed session's customer_details are copied from its customer: \
+                   email, name and address",
+            tag: Tag::Assumed("A.15's row and L.5's do not record customer_details"),
+        },
+        Claim {
+            area: "checkout",
+            what: "expiring sends checkout.session.expired only, and the session's url is \
+                   then null",
+            tag: Tag::Calibrated("A.15"),
+        },
+        Claim {
+            area: "checkout",
+            what: "an unpaid session expires at expires_at, with status expired and \
+                   payment_status unpaid",
+            tag: Tag::Assumed(
+                "A.15 expired its session through the API and recorded the event and url only",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "neither a payment-mode session's payment nor a Checkout subscription's \
+                   first invoice takes the customer's pending invoice items",
+            tag: Tag::Calibrated("K.10"),
+        },
+        Claim {
+            area: "checkout",
+            what: "in payment mode the card is created silently, as a one-off payment's",
+            tag: Tag::Assumed("A.15 recorded no event for the card; as one_off_payment"),
         },
         Claim {
             area: "checkout",
             what: "in subscription mode the card that paid becomes the subscription's \
                    default_payment_method; the customer's own default is unchanged",
-            tag: Tag::Calibrated("A.15"),
-        },
-        Claim {
-            area: "checkout",
-            what: "subscription mode emits the subscription start's events in A.4's order, \
-                   then checkout.session.completed: payment_method.attached before \
-                   payment_intent.created, and invoice_payment.paid in the same step",
-            tag: Tag::Assumed(
-                "A.15 saw payment_method.attached after charge.succeeded and \
-                 invoice_payment.paid about 20 s after the rest; the mock keeps the \
-                 subscription start's order (A.4), and A.15 matched it in \
-                 checkout.session.completed coming last",
-            ),
+            tag: Tag::Assumed("A.15's row records neither"),
         },
         Claim {
             area: "checkout",
@@ -198,7 +242,8 @@ pub(crate) fn claims() -> Vec<Claim> {
                    written complete or expired by its completing or expiring step, announced \
                    by checkout.session.completed or .expired, with the ID, created and \
                    contents it has with the switch on; a payment-mode completion then pays \
-                   with the customer's attached card, attaching one first in its first step",
+                   with the customer's attached card, attaching one first in its first step \
+                   (payment_method.attached, which A.15 did not see with the switch on)",
             tag: Tag::Assumed(
                 "spec 8.6 decides silent writes by hand; no checkout.session.created exists",
             ),
@@ -242,10 +287,12 @@ fn sellable(p: &Price) -> bool {
     p.active && p.unit_amount > 0 && p.unit_amount <= MAX_AMOUNT
 }
 
-/// Opens a session for `customer`. Every refusal is decided first: the customer must be
-/// live, subscription mode (named) needs an active recurring price, and payment mode (named,
-/// or drawn) an active one-time price. Then, each from a stream of its own: the mode (when
-/// not named), the line, whether the customer pays (when not named) and when.
+/// Opens a session for `customer`. Every refusal is decided before anything is drawn: the
+/// customer must be live, there must be something to sell, subscription mode (named) needs
+/// an active recurring price, and payment mode (named) an active one-time price. Then, each
+/// from a stream of its own: the mode (when not named, and only when both modes can sell;
+/// otherwise the one that can), the line, whether the customer pays (when not named) and
+/// when.
 pub(crate) fn checkout(
     run: &mut Run,
     customer: &str,
@@ -262,16 +309,27 @@ pub(crate) fn checkout(
     };
     let recurring = prices(run, true);
     let one_time = prices(run, false);
-    if mode == Some(CheckoutMode::Subscription) && recurring.is_empty() {
-        return Err(FlowError::Refused(
-            "subscription mode needs an active recurring price",
-        ));
+    match mode {
+        None if recurring.is_empty() && one_time.is_empty() => {
+            return Err(FlowError::Refused("a session needs an active price"));
+        }
+        Some(CheckoutMode::Subscription) if recurring.is_empty() => {
+            return Err(FlowError::Refused(
+                "subscription mode needs an active recurring price",
+            ));
+        }
+        Some(CheckoutMode::Payment) if one_time.is_empty() => {
+            return Err(FlowError::Refused(
+                "payment mode needs an active one-time price",
+            ));
+        }
+        _ => {}
     }
     let mode = match mode {
         Some(mode) => mode,
-        None if run.rng("checkout/mode").chance(SUBSCRIPTION_PROBABILITY)
-            && !recurring.is_empty() =>
-        {
+        None if recurring.is_empty() => CheckoutMode::Payment,
+        None if one_time.is_empty() => CheckoutMode::Subscription,
+        None if run.rng("checkout/mode").chance(SUBSCRIPTION_PROBABILITY) => {
             CheckoutMode::Subscription
         }
         None => CheckoutMode::Payment,
@@ -280,11 +338,7 @@ pub(crate) fn checkout(
         CheckoutMode::Payment => one_time,
         CheckoutMode::Subscription => recurring,
     };
-    if candidates.is_empty() {
-        return Err(FlowError::Refused(
-            "payment mode needs an active one-time price",
-        ));
-    }
+    debug_assert!(!candidates.is_empty(), "every refusal is decided first");
     let rng = run.rng("checkout/line");
     let price = rng.pick(&candidates).clone();
     let wanted = rng.range(1..=5);
@@ -376,8 +430,7 @@ fn items_of(session: &CheckoutSession) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Writes the session complete, linking what it bought, its customer's details copied:
-/// updated if the open session is in the truth, created otherwise (silent changes off).
+/// Writes the session complete, linking what it bought, its customer's details copied.
 fn complete(
     s: &mut Step,
     session: &CheckoutSession,
@@ -389,30 +442,47 @@ fn complete(
         .expect("a completing session's customer is live")
         .clone();
     let (subscription, invoice) = subscription.unzip();
-    let done = CheckoutSession {
-        status: CsStatus::Complete,
-        payment_status: CsPaymentStatus::Paid,
-        payment_intent,
-        subscription,
-        invoice,
-        customer_details: Some(CustomerDetails {
+    let end = move |x: &mut CheckoutSession| {
+        x.status = CsStatus::Complete;
+        x.payment_status = CsPaymentStatus::Paid;
+        x.payment_intent = payment_intent;
+        x.subscription = subscription;
+        x.invoice = invoice;
+        x.customer_details = Some(CustomerDetails {
             email: c.email,
             name: c.name,
             address: c.address,
-        }),
-        ..session.clone()
+        });
     };
-    write_ended(s, done, COMPLETED);
+    write_ended(s, session, end, COMPLETED);
 }
 
-/// Writes the ended session `done`, announced by `how`: over the open session if the truth
-/// has it, as its first entry if not.
-fn write_ended(s: &mut Step, done: CheckoutSession, how: Announce) {
-    let id = done.id.clone();
-    if s.get::<CheckoutSession>(&id).is_some() {
-        s.update::<CheckoutSession>(&id, |x| *x = done, how);
-    } else {
-        s.create(id, done, how);
+/// Ends the session, announced by `how`. With silent changes on the truth has the open
+/// session, and `end` is applied to it there; with them off it does not (see the module's
+/// notes), and `end` is applied to the task's carried copy, written as the session's first
+/// entry. Nothing changes an open session, so the two agree.
+///
+/// With the switch off a session's first entry is this one, so it lists (in creation order)
+/// by when it completed or expired, not by `created`: a consumer polling with `created[gt]`
+/// can miss it, as its `created` is older than sessions it lists after. Event-driven sync is
+/// unaffected.
+fn write_ended(
+    s: &mut Step,
+    carried: &CheckoutSession,
+    end: impl FnOnce(&mut CheckoutSession),
+    how: Announce,
+) {
+    let id = carried.id.clone();
+    match s.get::<CheckoutSession>(&id) {
+        Some(open) => {
+            debug_assert_eq!(open, carried, "the truth's open session is the carried one");
+            s.update::<CheckoutSession>(&id, end, how);
+        }
+        None => {
+            let mut done = carried.clone();
+            end(&mut done);
+            s.create(id, done, how);
+        }
     }
 }
 
@@ -481,16 +551,7 @@ pub(crate) fn complete_checkout(run: &mut Run, session: CheckoutSession) -> Resu
 pub(crate) fn expire_checkout(run: &mut Run, session: CheckoutSession) -> Result<(), FlowError> {
     still_open(run, &session)?;
     run.step(1, |s| {
-        let done = CheckoutSession {
-            status: CsStatus::Expired,
-            ..session
-        };
-        write_ended(s, done, EXPIRED);
+        write_ended(s, &session, |x| x.status = CsStatus::Expired, EXPIRED);
     });
     Ok(())
-}
-
-/// The wait from `now` until `t`; none if `t` has passed.
-fn until(now: SimTime, t: SimTime) -> Duration {
-    Duration::from_millis(u64::try_from(t.0 - now.0).unwrap_or(0))
 }
