@@ -1,7 +1,8 @@
 //! The guarantee the silent switch exists for (spec 8.2): with `silent_changes` off, a
 //! consumer syncing only from events can reproduce every object, because every truth entry
 //! is named by an event of its object, or of its declared parent, in the same step and at
-//! or after it.
+//! or after it. The payload check exempts spec 8.6's two hazards: an invoice payment created
+//! open, and a child past the page of its parent's cut embedded list.
 //!
 //! Two worlds with the switch off are checked: one driven by the generator at every rate
 //! for 45 simulated days, past the first renewals, so that renewals, collections, retries,
@@ -10,6 +11,7 @@
 //! subscription ending, while a renewal is a draft), and through an account's connect and
 //! disconnect. The generated world has one connected account, connected at the start, which
 //! runs every lane of its own generator. Together they take a step of every declared flow.
+//! A third world, driven by hand with a page of 2, runs embedded lists past the page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -21,8 +23,8 @@ use ductkit_stripe_world::testing::{
 };
 use ductkit_stripe_world::{
     AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Flow, Found, Interval,
-    ObjectKey, ObjectType, Rates, Recurring, SimTime, Subject, World, WorldConfig, flow_decls,
-    render,
+    InvoiceOutcome, ObjectKey, ObjectType, Rates, Recurring, SimTime, Subject, View, World,
+    WorldConfig, descriptor, flow_decls, render,
 };
 use serde_json::Value;
 
@@ -209,6 +211,93 @@ fn ending_world() -> World {
     w
 }
 
+/// A world with the switch off, no generator and a page of 2, in which embedded lists run
+/// past the page: a subscription of three items, renewed; its first and renewal invoices of
+/// three lines; a one-off invoice of three lines, each added in its own step; and a charge
+/// with three refunds.
+fn full_page_world() -> World {
+    let mut c = config(
+        false,
+        Rates {
+            payment_failure_probability: 0.0,
+            ..Rates::default()
+        },
+    );
+    c.nested_list_page_size = 2;
+    let mut w = World::new(c);
+    let product = created(
+        &mut w,
+        Flow::CreateProduct {
+            name: "Plan".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = |w: &mut World, unit_amount, recurring| {
+        created(
+            w,
+            Flow::CreatePrice {
+                product: product.clone(),
+                unit_amount,
+                currency: "usd".into(),
+                recurring,
+            },
+            ObjectType::Price,
+        )
+    };
+    let monthly = Some(Recurring {
+        interval: Interval::Month,
+        interval_count: 1,
+    });
+    let plans: Vec<String> = (1..=3).map(|n| price(&mut w, 100 * n, monthly)).collect();
+    let once: Vec<String> = (1..=3).map(|n| price(&mut w, 1000 * n, None)).collect();
+    let customer = created(
+        &mut w,
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("Pages".into()),
+        },
+        ObjectType::Customer,
+    );
+    run(
+        &mut w,
+        Flow::StartSubscription {
+            customer: customer.clone(),
+            items: plans.into_iter().map(|p| (p, 1)).collect(),
+            fail: Some(false),
+        },
+    );
+    run(
+        &mut w,
+        Flow::OneOffInvoice {
+            customer: customer.clone(),
+            lines: once.into_iter().map(|p| (p, 1)).collect(),
+            outcome: Some(InvoiceOutcome::Paid),
+        },
+    );
+    let charge = created(
+        &mut w,
+        Flow::OneOffPayment {
+            customer: Some(customer),
+            amount: 3000,
+            currency: "usd".into(),
+            fail: Some(false),
+        },
+        ObjectType::Charge,
+    );
+    for _ in 0..3 {
+        run(
+            &mut w,
+            Flow::Refund {
+                charge: charge.clone(),
+                amount: Some(500),
+            },
+        );
+    }
+    // Past the first renewal and its collection.
+    w.advance_to(START.plus(33 * DAY)).unwrap();
+    w
+}
+
 /// A world with the switch on and no generator in which a pending invoice item joins a
 /// subscription's renewal draft.
 fn joining_world() -> World {
@@ -277,11 +366,16 @@ fn joining_world() -> World {
 /// parent's default (unexpanded) body as of the event, as it is then (a created or updated
 /// child), or no longer show it (a deleted one).
 ///
-/// Showing is checked at the newest version for every class of write (type, flow, step,
-/// step outcome, kind): for its first `cap` entries and its last one, and, whatever the cap,
+/// Showing is checked at the newest version, for the entries a parent's event names (an
+/// entry its own event names needs no check), per class of write (type, flow, step, step
+/// outcome, kind): for its first `cap` such entries and its last one, and, whatever the cap,
 /// for every child entry whose parent's embedded list of that child type holds at least a
-/// page of children then. With `cap` `None`, every entry is checked.
-fn assert_every_entry_named(w: &World, cap: Option<usize>) {
+/// page of children then. With `cap` `None`, every such entry is checked.
+///
+/// Two kinds of entry are exempted and counted: an invoice payment created open, and a child
+/// whose position in its parent's cut embedded list is at or past the page size at each
+/// naming event (spec 8.6's two hazards).
+fn assert_every_entry_named(w: &World, cap: Option<usize>) -> Counts {
     // Per subject, the steps (as `(before_seq, seq]` ranges) whose events name it.
     let mut named: BTreeMap<&ObjectKey, Vec<(u64, u64)>> = BTreeMap::new();
     // Per connected account, the steps of its application events.
@@ -306,13 +400,28 @@ fn assert_every_entry_named(w: &World, cap: Option<usize>) {
     let covers = |key: &ObjectKey, seq: u64| in_step(named.get(key), seq);
     let mut unnamed = Vec::new();
     let mut unseen = Vec::new();
-    let mut open_payments_unseen = 0;
+    let mut counts = Counts::default();
     let entries = w.entries(0..w.truth_len());
-    // Each entry's class of write, and the last entry of each class.
-    let classes: Vec<Class> = entries.iter().map(|e| class_of(w, e)).collect();
+    // Per entry: its class of write, its parent, whether its own event names it, and whether
+    // it is named through its parent's event only.
+    let facts: Vec<(Class, Option<ObjectKey>, bool, bool)> = entries
+        .iter()
+        .map(|e| {
+            let parent = w.parent_of(&e.key);
+            let own = covers(&e.key, e.seq);
+            let via_parent = e.key.ty != ObjectType::Account
+                && !own
+                && parent.as_ref().is_some_and(|p| covers(p, e.seq));
+            (class_of(w, e), parent, own, via_parent)
+        })
+        .collect();
+    // The last entry of each class named through a parent only: own-covered entries use no
+    // sample slot.
     let mut last_of: BTreeMap<&Class, u64> = BTreeMap::new();
-    for (entry, class) in entries.iter().zip(&classes) {
-        last_of.insert(class, entry.seq);
+    for (entry, (class, _, _, via_parent)) in entries.iter().zip(&facts) {
+        if *via_parent && !open_payment_created(entry) {
+            last_of.insert(class, entry.seq);
+        }
     }
     // How many entries of each class have been checked for showing.
     let mut checked: BTreeMap<&Class, usize> = BTreeMap::new();
@@ -321,17 +430,15 @@ fn assert_every_entry_named(w: &World, cap: Option<usize>) {
     let page = w
         .view(w.platform().clone(), ApiVersion::Endive, 0)
         .page_size();
-    let mut full_pages_checked = 0;
     // A parent's default body as of a step's end, rendered once.
     let mut bodies: BTreeMap<(ObjectKey, u64), Option<Value>> = BTreeMap::new();
-    for (entry, class) in entries.iter().zip(&classes) {
+    for (entry, (class, parent, own, via_parent)) in entries.iter().zip(&facts) {
         assert_ne!(
             entry.announced,
             Announced::Silent,
             "{:?} is silent",
             entry.key
         );
-        let parent = w.parent_of(&entry.key);
         // The parent's live children of this type, before and after the write.
         let full_page = parent.as_ref().is_some_and(|p| {
             let n = children.entry((p.clone(), entry.key.ty)).or_insert(0);
@@ -343,49 +450,12 @@ fn assert_every_entry_named(w: &World, cap: Option<usize>) {
             }
             before.max(*n) >= page
         });
-        let own = covers(&entry.key, entry.seq);
         let ok = if entry.key.ty == ObjectType::Account {
             assert_eq!(entry.announced, Announced::ScopeEvent, "{:?}", entry.key);
             in_step(applications.get(entry.key.id.as_str()), entry.seq)
         } else {
-            own || parent.as_ref().is_some_and(|p| covers(p, entry.seq))
+            *own || *via_parent
         };
-        // The one known gap (spec 8.6's hazard): an invoice payment created open is
-        // announced by its invoice's events only (no event of its own: A.9, B.11), and the
-        // invoice's default body does not include `payments` (H.12). The calibration record
-        // supports no event to add, so the gap is counted, not fixed, and not rendered.
-        if ok && !own && open_payment_created(entry) {
-            open_payments_unseen += 1;
-            continue;
-        }
-        // Rendering every parent for every child took most of the test's time, and the
-        // entries of one class are written by the same code; see the doc for what is
-        // checked.
-        let seen = checked.entry(class).or_insert(0);
-        *seen += 1;
-        let check = cap.is_none_or(|cap| *seen <= cap)
-            || last_of.get(class) == Some(&entry.seq)
-            || full_page;
-        if ok && !own && full_page && check {
-            full_pages_checked += 1;
-        }
-        if ok
-            && !own
-            && check
-            && let Some(p) = &parent
-            && !parent_shows(w, &mut bodies, named.get(p), p, entry)
-        {
-            unseen.push(format!(
-                "seq {} {:?} {} {:?} by {} step {} ({}): its parent's events do not show it",
-                entry.seq,
-                entry.kind,
-                entry.key.id,
-                entry.key.ty,
-                entry.cause.flow,
-                entry.cause.step,
-                class.3
-            ));
-        }
         if !ok {
             unnamed.push(format!(
                 "seq {} {:?} {} {:?} by {} step {}",
@@ -397,19 +467,78 @@ fn assert_every_entry_named(w: &World, cap: Option<usize>) {
                 entry.cause.step
             ));
         }
+        if !*via_parent {
+            continue;
+        }
+        // The first known gap (spec 8.6's hazard): an invoice payment created open is
+        // announced by its invoice's events only (no event of its own: A.9, B.11), and the
+        // invoice's default body does not include `payments` (H.12). The calibration record
+        // supports no event to add, so the gap is counted, not fixed, and not rendered.
+        if open_payment_created(entry) {
+            counts.open_payments += 1;
+            continue;
+        }
+        // Rendering every parent for every child took most of the test's time, and the
+        // entries of one class are written by the same code; see the doc for what is
+        // checked.
+        let seen = checked.entry(class).or_insert(0);
+        *seen += 1;
+        let check = cap.is_none_or(|cap| *seen <= cap)
+            || last_of.get(class) == Some(&entry.seq)
+            || full_page;
+        if !check {
+            continue;
+        }
+        if full_page {
+            counts.full_page_checked += 1;
+        }
+        let p = parent.as_ref().expect("named through its parent");
+        match parent_shows(w, &mut bodies, named.get(p), p, entry) {
+            Shown::Yes => {}
+            // The second known gap (spec 8.6's hazard): a child past the page of its
+            // parent's cut embedded list is in no payload of its parent (T.17).
+            Shown::PastPage => {
+                counts.past_page += 1;
+                counts.past_page_types.insert(entry.key.ty);
+            }
+            Shown::No => unseen.push(format!(
+                "seq {} {:?} {} {:?} by {} step {} ({}): its parent's events do not show it",
+                entry.seq,
+                entry.kind,
+                entry.key.id,
+                entry.key.ty,
+                entry.cause.flow,
+                entry.cause.step,
+                class.3
+            )),
+        }
     }
     assert!(unnamed.is_empty(), "entries no event names: {unnamed:#?}");
     assert!(unseen.is_empty(), "entries no event shows: {unseen:#?}");
-    // The known gap is real in this world, and the exemption is used.
-    println!("invoice payments created open, shown by no event: {open_payments_unseen}");
     println!(
-        "classes of write: {}; child entries checked at a full embedded page: {full_pages_checked}",
-        last_of.len()
+        "classes of write named through a parent: {}; invoice payments created open, shown \
+         by no event: {}; children past the page, shown by no event: {}; child entries \
+         checked at a full embedded page: {}",
+        last_of.len(),
+        counts.open_payments,
+        counts.past_page,
+        counts.full_page_checked
     );
-    assert!(
-        open_payments_unseen > 0,
-        "no invoice payment was created open"
-    );
+    counts
+}
+
+/// What `assert_every_entry_named` counted in a world.
+#[derive(Default, Debug)]
+struct Counts {
+    /// Invoice payments created open: exempted, shown by no event.
+    open_payments: usize,
+    /// Children past the page of their parent's cut embedded list: exempted, shown by no
+    /// event.
+    past_page: usize,
+    /// The types of those children.
+    past_page_types: BTreeSet<ObjectType>,
+    /// Child entries checked while their parent's embedded list held a full page.
+    full_page_checked: usize,
 }
 
 /// How many of the first entries of each class of write `assert_every_entry_named` checks
@@ -443,6 +572,16 @@ fn open_payment_created(entry: &Entry) -> bool {
         && state::<InvoicePayment>(entry).is_some_and(|p| p.status == InpayStatus::Open)
 }
 
+/// Whether a parent's events show a child's change.
+#[derive(PartialEq, Eq, Debug)]
+enum Shown {
+    Yes,
+    /// Not shown, and at each naming event the child is at or past the page of its parent's
+    /// cut embedded list.
+    PastPage,
+    No,
+}
+
 /// Whether an event of `parent` in the step of the child's write shows the child's
 /// change in the parent's default body at the newest version, as of the event: a created or
 /// updated child as it is then, a deleted one gone. `steps` are the `(before_seq, seq]`
@@ -453,7 +592,7 @@ fn parent_shows(
     steps: Option<&Vec<(u64, u64)>>,
     parent: &ObjectKey,
     child: &Entry,
-) -> bool {
+) -> Shown {
     let seq = child.seq;
     let v = ApiVersion::Endive;
     let lasts: BTreeSet<u64> = steps
@@ -462,7 +601,8 @@ fn parent_shows(
         .filter(|&&(before, last)| before < seq && seq <= last)
         .map(|&(_, last)| last)
         .collect();
-    lasts.into_iter().any(|last| {
+    let mut past_page = !lasts.is_empty();
+    for last in lasts {
         let view = w.view(parent.scope.clone(), v, last);
         let body = bodies.entry((parent.clone(), last)).or_insert_with(|| {
             match view.find(parent.ty, &parent.id) {
@@ -472,16 +612,43 @@ fn parent_shows(
                 None => None,
             }
         });
-        let Some(body) = body else { return false };
+        let Some(body) = body else {
+            past_page = false;
+            continue;
+        };
         let shown = find_by_id(body, &child.key.id);
-        match child.kind {
+        let ok = match child.kind {
             ChangeKind::Deleted => shown.is_none(),
             _ => match view.find(child.key.ty, &child.key.id) {
                 Some(Found::Live(c)) => shown == Some(&render(&view, &c, &ExpandTree::default())),
                 _ => false,
             },
+        };
+        if ok {
+            return Shown::Yes;
         }
-    })
+        past_page &= child.kind != ChangeKind::Deleted && is_past_page(&view, parent, &child.key);
+    }
+    if past_page {
+        Shown::PastPage
+    } else {
+        Shown::No
+    }
+}
+
+/// Whether `child` is at or past the page size in `parent`'s default (not includable)
+/// embedded list that is cut at a page, in the list's order, as `view` sees it.
+fn is_past_page(view: &View, parent: &ObjectKey, child: &ObjectKey) -> bool {
+    descriptor(parent.ty)
+        .embedded
+        .iter()
+        .filter(|e| e.child == child.ty && e.paged && !e.includable)
+        .any(|e| {
+            view.members_in(parent.ty, &parent.id, e.child, e.by, e.order)
+                .iter()
+                .position(|o| o.key() == *child)
+                .is_some_and(|i| i >= view.page_size())
+        })
 }
 
 /// The nested object with `id` in `body`, below its top level.
@@ -510,8 +677,16 @@ fn outcomes(w: &World) -> BTreeSet<(&'static str, &'static str)> {
 fn silent_switch_off_names_every_truth_entry() {
     let busy = busy_world(false, 45);
     let ending = ending_world();
-    assert_every_entry_named(&busy, Some(PER_CLASS));
-    assert_every_entry_named(&ending, None);
+    // The first known gap is real in both worlds, and its exemption is used.
+    for counts in [
+        assert_every_entry_named(&busy, Some(PER_CLASS)),
+        assert_every_entry_named(&ending, None),
+    ] {
+        assert!(
+            counts.open_payments > 0,
+            "no invoice payment was created open"
+        );
+    }
 
     // A step of every declared flow ran, continuations and fill-ins included.
     let mut taken = outcomes(&busy);
@@ -623,6 +798,29 @@ fn silent_switch_off_names_every_truth_entry() {
         steps("delete_customer", "expire an incomplete subscription").len(),
         1
     );
+}
+
+/// Embedded lists past the page (spec 8.6): with a page of 2, a subscription's items are
+/// all shown by its events (T.16), and an invoice's lines past the page are shown by none
+/// (T.17), the second exemption, which this world uses; every other child is shown.
+#[test]
+fn silent_switch_off_names_children_past_a_full_page() {
+    let w = full_page_world();
+    let counts = assert_every_entry_named(&w, None);
+    assert!(counts.full_page_checked > 0, "no child at a full page");
+    assert!(counts.past_page > 0, "no child past the page");
+    // Only invoice lines: the items are not cut (T.16).
+    assert_eq!(
+        counts.past_page_types,
+        BTreeSet::from([ObjectType::InvoiceLineItem])
+    );
+    // The subscription's items fill more than a page, so their check is real.
+    let items = w
+        .entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.key.ty == ObjectType::SubscriptionItem && e.kind == ChangeKind::Created)
+        .count();
+    assert!(items > 2, "{items} items");
 }
 
 /// The mirror: with the switch on, each declared silent write happens, without an event, so
