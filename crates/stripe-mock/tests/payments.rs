@@ -542,3 +542,43 @@ async fn the_handle_refuses_a_continuation() {
         "{r:?}"
     );
 }
+
+/// A payment is two requests (A.13): `payment_intent.created` shows the intent as created,
+/// `requires_payment_method` with no charge, and `payment_intent.succeeded` as confirmed.
+/// Each request has its own ID.
+#[tokio::test]
+async fn payment_intent_created_shows_the_intent_before_its_confirm() {
+    let m = mock(config()).await;
+    let paid = pay(&m, None, 1999);
+    for v in ApiVersion::ALL {
+        let event = |ty: &str| {
+            let m = &m;
+            let ty = ty.to_string();
+            async move {
+                let page = ok_at(m, v, &format!("/v1/events?type={ty}")).await;
+                page["data"][0].clone()
+            }
+        };
+        let created = event("payment_intent.created").await;
+        let succeeded = event("payment_intent.succeeded").await;
+        assert_eq!(created["data"]["object"]["id"], paid.intent.as_str());
+        assert_eq!(
+            created["data"]["object"]["status"],
+            "requires_payment_method"
+        );
+        assert_eq!(created["data"]["object"]["latest_charge"], Value::Null);
+        assert_eq!(succeeded["data"]["object"]["status"], "succeeded");
+        assert_eq!(
+            succeeded["data"]["object"]["latest_charge"],
+            paid.charge.as_str()
+        );
+        assert_ne!(created["request"]["id"], succeeded["request"]["id"]);
+        assert!(
+            created["request"]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("req_")
+        );
+    }
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

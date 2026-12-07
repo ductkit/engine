@@ -9,7 +9,7 @@ use ductkit_stripe_world::testing::{
 };
 use ductkit_stripe_world::{
     AccountId, Announced, Entry, ExpandTree, Flow, FlowError, Found, ObjectKey, ObjectType, Origin,
-    Rates, SimTime, World, WorldConfig, render,
+    Rates, RngStreams, SimTime, World, WorldConfig, render,
 };
 use serde_json::Value;
 
@@ -149,12 +149,12 @@ fn charge_succeeded_shows_no_balance_transaction_until_the_fill_in() {
         rendered(&w, ObjectType::Charge, &ch, updated.seq)["balance_transaction"],
         txn.as_str()
     );
-    // The fill-in is the next step of the payment's run.
+    // The fill-in is the next step of the payment's run, after its create and confirm.
     let entry = &w.entries(updated.seq - 1..updated.seq)[0];
     assert_eq!(entry.key, key(&w, ObjectType::Charge, &ch));
     assert_eq!(entry.cause.flow, "one_off_payment");
     assert_eq!(entry.cause.run, paid.run);
-    assert_eq!(entry.cause.step, 2);
+    assert_eq!(entry.cause.step, 3);
     assert_eq!(entry.cause.origin, Origin::Time);
     // Nothing more is queued.
     assert_eq!(w.next_due(), None);
@@ -508,4 +508,87 @@ fn continuations_cannot_be_run_directly() {
         Err(FlowError::Continuation("refund_fill_in"))
     );
     assert_eq!((w.truth_len(), w.events().len()), before);
+}
+
+/// A payment is two requests at one instant (A.13): the create, whose
+/// `payment_intent.created` shows the intent before it is confirmed, then the confirm. Each
+/// is its own request.
+#[test]
+fn a_payment_is_created_then_confirmed() {
+    let mut w = world();
+    let scope = w.platform().clone();
+    let paid = w.run(&scope, pay(None, 1999, Some(false))).unwrap();
+    let pi = one(&paid.created, ObjectType::PaymentIntent);
+    let events = w.events().to_vec();
+    let steps: Vec<(&str, u32)> = events
+        .iter()
+        .map(|e| {
+            let seq = e.write_seq.unwrap();
+            (e.ty, w.entries(seq - 1..seq)[0].cause.step)
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("payment_intent.created", 1),
+            ("charge.succeeded", 2),
+            ("payment_intent.succeeded", 2)
+        ]
+    );
+    assert!(events.iter().all(|e| e.created == START));
+    let created = rendered(&w, ObjectType::PaymentIntent, &pi, events[0].seq);
+    assert_eq!(created["status"], "requires_payment_method");
+    assert_eq!(created["latest_charge"], Value::Null);
+    let succeeded = rendered(&w, ObjectType::PaymentIntent, &pi, events[2].seq);
+    assert_eq!(succeeded["status"], "succeeded");
+    let (create, confirm) = (
+        events[0].request_id.clone().unwrap(),
+        events[1].request_id.clone().unwrap(),
+    );
+    assert_ne!(create, confirm);
+    assert_eq!(events[2].request_id.as_deref(), Some(confirm.as_str()));
+    // With the switch off, the card is attached in the create step.
+    let mut w = world_with(false);
+    let cus = customer(&mut w);
+    let from = w.events().len();
+    run(&mut w, pay(Some(&cus), 100, Some(false))).unwrap();
+    let steps: Vec<(&str, u32)> = w.events()[from..]
+        .iter()
+        .map(|e| {
+            let seq = e.write_seq.unwrap();
+            (e.ty, w.entries(seq - 1..seq)[0].cause.step)
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("payment_method.attached", 1),
+            ("payment_intent.created", 1),
+            ("charge.succeeded", 2),
+            ("payment_intent.succeeded", 2)
+        ]
+    );
+}
+
+/// A payment's outcome is drawn from the stream of the flow that pays,
+/// `"{scope}/one_off_payment/payment_outcome"`: another flow's payments draw from their own,
+/// so turning their lane on leaves the one-off payments' outcomes as they were.
+#[test]
+fn payment_outcomes_draw_from_the_paying_flow_s_own_stream() {
+    let p = 0.5;
+    let mut w = World::new(WorldConfig {
+        rates: Rates {
+            payment_failure_probability: p,
+            ..Rates::default()
+        },
+        ..config(true)
+    });
+    let stream = format!("{}/one_off_payment/payment_outcome", w.platform().as_str());
+    let mut expected = RngStreams::new(7).stream(&stream);
+    for _ in 0..30 {
+        let created = run(&mut w, pay(None, 100, None)).unwrap();
+        let ch = one(&created, ObjectType::Charge);
+        let failed = latest!(w, Charge, &ch).status == ChargeStatus::Failed;
+        assert_eq!(failed, expected.chance(p));
+    }
 }

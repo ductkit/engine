@@ -296,7 +296,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "request.id is the run's request ID for request-caused events and null for \
+            "request.id is the step's request ID for request-caused events and null for \
              time-caused ones; livemode false",
             Tag::Calibrated("D.5"),
         ),

@@ -4,8 +4,9 @@
 //! - `data.object`: the subject as of the end of the emitting step (D.2); a deleted subject
 //!   renders its last live state, with no `deleted` flag (D.1).
 //! - `data.previous_attributes`: only on `*.updated` and `charge.refunded` (D.4), the subject
-//!   before the emitting write diffed one level deep against `data.object` (D.3).
-//! - `request`: the run's request ID for a request-caused event, both `null` for a
+//!   before the emitting step (a subject the step created: before the emitting write),
+//!   diffed one level deep against `data.object` (D.3).
+//! - `request`: the step's request ID for a request-caused event, both `null` for a
 //!   time-caused one (D.5). `context`: the platform's account ID, and no `account` (T.4),
 //!   at the versions whose event schema has `context`.
 //!
@@ -155,7 +156,11 @@ pub(crate) fn render_snapshot(
         let write_seq = rec
             .write_seq
             .unwrap_or_else(|| panic!("a {} event has an emitting write", rec.ty));
-        let before = render_object(world, key, version, write_seq - 1)
+        // The subject before the emitting step, so that an earlier write of the step (to the
+        // subject, or to what it is derived from) shows as changed. A subject the step itself
+        // created has no such state: then the version before the emitting write.
+        let before = render_object(world, key, version, rec.before_seq)
+            .or_else(|| render_object(world, key, version, write_seq - 1))
             .unwrap_or_else(|| panic!("{key:?} does not exist before its {} write", rec.ty));
         data.insert(
             "previous_attributes".into(),
@@ -431,6 +436,60 @@ mod tests {
             ApiVersion::Acacia,
             since_endive
         ));
+    }
+
+    /// `previous_attributes` compare with the subject before the emitting step
+    /// (`before_seq`), not before the emitting write: when the step wrote the subject twice,
+    /// both writes' changes show. No flow writes one object twice in a step yet, so the
+    /// second update's record is given the first update's step start.
+    #[test]
+    fn previous_attributes_compare_with_the_state_before_the_step() {
+        let shared = crate::handle::Shared::new(&crate::Config::new(7, ApiVersion::Endive));
+        let mut sim = shared.lock();
+        let scope = sim.world.platform().clone();
+        let run = |sim: &mut crate::handle::Sim, flow| sim.world.run(&scope, flow).unwrap();
+        let cus = run(
+            &mut sim,
+            ductkit_stripe_world::Flow::CreateCustomer {
+                email: None,
+                name: None,
+            },
+        )
+        .created[0]
+            .id
+            .clone();
+        let update = |change| ductkit_stripe_world::Flow::UpdateCustomer {
+            id: cus.clone(),
+            change,
+        };
+        run(
+            &mut sim,
+            update(ductkit_stripe_world::CustomerChange {
+                name: Some(Some("Ada".into())),
+                ..Default::default()
+            }),
+        );
+        run(
+            &mut sim,
+            update(ductkit_stripe_world::CustomerChange {
+                email: Some(Some("a@example.com".into())),
+                ..Default::default()
+            }),
+        );
+        let events = sim.world.events();
+        let (first, second) = (&events[1], &events[2]);
+        assert_eq!(second.before_seq, second.write_seq.unwrap() - 1);
+        let alone = render_snapshot(&sim.world, second, ApiVersion::Endive, 0);
+        assert_eq!(alone["data"]["previous_attributes"], json!({"email": null}));
+        let twice = EventRecord {
+            before_seq: first.before_seq,
+            ..second.clone()
+        };
+        let both = render_snapshot(&sim.world, &twice, ApiVersion::Endive, 0);
+        assert_eq!(
+            both["data"]["previous_attributes"],
+            json!({"email": null, "name": null})
+        );
     }
 
     /// A world with one `customer.created` event, request-caused.

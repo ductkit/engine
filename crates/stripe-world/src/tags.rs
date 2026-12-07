@@ -1,6 +1,6 @@
 //! Behaviour tags (spec 13.4): every behavioural claim says where it comes from.
 
-use crate::flows::{flow_decls, silent_claims};
+use crate::flows::{flow_decls, payment_claims};
 
 /// The source of one behavioural claim.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,8 +24,8 @@ pub struct Claim {
     pub tag: Tag,
 }
 
-/// Every tagged claim: one per outcome of each flow step (its event order), and one per
-/// silent write and what the switch does with it.
+/// Every tagged claim: one per outcome of each flow step (its event order), and the flows'
+/// other claims: what an event shows, each silent write and what the switch does with it.
 pub fn claims() -> Vec<Claim> {
     flow_decls()
         .into_iter()
@@ -38,6 +38,6 @@ pub fn claims() -> Vec<Claim> {
                 })
             })
         })
-        .chain(silent_claims())
+        .chain(payment_claims())
         .collect()
 }

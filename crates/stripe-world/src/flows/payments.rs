@@ -29,33 +29,40 @@ pub(crate) const MAX_AMOUNT: i64 = 99_999_999;
 /// With the switch off, a payment attaches a card to its customer first, if it has none.
 const ATTACHED: Ev = Ev::Opt("payment_method.attached");
 
+/// Two requests at one instant, as A.13 made it: create the intent (so that
+/// `payment_intent.created` shows it `requires_payment_method`), then confirm it.
 pub(crate) static ONE_OFF_PAYMENT: FlowDecl = FlowDecl {
     name: "one_off_payment",
-    steps: &[StepDecl {
-        name: "pay (succeeded)",
-        origin: Origin::Request,
-        events: &[
-            ATTACHED,
-            Ev::One("payment_intent.created"),
-            Ev::One("charge.succeeded"),
-            Ev::One("payment_intent.succeeded"),
-        ],
-        tag: Tag::Calibrated("A.13"),
-        otherwise: &[Outcome {
-            name: "pay (declined)",
+    steps: &[
+        StepDecl {
+            name: "create",
+            origin: Origin::Request,
+            events: &[ATTACHED, Ev::One("payment_intent.created")],
+            tag: Tag::Calibrated("A.13"),
+            otherwise: &[],
+        },
+        StepDecl {
+            name: "confirm (succeeded)",
+            origin: Origin::Request,
             events: &[
-                ATTACHED,
-                Ev::One("payment_intent.created"),
-                Ev::One("charge.failed"),
-                Ev::One("payment_intent.payment_failed"),
+                Ev::One("charge.succeeded"),
+                Ev::One("payment_intent.succeeded"),
             ],
-            tag: Tag::Assumed(
-                "A.13 lists charge.failed, payment_intent.payment_failed after \
-                 payment_intent.created, but its run declined no card; A.6 saw charge.failed \
-                 before payment_intent.payment_failed in an invoice's payment",
-            ),
-        }],
-    }],
+            tag: Tag::Calibrated("A.13"),
+            otherwise: &[Outcome {
+                name: "confirm (declined)",
+                events: &[
+                    Ev::One("charge.failed"),
+                    Ev::One("payment_intent.payment_failed"),
+                ],
+                tag: Tag::Assumed(
+                    "A.13 lists charge.failed, payment_intent.payment_failed, but its run \
+                     declined no card; A.6 saw charge.failed before \
+                     payment_intent.payment_failed in an invoice's payment",
+                ),
+            }],
+        },
+    ],
 };
 
 /// About a second later, `RefundFillIn`.
@@ -105,9 +112,16 @@ pub(crate) static REFUND_FILL_IN: FlowDecl = FlowDecl {
     }],
 };
 
-/// The silent writes of these flows, and what the switch does with them.
-pub(crate) fn silent_claims() -> Vec<Claim> {
+/// The claims of these flows beyond their steps' event orders: what an event shows, and
+/// the silent writes and what the switch does with them.
+pub(crate) fn claims() -> Vec<Claim> {
     vec![
+        Claim {
+            area: "one_off_payment",
+            what: "payment_intent.created shows the intent requires_payment_method, with no \
+                   latest_charge: the payment is two requests, create then confirm",
+            tag: Tag::Calibrated("A.13"),
+        },
         Claim {
             area: "one_off_payment",
             what: "the card is created unattached, with no event (no payment_method.created \
@@ -117,8 +131,8 @@ pub(crate) fn silent_claims() -> Vec<Claim> {
         Claim {
             area: "one_off_payment",
             what: "with silent changes off, the payment has a customer and pays with its \
-                   attached card, attaching one first (payment_method.attached before \
-                   payment_intent.created)",
+                   attached card, attaching one first, in the create step \
+                   (payment_method.attached before payment_intent.created)",
             tag: Tag::Assumed(
                 "spec 8.6 decides it by hand; the position follows A.4's expected order, \
                  which its run did not contradict",
@@ -156,7 +170,7 @@ const DECLINE_MESSAGE: &str = "Your card was declined.";
 
 /// One payment attempt: the charge it made and whether it succeeded.
 // The invoice flows (Task 18) read it; the one-off payment does not.
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub(crate) struct Attempt {
     pub charge: String,
     pub succeeded: bool,
@@ -223,10 +237,7 @@ pub(crate) fn attempt_payment(
             .customer
             .as_deref()
             .unwrap_or_else(|| panic!("attaching a card for {intent}, which has no customer"));
-        match attached_card(step, customer) {
-            Some(card) => card,
-            None => new_card(step, Some(customer), PM_ATTACHED),
-        }
+        ensure_attached_card(step, customer)
     } else {
         new_card(step, None, PM_UNATTACHED)
     };
@@ -234,7 +245,7 @@ pub(crate) fn attempt_payment(
         Some(fail) => fail,
         None => {
             let p = step.rates().payment_failure_probability;
-            step.rng("payment_outcome").chance(p)
+            step.flow_rng("payment_outcome").chance(p)
         }
     };
 
@@ -297,6 +308,15 @@ pub(crate) fn attempt_payment(
     Attempt {
         charge,
         succeeded: !failed,
+    }
+}
+
+/// The customer's attached card, attaching a new one (`payment_method.attached`) if it has
+/// none.
+fn ensure_attached_card(step: &mut Step, customer: &str) -> String {
+    match attached_card(step, customer) {
+        Some(card) => card,
+        None => new_card(step, Some(customer), PM_ATTACHED),
     }
 }
 
@@ -370,10 +390,17 @@ pub(crate) fn one_off_payment(
         }
         customer => customer,
     };
-    run.step(1, |s| {
-        let intent = create_intent(s, customer.as_deref(), amount, &currency, None);
-        attempt_payment(s, &intent, attach, fail);
+    // With the switch off the card is attached in the create step, before
+    // `payment_intent.created` (see `claims`); the confirm then pays with it. With it
+    // on, the confirm creates the card unattached and silently, as card details given with
+    // a confirmation make one.
+    let intent = run.step(1, |s| {
+        if attach && let Some(customer) = &customer {
+            ensure_attached_card(s, customer);
+        }
+        create_intent(s, customer.as_deref(), amount, &currency, None)
     });
+    run.step(2, |s| attempt_payment(s, &intent, attach, fail));
     Ok(())
 }
 
@@ -426,11 +453,9 @@ pub(crate) fn refund(run: &mut Run, charge: &str, amount: Option<i64>) -> Result
         metadata: BTreeMap::new(),
     };
     run.step(1, |s| {
-        // What the charge shows as refunded is summed over its refunds (spec 6.1). Its new
-        // version is written before the refund, so that `charge.refunded`'s previous
-        // attributes (the charge as of the write before) show what was refunded before.
-        s.touch(ObjectType::Charge, charge, CH_REFUNDED);
         s.create(id.clone(), refund, RE_CREATED);
+        // What the charge shows as refunded is summed over its refunds (spec 6.1).
+        s.touch(ObjectType::Charge, charge, CH_REFUNDED);
         s.queue(
             REFUND_REFERENCE_DELAY,
             TaskClass::FillIn,

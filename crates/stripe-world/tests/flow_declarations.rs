@@ -322,59 +322,68 @@ fn a_scope_that_is_no_account_of_the_world_is_refused() {
     assert!(w.events().is_empty());
 }
 
-/// Both outcomes of a payment are declared, each with its own order and evidence.
+/// A payment is two requests: the create, whose `payment_intent.created` shows the intent
+/// before it is confirmed (A.13), and the confirm, which declares both outcomes, each with
+/// its own order and evidence.
 #[test]
-fn a_payment_declares_both_outcomes() {
+fn a_payment_declares_its_create_and_both_outcomes_of_its_confirm() {
     let decl = flow_decls()
         .into_iter()
         .find(|d| d.name == "one_off_payment")
         .unwrap();
-    assert_eq!(decl.steps.len(), 1);
-    let outcomes = decl.steps[0].outcomes();
-    let attached = Ev::Opt("payment_method.attached");
-    let events: Vec<&[Ev]> = outcomes.iter().map(|o| o.events).collect();
+    assert_eq!(decl.steps.len(), 2);
+    let create = decl.steps[0].outcomes();
+    assert_eq!(create.len(), 1);
+    assert_eq!(
+        create[0].events,
+        [
+            Ev::Opt("payment_method.attached"),
+            Ev::One("payment_intent.created")
+        ]
+    );
+    assert_eq!(create[0].tag, Tag::Calibrated("A.13"));
+    let confirm = decl.steps[1].outcomes();
+    let events: Vec<&[Ev]> = confirm.iter().map(|o| o.events).collect();
     assert_eq!(
         events,
         [
             &[
-                attached,
-                Ev::One("payment_intent.created"),
                 Ev::One("charge.succeeded"),
                 Ev::One("payment_intent.succeeded"),
             ][..],
             &[
-                attached,
-                Ev::One("payment_intent.created"),
                 Ev::One("charge.failed"),
                 Ev::One("payment_intent.payment_failed"),
             ][..],
         ]
     );
-    assert_eq!(outcomes[0].tag, Tag::Calibrated("A.13"));
-    assert!(matches!(outcomes[1].tag, Tag::Assumed(_)));
+    assert_eq!(confirm[0].tag, Tag::Calibrated("A.13"));
+    assert!(matches!(confirm[1].tag, Tag::Assumed(_)));
     // A mix of the two fits neither.
-    let mixed = [
-        "payment_intent.created",
-        "charge.succeeded",
-        "payment_intent.payment_failed",
-    ];
-    assert!(!fits_an_outcome(&decl.steps[0], &mixed));
+    let mixed = ["charge.succeeded", "payment_intent.payment_failed"];
+    assert!(!fits_an_outcome(&decl.steps[1], &mixed));
+    // What `payment_intent.created` shows is a claim of its own.
+    assert!(claims().iter().any(|c| c.area == "one_off_payment"
+        && c.what.starts_with("payment_intent.created shows")
+        && c.tag == Tag::Calibrated("A.13")));
 }
 
+/// Each outcome of each step has its claim: its flow, its name and its tag.
 #[test]
 fn claims_list_every_step() {
-    let steps: usize = flow_decls()
-        .iter()
-        .flat_map(|d| d.steps)
-        .map(|s| s.outcomes().len())
-        .sum();
     let claims = claims();
-    assert!(claims.len() >= steps);
     for decl in flow_decls() {
-        assert!(
-            claims.iter().any(|c| c.area == decl.name),
-            "no claim for {}",
-            decl.name
-        );
+        for step in decl.steps {
+            for o in step.outcomes() {
+                assert!(
+                    claims
+                        .iter()
+                        .any(|c| c.area == decl.name && c.what == o.name && c.tag == o.tag),
+                    "no claim for {} {:?}",
+                    decl.name,
+                    o.name
+                );
+            }
+        }
     }
 }

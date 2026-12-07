@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 
+use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{Announce, Customer, Evidence, WhenOff, state, with_step};
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, ObjectType, REGISTRY, Rates, SimTime, Subject, World,
-    WorldConfig, descriptor,
+    AccountId, Announced, ChangeKind, ExpandTree, Found, ObjectType, REGISTRY, Rates, SimTime,
+    Subject, World, WorldConfig, descriptor, render,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -319,4 +320,35 @@ fn registry_has_no_duplicate_prefixes_or_objects() {
 #[should_panic(expected = "not registered")]
 fn descriptor_of_an_unregistered_type_panics() {
     descriptor(ObjectType::Account);
+}
+
+/// An object written twice in one step: each event points before the step, where
+/// `previous_attributes` compare, not at the write before its own.
+#[test]
+fn events_point_at_the_state_before_their_step() {
+    let mut w = world(true);
+    with_step(&mut w, |s| {
+        s.create("cus_a".into(), customer("cus_a"), CREATED)
+    });
+    let before = w.truth_len();
+    with_step(&mut w, |s| {
+        s.update::<Customer>("cus_a", |c| c.name = Some("Ada".into()), UPDATED);
+        s.update::<Customer>("cus_a", |c| c.email = Some("a@example.com".into()), UPDATED);
+    });
+    let events = &w.events()[1..];
+    assert_eq!(events.len(), 2);
+    let name_at = |seq: u64| {
+        let view = w.view(w.platform().clone(), ApiVersion::Endive, seq);
+        let Some(Found::Live(obj)) = view.find(ObjectType::Customer, "cus_a") else {
+            panic!("cus_a is live");
+        };
+        render(&view, &obj, &ExpandTree::default())["name"].clone()
+    };
+    for e in events {
+        assert_eq!(e.before_seq, before);
+        assert_eq!(e.seq, before + 2);
+        assert_eq!(name_at(e.before_seq), serde_json::Value::Null);
+    }
+    // The second write's own previous version already has the first write's change.
+    assert_eq!(name_at(events[1].write_seq.unwrap() - 1), "Ada");
 }

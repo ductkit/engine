@@ -70,7 +70,12 @@ enum Resolved<'a> {
 pub struct Step<'w> {
     world: &'w mut World,
     scope: AccountId,
+    /// The flow running the step: `cause.flow`, unless a task continues another flow's run.
+    running: &'static str,
     cause: Cause,
+    /// The truth's length when the step began: the `seq` its events' `previous_attributes`
+    /// compare with.
+    before_seq: u64,
     /// The request the step's events carry; `None` for a step time caused.
     request_id: Option<String>,
     first_event: usize,
@@ -86,10 +91,12 @@ impl<'w> Step<'w> {
     pub(crate) fn new(
         world: &'w mut World,
         scope: AccountId,
+        running: &'static str,
         cause: Cause,
         request_id: Option<&str>,
     ) -> Step<'w> {
         let first_event = world.events.len();
+        let before_seq = world.truth.len();
         let request_id = match cause.origin {
             Origin::Request => request_id.map(str::to_owned),
             Origin::Time => None,
@@ -97,7 +104,9 @@ impl<'w> Step<'w> {
         Step {
             world,
             scope,
+            running,
             cause,
+            before_seq,
             request_id,
             first_event,
             announced: Vec::new(),
@@ -243,6 +252,14 @@ impl<'w> Step<'w> {
         self.world.rng(&name)
     }
 
+    /// The running flow's random stream called `name`: the world's stream
+    /// `"{scope}/{flow}/{name}"`, so that a draw shared by several flows (a payment's
+    /// outcome) is drawn per flow, and one flow's rate never moves another's draws.
+    pub(crate) fn flow_rng(&mut self, name: &str) -> &mut SimRng {
+        let name = format!("{}/{name}", self.running);
+        self.rng(&name)
+    }
+
     /// A new ID for an object of type `ty`, drawn from `"{scope}/ids/{object}"` as
     /// `Run::new_id` draws it.
     pub(crate) fn new_id(&mut self, ty: ObjectType) -> String {
@@ -367,6 +384,7 @@ impl<'w> Step<'w> {
             subject,
             write_seq,
             seq: 0,
+            before_seq: self.before_seq,
             origin: self.cause.origin,
             request_id: self.request_id.clone(),
             thin,

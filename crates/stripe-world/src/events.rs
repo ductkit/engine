@@ -46,9 +46,14 @@ pub struct EventRecord {
     pub write_seq: Option<u64>,
     /// The last truth `seq` of the emitting step: the payload shows the object as of it.
     pub seq: u64,
+    /// The last truth `seq` before the emitting step: `previous_attributes` show the object
+    /// as of it, so an earlier write of the step (to the object, or to what it is derived
+    /// from) counts as changed.
+    pub before_seq: u64,
     pub origin: Origin,
-    /// The request that caused the event: `req_` and 14 alphanumerics, one per flow run,
-    /// drawn when the run starts. `None` for an event time caused.
+    /// The request that caused the event: `req_` and 14 alphanumerics, one per
+    /// request-caused step of a run, from a stream keyed by the run and step. `None` for an
+    /// event time caused.
     pub request_id: Option<String>,
     /// Whether the event has a thin twin.
     pub thin: bool,

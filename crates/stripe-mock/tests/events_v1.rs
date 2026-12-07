@@ -13,16 +13,15 @@ use ductkit_stripe_world::CustomerChange;
 use serde_json::{Map, Value, json};
 
 // `data_object_shows_the_end_of_step_state` arrives with the invoice flows. The one-off
-// payment writes its intent twice in one step, but A.13 recorded `payment_intent.created`
-// showing `requires_payment_method`, not the end of the request (D.2): that case is not the
-// rule's example.
+// payment is two requests, a create and a confirm, so `payment_intent.created` shows the
+// intent as its create step left it: `requires_payment_method` (A.13).
 
 fn config() -> Config {
     Config::new(7, ApiVersion::Endive)
 }
 
 /// A config whose generator creates, updates, archives and deletes customers, products and
-/// prices.
+/// prices, and pays, refunds and detaches cards.
 fn busy_config() -> Config {
     let mut c = config();
     let r = &mut c.rates;
@@ -36,6 +35,9 @@ fn busy_config() -> Config {
     r.create_price = 10.0;
     r.update_price = 3.0;
     r.archive_price = 2.0;
+    r.one_off_payment = 10.0;
+    r.refund = 3.0;
+    r.detach_payment_method = 1.0;
     c
 }
 
@@ -177,7 +179,8 @@ async fn previous_attributes_reconstruct_the_previous_version() {
         let id = ev["id"].as_str().unwrap();
         let entry = by_event[id];
         assert_eq!(entry.kind, ChangeKind::Updated, "{id}");
-        // Each step so far writes one object once, so the end of the step is the entry.
+        // Each step so far writes one object once: the end of the step is the entry, and
+        // the state before the step is the entry's previous version.
         assert_eq!(&ev["data"]["object"], live(&entry.state), "{ty} {id}");
         let before = live(&by_version[&(&entry.key, entry.version - 1)].state);
         let rebuilt = overlay(&ev["data"]["object"], &ev["data"]["previous_attributes"]);

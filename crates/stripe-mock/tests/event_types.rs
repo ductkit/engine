@@ -1,0 +1,226 @@
+//! Every event type a flow declares, produced by running every flow, then read through both
+//! event APIs at every version and received at a snapshot destination per version and a
+//! thin destination. The types come from the flows' declarations, so a flow added later
+//! fails this test until its scenario is added here.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use common::{Receiver, get_with, json, mock, page_all};
+use ductkit_stripe_mock::{
+    ApiVersion, Config, DestinationConfig, Flow, MockStripe, ObjectType, PayloadFormat,
+    thin_event_types,
+};
+use ductkit_stripe_world::{CustomerChange, flow_decls};
+use serde_json::Value;
+
+/// Every event type some outcome of some flow step declares.
+fn declared_types() -> BTreeSet<&'static str> {
+    flow_decls()
+        .iter()
+        .flat_map(|d| d.steps)
+        .flat_map(|s| s.outcomes())
+        .flat_map(|o| o.events.iter().map(|e| e.name()))
+        .collect()
+}
+
+/// Runs `flow` in the platform scope; the ID of the object of type `ty` it created.
+fn created(m: &MockStripe, flow: Flow, ty: ObjectType) -> String {
+    let run = m.run(&m.platform(), flow).expect("the flow runs");
+    run.created
+        .iter()
+        .find(|k| k.ty == ty)
+        .unwrap_or_else(|| panic!("no {ty:?} created"))
+        .id
+        .clone()
+}
+
+fn run(m: &MockStripe, flow: Flow) {
+    m.run(&m.platform(), flow).expect("the flow runs");
+}
+
+/// Runs every flow at least once, with silent changes off so that a card is attached.
+fn every_flow(m: &MockStripe) {
+    let customer = || Flow::CreateCustomer {
+        email: None,
+        name: Some("Jo".into()),
+    };
+    let cus = created(m, customer(), ObjectType::Customer);
+    run(
+        m,
+        Flow::UpdateCustomer {
+            id: cus.clone(),
+            change: CustomerChange {
+                name: Some(Some("Jo Example".into())),
+                ..CustomerChange::default()
+            },
+        },
+    );
+    let product = |name: &str| Flow::CreateProduct { name: name.into() };
+    let prod = created(m, product("Plan"), ObjectType::Product);
+    run(
+        m,
+        Flow::UpdateProduct {
+            id: prod.clone(),
+            name: "Pro plan".into(),
+        },
+    );
+    let price = created(
+        m,
+        Flow::CreatePrice {
+            product: prod.clone(),
+            unit_amount: 999,
+            currency: "usd".into(),
+            recurring: None,
+        },
+        ObjectType::Price,
+    );
+    run(
+        m,
+        Flow::UpdatePrice {
+            id: price.clone(),
+            nickname: "Launch".into(),
+        },
+    );
+    run(m, Flow::ArchivePrice { id: price });
+    run(m, Flow::ArchiveProduct { id: prod });
+    let gone = created(m, product("Gone"), ObjectType::Product);
+    run(m, Flow::DeleteProduct { id: gone });
+
+    let pay = |fail| Flow::OneOffPayment {
+        customer: Some(cus.clone()),
+        amount: 2500,
+        currency: "usd".into(),
+        fail: Some(fail),
+    };
+    let run_paid = m.run(&m.platform(), pay(false)).unwrap();
+    let id_of = |ty| {
+        run_paid
+            .created
+            .iter()
+            .find(|k| k.ty == ty)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (charge, card) = (id_of(ObjectType::Charge), id_of(ObjectType::PaymentMethod));
+    run(m, pay(true));
+    run(
+        m,
+        Flow::Refund {
+            charge,
+            amount: Some(500),
+        },
+    );
+    run(m, Flow::DetachPaymentMethod { id: card });
+    let other = created(m, customer(), ObjectType::Customer);
+    run(m, Flow::DeleteCustomer { id: other });
+}
+
+#[tokio::test]
+async fn every_declared_event_type_is_served_and_delivered() {
+    let rx = Receiver::ok().await;
+    let m = mock(Config {
+        silent_changes: false,
+        ..Config::new(7, ApiVersion::Endive)
+    })
+    .await;
+    let snapshot = |v: ApiVersion| DestinationConfig {
+        name: v.as_str().to_string(),
+        url: rx.url(&format!("/{}", v.as_str())),
+        payload: PayloadFormat::Snapshot,
+        enabled_events: vec!["*".into()],
+        secret: "whsec_test_one".into(),
+        api_version: Some(v),
+        connect: false,
+        events_from: Vec::new(),
+    };
+    for v in ApiVersion::ALL {
+        m.add_destination(snapshot(v)).unwrap();
+    }
+    m.add_destination(DestinationConfig {
+        name: "thin".into(),
+        url: rx.url("/thin"),
+        payload: PayloadFormat::Thin,
+        enabled_events: thin_event_types(),
+        api_version: None,
+        ..snapshot(ApiVersion::Endive)
+    })
+    .unwrap();
+
+    every_flow(&m);
+    // The fill-ins run, and every event is delivered.
+    m.step(Duration::from_secs(10)).await.unwrap();
+
+    let declared = declared_types();
+    let timeline = m.event_timeline();
+    let emitted: BTreeSet<&str> = timeline.iter().map(|e| e.ty.as_str()).collect();
+    assert_eq!(
+        emitted, declared,
+        "the scenario emits exactly the declared types"
+    );
+    let got = rx.requests();
+    for ty in &declared {
+        for v in ApiVersion::ALL {
+            let r = get_with(
+                &m,
+                &format!("/v1/events?type={ty}"),
+                &[("Stripe-Version", v.as_str())],
+            )
+            .await;
+            assert_eq!(r.status(), 200, "{ty} at {}", v.as_str());
+            let page = json(r).await;
+            let data = page["data"].as_array().unwrap();
+            assert!(!data.is_empty(), "no {ty} listed at {}", v.as_str());
+            assert!(data.iter().all(|e| e["type"] == *ty), "{ty}");
+            let delivered = got
+                .iter()
+                .filter(|r| r.path == format!("/{}", v.as_str()))
+                .map(|r| r.json())
+                .filter(|b| b["type"] == *ty)
+                .collect::<Vec<Value>>();
+            assert!(
+                !delivered.is_empty(),
+                "{ty} not delivered at {}",
+                v.as_str()
+            );
+            assert!(delivered.iter().all(|b| b["api_version"] == v.as_str()));
+        }
+        let has_twin = timeline.iter().any(|e| e.ty == *ty && e.thin_id.is_some());
+        if has_twin {
+            let thin = format!("v1.{ty}");
+            let listed = page_all(&m, &format!("/v2/core/events?types={thin}")).await;
+            assert!(!listed.is_empty(), "{thin} not listed");
+            assert!(listed.iter().all(|e| e["type"] == thin.as_str()));
+            for e in &listed {
+                let id = e["id"].as_str().unwrap();
+                let r = get_with(&m, &format!("/v2/core/events/{id}"), &[]).await;
+                assert_eq!(r.status(), 200, "{id}");
+            }
+            assert!(
+                got.iter()
+                    .filter(|r| r.path == "/thin")
+                    .any(|r| r.json()["type"] == thin.as_str()),
+                "{thin} not delivered"
+            );
+        }
+    }
+    // The riskiest shapes: a refund as `charge.refund.updated`'s subject, and a declined
+    // intent's `last_payment_error` at acacia.
+    let acacia = got
+        .iter()
+        .filter(|r| r.path == "/2025-02-24.acacia")
+        .map(|r| r.json())
+        .collect::<Vec<Value>>();
+    let of = |ty: &str| acacia.iter().find(|b| b["type"] == ty).unwrap().clone();
+    assert_eq!(
+        of("charge.refund.updated")["data"]["object"]["object"],
+        "refund"
+    );
+    let error = &of("payment_intent.payment_failed")["data"]["object"]["last_payment_error"];
+    assert_eq!(error["code"], "card_declined");
+    assert_eq!(error["type"], "card_error");
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

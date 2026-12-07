@@ -20,7 +20,7 @@ use crate::world::{Continued, World};
 use crate::write::Step;
 
 pub use customers::CustomerChange;
-pub(crate) use payments::{MAX_AMOUNT, silent_claims};
+pub(crate) use payments::{MAX_AMOUNT, claims as payment_claims};
 
 /// One event of a step's declaration.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -306,10 +306,9 @@ impl World {
             }
             Some(c) => (c.flow, c.run, c.step, Some(Origin::Time)),
         };
-        // A new run is one request; a queued task continuing a run is caused by time.
-        let request_id = continues
-            .is_none()
-            .then(|| request_id(self.config.seed, scope, run));
+        // Each request-caused step of a new run is one request; a queued task continuing a
+        // run is caused by time.
+        let requests = continues.is_none();
         let first_seq = self.truth.len();
         let first_event = self.events.len();
         let mut cx = Run {
@@ -320,7 +319,7 @@ impl World {
             run,
             first_step,
             origin,
-            request_id,
+            requests,
         };
         let result = match flow {
             Flow::CreateCustomer { email, name } => customers::create(&mut cx, email, name),
@@ -385,14 +384,19 @@ pub(crate) struct Run<'w> {
     first_step: u32,
     /// Overrides the declared origin: a queued task's steps are caused by time.
     origin: Option<Origin>,
-    /// The run's request, which its request-caused steps' events carry; `None` for a task.
-    request_id: Option<String>,
+    /// Whether the run's request-caused steps are requests, each with its own request ID
+    /// that its events carry; `false` for a task.
+    requests: bool,
 }
 
-/// The request ID of run `run` in `scope`: `req_` and 14 alphanumerics from a stream keyed
-/// by the run, so it is fixed when the run starts and draws from no other stream.
-fn request_id(seed: u64, scope: &AccountId, run: u64) -> String {
-    let name = format!("{}/requests/{run}", scope.as_str());
+/// The request ID of step `step` of run `run` in `scope`: `req_` and 14 alphanumerics from a
+/// stream keyed by the run (and, after step 1, the step), so it is fixed by the run and
+/// draws from no other stream.
+fn request_id(seed: u64, scope: &AccountId, run: u64, step: u32) -> String {
+    let name = match step {
+        1 => format!("{}/requests/{run}", scope.as_str()),
+        _ => format!("{}/requests/{run}/{step}", scope.as_str()),
+    };
     new_id(&mut RngStreams::new(seed).stream(&name), "req_", 14)
 }
 
@@ -466,11 +470,13 @@ impl Run<'_> {
         if let Some(Continued { last_step, .. }) = self.world.continued.get_mut(&self.run) {
             *last_step = (*last_step).max(cause.step);
         }
+        let request_id = (self.requests && cause.origin == Origin::Request)
+            .then(|| request_id(self.world.config.seed, &self.scope, self.run, cause.step));
         let first_event = self.world.events.len();
         let first_seq = self.world.truth.len();
         let r = self
             .world
-            .step(&self.scope, cause, self.request_id.as_deref(), f);
+            .step_of(&self.scope, self.decl.name, cause, request_id.as_deref(), f);
         order_step_events(self.world, first_event, first_seq, self.decl, n);
         r
     }
@@ -670,7 +676,7 @@ mod tests {
             run: 1,
             first_step: 0,
             origin: None,
-            request_id: None,
+            requests: false,
         }
     }
 
@@ -782,7 +788,7 @@ mod tests {
         assert_eq!(ids[2], None);
         assert_eq!(w.events()[2].origin, Origin::Time);
         // Fixed by the seed, the scope and the run.
-        assert_eq!(first, request_id(7, &scope, 1));
+        assert_eq!(first, request_id(7, &scope, 1, 1));
     }
 
     #[test]

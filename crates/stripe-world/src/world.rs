@@ -134,6 +134,7 @@ impl World {
     /// Runs one flow step in `scope`: every write goes through the `Step`, and the step's
     /// rules are checked when `f` returns. `request_id` is the step's request, for a step a
     /// request caused; its events carry it.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn step<R>(
         &mut self,
         scope: &AccountId,
@@ -141,7 +142,20 @@ impl World {
         request_id: Option<&str>,
         f: impl FnOnce(&mut Step<'_>) -> R,
     ) -> R {
-        let mut step = Step::new(self, scope.clone(), cause, request_id);
+        self.step_of(scope, cause.flow, cause, request_id, f)
+    }
+
+    /// `step`, for a step of the flow `running` (whose streams the step's own draws use);
+    /// a task's flow runs under the cause of the run it continues.
+    pub(crate) fn step_of<R>(
+        &mut self,
+        scope: &AccountId,
+        running: &'static str,
+        cause: Cause,
+        request_id: Option<&str>,
+        f: impl FnOnce(&mut Step<'_>) -> R,
+    ) -> R {
+        let mut step = Step::new(self, scope.clone(), running, cause, request_id);
         let r = f(&mut step);
         step.finish();
         r
