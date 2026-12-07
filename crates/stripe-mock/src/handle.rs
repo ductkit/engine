@@ -472,9 +472,10 @@ impl MockStripe {
     ///
     /// Each change is its own object's rendering at that entry. An object that embeds
     /// another (a subscription or subscription item embedding its price; at acacia also
-    /// `plan` and invoice lines) gets no entry when only the embedded object changes, so a
-    /// consumer that keeps the last message per object holds stale embedded bodies:
-    /// compare against `state(v)`, not the accumulated messages.
+    /// `plan` and invoice lines) gets no entry when only the embedded object changes; nor
+    /// does a draft invoice when its customer's email or name changes (a draft renders them
+    /// from its customer, T.11). So a consumer that keeps the last message per object holds
+    /// stale bodies: compare against `state(v)`, not the accumulated messages.
     pub fn subscribe(
         &self,
         v: ApiVersion,
