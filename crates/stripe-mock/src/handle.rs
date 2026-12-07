@@ -39,6 +39,9 @@ pub(crate) struct Shared {
     pub(crate) keys: Vec<String>,
     /// The version served without a `Stripe-Version` header.
     pub(crate) api_version: ApiVersion,
+    /// The platform's account ID, fixed by the config: the scope of a request without a
+    /// scope header.
+    pub(crate) platform: AccountId,
     request_ids: RequestIds,
     /// Payload validation failures (feature `validate-payloads`).
     pub(crate) failures: Mutex<Vec<String>>,
@@ -124,6 +127,7 @@ impl Shared {
             }),
             keys: config.api.keys.clone(),
             api_version: config.api_version,
+            platform: config.accounts.platform_account.clone(),
             request_ids: RequestIds {
                 streams: RngStreams::new(config.seed),
                 next: AtomicU64::new(0),

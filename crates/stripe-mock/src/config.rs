@@ -19,6 +19,13 @@ use crate::events::thin_event_types;
 /// The largest `clock.speed`: simulated seconds per real second.
 pub const MAX_SPEED: f64 = 1_000_000.0;
 
+/// The most `accounts.initial`. Each connected account is a scope with its own generator
+/// lanes and its own `history` run before `start` returns, so starting costs about
+/// `1 + initial` platforms' worth of work: like `MAX_SPEED`, the bound keeps one config
+/// value from making the mock unboundedly slow, and 100 scopes is far beyond what a sync
+/// test needs to show Connect.
+pub const MAX_INITIAL_ACCOUNTS: u32 = 100;
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -421,6 +428,13 @@ impl Config {
                     format!("must be a finite rate >= 0, got {rate}"),
                 );
             }
+        }
+        let initial = self.accounts.initial;
+        if initial > MAX_INITIAL_ACCOUNTS {
+            return invalid(
+                "accounts.initial",
+                format!("must be at most {MAX_INITIAL_ACCOUNTS}, got {initial}"),
+            );
         }
         let p = *payment_failure_probability;
         if !(0.0..=1.0).contains(&p) {

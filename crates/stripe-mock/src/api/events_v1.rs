@@ -28,6 +28,7 @@ use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::RenderedAt;
 use crate::api::list::{Created, Cursor, Paging, cut, decode};
+use crate::api::scope::Scope;
 use crate::delivery::Delivery;
 use crate::events::{is_listed, render_snapshot, served_at};
 use crate::handle::Shared;
@@ -178,7 +179,7 @@ fn listed<'w>(
     world: &'w World,
     shared: &Shared,
     scope: &AccountId,
-) -> impl Iterator<Item = &'w EventRecord> {
+) -> impl Iterator<Item = &'w EventRecord> + use<'w> {
     let now = world.now();
     let version = shared.api_version;
     let scope = scope.clone();
@@ -189,7 +190,7 @@ fn listed<'w>(
 }
 
 /// `GET /v1/events`.
-pub(crate) fn list(shared: &Shared, scope: &AccountId, query: Option<&str>) -> Response {
+pub(crate) fn list(shared: &Shared, scope: &Scope, query: Option<&str>) -> Response {
     let params = match refuse_expand(decode(query)).and_then(|rest| EventsParams::parse(&rest)) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
@@ -197,18 +198,20 @@ pub(crate) fn list(shared: &Shared, scope: &AccountId, query: Option<&str>) -> R
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let (world, delivery) = (&sim.world, &sim.delivery);
-        let bound = match &params.cursor {
-            None => Ok(None),
+        let scope = scope.resolve(world);
+        let bound = scope.and_then(|scope| match &params.cursor {
+            None => Ok((scope, None)),
             Some(c) => {
                 let (param, id) = c.param_and_id();
-                listed(world, shared, scope)
+                listed(world, shared, &scope)
                     .find(|r| r.id == id)
                     .map(|r| Some((c, order_key(r))))
                     .ok_or_else(|| ApiError::resource_missing("notification", id, param))
+                    .map(|bound| (scope, bound))
             }
-        };
-        bound.map(|bound| {
-            let mut events: Vec<&EventRecord> = listed(world, shared, scope)
+        });
+        bound.map(|(scope, bound)| {
+            let mut events: Vec<&EventRecord> = listed(world, shared, &scope)
                 .filter(|r| params.matches(r, delivery))
                 .collect();
             events.sort_by_key(|r| Reverse(order_key(r)));
@@ -227,12 +230,7 @@ pub(crate) fn list(shared: &Shared, scope: &AccountId, query: Option<&str>) -> R
 }
 
 /// `GET /v1/events/{id}`.
-pub(crate) fn retrieve(
-    shared: &Shared,
-    scope: &AccountId,
-    id: &str,
-    query: Option<&str>,
-) -> Response {
+pub(crate) fn retrieve(shared: &Shared, scope: &Scope, id: &str, query: Option<&str>) -> Response {
     match refuse_expand(decode(query)) {
         Ok(rest) => {
             if let Some((key, _)) = rest.first() {
@@ -244,13 +242,15 @@ pub(crate) fn retrieve(
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        listed(world, shared, scope)
-            .find(|r| r.id == id)
-            .map(|r| {
-                let pending = sim.delivery.pending_webhooks(r.ordinal);
-                render_snapshot(world, r, shared.api_version, pending)
-            })
-            .ok_or_else(|| ApiError::resource_missing("notification", id, "id"))
+        scope.resolve(world).and_then(|scope| {
+            listed(world, shared, &scope)
+                .find(|r| r.id == id)
+                .map(|r| {
+                    let pending = sim.delivery.pending_webhooks(r.ordinal);
+                    render_snapshot(world, r, shared.api_version, pending)
+                })
+                .ok_or_else(|| ApiError::resource_missing("notification", id, "id"))
+        })
     };
     respond(shared, body)
 }

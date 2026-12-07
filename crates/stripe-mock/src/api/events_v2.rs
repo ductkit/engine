@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::api::error::ApiError;
 use crate::api::gate::RenderedAt;
 use crate::api::list::decode;
+use crate::api::scope::Scope;
 use crate::events::{is_listed, render_thin};
 use crate::handle::Shared;
 
@@ -293,7 +294,10 @@ fn order_key(rec: &EventRecord) -> (i64, u64) {
 
 /// The thin events listed now: the scope's events with a twin. Listing, cursors and
 /// retrieve all read through this.
-fn listed<'w>(world: &'w World, scope: &AccountId) -> impl Iterator<Item = &'w EventRecord> {
+fn listed<'w>(
+    world: &'w World,
+    scope: &AccountId,
+) -> impl Iterator<Item = &'w EventRecord> + use<'w> {
     let now = world.now();
     let scope = scope.clone();
     world
@@ -306,7 +310,7 @@ fn listed<'w>(world: &'w World, scope: &AccountId) -> impl Iterator<Item = &'w E
 pub(crate) fn list(
     shared: &Shared,
     version: ApiVersion,
-    scope: &AccountId,
+    scope: &Scope,
     query: Option<&str>,
 ) -> Response {
     let q = match Query::parse(&decode(query)) {
@@ -316,25 +320,28 @@ pub(crate) fn list(
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        let mut events: Vec<&EventRecord> = listed(world, scope).filter(|r| q.matches(r)).collect();
-        events.sort_by_key(|r| Reverse(order_key(r)));
-        let cursor = match &q.cursor {
-            None => Ok(None),
-            Some(PageCursor { dir, id }) => listed(world, scope)
-                .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
-                .map(|c| Some((*dir, order_key(c))))
-                .ok_or_else(ApiError::invalid_page_token),
-        };
-        cursor.map(|cursor| {
-            let (start, end) = window(&events, |r| order_key(r), cursor, q.limit);
-            let (next, previous) = page_links(&events, (start, end), |dir, r| {
-                q.page_url(dir, r.thin_id.as_deref().expect("a listed event is thin"))
-            });
-            let data: Vec<Value> = events[start..end]
-                .iter()
-                .map(|r| render_thin(world, r, true, false, version))
-                .collect();
-            json!({ "data": data, "next_page_url": next, "previous_page_url": previous })
+        scope.resolve(world).and_then(|scope| {
+            let mut events: Vec<&EventRecord> =
+                listed(world, &scope).filter(|r| q.matches(r)).collect();
+            events.sort_by_key(|r| Reverse(order_key(r)));
+            let cursor = match &q.cursor {
+                None => Ok(None),
+                Some(PageCursor { dir, id }) => listed(world, &scope)
+                    .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
+                    .map(|c| Some((*dir, order_key(c))))
+                    .ok_or_else(ApiError::invalid_page_token),
+            };
+            cursor.map(|cursor| {
+                let (start, end) = window(&events, |r| order_key(r), cursor, q.limit);
+                let (next, previous) = page_links(&events, (start, end), |dir, r| {
+                    q.page_url(dir, r.thin_id.as_deref().expect("a listed event is thin"))
+                });
+                let data: Vec<Value> = events[start..end]
+                    .iter()
+                    .map(|r| render_thin(world, r, true, false, version))
+                    .collect();
+                json!({ "data": data, "next_page_url": next, "previous_page_url": previous })
+            })
         })
     };
     respond(body)
@@ -344,7 +351,7 @@ pub(crate) fn list(
 pub(crate) fn retrieve(
     shared: &Shared,
     version: ApiVersion,
-    scope: &AccountId,
+    scope: &Scope,
     id: &str,
     query: Option<&str>,
 ) -> Response {
@@ -354,10 +361,12 @@ pub(crate) fn retrieve(
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        listed(world, scope)
-            .find(|r| r.thin_id.as_deref() == Some(id))
-            .map(|r| render_thin(world, r, true, false, version))
-            .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))
+        scope.resolve(world).and_then(|scope| {
+            listed(world, &scope)
+                .find(|r| r.thin_id.as_deref() == Some(id))
+                .map(|r| render_thin(world, r, true, false, version))
+                .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))
+        })
     };
     respond(body)
 }

@@ -542,7 +542,7 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.scope",
-            "on /v1/, Stripe-Account and Stripe-Context naming different accounts are not refused;              Stripe-Account wins",
+            "on /v1/, Stripe-Account and Stripe-Context naming different accounts are not refused; Stripe-Account wins",
             Tag::Assumed("G.1 saw no error, and did not read which account was served"),
         ),
         claim(
@@ -557,12 +557,37 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.scope",
-            "Stripe-Context takes an account ID or the path form <platform>/<account> its events'              context shows; the platform's own ID is the platform's scope",
+            "Stripe-Context takes an account ID or the path form <platform>/<account> its events' context shows",
             Tag::Assumed("the path form is D.6's context; sending it was not observed"),
         ),
         claim(
             "rest.scope",
-            "an unknown or disconnected account in the header is an error of type api_error,              code account_invalid, on every path, events included",
+            "Stripe-Account takes an account ID only: the path form in it is account_invalid",
+            Tag::Assumed("Stripe defines the path form for Stripe-Context; not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "a path form whose platform part is not this platform is account_invalid",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "the platform's own ID in either header (or as the path form's account) selects the platform's scope",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "the header names are case-insensitive",
+            Tag::Assumed("HTTP header names are; not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "a scope header given twice is read as its values joined by \", \" (RFC 9110's combined value), which names no account: account_invalid",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "an unknown or disconnected account in the header is an error of type api_error, code account_invalid, on every path, events included",
             Tag::Calibrated("G.2"),
         ),
         claim(
@@ -572,28 +597,45 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.scope",
-            "the scope is judged after the method, the key and Stripe-Version, and before the              path: a bad version wins over a bad scope, a bad scope over an unknown path",
+            "the scope is judged after the method, the key and Stripe-Version, and before the path: a bad version wins over a bad scope, a bad scope over an unknown path",
             Tag::Assumed("not observed"),
         ),
         claim(
             "rest.scope",
-            "GET /v1/accounts under a scope header is refused",
+            "an account disconnected after the scope was judged and before the request read the world (a wall clock's catch-up) is account_invalid, never its data",
+            Tag::Assumed("the mock's own consistency; not a Stripe observation"),
+        ),
+        claim(
+            "rest.scope",
+            "GET /v1/accounts under a scope header is refused with \"You cannot access the connected accounts of your platform's connected accounts\"",
             Tag::Calibrated("G.3"),
         ),
         claim(
             "rest.scope",
-            "the refusal is a 400 \"Accounts endpoints must be called by the platform.\", and so              is GET /v1/accounts/{id} under a scope header",
-            Tag::Assumed("G.3 read the list only, and not its status or message"),
+            "that refusal is a 400",
+            Tag::Assumed("G.3 did not read the status"),
         ),
         claim(
             "rest.scope",
-            "GET /v1/webhook_endpoints in a connected scope is an error",
+            "GET /v1/accounts/{id} under a scope header is the same 400 and message",
+            Tag::Assumed("G.3 read the list only"),
+        ),
+        claim(
+            "rest.scope",
+            "every path under /v1/accounts/ is that 400 under a scope header, before the path is judged: /v1/accounts/x/anything is a 400, not a 404",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "GET /v1/webhook_endpoints in a connected scope is refused as not permitted",
             Tag::Calibrated("G.3"),
         ),
         claim(
             "rest.scope",
-            "that error is a 400, and GET /v2/core/event_destinations in a connected scope is              one too",
-            Tag::Assumed("G.3 did not read the status, nor try the v2 destinations"),
+            "that refusal is a 400 whose message (beyond \"not permitted\") is the mock's, and GET /v2/core/event_destinations in a connected scope is one too",
+            Tag::Assumed(
+                "G.3 recorded \"not permitted\" only, not the status nor the whole message, and did not try the v2 destinations",
+            ),
         ),
         claim(
             "rest.accounts",
@@ -602,7 +644,7 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.accounts",
-            "the platform's own account is a Standard account with the platform's ID, created at              the clock's start",
+            "the platform's own account is a Standard account with the platform's ID, created at the clock's start",
             Tag::Assumed("the platform's account fields were not compared"),
         ),
         claim(
@@ -612,8 +654,15 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.accounts",
-            "a disconnected account is gone from /v1/accounts, and its retrieve is account_invalid",
+            "a disconnected account's retrieve is account_invalid",
             Tag::Calibrated("I.5"),
+        ),
+        claim(
+            "rest.accounts",
+            "a disconnected account is gone from /v1/accounts",
+            Tag::Assumed(
+                "I.5 saw a closed v2 account absent from /v1/accounts; for a removed v1 account it read only the retrieve and the events",
+            ),
         ),
         claim(
             "rest.accounts",
@@ -622,19 +671,19 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.accounts",
-            "an account renders with a Standard controller (type application, is_controller,              fees.payer account, losses.payments stripe, requirement_collection stripe, full              dashboard) and an external_accounts list",
+            "an account renders with a Standard controller (type application, is_controller, fees.payer account, losses.payments stripe, requirement_collection stripe, full dashboard) and an external_accounts list",
             Tag::Calibrated("J.4"),
         ),
         claim(
             "rest.accounts",
             "an account has no company, individual or groups",
             Tag::Assumed(
-                "M.1 saw Stripe return company and individual for an account; the mock has no                  business_type to fill them from",
+                "M.1 saw Stripe return company and individual for an account; the mock has no business_type to fill them from",
             ),
         ),
         claim(
             "events.scope",
-            "a connected account's snapshot event carries account (its ID) and context              <platform>/<account>",
+            "a connected account's snapshot event carries account (its ID) and context <platform>/<account>",
             Tag::Calibrated("D.6"),
         ),
         claim(
@@ -654,12 +703,12 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "events.scope",
-            "a disconnected account's events can no longer be read (account_invalid), and none              is created in its scope after the disconnect",
+            "a disconnected account's events can no longer be read (account_invalid), and none is created in its scope after the disconnect",
             Tag::Calibrated("E.7"),
         ),
         claim(
             "events.scope",
-            "an account's events from before its disconnect, account.application.deauthorized              included, are still delivered after it",
+            "an account's events from before its disconnect, account.application.deauthorized included, are still delivered after it",
             Tag::Assumed("J.2 saw deauthorized delivered; later retries were not observed"),
         ),
         claim(
@@ -863,6 +912,13 @@ fn webhook_claims() -> Vec<Claim> {
             "an event destination's events_from says self and other_accounts",
             Tag::Calibrated("F.2"),
         ),
+        claim(
+            "webhooks.view",
+            "the v1 webhook_endpoint shape has no field for connect: a snapshot destination's connect = true shows nowhere in /v1/webhook_endpoints",
+            Tag::Assumed(
+                "the spec's webhook_endpoint has no such field; Stripe's view of a Connect endpoint was not read",
+            ),
+        ),
     ]
 }
 
@@ -887,6 +943,23 @@ mod tests {
                 assert!(
                     record.contains(&format!("| {row} |")),
                     "{} / {}: no calibration row {row}",
+                    c.area,
+                    c.what
+                );
+            }
+        }
+    }
+
+    /// A lost `\` line continuation leaves a run of spaces in a claim: none in either
+    /// crate's list.
+    #[test]
+    fn no_claim_text_has_two_spaces_in_a_row() {
+        for c in claims().into_iter().chain(ductkit_stripe_world::claims()) {
+            let (Tag::Calibrated(note) | Tag::Documented(note) | Tag::Assumed(note)) = c.tag;
+            for text in [c.area, c.what, note] {
+                assert!(
+                    !text.contains("  "),
+                    "{} / {}: two spaces in a row in {text:?}",
                     c.area,
                     c.what
                 );

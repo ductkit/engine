@@ -257,11 +257,12 @@ async fn either_header_selects_the_scope_on_v1() {
     let b = m.connect_account();
     let cus = customer_in(&m, &a, "In A");
     let url = format!("/v1/customers/{cus}");
+    let a_path = path(&m, &a);
     for headers in [
         vec![("Stripe-Account", a.as_str())],
         vec![("Stripe-Context", a.as_str())],
         // The path form a connected event's context carries.
-        vec![("Stripe-Context", path(&m, &a).leak() as &str)],
+        vec![("Stripe-Context", a_path.as_str())],
         // Both, the same.
         vec![
             ("Stripe-Account", a.as_str()),
@@ -302,6 +303,102 @@ async fn either_header_selects_the_scope_on_v1() {
         .await;
         assert_eq!(r.status(), 200, "{h}");
     }
+    assert_valid(&m);
+}
+
+/// The header edge cases (all assumed): the path form in `Stripe-Account`, a foreign
+/// platform in the path form, the platform's own ID, the header name's case, and a header
+/// given twice.
+#[tokio::test]
+async fn header_edge_cases() {
+    let m = mock(config()).await;
+    let a = m.connect_account();
+    let cus = customer_in(&m, &a, "In A");
+    let mine = customer_in(&m, &m.platform(), "Platform's");
+    let platform = m.platform();
+    let in_a = format!("/v1/customers/{cus}");
+    let in_platform = format!("/v1/customers/{mine}");
+    let a_path = path(&m, &a);
+    let foreign = format!("acct_1111111111111111/{}", a.as_str());
+    let platform_path = format!("{0}/{0}", platform.as_str());
+
+    // The path form is Stripe-Context's: in Stripe-Account it is account_invalid.
+    let r = get_with(&m, &in_a, &[("Stripe-Account", a_path.as_str())]).await;
+    let status = r.status().as_u16();
+    assert_account_invalid(status, &json(r).await, &a_path);
+    let r = get_with(&m, &in_a, &[("Stripe-Context", a_path.as_str())]).await;
+    assert_eq!(r.status(), 200);
+    // On /v2/ too.
+    let thin = thin_events(&m, &[("Stripe-Context", a_path.as_str())]).await;
+    assert_eq!(thin.len(), 1);
+
+    // A path form naming another platform is account_invalid, on both versions.
+    let r = get_with(&m, &in_a, &[("Stripe-Context", foreign.as_str())]).await;
+    let status = r.status().as_u16();
+    assert_account_invalid(status, &json(r).await, &foreign);
+    let r = get_with(
+        &m,
+        "/v2/core/events",
+        &[("Stripe-Context", foreign.as_str())],
+    )
+    .await;
+    let status = r.status().as_u16();
+    assert_account_invalid_v2(status, &json(r).await, &foreign);
+
+    // The platform's own ID, bare or as the path form's account, is the platform's scope.
+    for (h, v) in [
+        ("Stripe-Account", platform.as_str()),
+        ("Stripe-Context", platform.as_str()),
+        ("Stripe-Context", platform_path.as_str()),
+    ] {
+        let r = get_with(&m, &in_platform, &[(h, v)]).await;
+        assert_eq!(r.status(), 200, "{h}: {v}");
+        let r = get_with(&m, &in_a, &[(h, v)]).await;
+        assert_eq!(r.status(), 404, "{h}: {v}");
+    }
+    assert_eq!(
+        thin_events(&m, &[("Stripe-Context", platform.as_str())]).await,
+        thin_events(&m, &[]).await
+    );
+
+    // Header names are case-insensitive.
+    for h in [
+        "stripe-account",
+        "STRIPE-ACCOUNT",
+        "stripe-context",
+        "STRIPE-CONTEXT",
+    ] {
+        let r = get_with(&m, &in_a, &[(h, a.as_str())]).await;
+        assert_eq!(r.status(), 200, "{h}");
+    }
+    assert_eq!(
+        thin_events(&m, &[("stripe-context", a.as_str())]).await,
+        thin_events(&m, &[("Stripe-Context", a.as_str())]).await
+    );
+
+    // A header given twice is its values joined by ", ", which names no account, even
+    // when both name the same one.
+    for (h, p) in [
+        ("Stripe-Account", in_a.as_str()),
+        ("Stripe-Context", in_a.as_str()),
+    ] {
+        let r = get_with(&m, p, &[(h, a.as_str()), (h, a.as_str())]).await;
+        let status = r.status().as_u16();
+        let joined = format!("{0}, {0}", a.as_str());
+        assert_account_invalid(status, &json(r).await, &joined);
+    }
+    let r = get_with(
+        &m,
+        "/v2/core/events",
+        &[
+            ("Stripe-Context", a.as_str()),
+            ("Stripe-Context", platform.as_str()),
+        ],
+    )
+    .await;
+    let status = r.status().as_u16();
+    let joined = format!("{}, {}", a.as_str(), platform.as_str());
+    assert_account_invalid_v2(status, &json(r).await, &joined);
     assert_valid(&m);
 }
 
@@ -415,10 +512,14 @@ async fn accounts_endpoints_refuse_scope_headers() {
     let m = mock(config()).await;
     let a = m.connect_account();
     let b = m.connect_account();
+    // The list's refusal and message are G.3's; the 400, and the same for the retrieve and
+    // for any path under /v1/accounts/ (judged before the path: a 400, not a 404), are
+    // assumed.
     for p in [
         "/v1/accounts".to_string(),
         format!("/v1/accounts/{}", b.as_str()),
         format!("/v1/accounts/{}", a.as_str()),
+        "/v1/accounts/x/anything".to_string(),
     ] {
         for h in ["Stripe-Account", "Stripe-Context"] {
             let r = get_with(&m, &p, &[(h, a.as_str())]).await;
@@ -428,10 +529,12 @@ async fn accounts_endpoints_refuse_scope_headers() {
             assert_eq!(e["type"], "invalid_request_error");
             assert_eq!(
                 e["message"],
-                "Accounts endpoints must be called by the platform."
+                "You cannot access the connected accounts of your platform's connected accounts"
             );
         }
     }
+    // Without a header the same unknown path is a 404.
+    assert_eq!(get(&m, "/v1/accounts/x/anything").await.status(), 404);
     // The platform lists and retrieves them.
     let listed = page_all(&m, "/v1/accounts").await;
     assert_eq!(ids(&listed), [b.as_str(), a.as_str()]);
@@ -453,21 +556,20 @@ async fn accounts_endpoints_refuse_scope_headers() {
     let status = r.status().as_u16();
     assert_account_invalid(status, &json(r).await, "acct_0000000000000000");
 
-    // Webhook endpoints and event destinations are the platform's.
-    let r = get_with(
-        &m,
-        "/v1/webhook_endpoints",
-        &[("Stripe-Account", b.as_str())],
-    )
-    .await;
-    assert_eq!(r.status(), 400);
-    let r = get_with(
-        &m,
-        "/v2/core/event_destinations",
-        &[("Stripe-Context", b.as_str())],
-    )
-    .await;
-    assert_eq!(r.status(), 400);
+    // Webhook endpoints and event destinations are the platform's: G.3 saw the v1 list
+    // refused as "not permitted"; the 400 and the rest of the message are assumed.
+    for (p, h) in [
+        ("/v1/webhook_endpoints", "Stripe-Account"),
+        ("/v1/webhook_endpoints/we_x", "Stripe-Account"),
+        ("/v2/core/event_destinations", "Stripe-Context"),
+        ("/v2/core/event_destinations/ed_x", "Stripe-Context"),
+    ] {
+        let r = get_with(&m, p, &[(h, b.as_str())]).await;
+        assert_eq!(r.status(), 400, "{p}");
+        let body = json(r).await;
+        let message = error_of(&body)["message"].as_str().unwrap().to_string();
+        assert!(message.contains("not permitted"), "{p}: {message}");
+    }
     assert_valid(&m);
 }
 
@@ -724,13 +826,43 @@ async fn destination_views_show_connected_events_from() {
         &["@self", "@accounts"],
     ))
     .unwrap();
+    m.add_destination(snapshot("s", "http://127.0.0.1:9/s".into(), true))
+        .unwrap();
     let list = page_all(&m, "/v2/core/event_destinations").await;
-    let r = json(get(&m, "/v2/core/event_destinations").await).await;
-    assert_eq!(list.len(), 1, "{r}");
+    assert_eq!(list.len(), 1);
     assert_eq!(
         list[0]["events_from"],
         serde_json::json!(["self", "other_accounts"])
     );
+    // The v1 webhook_endpoint has no field for connect: the view shows nothing of it,
+    // and is the same as for a destination without connect.
+    let endpoints = page_all(&m, "/v1/webhook_endpoints").await;
+    assert_eq!(endpoints.len(), 1);
+    let keys: BTreeSet<&str> = endpoints[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        keys.iter()
+            .all(|k| !k.contains("connect") && !k.contains("account")),
+        "{keys:?}"
+    );
+    let plain = mock(config()).await;
+    plain
+        .add_destination(snapshot("s", "http://127.0.0.1:9/s".into(), false))
+        .unwrap();
+    let mut theirs = page_all(&plain, "/v1/webhook_endpoints").await.remove(0);
+    let mut ours = endpoints[0].clone();
+    for e in [&mut theirs, &mut ours] {
+        let e = e.as_object_mut().unwrap();
+        e.remove("id");
+        e.remove("created");
+    }
+    assert_eq!(ours, theirs);
+    assert_valid(&m);
+    assert_valid(&plain);
 }
 
 /// Three accounts at the start, more connecting, some disconnecting: one seed gives one
@@ -910,16 +1042,38 @@ async fn nothing_leaks_across_scopes() {
 
     let accounts: Vec<AccountId> = m.accounts().into_iter().map(|a| a.id).collect();
     assert_eq!(accounts.len(), 4);
-    // Every ID, by scope: objects (the accounts themselves aside: they are the platform's
-    // objects and their IDs name the scopes) and events.
+    let platform = m.platform();
     let state = m.state(ApiVersion::Endive);
-    let mut owner: BTreeMap<String, AccountId> = BTreeMap::new();
-    for k in state.keys() {
-        if k.ty == ObjectType::Account {
-            continue;
+    // Every scope made objects of the generator's main lanes, so no check below is vacuous.
+    for scope in &accounts {
+        for ty in [
+            ObjectType::Customer,
+            ObjectType::Product,
+            ObjectType::Price,
+            ObjectType::PaymentIntent,
+            ObjectType::Invoice,
+            ObjectType::Subscription,
+        ] {
+            assert!(
+                state.keys().any(|k| &k.scope == scope && k.ty == ty),
+                "{scope:?} has no {ty:?}"
+            );
         }
-        if let Some(prev) = owner.insert(k.id.clone(), k.scope.clone()) {
-            assert_eq!(prev, k.scope, "{} is in two scopes", k.id);
+    }
+
+    // Who owns each ID. An object's ID is its scope's; an account's ID is its own scope's
+    // (the platform holds the account objects, but the ID names the account), and the
+    // platform's ID is the platform's. Events' IDs are their scope's.
+    let mut owner: BTreeMap<String, AccountId> = BTreeMap::new();
+    owner.insert(platform.as_str().to_string(), platform.clone());
+    for k in state.keys() {
+        let own = if k.ty == ObjectType::Account {
+            AccountId::parse(&k.id).unwrap()
+        } else {
+            k.scope.clone()
+        };
+        if let Some(prev) = owner.insert(k.id.clone(), own.clone()) {
+            assert_eq!(prev, own, "{} is in two scopes", k.id);
         }
     }
     for e in m.event_timeline() {
@@ -930,113 +1084,299 @@ async fn nothing_leaks_across_scopes() {
             );
         }
     }
-    for scope in &accounts {
-        assert!(owner.values().any(|s| s == scope), "{scope:?} has nothing");
-    }
-    // The IDs in a body that belong to another scope.
+    // The IDs in a body that belong to another scope than `scope`. A string is split at `/`
+    // (a context path, a URL), so an ID inside one counts. The only places another
+    // scope's ID may appear:
+    // - an account's ID in its own scope's bodies (its events' `account` and `context`,
+    //   `/v1/account`): it is that scope's own;
+    // - the platform's ID in a connected scope's `context`, as `<platform>/<account>`;
+    // - in the platform's scope, an account object (the platform's account objects:
+    //   `/v1/accounts`, events about accounts) may name its own account.
     let foreign = |body: &Value, scope: &AccountId| -> Vec<String> {
+        let context = format!("{}/{}", platform.as_str(), scope.as_str());
         let mut found = Vec::new();
-        let mut stack = vec![body];
-        while let Some(v) = stack.pop() {
+        let mut stack: Vec<(&str, &Value, Option<&str>)> = vec![("", body, None)];
+        while let Some((key, v, account_object)) = stack.pop() {
             match v {
                 Value::String(s) => {
-                    if owner.get(s).is_some_and(|o| o != scope) {
-                        found.push(s.clone());
+                    if key == "context" && scope != &platform && *s == context {
+                        continue;
+                    }
+                    for part in s.split('/') {
+                        let other = owner.get(part).is_some_and(|o| o != scope);
+                        if other && account_object != Some(part) {
+                            found.push(s.clone());
+                        }
                     }
                 }
-                Value::Array(a) => stack.extend(a),
-                Value::Object(o) => stack.extend(o.values()),
+                Value::Array(a) => stack.extend(a.iter().map(|x| (key, x, account_object))),
+                Value::Object(o) => {
+                    let account_object = match (o.get("object"), o.get("id")) {
+                        (Some(Value::String(obj)), Some(Value::String(id)))
+                            if obj == "account" && scope == &platform =>
+                        {
+                            Some(id.as_str())
+                        }
+                        _ => account_object,
+                    };
+                    stack.extend(o.iter().map(|(k, x)| (k.as_str(), x, account_object)));
+                }
                 _ => {}
             }
         }
         found
     };
+    let headers_of = |scope: &AccountId| -> Vec<(&'static str, String)> {
+        if scope == &platform {
+            vec![]
+        } else {
+            vec![("Stripe-Account", scope.as_str().to_string())]
+        }
+    };
+    let context_of = |scope: &AccountId| -> Vec<(&'static str, String)> {
+        if scope == &platform {
+            vec![]
+        } else {
+            vec![("Stripe-Context", scope.as_str().to_string())]
+        }
+    };
 
-    // Each list, and the same with the links to other objects expanded.
-    let lists: [(&str, &[&str]); 11] = [
-        ("/v1/customers", &[]),
-        ("/v1/products", &[]),
-        ("/v1/prices", &["data.product"]),
+    // Every list of a type (`subscription_items` needs a subscription: the scope's first),
+    // with the links to other objects expanded: each item and each expanded object is the
+    // scope's.
+    let lists: [(&str, ObjectType, &[&str]); 14] = [
+        ("/v1/customers", ObjectType::Customer, &[]),
+        ("/v1/products", ObjectType::Product, &[]),
+        ("/v1/prices", ObjectType::Price, &["data.product"]),
         (
             "/v1/subscriptions?status=all",
+            ObjectType::Subscription,
             &[
                 "data.customer",
                 "data.latest_invoice",
                 "data.default_payment_method",
             ],
         ),
-        ("/v1/invoices", &["data.customer", "data.subscription"]),
-        ("/v1/invoiceitems", &["data.customer", "data.invoice"]),
         (
-            "/v1/payment_intents",
-            &["data.customer", "data.payment_method"],
+            "/v1/subscription_items?subscription={sub}",
+            ObjectType::SubscriptionItem,
+            &[],
         ),
-        ("/v1/charges", &["data.customer", "data.payment_intent"]),
-        ("/v1/refunds", &["data.charge", "data.payment_intent"]),
         (
-            "/v1/checkout/sessions",
+            "/v1/invoices",
+            ObjectType::Invoice,
             &["data.customer", "data.subscription"],
         ),
-        ("/v1/events", &[]),
+        (
+            "/v1/invoiceitems",
+            ObjectType::InvoiceItem,
+            &["data.customer", "data.invoice"],
+        ),
+        ("/v1/invoice_payments", ObjectType::InvoicePayment, &[]),
+        (
+            "/v1/payment_intents",
+            ObjectType::PaymentIntent,
+            &["data.customer", "data.payment_method"],
+        ),
+        ("/v1/payment_methods", ObjectType::PaymentMethod, &[]),
+        (
+            "/v1/charges",
+            ObjectType::Charge,
+            &["data.customer", "data.payment_intent"],
+        ),
+        (
+            "/v1/refunds",
+            ObjectType::Refund,
+            &["data.charge", "data.payment_intent"],
+        ),
+        (
+            "/v1/checkout/sessions",
+            ObjectType::CheckoutSession,
+            &["data.customer", "data.subscription"],
+        ),
+        ("/v1/accounts", ObjectType::Account, &[]),
     ];
+    let mut events_of: BTreeMap<&AccountId, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut tokens_of: BTreeMap<&AccountId, String> = BTreeMap::new();
     for scope in &accounts {
-        let headers: Vec<(&str, &str)> = if scope == &m.platform() {
-            vec![]
-        } else {
-            vec![("Stripe-Account", scope.as_str())]
-        };
-        let mut seen = 0;
-        for (list, expand) in lists {
-            let items = page_all_with(&m, list, &headers).await;
-            for item in &items {
-                let id = item["id"].as_str().unwrap();
-                assert_eq!(owner.get(id), Some(scope), "{list}: {id}");
-                assert_eq!(foreign(item, scope), Vec::<String>::new(), "{list}: {id}");
-            }
-            seen += items.len();
-            if expand.is_empty() {
+        let h = headers_of(scope);
+        let hs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let first_sub = state
+            .keys()
+            .find(|k| &k.scope == scope && k.ty == ObjectType::Subscription)
+            .unwrap()
+            .id
+            .clone();
+        for (list, ty, expand) in lists {
+            // The accounts are the platform's to list; a connected scope's refusal is
+            // `accounts_endpoints_refuse_scope_headers`'.
+            if ty == ObjectType::Account && scope != &platform {
                 continue;
             }
-            let sep = if list.contains('?') { '&' } else { '?' };
-            let paths: Vec<String> = expand.iter().map(|e| format!("expand[]={e}")).collect();
-            let url = format!("{list}{sep}{}&limit=100", paths.join("&"));
-            let r = get_with(&m, &url, &headers).await;
-            assert_eq!(r.status(), 200, "{url}");
-            let body = json(r).await;
-            assert_eq!(foreign(&body, scope), Vec::<String>::new(), "{url}");
-        }
-        assert!(seen > 0, "{scope:?} lists nothing");
-        let thin = thin_events(
-            &m,
-            &[(
-                "Stripe-Context",
-                if scope == &m.platform() {
-                    ""
+            let list = list.replace("{sub}", &first_sub);
+            let items = page_all_with(&m, &list, &hs).await;
+            for item in &items {
+                let id = item["id"].as_str().unwrap();
+                let own = if ty == ObjectType::Account {
+                    owner.get(id).is_some_and(|o| o != &platform)
                 } else {
-                    scope.as_str()
-                },
-            )],
-        )
-        .await;
-        for ev in &thin {
-            assert_eq!(owner.get(ev["id"].as_str().unwrap()), Some(scope));
-            assert_eq!(foreign(ev, scope), Vec::<String>::new());
+                    owner.get(id) == Some(scope)
+                };
+                assert!(own, "{list} in {scope:?}: {id}");
+                assert_eq!(foreign(item, scope), Vec::<String>::new(), "{list}: {id}");
+            }
+            if !expand.is_empty() {
+                let sep = if list.contains('?') { '&' } else { '?' };
+                let paths: Vec<String> = expand.iter().map(|e| format!("expand[]={e}")).collect();
+                let url = format!("{list}{sep}{}&limit=100", paths.join("&"));
+                let r = get_with(&m, &url, &hs).await;
+                assert_eq!(r.status(), 200, "{url}");
+                let body = json(r).await;
+                assert_eq!(foreign(&body, scope), Vec::<String>::new(), "{url}");
+            }
         }
-        // No other scope's object is retrievable here.
-        let customer_of_another = state
-            .keys()
-            .find(|k| k.ty == ObjectType::Customer && &k.scope != scope)
-            .unwrap();
-        let r = get_with(
-            &m,
-            &format!("/v1/customers/{}", customer_of_another.id),
-            &headers,
-        )
-        .await;
-        assert_eq!(r.status(), 404);
+        let snapshot = page_all_with(&m, "/v1/events", &hs).await;
+        for ev in &snapshot {
+            assert_eq!(owner.get(ev["id"].as_str().unwrap()), Some(scope), "{ev}");
+            assert_eq!(foreign(ev, scope), Vec::<String>::new(), "{ev}");
+        }
+        let c = context_of(scope);
+        let cs: Vec<(&str, &str)> = c.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let thin = thin_events(&m, &cs).await;
+        for ev in &thin {
+            assert_eq!(owner.get(ev["id"].as_str().unwrap()), Some(scope), "{ev}");
+            assert_eq!(foreign(ev, scope), Vec::<String>::new(), "{ev}");
+        }
+        assert!(!snapshot.is_empty() && thin.len() > 1, "{scope:?}");
+        events_of.insert(scope, (ids(&snapshot), ids(&thin)));
+        let r = get_with(&m, "/v2/core/events?limit=1", &cs).await;
+        let page = json(r).await;
+        let next = page["next_page_url"].as_str().expect("a second page");
+        tokens_of.insert(scope, next.to_string());
     }
 
-    // Webhook bodies: each names one scope's IDs.
+    // Every way to name another scope's object or event, from each scope. The expected
+    // answers are those of an ID this scope does not have:
+    // - a retrieve: 404 resource_missing, "No such <object>: '<id>'", param id (T.6);
+    // - starting_after / ending_before: 404 resource_missing, param the cursor (E.3, H.4);
+    // - a sub-list's parent: 404 resource_missing, param the parent's object, and
+    //   subscription_items' subscription: param subscription (T.8);
+    // - /v1/events/{id} and its cursors: 404 resource_missing (E.5);
+    // - /v2/core/events/{id}: 404 not_found (G.5);
+    // - another scope's /v2 page URL: 400 invalid_fields on page, as any token naming no
+    //   listed event (T.7).
+    let missing = |body: &Value, id: &str, param: &str, what: &str| {
+        let e = error_of(body);
+        assert_eq!(e["type"], "invalid_request_error", "{what}: {body}");
+        assert_eq!(e["code"], "resource_missing", "{what}: {body}");
+        assert_eq!(e["param"], param, "{what}: {body}");
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(": '{id}'")),
+            "{what}: {body}"
+        );
+    };
+    for scope in &accounts {
+        let h = headers_of(scope);
+        let hs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let c = context_of(scope);
+        let cs: Vec<(&str, &str)> = c.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let first_sub = state
+            .keys()
+            .find(|k| &k.scope == scope && k.ty == ObjectType::Subscription)
+            .unwrap()
+            .id
+            .clone();
+        let of_another = |ty: ObjectType| -> String {
+            state
+                .keys()
+                .find(|k| k.ty == ty && &k.scope != scope)
+                .unwrap_or_else(|| panic!("no {ty:?} outside {scope:?}"))
+                .id
+                .clone()
+        };
+        for (list, ty, _) in lists {
+            if ty == ObjectType::Account {
+                continue;
+            }
+            let theirs = of_another(ty);
+            let object = list
+                .trim_start_matches("/v1/")
+                .split('?')
+                .next()
+                .unwrap()
+                .to_string();
+            let retrieve = format!("/v1/{object}/{theirs}");
+            let r = get_with(&m, &retrieve, &hs).await;
+            assert_eq!(r.status(), 404, "{retrieve} in {scope:?}");
+            missing(&json(r).await, &theirs, "id", &retrieve);
+            let list = list.replace("{sub}", &first_sub);
+            let sep = if list.contains('?') { '&' } else { '?' };
+            for cursor in ["starting_after", "ending_before"] {
+                let url = format!("{list}{sep}{cursor}={theirs}");
+                let r = get_with(&m, &url, &hs).await;
+                assert_eq!(r.status(), 404, "{url} in {scope:?}");
+                missing(&json(r).await, &theirs, cursor, &url);
+            }
+        }
+        for (path, parent, param) in [
+            ("/v1/invoices/{}/lines", ObjectType::Invoice, "invoice"),
+            (
+                "/v1/customers/{}/payment_methods",
+                ObjectType::Customer,
+                "customer",
+            ),
+            ("/v1/charges/{}/refunds", ObjectType::Charge, "charge"),
+            (
+                "/v1/subscription_items?subscription={}",
+                ObjectType::Subscription,
+                "subscription",
+            ),
+        ] {
+            let theirs = of_another(parent);
+            let url = path.replace("{}", &theirs);
+            let r = get_with(&m, &url, &hs).await;
+            assert_eq!(r.status(), 404, "{url} in {scope:?}");
+            missing(&json(r).await, &theirs, param, &url);
+        }
+        for (other, (snapshot, thin)) in &events_of {
+            if *other == scope {
+                continue;
+            }
+            let evt = &snapshot[0];
+            let url = format!("/v1/events/{evt}");
+            let r = get_with(&m, &url, &hs).await;
+            assert_eq!(r.status(), 404, "{url} in {scope:?}");
+            missing(&json(r).await, evt, "id", &url);
+            for cursor in ["starting_after", "ending_before"] {
+                let url = format!("/v1/events?{cursor}={evt}");
+                let r = get_with(&m, &url, &hs).await;
+                assert_eq!(r.status(), 404, "{url} in {scope:?}");
+                missing(&json(r).await, evt, cursor, &url);
+            }
+            let thin_id = &thin[0];
+            let url = format!("/v2/core/events/{thin_id}");
+            let r = get_with(&m, &url, &cs).await;
+            assert_eq!(r.status(), 404, "{url} in {scope:?}");
+            let body = json(r).await;
+            assert_eq!(error_of(&body)["code"], "not_found", "{body}");
+            let token = &tokens_of[other];
+            let r = get_with(&m, token, &cs).await;
+            assert_eq!(r.status(), 400, "{token} in {scope:?}");
+            let body = json(r).await;
+            assert_eq!(error_of(&body)["code"], "invalid_fields", "{body}");
+            assert_eq!(
+                error_of(&body)["invalid_fields"][0]["field"],
+                "page",
+                "{body}"
+            );
+        }
+    }
+
+    // Webhook bodies: each names one scope's IDs. A snapshot delivery's scope is its
+    // `account`; a thin one's, its bare-ID `context`.
     m.step(Duration::from_secs(60)).await.unwrap();
     let got = rx.requests();
     assert!(got.len() > 100, "{} webhooks", got.len());
@@ -1045,7 +1385,7 @@ async fn nothing_leaks_across_scopes() {
         let scope = match (body.get("account"), body["context"].as_str()) {
             (Some(Value::String(a)), _) => AccountId::parse(a).unwrap(),
             (_, Some(c)) => AccountId::parse(c).unwrap(),
-            _ => m.platform(),
+            _ => platform.clone(),
         };
         assert_eq!(foreign(&body, &scope), Vec::<String>::new(), "{body}");
     }

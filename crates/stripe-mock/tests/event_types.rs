@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use common::{Receiver, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
-    AccountId, ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
-    PayloadFormat, Rates, SimTime, thin_event_types,
+    AccountId, ApiVersion, Config, DestinationConfig, EventInfo, Flow, InvoiceOutcome, MockStripe,
+    ObjectType, PayloadFormat, Rates, SimTime, thin_event_types,
 };
 use ductkit_stripe_world::{
     CheckoutMode, CustomerChange, Interval, REGISTRY, Recurring, flow_decls,
@@ -555,17 +555,20 @@ async fn every_declared_event_type_is_served_and_delivered() {
     );
     let got = rx.requests();
     let twins: BTreeSet<String> = thin_event_types().into_iter().collect();
-    for ty in &declared {
-        // The first version that has the subjects' type: before it, the event is not
-        // delivered to a destination pinned to that version (an invoice payment's, before
-        // dahlia). `/v1/events` renders at the account's version, whatever the request's.
-        let since = timeline
+    // The first version that has the subjects' type: before it, the event is not delivered
+    // to a destination pinned to that version (an invoice payment's, before dahlia).
+    // `/v1/events` renders at the account's version, whatever the request's.
+    let since_of = |ty: &str| {
+        timeline
             .iter()
-            .filter(|e| e.ty == *ty)
+            .filter(|e| e.ty == ty)
             .filter_map(|e| e.object.as_ref())
             .map(|k| REGISTRY.iter().find(|d| d.ty == k.ty).unwrap().since)
             .max()
-            .unwrap_or(ApiVersion::Acacia);
+            .unwrap_or(ApiVersion::Acacia)
+    };
+    for ty in &declared {
+        let since = since_of(ty);
         for v in ApiVersion::ALL.into_iter().filter(|v| *v < since) {
             assert!(
                 !got.iter()
@@ -661,45 +664,119 @@ async fn every_declared_event_type_is_served_and_delivered() {
             );
         }
     }
-    // The connected account's events: listed under its scope on both APIs, and delivered
-    // with its ID, every type it emitted.
-    let acct_types: BTreeSet<&str> = timeline
-        .iter()
-        .filter(|e| e.scope == acct)
-        .map(|e| e.ty.as_str())
-        .collect();
+    // The connected account's events, every type it emitted, on every surface:
+    // - `/v1/events` and `/v1/events/{id}` under its scope, at every `Stripe-Version`, each
+    //   with `account` its ID and `context` the path form (D.6);
+    // - `/v2/core/events` and `/v2/core/events/{id}` under `Stripe-Context`, `context` the
+    //   path form when listed;
+    // - a snapshot delivery at each version's `connect: true` destination (acacia,
+    //   dahlia, endive) of every type the version has, with `account`, and `context` at
+    //   the versions whose event has it;
+    // - the thin delivery from `@accounts`, `context` the bare ID (F.1).
+    let acct_events: Vec<&EventInfo> = timeline.iter().filter(|e| e.scope == acct).collect();
+    let acct_types: BTreeSet<&str> = acct_events.iter().map(|e| e.ty.as_str()).collect();
     assert!(acct_types.len() > 10, "{acct_types:?}");
-    let listed: BTreeSet<String> = page_all_in(&m, "/v1/events", &connected.headers())
-        .await
+    let acct_path = format!("{}/{}", m.platform().as_str(), acct.as_str());
+    let snapshot_ids: BTreeSet<&str> = acct_events.iter().map(|e| e.id.as_str()).collect();
+    for v in ApiVersion::ALL {
+        let mut headers = connected.headers();
+        headers.push(("Stripe-Version", v.as_str()));
+        let listed = page_all_in(&m, "/v1/events", &headers).await;
+        let ids: BTreeSet<&str> = listed.iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, snapshot_ids, "/v1/events at {}", v.as_str());
+        for e in &listed {
+            assert_eq!(e["account"], acct.as_str(), "{e}");
+            assert_eq!(e["context"], acct_path.as_str(), "{e}");
+            let id = e["id"].as_str().unwrap();
+            let r = get_with(&m, &format!("/v1/events/{id}"), &headers).await;
+            assert_eq!(r.status(), 200, "{id} at {}", v.as_str());
+            assert_eq!(&json(r).await, e, "{id} at {}", v.as_str());
+        }
+    }
+    let context = [("Stripe-Context", acct.as_str())];
+    let thin_ids: BTreeSet<&str> = acct_events
         .iter()
-        .map(|e| {
-            assert_eq!(e["account"], acct.as_str());
-            e["type"].as_str().unwrap().to_string()
-        })
+        .filter_map(|e| e.thin_id.as_deref())
         .collect();
-    let delivered: BTreeSet<String> = got
+    let mut thin_listed = Vec::new();
+    let mut url = "/v2/core/events?limit=100".to_string();
+    loop {
+        let r = get_with(&m, &url, &context).await;
+        assert_eq!(r.status(), 200, "{url}");
+        let page = json(r).await;
+        thin_listed.extend(page["data"].as_array().unwrap().iter().cloned());
+        match page["next_page_url"].as_str() {
+            Some(next) => url = next.to_string(),
+            None => break,
+        }
+    }
+    let listed_ids: BTreeSet<&str> = thin_listed
         .iter()
-        .filter(|r| r.path == "/2026-11-18.endive")
-        .map(|r| r.json())
-        .filter(|b| b["account"] == acct.as_str())
-        .map(|b| b["type"].as_str().unwrap().to_string())
+        .map(|e| e["id"].as_str().unwrap())
         .collect();
-    let thin_delivered: BTreeSet<String> = got
+    assert_eq!(
+        listed_ids, thin_ids,
+        "/v2/core/events in the account's scope"
+    );
+    for e in &thin_listed {
+        assert_eq!(e["context"], acct_path.as_str(), "{e}");
+        let id = e["id"].as_str().unwrap();
+        let r = get_with(&m, &format!("/v2/core/events/{id}"), &context).await;
+        assert_eq!(r.status(), 200, "{id}");
+        let body = json(r).await;
+        assert_eq!(body["context"], acct_path.as_str(), "{body}");
+        assert_eq!(body["type"], e["type"], "{body}");
+    }
+    for v in ApiVersion::ALL {
+        let delivered: Vec<Value> = got
+            .iter()
+            .filter(|r| r.path == format!("/{}", v.as_str()))
+            .map(|r| r.json())
+            .filter(|b| b["account"] == acct.as_str())
+            .collect();
+        // `context` is in the event shape of the versions whose spec has it (not acacia's).
+        let has_context = v != ApiVersion::Acacia;
+        for b in &delivered {
+            if has_context {
+                assert_eq!(b["context"], acct_path.as_str(), "{b}");
+            } else {
+                assert!(b.get("context").is_none(), "{b}");
+            }
+            assert_eq!(b["api_version"], v.as_str(), "{b}");
+        }
+        let types: BTreeSet<&str> = delivered
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        for ty in acct_types.iter().filter(|ty| since_of(ty) <= v) {
+            assert!(
+                types.contains(ty),
+                "{ty} of the account not delivered at {}",
+                v.as_str()
+            );
+        }
+    }
+    let thin_delivered: Vec<Value> = got
         .iter()
         .filter(|r| r.path == "/thin")
         .map(|r| r.json())
-        .filter(|b| b["context"] == acct.as_str())
-        .map(|b| b["type"].as_str().unwrap().to_string())
+        .filter(|b| b["context"] == acct.as_str() || b["context"] == acct_path.as_str())
+        .collect();
+    for b in &thin_delivered {
+        assert_eq!(
+            b["context"],
+            acct.as_str(),
+            "a delivery's context is the bare ID: {b}"
+        );
+    }
+    let thin_types: BTreeSet<&str> = thin_delivered
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
         .collect();
     for ty in &acct_types {
-        assert!(
-            listed.contains(*ty),
-            "{ty} not listed in the account's scope"
-        );
-        assert!(delivered.contains(*ty), "{ty} of the account not delivered");
         if twins.contains(&format!("v1.{ty}")) {
             assert!(
-                thin_delivered.contains(&format!("v1.{ty}")),
+                thin_types.contains(format!("v1.{ty}").as_str()),
                 "v1.{ty} of the account not delivered"
             );
         }

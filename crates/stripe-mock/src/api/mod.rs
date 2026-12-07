@@ -209,3 +209,91 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
 async fn unrecognized(req: Request) -> Response {
     ApiError::unrecognized_url(req.method().as_str(), req.uri().path()).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use ductkit_stripe_schema::ApiVersion;
+    use ductkit_stripe_world::{ObjectType, descriptor};
+
+    use super::*;
+    use crate::Config;
+
+    /// The gate judged the scope under one lock; a handler's own lock can run a disconnect
+    /// the wall clock had due (`Shared::lock` catches the clock up) before it reads. Every
+    /// handler that reads a scope's data then answers `account_invalid`, not the data: it
+    /// judges the scope again under the lock it reads with (`Scope::resolve`).
+    ///
+    /// Wall mode cannot place a generated disconnect between the two locks on purpose (it
+    /// falls wherever real time puts it), so this runs the gate's check, makes the
+    /// disconnect the handler's catch-up would have run, and then calls each handler.
+    #[test]
+    fn a_disconnect_between_the_gate_and_the_handler_is_account_invalid() {
+        let mut config = Config::new(7, ApiVersion::Endive);
+        config.accounts.initial = 1;
+        let shared = Shared::new(&config);
+        let acct = shared.lock().world.scopes()[1].0.clone();
+        let served = |path: &str, header: &str| {
+            let req = Request::builder()
+                .uri(path)
+                .header("Authorization", format!("Bearer {}", shared.keys[0]))
+                .header(header, acct.as_str())
+                .body(Body::empty())
+                .unwrap();
+            gate::check(&shared, &req).expect("the gate passes a connected scope")
+        };
+        let v1 = served("/v1/customers", "Stripe-Account");
+        let v2 = served("/v2/core/events", "Stripe-Context");
+        let customers = descriptor(ObjectType::Customer);
+        let (owner, sub) = REGISTRY
+            .iter()
+            .find_map(|d| d.sublists.first().map(|s| (*d, s)))
+            .expect("a type has a sub-list");
+        let calls = |s: &Shared| -> Vec<(&str, Response)> {
+            vec![
+                (
+                    "list",
+                    resources::list(s, customers, v1.clone(), "/v1/customers", None),
+                ),
+                (
+                    "retrieve",
+                    resources::retrieve(s, customers, v1.clone(), "cus_x", None),
+                ),
+                (
+                    "sublist",
+                    resources::sublist(s, owner, sub, v1.clone(), "x", sub.path, None),
+                ),
+                ("account", accounts::own(s, v1.clone(), None)),
+                ("events v1", events_v1::list(s, &v1.scope, None)),
+                ("event v1", events_v1::retrieve(s, &v1.scope, "evt_x", None)),
+                ("events v2", events_v2::list(s, v2.version, &v2.scope, None)),
+                (
+                    "event v2",
+                    events_v2::retrieve(s, v2.version, &v2.scope, "evt_x", None),
+                ),
+            ]
+        };
+        // Before the disconnect, the lists and the account answer from the scope.
+        for (name, r) in calls(&shared) {
+            assert_ne!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{name} before the disconnect"
+            );
+        }
+        shared.lock().world.disconnect_account(&acct).unwrap();
+        for (name, r) in calls(&shared) {
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{name} after the disconnect"
+            );
+            let e = r
+                .extensions()
+                .get::<ApiError>()
+                .unwrap_or_else(|| panic!("{name}: the error is kept for its envelope"));
+            assert_eq!(e.code, Some("account_invalid"), "{name}");
+        }
+    }
+}

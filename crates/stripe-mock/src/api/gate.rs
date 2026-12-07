@@ -24,10 +24,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::resolve_path;
-use ductkit_stripe_world::AccountId;
 
 use crate::api::error::ApiError;
-use crate::api::scope::select;
+use crate::api::scope::{Scope, select};
 use crate::handle::Shared;
 
 /// Set on a response by a handler that renders at a version other than the request's
@@ -43,8 +42,9 @@ pub(crate) struct RenderedAt(
 pub(crate) struct Served {
     /// The API version the response is rendered at.
     pub(crate) version: ApiVersion,
-    /// The account whose objects and events the request reads.
-    pub(crate) scope: AccountId,
+    /// The scope the request names: a handler reads the world in `scope.resolve(world)`,
+    /// under its own lock.
+    pub(crate) scope: Scope,
 }
 
 pub(crate) async fn gate(
@@ -76,7 +76,7 @@ pub(crate) async fn gate(
     response
 }
 
-fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
+pub(super) fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
     if req.method() != Method::GET {
         return Err(ApiError::read_only(req.method().as_str()));
     }

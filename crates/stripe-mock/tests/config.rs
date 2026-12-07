@@ -208,8 +208,12 @@ fn validate_rejects_bad_values() {
     let mut c = base();
     c.history.scale = -1.0;
     assert_eq!(invalid_key(c), "history.scale");
+    let mut c = base();
+    c.accounts.initial = ductkit_stripe_mock::MAX_INITIAL_ACCOUNTS + 1;
+    assert_eq!(invalid_key(c), "accounts.initial");
     // Edges that are fine.
     let mut c = base();
+    c.accounts.initial = ductkit_stripe_mock::MAX_INITIAL_ACCOUNTS;
     c.rates.payment_failure_probability = 1.0;
     c.rates.create_customer = 0.0;
     c.clock.speed = ductkit_stripe_mock::MAX_SPEED;

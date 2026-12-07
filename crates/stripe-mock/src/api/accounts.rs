@@ -41,9 +41,10 @@ pub(crate) fn own(shared: &Shared, served: Served, query: Option<&str>) -> Respo
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        let platform = world.platform().clone();
-        let view = world.view(platform, served.version, world.truth_len());
-        account(&view, served.scope.as_str(), &tree)
+        served.scope.resolve(world).and_then(|scope| {
+            let view = world.view(world.platform().clone(), served.version, world.truth_len());
+            account(&view, scope.as_str(), &tree)
+        })
     };
     respond(body)
 }
@@ -57,8 +58,10 @@ pub(crate) fn retrieve(shared: &Shared, served: Served, id: &str, query: Option<
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        let view = world.view(served.scope.clone(), served.version, world.truth_len());
-        account(&view, id, &tree)
+        served.scope.resolve(world).and_then(|scope| {
+            let view = world.view(scope, served.version, world.truth_len());
+            account(&view, id, &tree)
+        })
     };
     respond(body)
 }
