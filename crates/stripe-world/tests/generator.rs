@@ -2,14 +2,15 @@ use std::time::{Duration, Instant};
 
 use std::collections::BTreeMap;
 
+use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
     Account, Charge, CheckoutSession, Customer, Invoice, InvoiceItem, InvoiceLineItem,
     InvoicePayment, PaymentIntent, PaymentMethod, Price, Product, Refund, SubStatus, Subscription,
     SubscriptionItem, state,
 };
 use ductkit_stripe_world::{
-    AccountId, AccountsConfig, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType,
-    Rates, SimTime, World, WorldConfig,
+    AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Found, HistoryConfig,
+    ObjectKey, ObjectType, Rates, SimTime, World, WorldConfig, render,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -58,6 +59,33 @@ fn signature(w: &World) -> Signature {
         .iter()
         .map(|e| (e.seq, e.at, e.key.clone(), e.version, e.kind))
         .collect()
+}
+
+/// The `Debug` of an entry's internal state, whatever its type.
+fn entry_state(e: &Entry) -> String {
+    macro_rules! first_of {
+        ($($t:ty),*) => {
+            None$(.or_else(|| state::<$t>(e).map(|x| format!("{x:?}"))))*
+        };
+    }
+    first_of!(
+        Account,
+        Charge,
+        CheckoutSession,
+        Customer,
+        Invoice,
+        InvoiceItem,
+        InvoiceLineItem,
+        InvoicePayment,
+        PaymentIntent,
+        PaymentMethod,
+        Price,
+        Product,
+        Refund,
+        Subscription,
+        SubscriptionItem
+    )
+    .unwrap_or_else(|| panic!("{:?}: no known type", e.key))
 }
 
 fn advanced(config: WorldConfig, by: Duration) -> World {
@@ -1476,8 +1504,25 @@ fn history_equals_live_stepping() {
         "history and live stepping part at entry {first_difference:?}"
     );
     assert_eq!(h.len(), l.len());
-    let names = |w: &World| -> Vec<(&'static str, String)> {
-        w.events().iter().map(|e| (e.ty, e.id.clone())).collect()
+    // Each entry's object as it was written (its internal state, cheaper to compare than
+    // a rendering per entry, which took minutes).
+    let bodies = |w: &World| -> Vec<String> {
+        w.entries(0..w.truth_len())
+            .iter()
+            .map(entry_state)
+            .collect()
     };
-    assert_eq!(names(&history), names(&live));
+    let (hb, lb) = (bodies(&history), bodies(&live));
+    let first_difference = hb.iter().zip(&lb).position(|(a, b)| a != b);
+    assert_eq!(
+        first_difference, None,
+        "history and live stepping write different objects at entry {first_difference:?}"
+    );
+    let events = |w: &World| -> Vec<(&'static str, String, SimTime)> {
+        w.events()
+            .iter()
+            .map(|e| (e.ty, e.id.clone(), e.created))
+            .collect()
+    };
+    assert_eq!(events(&history), events(&live));
 }
