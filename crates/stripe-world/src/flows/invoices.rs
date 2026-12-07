@@ -337,7 +337,7 @@ pub(crate) fn claims() -> Vec<Claim> {
             area: "create_invoice_item",
             what: "a customer's first invoice item sets its currency, announced by \
                    customer.updated",
-            tag: Tag::Assumed("T.3 saw customer.updated first; what changed was not read"),
+            tag: Tag::Calibrated("T.3"),
         },
         Claim {
             area: "one_off_invoice",
@@ -404,12 +404,12 @@ const INPAY_PAID: Announce = Announce::Events(&["invoice_payment.paid"]);
 const PI_CANCELED: Announce = Announce::Events(&["payment_intent.canceled"]);
 /// A pending item joining an invoice: no `invoiceitem.updated` exists (B.10). With the
 /// switch off, pending items do not join (spec 8.6).
-const ITEM_JOINED: Announce = Announce::Silent {
+pub(crate) const ITEM_JOINED: Announce = Announce::Silent {
     evidence: Evidence::NoEventType,
     when_off: WhenOff::ByHand,
 };
 /// `webhooks_delivered_at` set with no event (S.d).
-const DELIVERED: Announce = Announce::Silent {
+pub(crate) const DELIVERED: Announce = Announce::Silent {
     evidence: Evidence::Calibrated("S.d"),
     when_off: WhenOff::Announce("invoice.updated"),
 };

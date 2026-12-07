@@ -213,7 +213,12 @@ pub(crate) static RETRY_PAYMENT: FlowDecl = FlowDecl {
             Ev::Opt("customer.updated"),
             Ev::Opt("customer.subscription.updated"),
         ],
-        tag: Tag::Calibrated("A.7"),
+        tag: Tag::Assumed(
+            "known deviation: A.7's log lists a recovery's events in this order but for \
+             customer.updated (delinquent), which it lists first, before charge.succeeded; \
+             the mock lists it after invoice.payment_succeeded. Found in the wrap-up, not yet \
+             changed",
+        ),
         otherwise: &[
             Outcome {
                 name: "retry (declined)",
@@ -322,8 +327,22 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "start_subscription",
             what: "a subscription is created active when its first invoice is paid in the \
-                   same request, its first invoice billing_reason subscription_create",
+                   same request",
             tag: Tag::Calibrated("A.4"),
+        },
+        Claim {
+            area: "start_subscription",
+            what: "a subscription's first invoice has billing_reason subscription_create",
+            tag: Tag::Assumed("A.4 did not record billing_reason"),
+        },
+        Claim {
+            area: "start_subscription",
+            what: "when the customer has no attached card, the start step attaches one first: \
+                   payment_method.attached is listed before payment_intent.created",
+            tag: Tag::Assumed(
+                "A.4's customer had a default card, so no attach was observed; the A.15 log's \
+                 Checkout subscription listed payment_method.attached after charge.succeeded",
+            ),
         },
         Claim {
             area: "start_subscription",
@@ -379,8 +398,32 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "collect_invoice",
             what: "a declined renewal makes the customer delinquent and the subscription \
-                   past_due, and queues the first retry after retry_schedule's first entry",
+                   past_due",
             tag: Tag::Calibrated("A.6"),
+        },
+        Claim {
+            area: "collect_invoice",
+            what: "a declined renewal queues its first retry after retry_schedule's first entry",
+            tag: Tag::Assumed("spec 8.4 decides it; A.6 did not record when Stripe retries"),
+        },
+        Claim {
+            area: "collect_invoice",
+            what: "when the customer has no attached card, the collecting step attaches one: \
+                   payment_method.attached is listed after payment_intent.created when the \
+                   payment succeeds, first when it is declined",
+            tag: Tag::Assumed(
+                "A.5 and A.6 collected from customers with a card: no attach was observed in a \
+                 collection",
+            ),
+        },
+        Claim {
+            area: "retry_payment",
+            what: "retry_schedule defaults to one retry, 3 days after the declined renewal",
+            tag: Tag::Assumed(
+                "known deviation: A.7's sandbox made 9 attempts over about 14 days; Stripe's \
+                 schedule depends on account settings, and the mock keeps one retry after 3 \
+                 days by default",
+            ),
         },
         Claim {
             area: "collect_invoice",

@@ -216,3 +216,9 @@ Side finding about the mock itself: with the spec's example config, 45 days of h
 - B.2 / A.21 customer half: a customer-level discount cannot be made through the API at this version at all: `coupon`, `discounts` and `promotion_code` are unknown parameters on customer create as well as update. So the mock's customer-level discounts (and their silent `customer.discount` change) have nothing to be compared with; whether they should exist in the mock is a spec question.
 - A.20 DIFFERS, and two NEW silent changes: deleting a coupon sends only `coupon.deleted`. Its promotion code becomes `active: false` with **no** `promotion_code.updated`, and a live subscription discount made from it disappears (`discounts: []`) with **no** `customer.discount.deleted` and no `customer.subscription.updated`. Nothing further arrived within 60 s.
 - B.16 DIFFERS: after a pre-payment credit note on an open invoice with a failed attempt, the payment intent's `amount` and the invoice payment's `amount_requested` change **at once** (5000 to 3500), not at the next attempt. Neither change has an event of its own (no payment intent event); only `invoice.updated` and `credit_note.created` are sent. So the staleness the mock models does not exist, but the silent change does.
+
+## Fixtures (2026-12-07)
+
+Payloads for T.1 to T.4 were captured with the Stripe CLI at `Stripe-Version: 2026-11-18.endive` and saved under `crates/stripe-schema/fixtures/calibration/`.
+
+- T.3: the `customer.updated` sent before a customer's first pending item's `invoiceitem.created` has `previous_attributes: {"currency": null}` and the customer's `currency` `eur`: the change is the currency being set, as the mock assumed.

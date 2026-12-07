@@ -1,0 +1,51 @@
+{
+  "id": "evt_1UjxkPAAAAAAAAAAs7e3vhDk",
+  "object": "event",
+  "api_version": "2026-11-18.endive",
+  "context": "acct_1AAAAAAAAAAAAAAA",
+  "created": 1796633892,
+  "data": {
+    "object": {
+      "id": "ii_1UjxkOAAAAAAAAAAvQbsfLnx",
+      "object": "invoiceitem",
+      "amount": 1200,
+      "currency": "eur",
+      "customer": "cus_VlUjAvYWyG9A1C",
+      "customer_account": null,
+      "date": 1796633892,
+      "description": "calibration fixture",
+      "discountable": true,
+      "discounts": [],
+      "frozen_fields": [],
+      "invoice": null,
+      "invoicing_rules": [],
+      "livemode": false,
+      "metadata": {},
+      "parent": null,
+      "period": {
+        "end": 1796633892,
+        "start": 1796633892
+      },
+      "pricing": {
+        "price_details": {
+          "price": "price_1UjxkOAAAAAAAAAAFQeryOsE",
+          "product": "prod_VlUjdUSVh62EoH"
+        },
+        "type": "price_details",
+        "unit_amount_decimal": "1200"
+      },
+      "proration": false,
+      "quantity": 1,
+      "quantity_decimal": "1",
+      "tax_rates": [],
+      "test_clock": null
+    }
+  },
+  "livemode": false,
+  "pending_webhooks": 0,
+  "request": {
+    "id": "req_AAAAAAAAAAAAAA",
+    "idempotency_key": "00000000-0000-4000-8000-000000000000"
+  },
+  "type": "invoiceitem.created"
+}

@@ -90,7 +90,8 @@ fn dahlia(view: &View, i: &InvoiceItem, l: Links) -> dahlia::Invoiceitem {
         period: period(i),
         pricing: Some(Some(pricing(view, i))),
         proration: false,
-        proration_details: Some(proration_details()),
+        // Absent on an item that is no proration, as Stripe returns it (T.1, T.3 fixtures).
+        proration_details: None,
         quantity: quantity(i),
         quantity_decimal: i.quantity.to_string(),
         tax_rates: Some(Some(Vec::new())),
@@ -120,7 +121,8 @@ fn endive(view: &View, i: &InvoiceItem, l: Links) -> endive::Invoiceitem {
         period: period(i),
         pricing: Some(Some(pricing(view, i))),
         proration: false,
-        proration_details: Some(proration_details()),
+        // Absent on an item that is no proration, as Stripe returns it (T.1, T.3 fixtures).
+        proration_details: None,
         quantity: quantity(i),
         quantity_decimal: i.quantity.to_string(),
         tax_rates: Some(Some(Vec::new())),
@@ -150,13 +152,5 @@ fn pricing(view: &View, i: &InvoiceItem) -> dahlia::BillingBillResourceInvoicing
         }),
         type_: PricingType::PriceDetails,
         unit_amount_decimal: Some(Some(i.unit_amount.to_string())),
-    }
-}
-
-/// Shared by dahlia and endive.
-fn proration_details() -> dahlia::ProrationDetails {
-    dahlia::ProrationDetails {
-        credited_items: Some(None),
-        discount_amounts: Vec::new(),
     }
 }

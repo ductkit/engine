@@ -53,7 +53,7 @@ This repository is the open-source part: the engine core, the agent, the relay, 
 
 - Rust, edition 2024, the existing Cargo workspace and its conventions (`CLAUDE.md`).
 - Logic lives in libraries; binaries stay thin.
-- Stripe objects carry no version, reads can be stale, events can be late, duplicated, reordered or missing, and some changes produce no event at all (`docs/stripe-mock-spec.md` sections 7.4, 8 and 9; section 14.2 there lists each hazard with the test that pins it).
+- Stripe objects carry no version, reads can be stale, events can be late, duplicated, reordered or missing, and some changes produce no event at all (`docs/stripe-mock-spec.md` sections 7.4, 8 and 9, preserved at git tag `stripe-mock-v1`; section 14.2 there lists each hazard with the test that pins it. The current mock is `docs/2026-12-06-stripe-mock-v2-design.md`).
 - The mock runs on a virtual clock, so the engine must take its clock as a dependency.
 
 ## 4. Approaches

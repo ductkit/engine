@@ -306,3 +306,186 @@ fn every_type_has_a_retrieve_path_or_a_parent() {
         );
     }
 }
+
+/// The calibration fixtures (spec 13.4): raw payloads captured from Stripe under
+/// `crates/stripe-schema/fixtures/calibration/<row>/`.
+fn fixture(path: &str) -> Value {
+    let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../stripe-schema/fixtures/calibration")
+        .join(path);
+    let text = std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{path}: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// The version a fixture was captured at: its `api_version`, else `2026-11-18.endive`, as the
+/// fixtures' README says of a payload that carries none.
+fn fixture_version(v: &Value) -> ApiVersion {
+    v["api_version"]
+        .as_str()
+        .map(|s| ApiVersion::parse(s).unwrap_or_else(|| panic!("unsupported version {s}")))
+        .unwrap_or(ApiVersion::Endive)
+}
+
+fn keys(v: &Value) -> std::collections::BTreeSet<String> {
+    v.as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Top-level keys the mock's rendering is allowed to differ in from a fixture, each with its
+/// reason: (fixture, where in it, key, reason). The one list of the exceptions, in the manner
+/// of v1's "Not applied" table (v1 spec 19.6, at tag `stripe-mock-v1`).
+const NOT_APPLIED: &[(&str, &str, &str, &str)] = &[
+    (
+        "T.2/deleted_product_404.json",
+        "error",
+        "doc_url",
+        "not modelled: the mock's errors carry no doc_url (G.5 saw one); a consumer keys on \
+         status, type and code",
+    ),
+    (
+        "T.2/deleted_product_404.json",
+        "error",
+        "request_log_url",
+        "not modelled: the mock has no request log (G.5, T.7)",
+    ),
+];
+
+/// For each fixture, the mock's rendering of the same thing at the fixture's version has the
+/// same top-level keys, but for `NOT_APPLIED`: an event's envelope, its `data` and its
+/// `data.object`; a bare object; an error body's `error`.
+#[tokio::test]
+async fn rendering_matches_fixture_shapes() {
+    use ductkit_stripe_world::Flow;
+
+    let m = mock(Config::new(5, ApiVersion::Endive)).await;
+    let p = m.platform();
+    let created = |flow: Flow, ty: ObjectType| -> String {
+        let run = m.run(&p, flow).unwrap();
+        run.created
+            .iter()
+            .find(|k| k.ty == ty)
+            .expect("created")
+            .id
+            .clone()
+    };
+    let customer = created(
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("calibration fixture".into()),
+        },
+        ObjectType::Customer,
+    );
+    let product = created(
+        Flow::CreateProduct {
+            name: "fixture".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = created(
+        Flow::CreatePrice {
+            product,
+            unit_amount: 1200,
+            currency: "eur".into(),
+            recurring: None,
+        },
+        ObjectType::Price,
+    );
+    let item = created(
+        Flow::CreateInvoiceItem {
+            customer: customer.clone(),
+            price,
+            quantity: 1,
+        },
+        ObjectType::InvoiceItem,
+    );
+    // The events, before the customer's deletion sends more.
+    let event = |ty: &'static str| {
+        let m = &m;
+        async move {
+            let page = json(get_with(m, &format!("/v1/events?type={ty}&limit=1"), &[]).await).await;
+            page["data"][0].clone()
+        }
+    };
+    let customer_created = event("customer.created").await;
+    let customer_updated = event("customer.updated").await;
+    let item_created = event("invoiceitem.created").await;
+    m.run(&p, Flow::DeleteCustomer { id: customer }).unwrap();
+    let doomed = created(
+        Flow::CreateProduct {
+            name: "deleted".into(),
+        },
+        ObjectType::Product,
+    );
+    m.run(&p, Flow::DeleteProduct { id: doomed.clone() })
+        .unwrap();
+
+    let at = |v: &Value| {
+        let version = fixture_version(v);
+        [("Stripe-Version", version.as_str())]
+    };
+    let mut compared: Vec<(&str, &str, Value, Value)> = Vec::new();
+    for (name, mine) in [
+        ("T.3/customer.updated.json", &customer_updated),
+        ("T.3/invoiceitem.created.json", &item_created),
+        ("T.4/customer.created.json", &customer_created),
+    ] {
+        let theirs = fixture(name);
+        assert_eq!(mine["api_version"], theirs["api_version"], "{name}");
+        compared.push((name, "event", theirs.clone(), mine.clone()));
+        compared.push((name, "data", theirs["data"].clone(), mine["data"].clone()));
+        compared.push((
+            name,
+            "data.object",
+            theirs["data"]["object"].clone(),
+            mine["data"]["object"].clone(),
+        ));
+    }
+    let theirs = fixture("T.1/invoiceitem_after_customer_deleted.json");
+    let resp = get_with(&m, &format!("/v1/invoiceitems/{item}"), &at(&theirs)).await;
+    assert_eq!(resp.status(), 200);
+    compared.push((
+        "T.1/invoiceitem_after_customer_deleted.json",
+        "object",
+        theirs,
+        json(resp).await,
+    ));
+    let theirs = fixture("T.2/deleted_product_404.json");
+    let resp = get_with(&m, &format!("/v1/products/{doomed}"), &at(&theirs)).await;
+    assert_eq!(resp.status(), 404);
+    compared.push((
+        "T.2/deleted_product_404.json",
+        "error",
+        theirs["error"].clone(),
+        json(resp).await["error"].clone(),
+    ));
+
+    let mut differences = Vec::new();
+    for (name, place, theirs, mine) in &compared {
+        let (theirs, mine) = (keys(theirs), keys(mine));
+        for key in theirs.symmetric_difference(&mine) {
+            let excused = NOT_APPLIED
+                .iter()
+                .any(|(f, w, k, _)| f == name && w == place && k == key);
+            if !excused {
+                let side = if mine.contains(key) {
+                    "only the mock"
+                } else {
+                    "only Stripe"
+                };
+                differences.push(format!("{name} {place}: {key} ({side})"));
+            }
+        }
+    }
+    // Every exception is used, so the list never keeps a stale entry.
+    for (f, w, k, _) in NOT_APPLIED {
+        let used = compared.iter().any(|(name, place, theirs, mine)| {
+            name == f && place == w && (keys(theirs).contains(*k) != keys(mine).contains(*k))
+        });
+        assert!(used, "stale exception: {f} {w}: {k}");
+    }
+    assert_eq!(differences, Vec::<String>::new());
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}

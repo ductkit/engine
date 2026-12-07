@@ -217,9 +217,38 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "checkout",
-            what: "a completed session's customer_details are copied from its customer: \
-                   email, name and address",
-            tag: Tag::Assumed("the A.15 log and L.5 do not record customer_details"),
+            what: "a completed session's customer_details are filled from its customer",
+            tag: Tag::Calibrated("L.5"),
+        },
+        Claim {
+            area: "checkout",
+            what: "a completed session's customer_details hold the customer's email, name and \
+                   address",
+            tag: Tag::Assumed(
+                "the L.5 log records customer_details filled from the customer, not which fields",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "in subscription mode, as for every succeeded charge, charge.updated fills in \
+                   the charge's balance_transaction about 3 s later",
+            tag: Tag::Assumed(
+                "known deviation: the A.15 log saw no charge.updated for a Checkout \
+                 subscription's charge a minute or so after payment (B.6 saw one after every \
+                 other charge); the mock fills in every succeeded charge alike",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "with silent changes off, a session is listed by when it is first written \
+                   (its completion or expiry), not by its created, which keeps the opening \
+                   time: list order and created[...] filters use the time it was written, so \
+                   it lists among objects created after it and a consumer that keeps the \
+                   newest created it has seen can pass it by",
+            tag: Tag::Assumed(
+                "the mock's own consequence of spec 8.6; on Stripe a session is written when \
+                 it opens",
+            ),
         },
         Claim {
             area: "checkout",
@@ -298,7 +327,7 @@ pub(crate) fn claims() -> Vec<Claim> {
 
 /// The open session: no event exists for its creation (spec 8.6). With the switch off, the
 /// flow does not write it (see the module's notes).
-const OPENED: Announce = Announce::Silent {
+pub(crate) const OPENED: Announce = Announce::Silent {
     evidence: Evidence::NoEventType,
     when_off: WhenOff::ByHand,
 };

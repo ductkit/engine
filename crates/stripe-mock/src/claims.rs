@@ -56,6 +56,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.request",
+            "a /v1/ error carries no doc_url and no request_log_url",
+            Tag::Assumed(
+                "known deviation: G.5 and the T.2 fixture show Stripe's errors carry both; the mock has no error documentation or request log to point at",
+            ),
+        ),
+        claim(
+            "rest.request",
             "an unknown query parameter is 400 parameter_unknown",
             Tag::Assumed("seen on Stripe for POST bodies; not calibrated for list queries"),
         ),
@@ -63,13 +70,37 @@ pub fn claims() -> Vec<Claim> {
             "rest.expand",
             "expanding a field the mock never sets is accepted as a no-op; nested paths under it are not checked",
             Tag::Assumed(
-                "expanding a field the mock never sets is accepted as a no-op; nested paths under it are not checked",
+                "Stripe can expand the field; the mock never sets it, so it renders null either way",
             ),
         ),
         claim(
+            "rest.expand",
+            "an expand path a type does not declare is 400, on a list too, before the list is read: an empty list does not excuse it",
+            Tag::Assumed(
+                "known deviation: T.8 saw Stripe answer 200 with an empty list for expand[]=data.nonsense; the mock judges expand[] before it lists",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "expand paths are judged per type, not per version: a path of one version's shape (acacia's invoice.payment_intent, invoice.charge, invoice.subscription and charge.invoice) is accepted at every version and expands nothing where the field is absent",
+            Tag::Assumed("not observed: whether Stripe refuses a path its version lacks"),
+        ),
+        claim(
             "rest.list",
-            "newest first by creation; ties in creation order",
+            "newest first by creation",
             Tag::Calibrated("H.1"),
+        ),
+        claim(
+            "rest.list",
+            "objects created in the same second are ordered by creation, the newer first",
+            Tag::Assumed("H.1 found the order stable across pages; it did not record which tie order Stripe uses"),
+        ),
+        claim(
+            "rest.list",
+            "a filter naming an object by ID or a value (customer=, subscription=, price=, email=) that matches nothing lists nothing, 200; a status value outside the type's statuses is 400",
+            Tag::Assumed(
+                "not observed; H.8 saw refunds?charge= naming no charge answer 404, and T.8 a required parent parameter",
+            ),
         ),
         claim(
             "rest.list",
@@ -84,7 +115,7 @@ pub fn claims() -> Vec<Claim> {
         claim(
             "rest.list",
             "a cursor naming no object is 404 resource_missing",
-            Tag::Calibrated("E.3"),
+            Tag::Calibrated("E.3, H.4"),
         ),
         claim(
             "rest.list",
@@ -98,8 +129,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "created[gt|gte|lt|lte] filters lists of types with created",
+            "created[gt|gte|lt|lte] filters the customers list",
             Tag::Calibrated("H.7"),
+        ),
+        claim(
+            "rest.list",
+            "created[gt|gte|lt|lte] filters every list of a type with created",
+            Tag::Assumed("H.7 tried customers and events only"),
         ),
         claim(
             "rest.list",
@@ -268,9 +304,23 @@ pub fn claims() -> Vec<Claim> {
             Tag::Calibrated("T.2"),
         ),
         claim(
+            "render",
+            "charge.receipt_url, invoice.hosted_invoice_url and invoice.invoice_pdf are always null",
+            Tag::Assumed(
+                "known deviation: S.h saw Stripe set them and change them on every read, receipt_url even in previous_attributes; a consumer comparing reads of Stripe must ignore them",
+            ),
+        ),
+        claim(
+            "render",
+            "an object carries only the fields its version's vendored schema has: legacy keys Stripe returns outside the spec (a subscription's plan and quantity, a charge's source) are absent",
+            Tag::Assumed(
+                "known deviation: M.1 saw Stripe return them; the shapes come from the vendored specs",
+            ),
+        ),
+        claim(
             "rest.retrieve",
             "a deleted customer retrieves as {id, object, deleted: true}",
-            Tag::Assumed("the deleted_customer schema; not calibrated"),
+            Tag::Calibrated("I.1"),
         ),
         claim(
             "events.snapshot",
@@ -279,8 +329,20 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "data.object of a *.deleted event is the last live object, with no deleted flag",
+            "data.object of customer.deleted and invoiceitem.deleted is the last live object, with no deleted flag",
             Tag::Calibrated("D.1"),
+        ),
+        claim(
+            "events.snapshot",
+            "data.object of product.deleted is the last live product, with no deleted flag",
+            Tag::Assumed("T.2 recorded that product.deleted is sent, not its payload; as D.1's"),
+        ),
+        claim(
+            "events.snapshot",
+            "data.object of invoice.deleted is the last live draft, status draft",
+            Tag::Assumed(
+                "known deviation: D.1 saw invoice.deleted show status deleted, which no vendored version's invoice status enum has",
+            ),
         ),
         claim(
             "events.snapshot",
@@ -293,6 +355,13 @@ pub fn claims() -> Vec<Claim> {
             "previous_attributes is on *.updated and charge.refunded only; named state events \
              carry none",
             Tag::Calibrated("D.4"),
+        ),
+        claim(
+            "events.snapshot",
+            "refund.created carries no previous_attributes",
+            Tag::Assumed(
+                "known deviation: A.14's log saw previous_attributes {} on refund.created; the mock gives a creating event none",
+            ),
         ),
         claim(
             "events.snapshot",
@@ -373,7 +442,7 @@ pub fn claims() -> Vec<Claim> {
              delivered it, given-up deliveries included, from the moment the event exists; a \
              removed destination no longer counts",
             Tag::Assumed(
-                "F.13 saw Stripe's count lag: 0 right after a refusal, 1 later; the mock does not lag",
+                "known deviation: F.13 saw Stripe's count lag, 0 right after a refusal and 1 later; the mock counts exactly, and a consumer must not rely on the count either way",
             ),
         ),
         claim(
@@ -409,7 +478,7 @@ pub fn claims() -> Vec<Claim> {
         claim(
             "rest.request",
             "/v2/ errors carry no request_log_url",
-            Tag::Assumed("Stripe's carry one (T.7); the mock has no request log"),
+            Tag::Assumed("known deviation: Stripe's carry one (T.7); the mock has no request log"),
         ),
         claim(
             "rest.request",
@@ -435,13 +504,20 @@ pub fn claims() -> Vec<Claim> {
             "events.thin",
             "thin-only event types such as v1.product.deactivated are not modelled",
             Tag::Assumed(
-                "the mock has no model of thin-only types; real Stripe sends them (T.7, C.12)",
+                "known deviation: real Stripe sends them (T.7, C.12); the mock has no model of thin-only types",
             ),
         ),
         claim(
             "events.thin",
-            "a delivered thin notification has id, object v2.core.event, type, created, livemode, context, related_object {id, type, url} with url the object's retrieve path, reason for a request-caused event, and no object data",
-            Tag::Calibrated("D.8"),
+            "a delivered thin notification has id, object v2.core.event, type, created, livemode, related_object {id, type, url} with url the object's retrieve path, reason for a request-caused event, and no object data; a connected account's has context",
+            Tag::Calibrated("D.8, F.2"),
+        ),
+        claim(
+            "events.thin",
+            "a delivered thin notification of a platform event carries context, the platform's account ID",
+            Tag::Assumed(
+                "known deviation: the D.8 and F.2 logs saw no context on the platform's delivered thin notifications; the mock gives the platform's ID, as the API lists it (D.9). Found in the wrap-up, not yet changed",
+            ),
         ),
         claim(
             "events.thin",
@@ -465,7 +541,7 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin",
-            "the platform's thin events carry context, its account ID",
+            "the platform's thin events, as the API lists and retrieves them, carry context, its account ID",
             Tag::Calibrated("D.9"),
         ),
         claim(
@@ -490,8 +566,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin_list",
-            "newest first by created in milliseconds, ties in timeline order (with events.same_second_shuffle off)",
-            Tag::Assumed("E.6 did not record the order"),
+            "GET /v2/core/events lists newest first",
+            Tag::Calibrated("E.6"),
+        ),
+        claim(
+            "events.thin_list",
+            "the order is by created in milliseconds, ties in timeline order (with events.same_second_shuffle off)",
+            Tag::Assumed("E.6's log records newest first, not the resolution or the ties"),
         ),
         claim(
             "rest.request",
@@ -791,6 +872,11 @@ fn webhook_fault_claims() -> Vec<Claim> {
             "faults.webhooks",
             "a disabled destination gets no attempt and is matched to no new event; enable_destination makes its held attempts due again (at once if their time has passed) and delivers events created from then on, never those created while it was disabled",
             Tag::Assumed("not observed (F.9, N.4); resuming the held retries is the mock's choice"),
+        ),
+        claim(
+            "faults.webhooks",
+            "a held attempt made due again by enable_destination is sent even when that falls later than max_retry_duration after its delivery's first attempt: max_retry_duration is applied only when a failed attempt schedules its retry",
+            Tag::Assumed("not observed (F.9, N.4); the mock's choice"),
         ),
         claim(
             "webhooks.view",
@@ -1200,7 +1286,7 @@ fn connect_claims() -> Vec<Claim> {
         claim(
             "events.scope",
             "a connected account's thin event lists context <platform>/<account>",
-            Tag::Assumed("D.6 read snapshot events; the thin list's context is taken to match"),
+            Tag::Calibrated("E.6"),
         ),
         claim(
             "events.scope",
@@ -1337,7 +1423,7 @@ fn webhook_claims() -> Vec<Claim> {
             "webhooks",
             "a retry repeats the first attempt's bytes, pending_webhooks included",
             Tag::Assumed(
-                "differs from F.8, where pending_webhooks changed between attempts; kept so a retry equals the first attempt",
+                "known deviation: F.8 saw a snapshot retry's pending_webhooks differ from the first attempt's (a thin retry was byte-identical); kept so a retry equals the first attempt",
             ),
         ),
         claim(
@@ -1349,7 +1435,9 @@ fn webhook_claims() -> Vec<Claim> {
         claim(
             "webhooks",
             "no v0 value is sent in Stripe-Signature",
-            Tag::Assumed("F.10 saw a v0 on sandbox snapshot signatures; no library checks it"),
+            Tag::Assumed(
+                "known deviation: F.10 saw a v0 on sandbox snapshot signatures; consumers verify v1 and no library checks v0",
+            ),
         ),
         claim(
             "webhooks",
@@ -1451,13 +1539,15 @@ mod tests {
     fn calibrated_claims_cite_rows_of_the_record() {
         let record = include_str!("../../../docs/stripe-mock-calibration.md");
         for c in claims() {
-            if let Tag::Calibrated(row) = c.tag {
-                assert!(
-                    record.contains(&format!("| {row} |")),
-                    "{} / {}: no calibration row {row}",
-                    c.area,
-                    c.what
-                );
+            if let Tag::Calibrated(rows) = c.tag {
+                for row in rows.split(", ") {
+                    assert!(
+                        record.contains(&format!("| {row} |")),
+                        "{} / {}: no calibration row {row}",
+                        c.area,
+                        c.what
+                    );
+                }
             }
         }
     }

@@ -62,7 +62,8 @@ const DAHLIA: &[(&str, Presence)] = &[
     ("period", Present),
     ("pricing", Present),
     ("proration", Present),
-    ("proration_details", Present),
+    // Absent on an item that is no proration (T.1, T.3 fixtures).
+    ("proration_details", Absent),
     ("quantity", Present),
     ("quantity_decimal", Present),
     ("tax_rates", Present),
@@ -91,7 +92,8 @@ const ENDIVE: &[(&str, Presence)] = &[
     ("period", Present),
     ("pricing", Present),
     ("proration", Present),
-    ("proration_details", Present),
+    // Absent on an item that is no proration (T.1, T.3 fixtures).
+    ("proration_details", Absent),
     ("quantity", Present),
     ("quantity_decimal", Present),
     ("tax_rates", Present),

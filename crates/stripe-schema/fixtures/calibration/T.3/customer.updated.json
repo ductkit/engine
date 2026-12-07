@@ -1,0 +1,48 @@
+{
+  "id": "evt_1UjxkPAAAAAAAAAAPHoAJykv",
+  "object": "event",
+  "api_version": "2026-11-18.endive",
+  "context": "acct_1AAAAAAAAAAAAAAA",
+  "created": 1796633892,
+  "data": {
+    "object": {
+      "id": "cus_VlUjAvYWyG9A1C",
+      "object": "customer",
+      "address": null,
+      "balance": 0,
+      "created": 1796633892,
+      "currency": "eur",
+      "customer_account": null,
+      "default_source": null,
+      "delinquent": false,
+      "description": null,
+      "discount": null,
+      "email": null,
+      "invoice_prefix": "KAYFM2XE",
+      "invoice_settings": {
+        "custom_fields": null,
+        "default_payment_method": null,
+        "footer": null,
+        "rendering_options": null
+      },
+      "livemode": false,
+      "metadata": {},
+      "name": "calibration fixture",
+      "phone": null,
+      "preferred_locales": [],
+      "shipping": null,
+      "tax_exempt": "none",
+      "test_clock": null
+    },
+    "previous_attributes": {
+      "currency": null
+    }
+  },
+  "livemode": false,
+  "pending_webhooks": 0,
+  "request": {
+    "id": "req_AAAAAAAAAAAAAA",
+    "idempotency_key": "00000000-0000-4000-8000-000000000000"
+  },
+  "type": "customer.updated"
+}

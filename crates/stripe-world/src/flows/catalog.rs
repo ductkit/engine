@@ -1,13 +1,21 @@
 //! The product and price flows. Archiving sets `active: false`; the object stays listed.
 //! A change that leaves the object as it was emits nothing.
 
-use super::{Ev, FROM_V1, FlowDecl, FlowError, Request, Run, StepDecl};
+use super::{Ev, FlowDecl, FlowError, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::tags::Tag;
 use crate::truth::Origin;
 use crate::types::price::{Price, Recurring};
 use crate::types::product::Product;
 use crate::write::Announce;
+
+/// The created and updated events A.19 saw for products and prices.
+const A19: Tag = Tag::Calibrated("A.19");
+/// An archive: an update setting `active: false`.
+const ARCHIVE: Tag = Tag::Assumed(
+    "A.19's mock column has archiving as an update and H.2 archived a product, but neither \
+     records the event an archive sends",
+);
 
 /// A single-step request flow.
 const fn request(name: &'static str, events: &'static [Ev], tag: Tag) -> [StepDecl; 1] {
@@ -23,17 +31,17 @@ const fn request(name: &'static str, events: &'static [Ev], tag: Tag) -> [StepDe
 
 pub(crate) static CREATE_PRODUCT: FlowDecl = FlowDecl {
     name: "create_product",
-    steps: &request("create", &[Ev::One("product.created")], FROM_V1),
+    steps: &request("create", &[Ev::One("product.created")], A19),
 };
 
 pub(crate) static UPDATE_PRODUCT: FlowDecl = FlowDecl {
     name: "update_product",
-    steps: &request("update", &[Ev::Opt("product.updated")], FROM_V1),
+    steps: &request("update", &[Ev::Opt("product.updated")], A19),
 };
 
 pub(crate) static ARCHIVE_PRODUCT: FlowDecl = FlowDecl {
     name: "archive_product",
-    steps: &request("archive", &[Ev::Opt("product.updated")], FROM_V1),
+    steps: &request("archive", &[Ev::Opt("product.updated")], ARCHIVE),
 };
 
 /// Only a product no price names; afterwards a retrieve answers 404.
@@ -48,17 +56,17 @@ pub(crate) static DELETE_PRODUCT: FlowDecl = FlowDecl {
 
 pub(crate) static CREATE_PRICE: FlowDecl = FlowDecl {
     name: "create_price",
-    steps: &request("create", &[Ev::One("price.created")], FROM_V1),
+    steps: &request("create", &[Ev::One("price.created")], A19),
 };
 
 pub(crate) static UPDATE_PRICE: FlowDecl = FlowDecl {
     name: "update_price",
-    steps: &request("update", &[Ev::Opt("price.updated")], FROM_V1),
+    steps: &request("update", &[Ev::Opt("price.updated")], A19),
 };
 
 pub(crate) static ARCHIVE_PRICE: FlowDecl = FlowDecl {
     name: "archive_price",
-    steps: &request("archive", &[Ev::Opt("price.updated")], FROM_V1),
+    steps: &request("archive", &[Ev::Opt("price.updated")], ARCHIVE),
 };
 
 const PRODUCT_CREATED: Announce = Announce::Events(&["product.created"]);

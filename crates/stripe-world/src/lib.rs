@@ -25,7 +25,7 @@ pub use dist::Distribution;
 pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
 pub use flows::{
     CustomerChange, Ev, Flow, FlowDecl, FlowError, FlowRun, InvoiceOutcome, Outcome, Request,
-    StepDecl, flow_decls,
+    SilentWrite, StepDecl, flow_decls, silent_writes,
 };
 pub use id::{AccountId, new_id};
 pub use registry::{

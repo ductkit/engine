@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::subscriptions::{end_with_customer, to_end_with};
-use super::{Ev, FROM_V1, FlowDecl, FlowError, Outcome, Request, Run, StepDecl};
+use super::{Ev, FlowDecl, FlowError, Outcome, Request, Run, StepDecl};
 use crate::registry::ObjectType;
 use crate::rng::SimRng;
 use crate::tags::Tag;
@@ -18,7 +18,7 @@ pub(crate) static CREATE_CUSTOMER: FlowDecl = FlowDecl {
         origin: Origin::Request,
         request: Request::Own,
         events: &[Ev::One("customer.created")],
-        tag: FROM_V1,
+        tag: Tag::Calibrated("A.1"),
         otherwise: &[],
     }],
 };
@@ -31,7 +31,7 @@ pub(crate) static UPDATE_CUSTOMER: FlowDecl = FlowDecl {
         origin: Origin::Request,
         request: Request::Own,
         events: &[Ev::Opt("customer.updated")],
-        tag: FROM_V1,
+        tag: Tag::Calibrated("A.2"),
         otherwise: &[],
     }],
 };

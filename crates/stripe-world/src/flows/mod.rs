@@ -22,7 +22,7 @@ use crate::truth::{Announced, Cause, ChangeKind, Origin};
 use crate::types::checkout_session::{CheckoutMode, CheckoutSession};
 use crate::types::price::Recurring;
 use crate::world::{Continued, StepRecord, World};
-use crate::write::Step;
+use crate::write::{Announce, Evidence, Step};
 
 pub(crate) use checkout::claims as checkout_claims;
 pub use customers::CustomerChange;
@@ -114,6 +114,62 @@ pub struct FlowDecl {
 
 /// The tag of an event order carried from v1's code and not yet checked against Stripe.
 pub(crate) const FROM_V1: Tag = Tag::Assumed("carried from v1");
+
+/// One declared silent write (spec 8.6): a write that emits no event, with its evidence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SilentWrite {
+    /// The flow that makes the write.
+    pub area: &'static str,
+    /// What is written.
+    pub what: &'static str,
+    /// The written object's event prefix (`invoiceitem.`, `checkout.session.`).
+    pub event_prefix: &'static str,
+    /// The kind of change, as an event name ends (`created`, `updated`).
+    pub change: &'static str,
+    pub evidence: Evidence,
+}
+
+/// The evidence of a silent announcement.
+const fn evidence(a: Announce) -> Evidence {
+    match a {
+        Announce::Silent { evidence, .. } => evidence,
+        _ => panic!("not a silent announcement"),
+    }
+}
+
+/// Every `Announce::Silent` the flows use, each with its evidence: the table of spec 8.6.
+pub fn silent_writes() -> Vec<SilentWrite> {
+    vec![
+        SilentWrite {
+            area: "webhooks_delivered",
+            what: "an invoice's webhooks_delivered_at is set",
+            event_prefix: "invoice.",
+            change: "updated",
+            evidence: evidence(invoices::DELIVERED),
+        },
+        SilentWrite {
+            area: "one_off_invoice",
+            what: "a pending invoice item's invoice is set as it joins an invoice",
+            event_prefix: "invoiceitem.",
+            change: "updated",
+            evidence: evidence(invoices::ITEM_JOINED),
+        },
+        SilentWrite {
+            area: "checkout",
+            what: "a Checkout session is opened",
+            event_prefix: "checkout.session.",
+            change: "created",
+            evidence: evidence(checkout::OPENED),
+        },
+        SilentWrite {
+            area: "one_off_payment",
+            what: "an unattached card is created for a payment",
+            event_prefix: "payment_method.",
+            change: "created",
+            evidence: evidence(payments::PM_UNATTACHED),
+        },
+    ]
+}
 
 /// Every flow's declaration.
 pub fn flow_decls() -> Vec<&'static FlowDecl> {
@@ -916,6 +972,26 @@ mod tests {
     use crate::config::{AccountsConfig, Rates, WorldConfig};
     use crate::types::customer::Customer;
     use crate::write::Announce;
+
+    /// `silent_writes` lists every `Announce::Silent` the flows declare: as many entries
+    /// as the flow sources have declarations.
+    #[test]
+    fn silent_writes_lists_every_silent_declaration() {
+        let sources = [
+            include_str!("accounts.rs"),
+            include_str!("catalog.rs"),
+            include_str!("checkout.rs"),
+            include_str!("customers.rs"),
+            include_str!("invoices.rs"),
+            include_str!("mod.rs"),
+            include_str!("payments.rs"),
+            include_str!("subscriptions.rs"),
+        ];
+        let needle = concat!("Announce::", "Silent {");
+        let declared: usize = sources.iter().map(|s| s.matches(needle).count()).sum();
+        // `evidence` above matches on the same pattern once.
+        assert_eq!(declared - 1, silent_writes().len());
+    }
 
     static SYNTHETIC: FlowDecl = FlowDecl {
         name: "synthetic",

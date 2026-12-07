@@ -1187,7 +1187,11 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
             ][..],
         ]]
     );
-    assert_eq!(declared("retry_payment")[0].1[0].2, Tag::Calibrated("A.7"));
+    // The order is A.7's but for customer.updated, which A.7's log lists first.
+    assert!(matches!(
+        declared("retry_payment")[0].1[0].2,
+        Tag::Assumed(_)
+    ));
     assert_eq!(
         declared_events("expire_incomplete"),
         [vec![

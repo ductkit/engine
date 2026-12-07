@@ -11,7 +11,9 @@ The Stripe mock is being rebuilt as four crates (design: `docs/2026-12-06-stripe
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions, their vendored OpenAPI specs (`openapi/`), and the Rust types generated from them (`src/generated/`, shapes shared between versions).
 - `crates/stripe-codegen` (package `ductkit-stripe-codegen`) — generates `stripe-schema`'s `src/generated/` from the specs.
 - `crates/stripe-world` (package `ductkit-stripe-world`) — the simulated Stripe state: world time, named random streams, delay distributions and IDs so far.
-- `crates/stripe-mock` (package `ductkit-stripe-mock`) — the mock server and test fixture: config, the `MockStripe` handle, a read-only HTTP API whose routes come from the world's type registry, and signed webhook delivery to destinations, sent and retried on simulated time by `step`/`advance_to`. Its feature `validate-payloads` (on in its own tests) checks every 2xx body and every delivered body against the served version's spec.
+- `crates/stripe-mock` (package `ductkit-stripe-mock`) — the mock server and test fixture: config, the `MockStripe` handle, a read-only HTTP API whose routes come from the world's type registry, and signed webhook delivery to destinations, sent and retried on simulated time by `step`/`advance_to`. Its feature `validate-payloads` (on in its own tests) checks every 2xx body and every delivered body against the served version's spec. Its acceptance suite (`tests/acceptance/`) runs a naive and a careful sync consumer through one faulty run, plus one test per hazard.
+
+The mock's behaviour tags generate `docs/stripe-mock-v2-assumptions.md` (what is assumed, calibrated, or a known deviation); `tests/assumptions.rs` fails when it is stale. Raw Stripe payloads backing calibration rows live in `crates/stripe-schema/fixtures/calibration/` (see its README); `tests/registry.rs` compares the mock's rendering with them.
 
 The first Stripe mock (v1) was removed; it is preserved at git tag `stripe-mock-v1`.
 
@@ -36,6 +38,18 @@ Regenerate the generated Stripe code from the vendored OpenAPI specs (`crates/st
 
 ```sh
 DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-schema --test generated_fresh
+```
+
+Regenerate the assumption report after changing a behaviour tag or claim:
+
+```sh
+DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-mock --test assumptions
+```
+
+The start-up timing test (30 days of busy history in under 10 s) is ignored by default and measures only in release:
+
+```sh
+cargo test -p ductkit-stripe-mock --release --test perf -- --ignored
 ```
 
 Run `cargo fmt --all` and `cargo clippy` before committing; keep clippy warning-free.

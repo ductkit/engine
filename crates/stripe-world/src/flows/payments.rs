@@ -126,9 +126,14 @@ pub(crate) fn claims() -> Vec<Claim> {
     vec![
         Claim {
             area: "one_off_payment",
-            what: "payment_intent.created shows the intent requires_payment_method, with no \
-                   latest_charge, though create and confirm are one call",
+            what: "payment_intent.created shows the intent requires_payment_method, though \
+                   create and confirm are one call",
             tag: Tag::Calibrated("A.13, L.1"),
+        },
+        Claim {
+            area: "one_off_payment",
+            what: "payment_intent.created shows the intent with no latest_charge",
+            tag: Tag::Assumed("A.13 and L.1 recorded the status, not latest_charge"),
         },
         Claim {
             area: "one_off_payment",
@@ -144,7 +149,7 @@ pub(crate) fn claims() -> Vec<Claim> {
             area: "one_off_payment",
             what: "the card is created unattached, with no event (no payment_method.created \
                    exists)",
-            tag: Tag::Calibrated("A.13"),
+            tag: Tag::Calibrated("A.13, B.17"),
         },
         Claim {
             area: "one_off_payment",
@@ -172,7 +177,7 @@ const PM_ATTACHED: Announce = Announce::Events(&["payment_method.attached"]);
 const PM_DETACHED: Announce = Announce::Events(&["payment_method.detached"]);
 /// A card created for a payment without being attached: no `payment_method.created`
 /// exists (A.13, spec 8.6). With the switch off the flow attaches the card instead.
-const PM_UNATTACHED: Announce = Announce::Silent {
+pub(crate) const PM_UNATTACHED: Announce = Announce::Silent {
     evidence: Evidence::NoEventType,
     when_off: WhenOff::ByHand,
 };

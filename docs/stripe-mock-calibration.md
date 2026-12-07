@@ -1,6 +1,6 @@
 # Stripe mock: calibration against real Stripe
 
-Status: first run done 2026-12-05 (results in the Result columns) · Mock spec: `docs/stripe-mock-spec.md` · Pinned API version: `2026-11-18.endive`
+Status: first run done 2026-12-05 (results in the Result columns) · Mock design: `docs/2026-12-06-stripe-mock-v2-design.md` (the v1 spec this record was first applied to is preserved at git tag `stripe-mock-v1`) · Pinned API version: `2026-11-18.endive`
 
 The mock's object shapes come from Stripe's OpenAPI spec, so field names and types are already tied to Stripe. Its **behaviour** is not: which events an action produces and in what order, which changes produce none, what a deleted object looks like, how lists and expansion behave, how amounts are computed. All of that was written from documentation and judgement, and none of it has been run against Stripe (mock spec section 14, "Calibration").
 
@@ -326,7 +326,7 @@ Findings from this run that are not already a row above get a new row in the sec
 
 ## Applied to the mock
 
-The results above were applied to `crates/stripe-mock` after the run. What the mock does now, what was left out and why, and the choices made where a row does not record enough, are in `docs/stripe-mock-spec.md` section 19 (19.6 "Not applied", 19.7 "Assumptions"). The tests that pin the calibrated behaviour are `crates/stripe-mock/tests/calibration.rs` and the per-area test files, whose changed assertions name their row.
+The results above were first applied to the v1 mock, whose spec (`docs/stripe-mock-spec.md` section 19) and tests (`crates/stripe-mock/tests/calibration.rs`) are preserved at git tag `stripe-mock-v1`. The v2 mock (`docs/2026-12-06-stripe-mock-v2-design.md`) cites these rows from its behaviour tags: the generated `docs/stripe-mock-v2-assumptions.md` lists every calibrated claim with its rows, every assumption, and every known deviation from a row, and `crates/stripe-mock/tests/assumptions.rs` checks that each cited row exists.
 
 So a row marked **Differs** describes the mock as it was on the day of the run, not as it is now.
 
@@ -354,7 +354,7 @@ Observed with the Stripe CLI on a sandbox (a German account that is not a Connec
 |---|---|---|
 | T.1 | Does a deleted customer's pending invoice item still exist? | Yes. It is still retrievable with `invoice: null` and the deleted customer's ID, `GET /v1/invoiceitems?customer=` still lists it, and no `invoiceitem.deleted` is sent. |
 | T.2 | What does deleting a product with no prices send and leave? | `product.deleted` is sent. A retrieve afterwards is 404 `resource_missing` ("No such product"), not a deleted stub. |
-| T.3 | What does creating a customer's first pending invoice item send? | `customer.updated`, then `invoiceitem.created`. What changed on the customer was not read; the currency is the likely field. |
+| T.3 | What does creating a customer's first pending invoice item send? | `customer.updated`, then `invoiceitem.created`. The `customer.updated` sets the customer's currency: its `previous_attributes` is `{"currency": null}` (read 2026-12-07 from the captured event, `crates/stripe-schema/fixtures/calibration/T.3/`). |
 | T.4 | What is `context` on the platform's own snapshot events? | The platform's account ID, on every event read; `account` is absent. |
 | T.5 | What is the status of a request naming an unknown account? | Not answered: the sandbox is not a Connect platform, so the error was 403 `platform_account_required`, not `account_invalid`. |
 | T.6 | What do a retrieve and a list cursor naming nothing answer? (2026-12-06) | 404 `resource_missing`, type `invalid_request_error`. Retrieve: `GET /v1/events/<unknown>` says `No such notification: 'evt_…'`; `GET /v1/customers/<unknown>` says `No such customer: '<id>'`; products likewise (`No such product: '<id>'`); `param` is `id` on each. An unknown list cursor: `param` is the cursor's name (`starting_after` or `ending_before`), message `No such customer: '<id>'` on `/v1/customers` and `No such notification: '<id>'` on `/v1/events`. |

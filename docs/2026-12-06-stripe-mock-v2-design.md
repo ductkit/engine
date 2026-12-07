@@ -1,8 +1,8 @@
 # Stripe mock v2: design
 
-Date: 2026-12-06. Status: approved 2026-12-06.
+Date: 2026-12-06. Status: built (approved 2026-12-06; built 2026-12-07).
 
-This replaces `docs/stripe-mock-spec.md` and the crate `crates/stripe-mock`. Once this design is approved, the first build step deletes both (section 16). The calibration record (`docs/stripe-mock-calibration.md` and its log) stays; this design cites its row IDs.
+This replaces `docs/stripe-mock-spec.md` and the crate `crates/stripe-mock` (both preserved at git tag `stripe-mock-v1`). Once this design is approved, the first build step deletes both (section 16). The calibration record (`docs/stripe-mock-calibration.md` and its log) stays; this design cites its row IDs.
 
 Every decision here is marked as one of:
 
@@ -241,6 +241,8 @@ Rules carried from v1, now applying to every version alike:
 - An acacia subscription's period is its items' (earliest start, latest end).
 - An acacia invoice line is `type: "subscription"` when it bills a subscription item, else `"invoiceitem"`.
 
+An embedded object is rendered as it is now, not as it was when the embedding object last changed: the view reads both at the same point of the log. So a change to an object changes every object that embeds it, without an event for those: an update to a price changes every invoice line and invoice item that embeds it (`line_item.price` and `invoiceitem.price` at acacia), and the next read of those shows the new price. Stripe does the same (an embedded object is a copy of the current one, not a snapshot). A consumer that stores objects embedding another must refetch them, or apply the embedded object's own events, when that object changes.
+
 ## 8. The world
 
 ### 8.1 The truth log
@@ -322,7 +324,7 @@ Sequences marked with a row ID are calibrated. The rest are carried from v1's co
 | end of dunning (A.7) | `customer.subscription.deleted` with `cancellation_details.reason: payment_failed`; the invoice stays `open` |
 | `cancel_subscription` | now: `customer.subscription.deleted`. At period end: `customer.subscription.updated`, then `customer.subscription.deleted` at the end. |
 | `update_subscription`, `update_invoice` | `customer.subscription.updated`; `invoice.updated` (metadata) |
-| `create_invoice_item` (T.3) | `customer.updated` first for the customer's first item, then `invoiceitem.created` (pending). T.3 saw the event but not what changed; that it is the customer's currency being set is *assumed*. |
+| `create_invoice_item` (T.3) | `customer.updated` first for the customer's first item, then `invoiceitem.created` (pending). The `customer.updated` sets the customer's currency (*observed*: its `previous_attributes` is `{"currency": null}`, fixture `T.3/`). |
 | `delete_invoice_item` | `invoiceitem.deleted`; on a draft also `invoice.updated` (A.9) |
 | `one_off_invoice` (A.9) | `invoice.created` (draft); then per line, each its own step: `invoiceitem.created`, `invoice.updated`. Then by drawn outcome: `finalize_invoice` and `pay_invoice`; finalize, fail and void (`invoice.updated`, `invoice.voided`, `payment_intent.canceled`); finalize and mark uncollectible (`invoice.updated`, `invoice.marked_uncollectible`); or delete the draft (`invoiceitem.deleted` per item, `invoice.deleted`) |
 | `one_off_payment` | `payment_intent.created`, `charge.succeeded`, `payment_intent.succeeded`; or `charge.failed`, `payment_intent.payment_failed`. The card is not attached (A.13). |
@@ -492,6 +494,8 @@ While settled:
 - transport faults (rate limit, errors, latency) stay on;
 - a pagination write does nothing: the fault asks the world to run a flow, and the world refuses new activity while settled.
 
+As built, the handle is in one of four states: running (activity on), settling, settled, or paused (activity off after a settle, by a `step` or `advance_to` since, or by a settle interrupted). While settling or settled, `run`, `connect_account` and `disconnect_account` are refused with `MockError::Settled` (`connect_account` returns a `Result` for that reason), and so is a fault update under which a stale read could reach back before the last truth change; reads, other fault updates, rate and destination changes are allowed. A second `settle` while settled does nothing. `resume` turns activity on from settled or paused, and is `MockError::NotSettled` while running. In the final pass, a delivery to a destination in an outage, disabled, or found dead during the settle (an attempt got no answer) is given up without a request and logged `AbandonedAtSettle`; a dead destination costs a settle at most one slow failure.
+
 ## 12. The handle and config
 
 ### 12.1 Control operations **[D]**
@@ -527,16 +531,18 @@ A Rust struct, validated as a whole at `start`; TOML loading is kept through ser
 
 | Block | Keys (defaults) |
 |---|---|
-| top | `seed`, `api_version` (required), `silent_changes` (true) |
-| `clock` | `mode` (virtual), `start`, `speed` |
+| top | `seed` (0), `api_version` (required), `silent_changes` (true) |
+| `clock` | `mode` (`virtual`; or `wall`), `start` (2026-01-01T00:00:00Z), `speed` (1.0) |
 | `accounts` | `platform_account` (`acct_1PlatformMock000`), `initial` (0), `connect_rate` (0), `disconnect_rate` (0) |
 | `history` | `duration` (0), `scale` (1.0) |
 | `rates` | one hourly rate per flow the generator can draw (all 0); `payment_failure_probability` (0.1); `retry_schedule` (`["3d"]`) |
 | `payloads` | `nested_list_page_size` (10) |
-| `api` | `keys`, `latency`, `rate_limit`, `errors`, `timeout_hold` (2 s real), `stale_read { probability, max_lag }`, `pagination_writes { probability }` |
-| `events` | `visibility_lag`, `late_tail`, `same_second_shuffle`, `retention` (30 d) |
-| `webhooks` | `delivery_delay`, `duplicate_probability`, `reorder_window`, `response_timeout`, `retry_schedule`, `max_retry_duration`, `disable_after_failures`, `signature_tolerance`, `clock_skew` |
-| `destinations` | list: `name`, `url`, `payload`, `enabled_events`, `secret`, `api_version`, `connect` or `events_from` |
+| `api` | `keys` (`["sk_test_mock"]`); faults: `latency` (none), `rate_limit { requests_per_second, burst }` (none), `errors { p500, p503, timeout, reset }` (all 0), `timeout_hold` (2 s real), `stale_read { probability, max_lag }` (0), `pagination_writes { probability }` (0) |
+| `events` | `visibility_lag` (none), `late_tail { probability, min, max }` (none), `same_second_shuffle` (false), `retention` (30 d) |
+| `webhooks` | `delivery_delay` (`Fixed`, 0 ms), `response_timeout` (30 s), `connect_timeout` (10 s), `retry_schedule` (1, 5, 30, 120, 300, 600 min), `max_retry_duration` (3 d), `signature_tolerance` (300 s); faults: `duplicate_probability` (0), `reorder_window` (0), `disable_after { failures, within }` (none), `clock_skew { probability, max }` (none), `invalid_signature_probability` (0) |
+| `destinations` | list: `name`, `url`, `payload` (`snapshot` or `thin`), `enabled_events`, `secret`, `api_version` (snapshot only; the config's), `connect` (false) or `events_from` (empty) |
+
+A distribution (`latency`, `visibility_lag`, `delivery_delay`) is `{ Fixed = { ms } }` or `{ Lognormal = { median_ms, p99_ms, max_ms } }`; durations are strings such as `"250ms"`, `"90s"` or `"3d"`. In TOML the fault keys sit in their block (`[api]`, `[webhooks]`); in the Rust struct they are gathered in a `faults` field (`config.api.faults`, `config.webhooks.faults`, and `config.events`, which is all faults), the part `update_faults` changes at run time.
 
 Every fault defaults to off. **[C]** Distribution defaults follow v1's values.
 
