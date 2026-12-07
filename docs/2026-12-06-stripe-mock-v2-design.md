@@ -178,7 +178,7 @@ Each type has one Rust struct designed by us. It holds facts: amounts, statuses,
 
 Three rules **[D]**:
 
-1. **Links are stored, copies are derived.** A subscription does not hold its items; an invoice does not hold its lines. Embedded lists, expanded objects and nested copies are composed when a payload is rendered. Where Stripe freezes a copy, the struct stores the frozen facts explicitly: an invoice line stores the unit amount, currency and price ID it was billed at.
+1. **Links are stored, copies are derived.** A subscription does not hold its items; an invoice does not hold its lines. Embedded lists, expanded objects and nested copies are composed when a payload is rendered. Where Stripe freezes a copy, the struct stores the frozen facts explicitly: an invoice line stores the unit amount, currency and price ID it was billed at, and an invoice stores its customer's email and name from finalization on. A draft renders them from its customer, read as of the same moment (T.11).
 2. **A child change is a parent change.** A child type names its parent. Every write to a child also records a new version of the parent, in the same flow step. A new version does not promise a visible difference at every API version.
 3. **Behaviour lives outside the types.** Type modules hold no logic that changes the world; flows do (section 8).
 
@@ -190,7 +190,7 @@ A fact that only an older API version shows is still stored where it is true. A 
 
 | Piece | Content |
 |---|---|
-| `model.rs` | the internal struct, and its status enum with the legal transitions |
+| `model.rs` | the internal struct and its status enum; where a flow checks a status change, the enum's `can_become` states the legal transitions (payment intent, invoice payment) |
 | `descriptor.rs` | one `TypeDescriptor` value (below) |
 | `render.rs` | one renderer per distinct version shape: internal struct plus a view, to the generated type of that version |
 | `fields.rs` | per renderer, which optional fields are present, `null` or absent (section 13.2) |
@@ -226,7 +226,7 @@ All types are registered in one list. Nothing else in the three crates names a t
 ### 7.2 The schema crate
 
 - `openapi/<version>.json`: the vendored spec of each version, with its source commit and SHA-256 in a README; a test pins them.
-- `src/generated/<version>/`: types generated from each spec, committed, never edited by hand.
+- `src/generated/`: types generated from the specs, committed, never edited by hand. As built: one module per version, `src/generated/<version>.rs` (`acacia.rs`, `dahlia.rs`, `endive.rs`, and `v2.rs` for the `/v2/` event types), naming each type at that version, and `src/generated/shapes/`, one file per distinct shape (`<type>_<first version>.rs`), which the version modules re-export; `src/generated/mod.rs` declares them.
 - The generator emits each schema on its allowlist and everything it references without expansion, in full. Type mapping follows v1 (structs in spec order; required-nullable fields as always-serialized `Option`; optional fields omitted when `None`; string enums as Rust enums; expandable references as `Expandable<serde_json::Value>`, an ID or an already rendered object; unknown fields denied on deserialize). An expandable field is not typed by its target, because a shape shared between versions cannot name a target type that differs between them. The expanded object is produced by the target type's own renderer, which is typed, and the validator checks the result.
 - **Shape sharing.** When two versions have the same schema for a type, including everything it references, the generator emits one type and both versions use it. A renderer is written per distinct shape, not per version.
 - The validator (section 13.1) lives here and reads the spec files, not the generated types.
@@ -281,7 +281,7 @@ There is one write interface. Every call passes an announcement, with no default
 
 A test asserts the guarantee the switch exists for: with it off, every truth entry is named by an event of the object or of its declared parent.
 
-**What an event shows.** A flow is divided into steps; a step is what one Stripe API request or one piece of time-driven work would do. An event's `data.object` is its object at the end of the step that emitted it (D.2), so `invoice.created` can already show `paid`. The event stores the object's ID and that truth `seq`. Linked objects in the payload are read as of the same `seq`. `previous_attributes` is the difference between the object before the emitting write and `data.object`, both rendered at the event's version, diffed one level deep (D.3), with removed keys included. **[C]**
+**What an event shows.** A flow is divided into steps; a step is what one Stripe API request or one piece of time-driven work would do. An event's `data.object` is its object at the end of the step that emitted it (D.2), so `invoice.created` can already show `paid`. The event stores the object's ID and that truth `seq`. Linked objects in the payload are read as of the same `seq`. `previous_attributes` is the difference between the object before the emitting step (its state when the step began) and `data.object`, both rendered at the event's version, diffed one level deep (D.3), with removed keys included. **[C]**
 
 Events with no write of their own (`invoice.upcoming`) are emitted through a separate call that names the flow step, and are in the event timeline but in no truth entry.
 
@@ -312,21 +312,21 @@ Sequences marked with a row ID are calibrated. The rest are carried from v1's co
 | `create_product`, `update_product`, `archive_product` | `product.created`; `product.updated` |
 | `delete_product` (T.2) | `product.deleted`; only a product with no prices |
 | `create_price`, `update_price`, `archive_price` | `price.created`; `price.updated` |
-| `start_subscription` (A.4, L.2) | one step: `payment_method.attached` (first payment of the customer only), `payment_intent.created`, `charge.succeeded`, `payment_intent.succeeded`, `customer.updated`, `invoice.created`, `invoice.finalized`, `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.created` (already `active`) |
+| `start_subscription` (A.4, L.2) | refused before any write if the customer has an active or past due subscription in another currency (T.10). One step: `payment_method.attached` (first payment of the customer only), `payment_intent.created`, `charge.succeeded`, `payment_intent.succeeded`, `customer.updated`, `invoice.created`, `invoice.finalized`, `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.created` (already `active`) |
 | `start_subscription`, payment fails | the subscription is created `incomplete`; 23 h later `expire_incomplete`, one step: `customer.subscription.updated` (`incomplete_expired`), and its open first invoice is voided in the same step (`invoice.updated`, `invoice.voided`, `payment_intent.canceled`; their order after the subscription's is *assumed*) |
-| `renew_subscription` (A.5) | step 1, at the period end: `invoice.upcoming`, `invoice.created` (draft), `customer.subscription.updated`. Step 2, one hour later, is `collect_invoice`. |
+| `renew_subscription` (A.5) | step 1, at the period end: `invoice.upcoming`, `invoice.created` (draft), `customer.subscription.updated`. Step 2, one hour later, is `collect_invoice`. The invoice's `period_start` and `period_end` are the period just ended; a first or one-off invoice's are its `created` (T.15). |
 | `collect_invoice`, success (A.5 log) | **one step** that finalizes and pays: `invoice.updated`, `invoice.finalized`, `payment_intent.created`, `payment_method.attached` (only if the customer has no card; position *assumed*), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded` |
-| `collect_invoice`, failure (A.6) | **one step**: `charge.failed`, `payment_intent.payment_failed`, `payment_intent.created`, `invoice.updated`, `invoice.finalized`, `customer.updated` (`delinquent`), `customer.subscription.updated` (`past_due`), `invoice.updated`, `invoice.payment_failed`. The subscription events apply only to a subscription's invoice. |
+| `collect_invoice`, failure (A.6) | **one step**: `charge.failed`, `payment_intent.payment_failed`, `payment_intent.created`, `invoice.updated`, `invoice.finalized`, `customer.updated` (`delinquent`), `customer.subscription.updated` (`past_due`), `invoice.updated`, `invoice.payment_failed`. The subscription events apply only to a subscription's invoice. The second `invoice.updated` sets `next_payment_attempt` to the first retry (A.6, A.7). |
 | `finalize_invoice` (A.9) | a one-off invoice finalized on its own: `payment_intent.created`, `invoice.updated`, `invoice.finalized` |
 | `pay_invoice`, success | an already finalized invoice: `payment_method.attached` (if the customer has no card), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.updated`, `invoice.paid`, `invoice.payment_succeeded` |
 | `pay_invoice`, failure | `charge.failed`, `payment_intent.payment_failed`, `invoice.updated`, `invoice.payment_failed` |
-| `retry_payment` (A.7) | `pay_invoice` on the same intent with a new charge. On success, in A.7's logged order: `customer.updated` (`delinquent` cleared), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.updated`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.updated` (`active`) |
-| end of dunning (A.7) | `customer.subscription.deleted` with `cancellation_details.reason: payment_failed`; the invoice stays `open` |
-| `cancel_subscription` | now: `customer.subscription.deleted`. At period end: `customer.subscription.updated`, then `customer.subscription.deleted` at the end. |
+| `retry_payment` (A.7) | `pay_invoice` on the same intent with a new charge. A declined retry's `invoice.updated` is followed by a second that sets `next_payment_attempt` to the next retry, or at the end of dunning clears it and turns `auto_advance` false (A.7). On success, in A.7's logged order: `customer.updated` (`delinquent` cleared), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.updated`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.updated` (`active`) |
+| end of dunning (A.7) | `customer.subscription.deleted` with `cancellation_details.reason: payment_failed`; the invoice stays `open`, `auto_advance: false`, `next_payment_attempt: null` |
+| `cancel_subscription` | now: `customer.subscription.deleted`. At period end: `customer.subscription.updated` (`cancel_at` the period end, T.14), then `customer.subscription.deleted` at the end. |
 | `update_subscription`, `update_invoice` | `customer.subscription.updated`; `invoice.updated` (metadata) |
 | `create_invoice_item` (T.3) | `customer.updated` first for the customer's first item, then `invoiceitem.created` (pending). The `customer.updated` sets the customer's currency (*observed*: its `previous_attributes` is `{"currency": null}`, fixture `T.3/`). |
 | `delete_invoice_item` | `invoiceitem.deleted`; on a draft also `invoice.updated` (A.9) |
-| `one_off_invoice` (A.9) | `invoice.created` (draft); then per line, each its own step: `invoiceitem.created`, `invoice.updated`. Then by drawn outcome: `finalize_invoice` and `pay_invoice`; finalize, fail and void (`invoice.updated`, `invoice.voided`, `payment_intent.canceled`); finalize and mark uncollectible (`invoice.updated`, `invoice.marked_uncollectible`); or delete the draft (`invoiceitem.deleted` per item, `invoice.deleted`) |
+| `one_off_invoice` (A.9, T.9) | `invoice.created` (draft, `auto_advance: false`); then per line, each its own step: `invoiceitem.created`, `invoice.updated`. Then by drawn outcome: `finalize_invoice` and `pay_invoice`; finalize, fail and void (`invoice.updated`, `invoice.voided`, `payment_intent.canceled`); finalize and mark uncollectible (`invoice.updated`, `invoice.marked_uncollectible`); or delete the draft (`invoiceitem.deleted` per item, `invoice.deleted`) |
 | `one_off_payment` | `payment_intent.created`, `charge.succeeded`, `payment_intent.succeeded`; or `charge.failed`, `payment_intent.payment_failed`. The card is not attached (A.13). |
 | `refund` (A.14) | `refund.created`, `charge.refunded`; about 1 s later `refund.updated`, `charge.refund.updated` |
 | `detach_payment_method` | `payment_method.detached` |
@@ -337,7 +337,7 @@ Follow-on work, each a queued task:
 
 - about 3 s after a charge succeeds: `charge.updated` fills in `balance_transaction` (B.6);
 - after an invoice's events: `webhooks_delivered_at` is set, silently (S.d; the delay of about 5 s is *assumed*);
-- joining: a customer's pending invoice items in the invoice's currency join its next invoice, oldest first; the item's `invoice` is set silently, and its line is listed before the invoice's own (K.10).
+- joining: a customer's pending invoice items in the invoice's currency join the customer's next subscription invoice (a renewal's draft), oldest first; the item's `invoice` is set silently, and its line is listed before the invoice's own (K.10). A one-off invoice takes up none of them (T.9), nor does a subscription's first invoice.
 
 Dunning is `retry_schedule`, default one retry after 3 days. **[C]** (A.7 depends on account settings.)
 
@@ -350,7 +350,7 @@ Value rules carried from v1: integer amounts in the minor unit, zero-decimal cur
 - Each task has one of two classes, declared by the flow that queues it. **[C]**
   - **Fill-in:** it completes a step that has already been announced, changes only objects of that step, and queues nothing. The `charge.updated` fill-in, the refund update and `webhooks_delivered_at` are fill-ins.
   - **Scheduled:** it starts new activity. Renewals, collection one hour after a draft, payment retries, the expiry of an incomplete subscription, Checkout completion and expiry are scheduled.
-- **Two drivers, one entry point.** The random generator draws flows at configured hourly rates, one generator per scope with its own random streams. A test calls the same flows by name through the handle. **[C]**
+- **Two drivers, one entry point.** The random generator draws flows at configured hourly rates, one generator per scope with its own random streams (IDs excepted: section 12.2). A test calls the same flows by name through the handle. **[C]**
 - **History.** At start the generator runs over `history.duration` before the clock's start. History events are listed while inside retention and never delivered.
 
 ### 8.6 Silent changes of the core
@@ -358,11 +358,15 @@ Value rules carried from v1: integer amounts in the minor unit, zero-decimal cur
 | Change | Evidence | With the switch off |
 |---|---|---|
 | invoice `webhooks_delivered_at` set | S.d | `Announce(invoice.updated)` |
-| invoice item `invoice` set on joining | no `invoiceitem.updated` exists | by hand: pending items do not join invoices |
+| invoice item `invoice` set on joining the customer's next subscription invoice | no `invoiceitem.updated` exists | by hand: pending items do not join invoices |
 | Checkout session opened | no `checkout.session.created` exists | by hand: the session is first written when it completes or expires |
 | unattached card created for a one-off payment | no `payment_method.created` exists | by hand: the payment always has a customer and uses its attached card, attaching one first |
 
 With the switch off, a Checkout session is therefore listed by when it is first written (its completion or expiry), while its `created` keeps the opening time: list order and `created[...]` filters use the write time, so it lists among objects created after it, and a poller that pages by `created[gt]` from the newest `created` it has seen can miss it.
+
+A draft invoice's `customer_email` and `customer_name` follow its customer with no `invoice.updated` (T.11; whether Stripe sends one was not read). They are rendered from the customer, not written, so no truth entry is silent and the switch does not apply.
+
+A paid invoice has `auto_advance: false` (T.15), set in the write that pays it.
 
 Any silent change not in this table is a spec change.
 
@@ -496,7 +500,7 @@ While settled:
 - transport faults (rate limit, errors, latency) stay on;
 - a pagination write does nothing: the fault asks the world to run a flow, and the world refuses new activity while settled.
 
-As built, the handle is in one of four states: running (activity on), settling, settled, or paused (activity off after a settle, by a `step` or `advance_to` since, or by a settle interrupted). While settling or settled, `run`, `connect_account` and `disconnect_account` are refused with `MockError::Settled` (`connect_account` returns a `Result` for that reason), and so is a fault update under which a stale read could reach back before the last truth change; reads, other fault updates, rate and destination changes are allowed. A second `settle` while settled does nothing. `resume` turns activity on from settled or paused, and is `MockError::NotSettled` while running. In the final pass, a delivery to a destination in an outage, disabled, or found dead during the settle (an attempt got no answer) is given up without a request and logged `AbandonedAtSettle`; a dead destination costs a settle at most one slow failure.
+As built, the handle is in one of four states: running (activity on), settling, settled, or paused (activity off after a settle, by a `step` or `advance_to` since, or by a settle interrupted). While settling or settled, `run`, `connect_account` and `disconnect_account` are refused with `MockError::Settled` (`connect_account` returns a `Result` for that reason); reads, fault updates, rate and destination changes are allowed. One exception: while settled, a fault update under which a stale read could reach back before the last truth change (one that widens the stale window past the time since it) is refused with `MockError::Settled` and changes nothing. While settling it is accepted, and the settle waits it out: the wider window raises the quiet time the loop runs to. A second `settle` while settled does nothing. `resume` turns activity on from settled or paused, and is `MockError::NotSettled` while running. In the final pass, a delivery to a destination in an outage, disabled, or found dead during the settle (an attempt got no answer) is given up without a request and logged `AbandonedAtSettle`; a dead destination costs a settle at most one slow failure.
 
 ## 12. The handle and config
 
@@ -526,7 +530,7 @@ The Rust handle is the only control surface. Its operations are defined as one e
 
 ### 12.2 Reproducibility **[C]**
 
-The same config, seed and sequence of handle operations produce the same truth log. A test asserts it. Two things are outside it. Real-time faults depend on real timing, though the request-ordinal rule of section 10 fixes which requests fail. Pagination writes are caused by the consumer's requests, so with that fault on the truth log also depends on the consumer's request sequence; the test of this guarantee runs with it off.
+The same config, seed and sequence of handle operations produce the same truth log. A test asserts it. Random streams are named (section 8.5), so a change to one flow's rate leaves other flows' draws alone, with one exception: IDs. An object's ID comes from its scope's stream for its type (`{scope}/ids/{object}`), and every event's ID from one stream per scope (`{scope}/ids/event`, and `{scope}/ids/thin_event` for thin twins). So changing one flow's rate changes the IDs of the events other flows emit after it, and of objects of the types it creates; their content and timing stay the same. Two things are outside it. Real-time faults depend on real timing, though the request-ordinal rule of section 10 fixes which requests fail. Pagination writes are caused by the consumer's requests, so with that fault on the truth log also depends on the consumer's request sequence; the test of this guarantee runs with it off.
 
 ### 12.3 Config
 
@@ -596,7 +600,8 @@ Known deviations stay listed with their reason, as v1's "Not applied" table did;
 - **Settle** guarantees, each asserted, with every fault on.
 - **Acceptance suite**, carried from v1 as the mock's own proof that its faults bite:
   - a naive consumer (blind upsert of event bodies, `ending_before` polling) must end with stale and resurrected entries;
-  - a careful consumer (events as hints, refetch, deleted stubs, final re-list after `settle`) must equal `state(version)` key for key, at each supported version;
+  - a careful consumer (events as hints, refetch, deleted stubs, final re-list after `settle`) must equal `state(version)` key for key, at each supported version. As built the comparison covers the customer, product, price, subscription and invoice types; the other types are not compared;
+  - every configured fault fires in the run. These assertions hold for the suite's fixed seed: the scenario is deterministic, so they cannot fail by luck, but a different seed is not promised to fire each one;
   - with `silent_changes` off and stale reads off, the careful consumer must equal the truth without the final re-list;
   - one small scripted test per hazard: stale retry body, delete before create under reorder, late event missed by `ending_before`, same-second order, refetch after delete returns a stub, stale read after a webhook.
 - No assertion may depend on luck in the seed or on real-HTTP timing.

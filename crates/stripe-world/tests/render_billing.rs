@@ -1041,30 +1041,6 @@ fn acacia_line_type_follows_its_source() {
     assert!(endive.get("subscription").is_none() && endive.get("paid").is_none());
 }
 
-#[test]
-fn illegal_status_transition_is_refused() {
-    use SubStatus::*;
-    assert!(!Canceled.can_become(Active));
-    let legal = [
-        (Incomplete, Active),
-        (Incomplete, IncompleteExpired),
-        (Active, PastDue),
-        (PastDue, Active),
-        (Active, Canceled),
-        (PastDue, Canceled),
-    ];
-    let all = [Incomplete, IncompleteExpired, Active, PastDue, Canceled];
-    for from in all {
-        for to in all {
-            assert_eq!(
-                from.can_become(to),
-                legal.contains(&(from, to)),
-                "{from:?} -> {to:?}"
-            );
-        }
-    }
-}
-
 /// The IDs a list with `filters` shows, newest first: the rule of the mock's list handler.
 fn listed(view: &View, ty: ObjectType, filters: &[(&str, &str)]) -> Vec<String> {
     let d = descriptor(ty);

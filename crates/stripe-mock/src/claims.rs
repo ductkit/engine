@@ -419,9 +419,14 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.snapshot",
-            "/v1/events renders at the account's default API version, whatever Stripe-Version \
-             the request names",
+            "/v1/events renders at the account's default API version",
             Tag::Calibrated("D.5"),
+        ),
+        claim(
+            "events.snapshot",
+            "/v1/events renders at the account's default API version even when the request \
+             names another Stripe-Version",
+            Tag::Assumed("D.5 read /v1/events without naming a version"),
         ),
         claim(
             "events.snapshot",
@@ -441,8 +446,14 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.list",
-            "a cursor naming no listed event is 404 resource_missing",
+            "a cursor naming an unknown event ID is 404 resource_missing",
             Tag::Calibrated("E.3"),
+        ),
+        claim(
+            "events.list",
+            "a cursor naming an event that exists but is not listed (another scope's, or one \
+             not visible yet) is 404 resource_missing, as an unknown one",
+            Tag::Assumed("E.3 tried unknown IDs only"),
         ),
         claim(
             "events.list",
@@ -1064,7 +1075,10 @@ fn consistency_claims() -> Vec<Claim> {
             "a stale view can hide an object created inside the lag (its retrieve is 404 \
              resource_missing) and show one deleted inside it as live; a cursor naming an \
              object the stale view does not have is 404 resource_missing, as an unknown one",
-            Tag::Assumed("follows from reading an older seq; not observed (H.6)"),
+            Tag::Assumed(
+                "a consequence of the mock's model (a stale read reads an older seq), not \
+                 Stripe behaviour: Stripe's replicas were not observed (H.6)",
+            ),
         ),
         claim(
             "faults.stale_read",
@@ -1361,9 +1375,15 @@ fn webhook_claims() -> Vec<Claim> {
     vec![
         claim(
             "webhooks",
-            "a snapshot destination receives the platform's events, and connected accounts' too \
-             with connect = true",
+            "a snapshot destination with connect = false receives the platform's events and \
+             no connected account's; one with connect = true receives connected accounts' \
+             events",
             Tag::Calibrated("F.1"),
+        ),
+        claim(
+            "webhooks",
+            "a snapshot destination with connect = true receives the platform's own events too",
+            Tag::Assumed("F.1 recorded the connected account's event at that endpoint only"),
         ),
         claim(
             "webhooks",

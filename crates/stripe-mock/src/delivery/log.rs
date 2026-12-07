@@ -35,8 +35,9 @@ pub struct DeliveryRecord {
     pub attempt: u32,
     /// When the attempt was due, in simulated time.
     pub due: SimTime,
-    /// The simulated time it was sent at: `due` unless the clock had passed it already
-    /// (wall mode).
+    /// The simulated time it was sent at: `due`, or later when the clock had passed it
+    /// already (wall mode), or earlier for a retry that `settle`'s final pass sent before it
+    /// fell due (`sent_at < due`).
     pub sent_at: SimTime,
     pub outcome: AttemptOutcome,
     /// The truth `seq` the body shows its object as of: the event's `seq`.

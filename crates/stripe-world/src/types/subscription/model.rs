@@ -43,20 +43,6 @@ pub enum SubStatus {
 }
 
 impl SubStatus {
-    /// Whether a subscription in this status may move to `next`: an incomplete one becomes
-    /// active or expires, an active one falls past due and recovers, and an active or past
-    /// due one is canceled. `canceled` and `incomplete_expired` are final.
-    pub fn can_become(self, next: SubStatus) -> bool {
-        use SubStatus::*;
-        matches!(
-            (self, next),
-            (Incomplete, Active | IncompleteExpired)
-                | (Active, PastDue)
-                | (PastDue, Active)
-                | (Active | PastDue, Canceled)
-        )
-    }
-
     /// Whether the subscription has ended: `status=ended` lists these.
     pub(crate) fn ended(self) -> bool {
         matches!(self, SubStatus::Canceled | SubStatus::IncompleteExpired)

@@ -60,7 +60,9 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             target: None,
         },
     ],
-    // Goes with its draft invoice (spec 5.1).
+    // Never deleted: spec 5.1 gives the type no deletion, and the one invoice that can be
+    // deleted, a draft, has no payment yet (it is made at finalization). No flow deletes
+    // one; were one deleted, a retrieve would answer 404.
     delete: DeleteStyle::NotFound,
     events: &["invoice_payment.paid"],
     scope_object: false,
