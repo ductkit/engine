@@ -13,7 +13,7 @@ Section 17 lists all of them in one place.
 
 ## 1. Purpose
 
-The mock is a stateful fake of the Stripe API for testing the ductkit sync engine (`docs/2026-12-02-sync-engine-architecture-design.md`). It simulates a Stripe account with realistic activity, keeps an exact record of what happened (the truth), and serves a deliberately faulty view of it over HTTP: REST reads, two event feeds and webhooks. A sync test runs the engine against the mock and then compares the engine's target with the truth.
+The mock is a stateful fake of the Stripe API for testing the ductkit sync engine. It simulates a Stripe account with realistic activity, keeps an exact record of what happened (the truth), and serves a deliberately faulty view of it over HTTP: REST reads, two event feeds and webhooks. A sync test runs the engine against the mock and then compares the engine's target with the truth.
 
 **Why a v2.** v1 works, but it grew in phases. API versions, OpenAPI-generated types, conformance testing and calibration were each added after the core was built, and each was settled by many small rulings. An audit on 2026-12-06 found the results: facts about one object type spread over five modules, changes that were silent by omission, endpoints exempt from faults case by case, and a quiesce that did not leave the mock safe to verify against. v2 has the same purpose and designs those capabilities in from the start.
 

@@ -17,13 +17,13 @@ The mock's behaviour tags generate `docs/stripe-mock-v2-assumptions.md` (what is
 
 The first Stripe mock (v1) was removed; it is preserved at git tag `stripe-mock-v1`.
 
-The sync engine is not built yet: an earlier implementation was removed, and it is being re-specified and rebuilt from `docs/2026-12-02-sync-engine-architecture-design.md`.
+The sync engine is not built yet, and it has no design document.
 
 Packages are prefixed `ductkit-` (a bare `core` would clash with Rust's built-in `core` crate); directory names stay short.
 
 ## Design docs
 
-Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests. The sync engine's design is `docs/2026-12-02-sync-engine-architecture-design.md`.
+Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests.
 
 ## Commands
 
