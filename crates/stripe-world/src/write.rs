@@ -345,7 +345,8 @@ impl<'w> Step<'w> {
         }
         if matches!(how, Announce::ScopeEvent) && !descriptor(ty).scope_object {
             panic!(
-                "Announce::ScopeEvent on a {ty:?} write, but {ty:?} is not a scope object                  (its descriptor's scope_object is false)"
+                "Announce::ScopeEvent on a {ty:?} write, but {ty:?} is not a scope object \
+                 (its descriptor's scope_object is false)"
             );
         }
         Some(match how {

@@ -288,7 +288,9 @@ fn scope_event_with_application_event_passes() {
 /// Only a type whose descriptor declares it a scope object may be announced by the scope
 /// event, whatever the step emits.
 #[test]
-#[should_panic(expected = "not a scope object")]
+#[should_panic(
+    expected = "but Customer is not a scope object (its descriptor's scope_object is false)"
+)]
 fn scope_event_on_another_type_panics() {
     let mut w = world(true);
     with_step(&mut w, |s| {
