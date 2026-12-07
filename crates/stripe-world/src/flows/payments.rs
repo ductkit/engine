@@ -343,7 +343,7 @@ pub(crate) fn attempt_payment(
 /// none.
 ///
 /// Panics if the customer is not live: a deleted customer gets no card.
-fn ensure_attached_card(step: &mut Step, customer: &str) -> String {
+pub(crate) fn ensure_attached_card(step: &mut Step, customer: &str) -> String {
     assert!(
         step.get::<Customer>(customer).is_some(),
         "attaching a card to {customer}, which is not live"

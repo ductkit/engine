@@ -19,7 +19,8 @@ fn config() -> Config {
 }
 
 /// A config whose generator creates, updates, archives and deletes customers, products and
-/// prices, makes payments and refunds, and bills invoices and invoice items.
+/// prices, makes payments and refunds, bills invoices and invoice items, runs subscriptions,
+/// and opens Checkout sessions.
 fn busy_config() -> Config {
     let mut c = config();
     let r = &mut c.rates;
@@ -43,6 +44,7 @@ fn busy_config() -> Config {
     r.start_subscription = 6.0;
     r.cancel_subscription = 1.0;
     r.update_subscription = 2.0;
+    r.checkout = 4.0;
     c
 }
 
@@ -288,6 +290,7 @@ async fn state_equals_the_api_for_every_object() {
             ObjectType::InvoiceItem,
             ObjectType::InvoiceLineItem,
             ObjectType::InvoicePayment,
+            ObjectType::CheckoutSession,
         ])
     );
     assert!(deleted > 0, "the run deleted nothing");

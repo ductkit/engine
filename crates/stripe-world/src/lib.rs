@@ -40,6 +40,7 @@ pub use tags::{Claim, Tag, claims};
 pub use tasks::{ClockError, TaskClass};
 pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
+pub use types::checkout_session::CheckoutMode;
 pub use types::price::{Interval, Recurring};
 pub use view::{Found, Obj, View};
 pub use world::{StepRecord, World};
@@ -58,10 +59,14 @@ pub mod testing {
     use crate::flows::{Flow, FlowError, FlowRun};
     use crate::registry::Model;
     use crate::tasks::TaskClass;
+    use crate::time::SimTime;
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
     pub use crate::types::charge::{Charge, ChargeStatus};
+    pub use crate::types::checkout_session::{
+        CheckoutLine, CheckoutSession, CsPaymentStatus, CsStatus, CustomerDetails,
+    };
     pub use crate::types::customer::{Address, Customer};
     pub use crate::types::invoice::{BillingReason, CollectionMethod, InvStatus, Invoice};
     pub use crate::types::invoice_item::InvoiceItem;
@@ -150,6 +155,18 @@ pub mod testing {
     /// The number of tasks queued and not yet run, of both classes.
     pub fn pending_tasks(world: &World) -> usize {
         world.tasks.len()
+    }
+
+    /// Every task queued and not yet run, of both classes, in due order: when it is due, its
+    /// class and its flow.
+    pub fn pending_flows(world: &World) -> Vec<(SimTime, TaskClass, Flow)> {
+        world.tasks.pending()
+    }
+
+    /// The names of the random streams the world has drawn from (each is made on its first
+    /// draw), in order.
+    pub fn streams(world: &World) -> Vec<String> {
+        world.rngs.keys().cloned().collect()
     }
 
     /// The entry's state, if it is a `T`.

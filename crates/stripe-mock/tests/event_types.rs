@@ -13,7 +13,9 @@ use ductkit_stripe_mock::{
     ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
     PayloadFormat, Rates, SimTime, thin_event_types,
 };
-use ductkit_stripe_world::{CustomerChange, Interval, REGISTRY, Recurring, flow_decls};
+use ductkit_stripe_world::{
+    CheckoutMode, CustomerChange, Interval, REGISTRY, Recurring, flow_decls,
+};
 use serde_json::Value;
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -329,6 +331,108 @@ async fn subscriptions(m: &MockStripe) {
     m.advance_to(dunned.plus(HOUR + 2 * DAY)).await.unwrap();
 }
 
+/// Every Checkout outcome: a payment-mode and a subscription-mode session paid, one
+/// abandoned (it expires at `expires_at`), and one whose customer is deleted while it is open
+/// (nothing is bought; it expires). The open step writes the session only with silent
+/// changes on; either way the sessions end with the same events, so with them off, as here,
+/// every type is covered (`checkout_reaches_every_outcome_with_silent_changes_on` runs the
+/// other position).
+async fn checkout(m: &MockStripe) {
+    let customer = |name: &str| {
+        created(
+            m,
+            Flow::CreateCustomer {
+                email: Some(format!("{}@example.com", name.to_lowercase())),
+                name: Some(name.into()),
+            },
+            ObjectType::Customer,
+        )
+    };
+    let prod = created(
+        m,
+        Flow::CreateProduct {
+            name: "Checkout".into(),
+        },
+        ObjectType::Product,
+    );
+    for recurring in [
+        None,
+        Some(Recurring {
+            interval: Interval::Month,
+            interval_count: 1,
+        }),
+    ] {
+        run(
+            m,
+            Flow::CreatePrice {
+                product: prod.clone(),
+                unit_amount: 1800,
+                currency: "usd".into(),
+                recurring,
+            },
+        );
+    }
+    let open = |cus: String, mode, completes| {
+        run(
+            m,
+            Flow::Checkout {
+                customer: cus,
+                mode: Some(mode),
+                completes: Some(completes),
+            },
+        )
+    };
+    open(customer("Buyer"), CheckoutMode::Payment, true);
+    open(customer("Subscriber"), CheckoutMode::Subscription, true);
+    open(customer("Browser"), CheckoutMode::Payment, false);
+    let gone = customer("Gone");
+    open(gone.clone(), CheckoutMode::Subscription, true);
+    run(m, Flow::DeleteCustomer { id: gone });
+    m.step(DAY + HOUR).await.unwrap();
+}
+
+/// The steps `m` took: (flow, step, outcome).
+fn reached(m: &MockStripe) -> BTreeSet<(&'static str, u32, &'static str)> {
+    m.steps_taken()
+        .iter()
+        .map(|s| (s.flow, s.step, s.outcome))
+        .collect()
+}
+
+/// The checkout scenario with silent changes on: every outcome of the checkout flows is
+/// reached too, the open sessions are written, and every payload validates.
+#[tokio::test]
+async fn checkout_reaches_every_outcome_with_silent_changes_on() {
+    let m = mock(Config::new(7, ApiVersion::Endive)).await;
+    checkout(&m).await;
+    m.step(Duration::from_secs(10)).await.unwrap();
+    let reached = reached(&m);
+    for d in flow_decls() {
+        if !d.name.contains("checkout") {
+            continue;
+        }
+        for (i, step) in d.steps.iter().enumerate() {
+            for o in step.outcomes() {
+                assert!(
+                    reached.contains(&(d.name, i as u32 + 1, o.name)),
+                    "{} step {} {:?} never reached",
+                    d.name,
+                    i + 1,
+                    o.name
+                );
+            }
+        }
+    }
+    let sessions = page_all(&m, "/v1/checkout/sessions").await;
+    assert_eq!(sessions.len(), 4);
+    let statuses: BTreeSet<&str> = sessions
+        .iter()
+        .map(|s| s["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, BTreeSet::from(["complete", "expired"]));
+    assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn every_declared_event_type_is_served_and_delivered() {
     let rx = Receiver::ok().await;
@@ -362,16 +466,13 @@ async fn every_declared_event_type_is_served_and_delivered() {
 
     every_flow(&m);
     subscriptions(&m).await;
+    checkout(&m).await;
     // The fill-ins run, and every event is delivered.
     m.step(Duration::from_secs(10)).await.unwrap();
 
     // Every outcome of every declared step was reached: the type set alone cannot show a
     // missing outcome whose types other outcomes emit too.
-    let reached: BTreeSet<(&str, u32, &str)> = m
-        .steps_taken()
-        .iter()
-        .map(|s| (s.flow, s.step, s.outcome))
-        .collect();
+    let reached = reached(&m);
     let mut missing = Vec::new();
     for d in flow_decls() {
         for (i, step) in d.steps.iter().enumerate() {

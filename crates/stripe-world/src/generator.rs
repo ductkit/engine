@@ -37,9 +37,8 @@ struct Generated {
     pick: fn(&mut Pick<'_>) -> Option<Flow>,
 }
 
-/// Every flow the generator draws, in tie order. The rates of flows not built yet are
-/// accepted and ignored until the task that builds the flow adds its line here: `checkout`.
-/// A new line goes last, so the tie order of the others stays as it was.
+/// Every flow the generator draws, in tie order. A new line goes last, so the tie order of
+/// the others stays as it was.
 static GENERATED: &[Generated] = &[
     Generated {
         name: "create_customer",
@@ -153,6 +152,11 @@ static GENERATED: &[Generated] = &[
         rate: |r| r.update_subscription,
         pick: update_subscription,
     },
+    Generated {
+        name: "checkout",
+        rate: |r| r.checkout,
+        pick: checkout,
+    },
 ];
 
 /// The generator's state: the configured rates, the current multiplier (history's `scale`,
@@ -230,8 +234,10 @@ impl World {
     /// intent or a charge, a one-off payment; for a refund, a refund; for a payment method,
     /// a detach if one is attached, else a one-off payment; for an invoice, a metadata update
     /// of a random live one; for an invoice item, a new pending one; for a subscription or
-    /// its item, a metadata update of a random subscription that has not ended. `None` while
-    /// activity is off, when there is nothing to change, or when the flow is refused.
+    /// its item, a metadata update of a random subscription that has not ended; for a
+    /// Checkout session, a new session (written when it opens only while silent changes are
+    /// on). `None` while activity is off, when there is nothing to change, or when the flow
+    /// is refused.
     pub fn pagination_write(&mut self, scope: &AccountId, ty: ObjectType) -> Option<FlowRun> {
         if !self.activity {
             return None;
@@ -261,6 +267,7 @@ impl World {
             ObjectType::Subscription | ObjectType::SubscriptionItem => {
                 update_subscription(&mut pick)
             }
+            ObjectType::CheckoutSession => checkout(&mut pick),
             // An invoice's lines and payments have no list of their own a write of theirs
             // could change.
             ObjectType::InvoiceLineItem | ObjectType::InvoicePayment => None,
@@ -747,6 +754,17 @@ fn update_subscription(p: &mut Pick<'_>) -> Option<Flow> {
     Some(Flow::UpdateSubscription {
         id: p.rng.pick(&running).clone(),
         note: format!("Note {}", p.serial()),
+    })
+}
+
+/// A Checkout session for a random live customer; the flow draws its mode, line and
+/// outcome from its own streams. `None` with no customer.
+fn checkout(p: &mut Pick<'_>) -> Option<Flow> {
+    let customer = p.live(ObjectType::Customer)?;
+    Some(Flow::Checkout {
+        customer,
+        mode: None,
+        completes: None,
     })
 }
 

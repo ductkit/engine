@@ -149,6 +149,25 @@ impl TaskQueue {
         self.fill_in.len() + self.scheduled.len()
     }
 
+    /// Every queued task, in due order: when, its class, its flow.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) fn pending(&self) -> Vec<(SimTime, TaskClass, Flow)> {
+        let mut all: Vec<(Slot, TaskClass, Flow)> = [
+            (&self.fill_in, TaskClass::FillIn),
+            (&self.scheduled, TaskClass::Scheduled),
+        ]
+        .into_iter()
+        .flat_map(|(heap, class)| {
+            heap.iter()
+                .map(move |Reverse(t)| (t.slot, class, t.flow.clone()))
+        })
+        .collect();
+        all.sort_by_key(|(slot, ..)| *slot);
+        all.into_iter()
+            .map(|(slot, class, flow)| (slot.at, class, flow))
+            .collect()
+    }
+
     fn heap(&mut self, class: TaskClass) -> &mut BinaryHeap<Reverse<Task>> {
         match class {
             TaskClass::FillIn => &mut self.fill_in,

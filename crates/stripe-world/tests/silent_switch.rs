@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ductkit_stripe_world::testing::{
-    Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
+    CheckoutSession, CsStatus, Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
 };
 use ductkit_stripe_world::{
     AccountId, Announced, ChangeKind, Flow, Interval, ObjectKey, ObjectType, Rates, Recurring,
@@ -24,7 +24,7 @@ use ductkit_stripe_world::{
 const START: SimTime = SimTime(1_767_225_600_000);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
-/// Every rate of the flows built so far (Tasks 7-19): enough that every generated flow and
+/// Every rate of the flows built so far (Tasks 7-20): enough that every generated flow and
 /// every subscription ending runs within the window, few enough objects that the run stays
 /// quick.
 fn every_rate() -> Rates {
@@ -49,11 +49,11 @@ fn every_rate() -> Rates {
         one_off_payment: 0.4,
         refund: 0.5,
         detach_payment_method: 0.2,
+        checkout: 0.5,
         // Dunning runs to its end inside the window: three declines in a row are common
         // enough among the renewals.
         payment_failure_probability: 0.3,
         retry_schedule: vec![DAY, 2 * DAY],
-        ..Rates::default()
     }
 }
 
@@ -259,6 +259,12 @@ fn silent_switch_off_names_every_truth_entry() {
         ("cancel_subscription", "cancel at period end"),
         ("end_at_period_end", "end"),
         ("delete_customer", "cancel a subscription"),
+        // Checkout, both modes and the expiry, each session first written by its end.
+        ("checkout", "open"),
+        ("complete_checkout", "pay (intent created)"),
+        ("complete_checkout", "complete (payment)"),
+        ("complete_checkout", "complete (subscription)"),
+        ("expire_checkout", "expire"),
     ] {
         assert!(
             generated.contains(&wanted),
@@ -308,8 +314,8 @@ fn silent_switch_off_names_every_truth_entry() {
 
 /// The mirror: with the switch on, each declared silent write happens, without an event, so
 /// the test above cannot pass because nothing was ever silent. The declared silent writes
-/// are `Announce::Silent` in `flows/invoices.rs` (`DELIVERED`, `ITEM_JOINED`) and
-/// `flows/payments.rs` (`PM_UNATTACHED`).
+/// are `Announce::Silent` in `flows/invoices.rs` (`DELIVERED`, `ITEM_JOINED`),
+/// `flows/payments.rs` (`PM_UNATTACHED`) and `flows/checkout.rs` (`OPENED`).
 #[test]
 fn silent_switch_on_keeps_the_declared_silent_writes_silent() {
     let w = busy_world(true, 10);
@@ -337,12 +343,21 @@ fn silent_switch_on_keeps_the_declared_silent_writes_silent() {
             && state::<PaymentMethod>(e).is_some_and(|pm| pm.customer.is_none())),
         "no unattached card"
     );
+    // `OPENED`: a Checkout session opened (no `checkout.session.created` exists).
+    assert!(
+        silent.iter().any(|e| e.kind == ChangeKind::Created
+            && state::<CheckoutSession>(e).is_some_and(|s| s.status == CsStatus::Open)),
+        "no session opened silently"
+    );
     // Nothing else is silent.
     for e in &silent {
         assert!(
             matches!(
                 e.key.ty,
-                ObjectType::Invoice | ObjectType::InvoiceItem | ObjectType::PaymentMethod
+                ObjectType::Invoice
+                    | ObjectType::InvoiceItem
+                    | ObjectType::PaymentMethod
+                    | ObjectType::CheckoutSession
             ),
             "{:?} written silently",
             e.key

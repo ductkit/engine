@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::registry::{DeleteStyle, Embedded, ExpandPath, Object, ObjectType, descriptor};
 use crate::types::{
-    charge, customer, invoice, invoice_item, invoice_line_item, invoice_payment, payment_intent,
-    payment_method, price, product, refund, subscription, subscription_item,
+    charge, checkout_session, customer, invoice, invoice_item, invoice_line_item, invoice_payment,
+    payment_intent, payment_method, price, product, refund, subscription, subscription_item,
 };
 use crate::view::{Found, Obj, View};
 
@@ -120,6 +120,7 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
         Object::Refund(r) => refund::render::render(view, r, expand),
         Object::PaymentMethod(p) => payment_method::render::render(view, p, expand),
         Object::InvoicePayment(p) => invoice_payment::render::render(view, p, expand),
+        Object::CheckoutSession(s) => checkout_session::render::render(view, s, expand),
     }
 }
 
@@ -181,7 +182,8 @@ pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
         | Object::Charge(_)
         | Object::Refund(_)
         | Object::PaymentMethod(_)
-        | Object::InvoicePayment(_) => {
+        | Object::InvoicePayment(_)
+        | Object::CheckoutSession(_) => {
             unreachable!("only customers delete to a stub")
         }
     })
@@ -333,6 +335,7 @@ pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'stati
         ObjectType::Refund => refund::fields::field_presence(version),
         ObjectType::PaymentMethod => payment_method::fields::field_presence(version),
         ObjectType::InvoicePayment => invoice_payment::fields::field_presence(version),
+        ObjectType::CheckoutSession => checkout_session::fields::field_presence(version),
         _ => panic!("object type {ty:?} has no renderer yet"),
     }
 }

@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use ductkit_stripe_world::testing::{
     Announce, BillingReason, CollectionMethod, InvStatus, Invoice, InvoiceItem, InvoiceLineItem,
-    PaymentMethod, run_unchecked, with_step,
+    PaymentMethod, pending_flows, run_unchecked, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval, InvoiceOutcome, ObjectType,
-    Rates, Recurring, Request, SimTime, Tag, World, WorldConfig, claims, flow_decls,
+    AccountId, CheckoutMode, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval,
+    InvoiceOutcome, ObjectType, Rates, Recurring, Request, SimTime, Tag, World, WorldConfig,
+    claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -454,6 +455,35 @@ const CASES: &[Case] = &[
         period_ended(w);
         Flow::EndAtPeriodEnd { subscription: sub }
     }),
+    // Opened silently: payment mode to complete, subscription mode to expire.
+    ("checkout", |w| checkout(w, CheckoutMode::Payment, true)),
+    ("checkout", |w| {
+        checkout(w, CheckoutMode::Subscription, false)
+    }),
+    // Paid in two steps (payment mode), or one (subscription mode).
+    ("complete_checkout", |w| {
+        checkout_task(w, CheckoutMode::Payment, true)
+    }),
+    ("complete_checkout", |w| {
+        checkout_task(w, CheckoutMode::Subscription, true)
+    }),
+    // The customer was deleted while the session was open: nothing is bought.
+    ("complete_checkout", |w| {
+        let task = checkout_task(w, CheckoutMode::Payment, true);
+        let Flow::CompleteCheckout { session } = &task else {
+            unreachable!()
+        };
+        run(
+            w,
+            Flow::DeleteCustomer {
+                id: session.customer.clone(),
+            },
+        );
+        task
+    }),
+    ("expire_checkout", |w| {
+        checkout_task(w, CheckoutMode::Payment, false)
+    }),
     // A finalized invoice whose delivery time is not set yet.
     ("webhooks_delivered", |w| {
         let flow = invoice(w, InvoiceOutcome::Uncollectible);
@@ -497,6 +527,38 @@ fn subscription(w: &mut World, unit_amount: i64, fail: Option<bool>) -> (String,
         fail,
     };
     (customer, created(w, flow, ObjectType::Subscription))
+}
+
+/// A new customer's Checkout flow in `mode`, with a usd price of 1,500 to sell (recurring in
+/// subscription mode), that `completes`.
+fn checkout(w: &mut World, mode: CheckoutMode, completes: bool) -> Flow {
+    let customer = customer(w);
+    if mode == CheckoutMode::Subscription {
+        recurring(w, 1500);
+    } else {
+        one_time_price(w, 1500);
+    }
+    Flow::Checkout {
+        customer,
+        mode: Some(mode),
+        completes: Some(completes),
+    }
+}
+
+/// The task a Checkout session in `mode` that `completes` queued when it opened.
+fn checkout_task(w: &mut World, mode: CheckoutMode, completes: bool) -> Flow {
+    let flow = checkout(w, mode, completes);
+    run(w, flow);
+    let (_, _, task) = pending_flows(w)
+        .into_iter()
+        .find(|(_, _, f)| {
+            matches!(
+                f,
+                Flow::CompleteCheckout { .. } | Flow::ExpireCheckout { .. }
+            )
+        })
+        .expect("the session queued its task");
+    task
 }
 
 /// Freezes scheduled tasks and moves the clock past the first period's end, so that a case

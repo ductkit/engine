@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use ductkit_stripe_world::testing::{
-    Charge, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent, PaymentMethod, Price,
-    Product, SubStatus, Subscription, SubscriptionItem, state,
+    Charge, CheckoutSession, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent,
+    PaymentMethod, Price, Product, SubStatus, Subscription, SubscriptionItem, state,
 };
 use ductkit_stripe_world::{
     AccountId, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime,
@@ -1106,4 +1106,217 @@ fn subscription_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
         billing_writes += 1;
     }
     assert!(billing_writes > 0);
+}
+
+fn checkout_rates() -> Rates {
+    Rates {
+        create_customer: 1.0,
+        update_customer: 0.3,
+        create_product: 0.3,
+        create_price: 0.5,
+        checkout: 2.0,
+        ..Rates::default()
+    }
+}
+
+/// Past the Checkout subscriptions' first renewals, so that the queued completions, expiries
+/// and renewals replay too.
+#[test]
+fn same_config_and_seed_give_the_same_checkouts() {
+    let a = advanced(config(7, checkout_rates()), 34 * DAY);
+    let b = advanced(config(7, checkout_rates()), 34 * DAY);
+    for flow in [
+        "checkout",
+        "complete_checkout",
+        "expire_checkout",
+        "renew_subscription",
+    ] {
+        assert!(a.steps().iter().any(|s| s.flow == flow), "no {flow}");
+    }
+    assert_eq!(signature(&a), signature(&b));
+    assert_eq!(a.events(), b.events());
+    assert_eq!(a.steps(), b.steps());
+}
+
+/// The checkout flows run from the generator in both switch positions: sessions open,
+/// complete in both modes and expire; every session ends exactly once, within the maximum.
+#[test]
+fn every_generated_checkout_flow_runs() {
+    for silent_changes in [true, false] {
+        let w = advanced(
+            WorldConfig {
+                silent_changes,
+                ..config(
+                    7,
+                    Rates {
+                        delete_customer: 0.1,
+                        ..checkout_rates()
+                    },
+                )
+            },
+            3 * DAY,
+        );
+        let outcomes: std::collections::BTreeSet<(&str, &str)> =
+            w.steps().iter().map(|s| (s.flow, s.outcome)).collect();
+        for wanted in [
+            ("checkout", "open"),
+            ("complete_checkout", "pay (intent created)"),
+            ("complete_checkout", "complete (payment)"),
+            ("complete_checkout", "complete (subscription)"),
+            ("expire_checkout", "expire"),
+        ] {
+            assert!(
+                outcomes.contains(&wanted),
+                "never {wanted:?} (silent {silent_changes})"
+            );
+        }
+        let mut ended: BTreeMap<String, usize> = BTreeMap::new();
+        for e in w.events() {
+            if e.ty.starts_with("checkout.session.") {
+                let ductkit_stripe_world::Subject::Object(key) = &e.subject else {
+                    panic!("a session event names its session");
+                };
+                *ended.entry(key.id.clone()).or_default() += 1;
+            }
+        }
+        assert!(ended.len() > 20, "{} sessions ended", ended.len());
+        assert!(ended.values().all(|&n| n == 1), "a session ended twice");
+        for e in w.entries(0..w.truth_len()) {
+            if let Some(s) = state::<CheckoutSession>(e) {
+                assert!((1..=99_999_999).contains(&s.amount_total));
+            }
+        }
+    }
+}
+
+#[test]
+fn pagination_write_on_a_checkout_session_runs_checkout() {
+    let mut w = World::new(config(7, Rates::default()));
+    let scope = w.platform().clone();
+    // No customer yet.
+    assert_eq!(
+        w.pagination_write(&scope, ObjectType::CheckoutSession),
+        None
+    );
+    w.set_rates(checkout_rates());
+    w.advance_to(START.plus(DAY)).unwrap();
+    w.set_rates(Rates::default());
+    let r = w
+        .pagination_write(&scope, ObjectType::CheckoutSession)
+        .expect("a session opens");
+    assert_eq!(r.flow, "checkout");
+    assert_eq!(r.created.len(), 1);
+    assert_eq!(r.created[0].ty, ObjectType::CheckoutSession);
+}
+
+/// As `subscription_rates_leave_one_off_payments_and_the_other_lanes_unchanged`, for the
+/// checkout lane: it draws from a stream of its own, the open step draws its mode, line,
+/// outcome and delay from the checkout flow's own streams, its payments draw no outcome at
+/// all (a Checkout payment is never declined), and its completions, expiries and its
+/// subscriptions' renewals are queued tasks, so turning it on changes no other lane's draws.
+/// Compared with and without it, for one seed, past the Checkout subscriptions' first
+/// renewals:
+///
+/// - the one-off payment lane's every write, IDs of payment objects aside (sessions make
+///   intents, charges and cards too, from the same per-type ID streams);
+/// - every product and price entry, IDs included;
+/// - every customer write of the customer lanes, `currency`, `delinquent` and versions
+///   aside, as a Checkout subscription's first invoice sets the customer's currency.
+///
+/// The refund, detach, invoice and subscription lanes are not run: they pick among existing
+/// charges, cards, invoices and subscriptions, which the checkout lane adds to.
+#[test]
+fn checkout_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
+    let base = Rates {
+        create_customer: 1.5,
+        update_customer: 0.5,
+        delete_customer: 0.1,
+        create_product: 0.3,
+        update_product: 0.1,
+        create_price: 0.5,
+        update_price: 0.1,
+        archive_price: 0.05,
+        one_off_payment: 1.0,
+        payment_failure_probability: 0.5,
+        retry_schedule: vec![DAY],
+        ..Rates::default()
+    };
+    let without = advanced(config(7, base.clone()), 34 * DAY);
+    let with = advanced(
+        config(
+            7,
+            Rates {
+                checkout: 1.0,
+                ..base
+            },
+        ),
+        34 * DAY,
+    );
+    for (flow, outcome) in [
+        ("complete_checkout", "complete (payment)"),
+        ("complete_checkout", "complete (subscription)"),
+        ("expire_checkout", "expire"),
+        ("renew_subscription", "renew"),
+    ] {
+        assert!(
+            with.steps()
+                .iter()
+                .any(|s| s.flow == flow && s.outcome == outcome),
+            "no {flow} {outcome}"
+        );
+    }
+    let payments = one_off_payment_writes(&without);
+    assert!(payments.len() > 100, "{} payment writes", payments.len());
+    assert_eq!(one_off_payment_writes(&with), payments);
+    assert_eq!(
+        product_and_price_entries(&with),
+        product_and_price_entries(&without)
+    );
+    assert_eq!(
+        customer_writes_but_billing(&with),
+        customer_writes_but_billing(&without)
+    );
+}
+
+/// Every rate on, Checkout's included, in both switch positions: one seed gives one world.
+/// (Renewals replay in `same_config_and_seed_give_the_same_subscriptions`.)
+#[test]
+fn same_config_and_seed_give_the_same_world_with_every_rate() {
+    let every = Rates {
+        create_customer: 1.0,
+        update_customer: 0.3,
+        delete_customer: 0.2,
+        create_product: 0.5,
+        update_product: 0.3,
+        archive_product: 0.05,
+        delete_product: 0.1,
+        create_price: 0.5,
+        update_price: 0.3,
+        archive_price: 0.05,
+        start_subscription: 1.0,
+        cancel_subscription: 0.2,
+        update_subscription: 0.3,
+        one_off_invoice: 0.3,
+        update_invoice: 0.5,
+        create_invoice_item: 0.3,
+        delete_invoice_item: 0.3,
+        one_off_payment: 0.4,
+        refund: 0.5,
+        detach_payment_method: 0.2,
+        checkout: 0.5,
+        payment_failure_probability: 0.3,
+        retry_schedule: vec![DAY, 2 * DAY],
+    };
+    for silent_changes in [true, false] {
+        let c = || WorldConfig {
+            silent_changes,
+            ..config(7, every.clone())
+        };
+        let a = advanced(c(), 8 * DAY);
+        let b = advanced(c(), 8 * DAY);
+        assert!(a.steps().iter().any(|s| s.flow == "complete_checkout"));
+        assert_eq!(signature(&a), signature(&b));
+        assert_eq!(a.events(), b.events());
+        assert_eq!(a.steps(), b.steps());
+    }
 }

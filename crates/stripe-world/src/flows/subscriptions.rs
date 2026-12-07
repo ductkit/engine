@@ -32,6 +32,7 @@ use crate::time::SimTime;
 use crate::truth::Origin;
 use crate::types::customer::Customer;
 use crate::types::invoice::{BillingReason, InvStatus, Invoice};
+use crate::types::payment_intent::PaymentIntent;
 use crate::types::price::{Interval, Price, Recurring};
 use crate::types::subscription::{SubStatus, Subscription};
 use crate::types::subscription_item::SubscriptionItem;
@@ -577,13 +578,44 @@ pub(crate) fn start(
     fail: Option<bool>,
 ) -> Result<(), FlowError> {
     run.live::<Customer>(customer)?;
+    let checked = check_items(run, &items)?;
+    let zero = checked.total == 0;
+    if zero && fail == Some(true) {
+        return Err(FlowError::Refused(
+            "a zero-amount invoice is paid when it is finalized",
+        ));
+    }
+    let failed = !zero
+        && match fail {
+            Some(fail) => fail,
+            None => {
+                let p = run.rates().payment_failure_probability;
+                run.rng("start_subscription/payment_outcome").chance(p)
+            }
+        };
+    let new = NewSubscription::draw(run, customer, items, checked, failed, false);
+    run.step(1, |s| start_in(s, &new));
+    Ok(())
+}
+
+/// The currency, interval and first invoice's total of a new subscription's items.
+pub(crate) struct CheckedItems {
+    pub(crate) currency: String,
+    pub(crate) every: Recurring,
+    pub(crate) total: i64,
+}
+
+/// `Refused` unless `items` (each `(price, quantity)`) can start a subscription: at least
+/// one, distinct active recurring prices of one currency and interval with no negative unit
+/// amount, quantities at least 1, at most 99,999,999 in all.
+pub(crate) fn check_items(run: &Run, items: &[(String, u32)]) -> Result<CheckedItems, FlowError> {
     if items.is_empty() {
         return Err(FlowError::Refused("a subscription needs an item"));
     }
     let mut first: Option<(String, Recurring)> = None;
     let mut seen: Vec<&str> = Vec::new();
     let mut total: i64 = 0;
-    for (price, quantity) in &items {
+    for (price, quantity) in items {
         if *quantity == 0 {
             return Err(FlowError::Refused("an item's quantity must be at least 1"));
         }
@@ -621,110 +653,172 @@ pub(crate) fn start(
             ))?;
     }
     let (currency, every) = first.expect("a subscription has an item");
-    let zero = total == 0;
-    if zero && fail == Some(true) {
-        return Err(FlowError::Refused(
-            "a zero-amount invoice is paid when it is finalized",
-        ));
-    }
-    let failed = !zero
-        && match fail {
-            Some(fail) => fail,
-            None => {
-                let p = run.rates().payment_failure_probability;
-                run.rng("start_subscription/payment_outcome").chance(p)
-            }
-        };
-    let sub = run.new_id(ObjectType::Subscription);
-    let item_ids: Vec<String> = items
-        .iter()
-        .map(|_| run.new_id(ObjectType::SubscriptionItem))
-        .collect();
-    let now = run.now();
-    let end = period_end_after(now, every, now);
-    run.step(1, |s| {
-        let lines = items
+    Ok(CheckedItems {
+        currency,
+        every,
+        total,
+    })
+}
+
+/// A subscription start decided before its step: its checked items, its payment's outcome,
+/// and the IDs of the subscription and its items.
+pub(crate) struct NewSubscription {
+    customer: String,
+    items: Vec<(String, u32)>,
+    currency: String,
+    every: Recurring,
+    failed: bool,
+    /// Whether the card that pays the first invoice becomes the subscription's
+    /// `default_payment_method` (a Checkout subscription's, calibration A.15).
+    default_card: bool,
+    sub: String,
+    item_ids: Vec<String>,
+}
+
+impl NewSubscription {
+    /// Draws the subscription's ID, then its items', as `start` always has.
+    pub(crate) fn draw(
+        run: &mut Run,
+        customer: &str,
+        items: Vec<(String, u32)>,
+        checked: CheckedItems,
+        failed: bool,
+        default_card: bool,
+    ) -> NewSubscription {
+        let sub = run.new_id(ObjectType::Subscription);
+        let item_ids: Vec<String> = items
             .iter()
-            .zip(&item_ids)
-            .map(|((price, quantity), item)| NewLine {
-                price: price.clone(),
-                quantity: u64::from(*quantity),
-                subscription_item: Some(item.clone()),
-                invoice_item: None,
-                period_start: now,
-                period_end: end,
-            })
+            .map(|_| run.new_id(ObjectType::SubscriptionItem))
             .collect();
-        let invoice = draft_invoice_as(
-            s,
-            customer,
-            Some(&sub),
-            &currency,
-            lines,
-            false,
-            BillingReason::SubscriptionCreate,
-            None,
-        );
-        // A.4 lists no invoice.updated: the finalize and the payment announce the invoice
-        // with their own events only.
-        let paid = match finalize_as(s, &invoice, false) {
-            Finalized::Paid => true,
-            Finalized::Open => pay_as(s, &invoice, Some(failed), PayEvents::Bare),
-        };
-        debug_assert_eq!(paid, !failed);
-        let subscription = Subscription {
-            id: sub.clone(),
-            created: now,
+        NewSubscription {
             customer: customer.to_owned(),
-            currency: currency.clone(),
-            status: if paid {
-                SubStatus::Active
-            } else {
-                SubStatus::Incomplete
-            },
-            cancel_at_period_end: false,
-            canceled_at: None,
-            cancellation_reason: None,
-            billing_cycle_anchor: now,
-            latest_invoice: Some(invoice),
-            default_payment_method: None,
-            metadata: BTreeMap::new(),
-            start_date: now,
-            ended_at: None,
-        };
-        s.create(sub.clone(), subscription, SUB_CREATED);
-        for ((price, quantity), id) in items.iter().zip(&item_ids) {
-            let item = SubscriptionItem {
-                id: id.clone(),
-                created: now,
-                subscription: sub.clone(),
-                price: price.clone(),
-                quantity: u64::from(*quantity),
-                period_start: now,
-                period_end: end,
-                metadata: BTreeMap::new(),
-            };
-            s.create(id.clone(), item, Announce::ByParent);
+            items,
+            currency: checked.currency,
+            every: checked.every,
+            failed,
+            default_card,
+            sub,
+            item_ids,
         }
-        if paid {
-            s.queue(
-                until(now, end),
-                TaskClass::Scheduled,
-                Flow::Renew {
-                    subscription: sub.clone(),
-                },
-            );
+    }
+}
+
+/// What a started subscription links: its ID and its first invoice's.
+pub(crate) struct Started {
+    pub(crate) subscription: String,
+    pub(crate) invoice: String,
+}
+
+/// Starts the subscription `new` in `s` (A.4): its first invoice, drafted without the
+/// customer's pending items, finalized and paid (or declined, or paid on finalizing when
+/// free), the subscription (`active` or `incomplete`) and its items, and its renewal or
+/// expiry queued.
+pub(crate) fn start_in(s: &mut Step, new: &NewSubscription) -> Started {
+    let NewSubscription {
+        customer,
+        items,
+        currency,
+        every,
+        failed,
+        default_card,
+        sub,
+        item_ids,
+    } = new;
+    let now = s.now();
+    let end = period_end_after(now, *every, now);
+    let lines = items
+        .iter()
+        .zip(item_ids)
+        .map(|((price, quantity), item)| NewLine {
+            price: price.clone(),
+            quantity: u64::from(*quantity),
+            subscription_item: Some(item.clone()),
+            invoice_item: None,
+            period_start: now,
+            period_end: end,
+        })
+        .collect();
+    let invoice = draft_invoice_as(
+        s,
+        customer,
+        Some(sub),
+        currency,
+        lines,
+        false,
+        BillingReason::SubscriptionCreate,
+        None,
+    );
+    // A.4 lists no invoice.updated: the finalize and the payment announce the invoice
+    // with their own events only.
+    let paid = match finalize_as(s, &invoice, false) {
+        Finalized::Paid => true,
+        Finalized::Open => pay_as(s, &invoice, Some(*failed), PayEvents::Bare),
+    };
+    debug_assert_eq!(paid, !failed);
+    // The card the first invoice was paid with: none for a free one.
+    let card = (*default_card && paid)
+        .then(|| {
+            s.all::<PaymentIntent>()
+                .into_iter()
+                .find(|pi| pi.invoice.as_deref() == Some(invoice.as_str()))
+                .and_then(|pi| pi.payment_method.clone())
+        })
+        .flatten();
+    let subscription = Subscription {
+        id: sub.clone(),
+        created: now,
+        customer: customer.clone(),
+        currency: currency.clone(),
+        status: if paid {
+            SubStatus::Active
         } else {
-            s.queue(
-                INCOMPLETE_WINDOW,
-                TaskClass::Scheduled,
-                Flow::ExpireIncomplete {
-                    subscription: sub.clone(),
-                },
-            );
-        }
-    });
-    Ok(())
+            SubStatus::Incomplete
+        },
+        cancel_at_period_end: false,
+        canceled_at: None,
+        cancellation_reason: None,
+        billing_cycle_anchor: now,
+        latest_invoice: Some(invoice.clone()),
+        default_payment_method: card,
+        metadata: BTreeMap::new(),
+        start_date: now,
+        ended_at: None,
+    };
+    s.create(sub.clone(), subscription, SUB_CREATED);
+    for ((price, quantity), id) in items.iter().zip(item_ids) {
+        let item = SubscriptionItem {
+            id: id.clone(),
+            created: now,
+            subscription: sub.clone(),
+            price: price.clone(),
+            quantity: u64::from(*quantity),
+            period_start: now,
+            period_end: end,
+            metadata: BTreeMap::new(),
+        };
+        s.create(id.clone(), item, Announce::ByParent);
+    }
+    if paid {
+        s.queue(
+            until(now, end),
+            TaskClass::Scheduled,
+            Flow::Renew {
+                subscription: sub.clone(),
+            },
+        );
+    } else {
+        s.queue(
+            INCOMPLETE_WINDOW,
+            TaskClass::Scheduled,
+            Flow::ExpireIncomplete {
+                subscription: sub.clone(),
+            },
+        );
+    }
+    Started {
+        subscription: sub.clone(),
+        invoice,
+    }
 }
 
 /// Stale unless the subscription is active or past due, not set to cancel at its period end,

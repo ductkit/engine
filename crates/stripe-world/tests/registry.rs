@@ -23,6 +23,9 @@ const FREE_TEXT: &[(&str, &str)] = &[
     ("invoice_payment", "invoice"),
     ("invoice_payment", "payment[payment_intent]"),
     ("invoice_payment", "payment[payment_record]"),
+    ("checkout.session", "customer"),
+    ("checkout.session", "payment_intent"),
+    ("checkout.session", "subscription"),
 ];
 
 /// Values some filter accepts.
@@ -39,6 +42,7 @@ const GOOD: &[&str] = &[
     "1767225600",
     "card",
     "payment_intent",
+    "open",
 ];
 
 #[test]

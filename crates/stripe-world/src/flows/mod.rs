@@ -3,6 +3,7 @@
 //! declaration of each step's events in the order Stripe lists them.
 
 mod catalog;
+mod checkout;
 mod customers;
 mod invoices;
 mod payments;
@@ -17,10 +18,12 @@ use crate::rng::{RngStreams, SimRng};
 use crate::tags::Tag;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind, Origin};
+use crate::types::checkout_session::{CheckoutMode, CheckoutSession};
 use crate::types::price::Recurring;
 use crate::world::{Continued, StepRecord, World};
 use crate::write::Step;
 
+pub(crate) use checkout::claims as checkout_claims;
 pub use customers::CustomerChange;
 pub use invoices::InvoiceOutcome;
 pub(crate) use invoices::claims as invoice_claims;
@@ -142,6 +145,9 @@ pub fn flow_decls() -> Vec<&'static FlowDecl> {
         &subscriptions::RETRY_PAYMENT,
         &subscriptions::EXPIRE_INCOMPLETE,
         &subscriptions::END_AT_PERIOD_END,
+        &checkout::CHECKOUT,
+        &checkout::COMPLETE_CHECKOUT,
+        &checkout::EXPIRE_CHECKOUT,
     ]
 }
 
@@ -293,6 +299,25 @@ pub enum Flow {
     EndAtPeriodEnd {
         subscription: String,
     },
+    /// Opens a hosted Checkout session for `customer`, silently, selling one line of an
+    /// active price with a positive unit amount, and queues its completion or expiry. `mode:
+    /// None` draws it: subscription with probability 0.3 when an active recurring price
+    /// exists, else payment. `completes: None` draws it: 0.7. A completion comes 1 to 30
+    /// minutes later, an expiry at `expires_at`, 24 hours after opening.
+    Checkout {
+        customer: String,
+        mode: Option<CheckoutMode>,
+        completes: Option<bool>,
+    },
+    /// Internal: the customer pays the open `session` (as `Checkout` opened it). Only the
+    /// task queue runs it.
+    CompleteCheckout {
+        session: Box<CheckoutSession>,
+    },
+    /// Internal: the open `session` expires. Only the task queue runs it.
+    ExpireCheckout {
+        session: Box<CheckoutSession>,
+    },
 }
 
 impl Flow {
@@ -314,6 +339,8 @@ impl Flow {
                 | Flow::RetryPayment { .. }
                 | Flow::ExpireIncomplete { .. }
                 | Flow::EndAtPeriodEnd { .. }
+                | Flow::CompleteCheckout { .. }
+                | Flow::ExpireCheckout { .. }
         )
     }
 
@@ -347,6 +374,9 @@ impl Flow {
             Flow::RetryPayment { .. } => &subscriptions::RETRY_PAYMENT,
             Flow::ExpireIncomplete { .. } => &subscriptions::EXPIRE_INCOMPLETE,
             Flow::EndAtPeriodEnd { .. } => &subscriptions::END_AT_PERIOD_END,
+            Flow::Checkout { .. } => &checkout::CHECKOUT,
+            Flow::CompleteCheckout { .. } => &checkout::COMPLETE_CHECKOUT,
+            Flow::ExpireCheckout { .. } => &checkout::EXPIRE_CHECKOUT,
         }
     }
 }
@@ -522,6 +552,13 @@ impl World {
             Flow::EndAtPeriodEnd { subscription } => {
                 subscriptions::end_at_period_end(&mut cx, &subscription)
             }
+            Flow::Checkout {
+                customer,
+                mode,
+                completes,
+            } => checkout::checkout(&mut cx, &customer, mode, completes),
+            Flow::CompleteCheckout { session } => checkout::complete_checkout(&mut cx, *session),
+            Flow::ExpireCheckout { session } => checkout::expire_checkout(&mut cx, *session),
         };
         let steps = cx.taken;
         if let Err(e) = result {

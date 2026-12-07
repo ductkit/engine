@@ -146,7 +146,7 @@ fn deleted(c: &Customer) -> acacia::DeletedCustomer {
 }
 
 /// Shared by every version. Every key is present, `null` when unset.
-fn address(a: &Address) -> acacia::Address {
+pub(crate) fn address(a: &Address) -> acacia::Address {
     acacia::Address {
         city: Some(a.city.clone()),
         country: Some(a.country.clone()),
