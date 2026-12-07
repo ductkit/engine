@@ -6,6 +6,15 @@
 //! retry lists `customer.updated` first (A.7). The owner index before it was checked with a
 //! longer form of this scenario (4 days of history, then 2): the digest was equal before and
 //! after it. Cheap enough to run always (a few seconds in a debug build).
+//!
+//! Re-pinned after the audit fix wave (2026-12-07), whose fidelity fixes B1-B7 changed
+//! behaviour on purpose: `cancel_at` set with `cancel_at_period_end` (T.14); invoice
+//! `next_payment_attempt` modelled, with a second `invoice.updated` after a declined attempt
+//! and `auto_advance` false at the end of dunning and once paid (A.6, A.7, T.15); one-off
+//! invoices no longer take up pending items (T.9); a draft's customer copies taken at
+//! finalization only (T.11); renewal invoice periods (T.15); and the currency rule for
+//! subscriptions with the generator's matching price pick (T.10). The bug fixes A1-A11 of
+//! the same wave left it equal (checked at their commit, c79bd3d).
 
 use std::time::Duration;
 
@@ -97,5 +106,5 @@ fn a_fixed_scenario_s_digest_is_pinned() {
     assert_eq!(off, PINNED_OFF, "silent changes off");
 }
 
-const PINNED_ON: (u64, u64, usize, usize) = (13_484_058_564_650_581_720, 19_422, 16_810, 10_033);
-const PINNED_OFF: (u64, u64, usize, usize) = (4_588_781_490_365_875_492, 18_854, 17_698, 10_033);
+const PINNED_ON: (u64, u64, usize, usize) = (14_715_203_874_549_817_329, 19_485, 16_865, 10_041);
+const PINNED_OFF: (u64, u64, usize, usize) = (11_512_415_607_054_728_751, 18_927, 17_749, 10_041);
