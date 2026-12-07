@@ -640,15 +640,8 @@ fn payments_of(step: &Step, invoice: &str) -> Vec<InvoicePayment> {
 /// invoices so far plus one, in four digits (`A1B2C3D4-0001`).
 fn next_number(step: &Step, customer: &str) -> String {
     let prefix = step
-        .all::<Customer>()
-        .into_iter()
-        .find(|c| c.id == customer)
+        .get::<Customer>(customer)
         .map(|c| c.invoice_prefix.clone())
-        .or_else(|| {
-            // A deleted customer keeps its prefix in its last state.
-            step.get::<Customer>(customer)
-                .map(|c| c.invoice_prefix.clone())
-        })
         .unwrap_or_else(|| panic!("numbering an invoice of {customer}, which is not live"));
     let numbered = step
         .all::<Invoice>()
