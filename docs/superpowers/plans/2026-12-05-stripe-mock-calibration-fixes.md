@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, the existing crate `crates/stripe-mock`; no new dependencies.
 
-**Spec:** `docs/stripe-mock-calibration.md` (rows) and `docs/stripe-mock-calibration-log.md` (details). `docs/stripe-mock-spec.md` is corrected in Task 10.
+**Spec:** `docs/stripe-mock-calibration.md` (rows) and `docs/stripe-mock-calibration-log.md` (details). `docs/stripe-mock-spec.md` (now preserved at git tag `stripe-mock-v1`) is corrected in Task 10.
 
 ## Global Constraints
 
@@ -114,7 +114,7 @@
 
 ## Task 10: Docs and the whole suite
 
-- [ ] Correct `docs/stripe-mock-spec.md` (sections 4–9, 14, 17) and add an "Applied to the mock" section to `docs/stripe-mock-calibration.md` listing what was applied, what was not and why.
+- [ ] Correct `docs/stripe-mock-spec.md` (at git tag `stripe-mock-v1`; sections 4–9, 14, 17) and add an "Applied to the mock" section to `docs/stripe-mock-calibration.md` listing what was applied, what was not and why.
 - [ ] `cargo fmt --all`, clippy, `cargo test --workspace`.
 
 ## Not applied (recorded in the calibration doc)

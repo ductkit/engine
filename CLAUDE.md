@@ -46,7 +46,7 @@ Regenerate the assumption report after changing a behaviour tag or claim:
 DUCTKIT_REGEN=1 cargo test -p ductkit-stripe-mock --test assumptions
 ```
 
-The start-up timing test (30 days of busy history in under 10 s) is ignored by default and measures only in release:
+The start-up timing test (30 days of busy history in under 10 s) is ignored by default and must be run in release (in a debug build it fails, saying so):
 
 ```sh
 cargo test -p ductkit-stripe-mock --release --test perf -- --ignored

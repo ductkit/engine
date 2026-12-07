@@ -6,7 +6,10 @@ The ductkit engine, organised as a multi-crate Rust workspace.
 
 | Crate | Kind | Purpose |
 |-------|------|---------|
-| [`ductkit-stripe-mock`](crates/stripe-mock) | library and binary | Stateful Stripe API mock for testing sync |
+| [`ductkit-stripe-schema`](crates/stripe-schema) | library | The Stripe API versions, their vendored OpenAPI specs and the Rust types generated from them |
+| [`ductkit-stripe-codegen`](crates/stripe-codegen) | library and binary | Generates `stripe-schema`'s types from the specs (`ductkit-stripe-codegen write\|check`) |
+| [`ductkit-stripe-world`](crates/stripe-world) | library | The simulated Stripe state: world time, flows, random streams, the type registry |
+| [`ductkit-stripe-mock`](crates/stripe-mock) | library | The Stripe mock and test fixture: the `MockStripe` handle, a read-only HTTP API, events and signed webhook delivery |
 
 The sync engine itself is not built yet; its design is in `docs/`.
 
@@ -23,8 +26,9 @@ Requires a recent stable Rust toolchain (edition 2024).
 ```sh
 cargo build          # build every crate
 cargo test           # run all tests
-cargo run -p ductkit-stripe-mock -- serve --config mock.toml
 ```
+
+The mock has no binary: a test starts it with `MockStripe::start(config)` inside a tokio runtime.
 
 ## License
 

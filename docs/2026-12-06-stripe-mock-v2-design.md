@@ -313,7 +313,7 @@ Sequences marked with a row ID are calibrated. The rest are carried from v1's co
 | `delete_product` (T.2) | `product.deleted`; only a product with no prices |
 | `create_price`, `update_price`, `archive_price` | `price.created`; `price.updated` |
 | `start_subscription` (A.4, L.2) | one step: `payment_method.attached` (first payment of the customer only), `payment_intent.created`, `charge.succeeded`, `payment_intent.succeeded`, `customer.updated`, `invoice.created`, `invoice.finalized`, `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.created` (already `active`) |
-| `start_subscription`, payment fails | the subscription is created `incomplete`; 23 h later `customer.subscription.updated` (`incomplete_expired`) |
+| `start_subscription`, payment fails | the subscription is created `incomplete`; 23 h later `expire_incomplete`, one step: `customer.subscription.updated` (`incomplete_expired`), and its open first invoice is voided in the same step (`invoice.updated`, `invoice.voided`, `payment_intent.canceled`; their order after the subscription's is *assumed*) |
 | `renew_subscription` (A.5) | step 1, at the period end: `invoice.upcoming`, `invoice.created` (draft), `customer.subscription.updated`. Step 2, one hour later, is `collect_invoice`. |
 | `collect_invoice`, success (A.5 log) | **one step** that finalizes and pays: `invoice.updated`, `invoice.finalized`, `payment_intent.created`, `payment_method.attached` (only if the customer has no card; position *assumed*), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.paid`, `invoice.payment_succeeded` |
 | `collect_invoice`, failure (A.6) | **one step**: `charge.failed`, `payment_intent.payment_failed`, `payment_intent.created`, `invoice.updated`, `invoice.finalized`, `customer.updated` (`delinquent`), `customer.subscription.updated` (`past_due`), `invoice.updated`, `invoice.payment_failed`. The subscription events apply only to a subscription's invoice. |
@@ -361,6 +361,8 @@ Value rules carried from v1: integer amounts in the minor unit, zero-decimal cur
 | invoice item `invoice` set on joining | no `invoiceitem.updated` exists | by hand: pending items do not join invoices |
 | Checkout session opened | no `checkout.session.created` exists | by hand: the session is first written when it completes or expires |
 | unattached card created for a one-off payment | no `payment_method.created` exists | by hand: the payment always has a customer and uses its attached card, attaching one first |
+
+With the switch off, a Checkout session is therefore listed by when it is first written (its completion or expiry), while its `created` keeps the opening time: list order and `created[...]` filters use the write time, so it lists among objects created after it, and a poller that pages by `created[gt]` from the newest `created` it has seen can miss it.
 
 Any silent change not in this table is a spec change.
 
@@ -506,20 +508,21 @@ The Rust handle is the only control surface. Its operations are defined as one e
 |---|---|
 | lifecycle | `start(config)`, `api_url()`, shutdown on drop |
 | clock | `now()`, `step(duration)`, `advance_to(time)` |
-| state | `settle()`, `resume()` |
+| state | `settle()`, `resume()`, `is_settled()`, `last_settle()` |
 | flows | `run(scope, flow, params)` returning the cause; one typed constructor per flow |
-| accounts | `connect_account()`, `disconnect_account(id)`, `accounts()` |
-| webhooks | `add_destination`, `update_destination`, `remove_destination`, `rotate_secret`, `start_outage`, `end_outage` |
+| accounts | `platform()`, `connect_account()`, `disconnect_account(id)`, `accounts()` |
+| webhooks | `add_destination`, `update_destination`, `remove_destination`, `rotate_secret`, `start_outage`, `end_outage`, `enable_destination`, `destination_status` |
 | config | `update_faults(...)`, `update_rates(...)`, `force_rate_limit(duration)` |
-| truth | `truth_log(version, range)`, `state(version)`, `object(version, scope, type, id)`, `subscribe(version, filter)` |
-| logs | `event_timeline()`, `delivery_log()`, `fault_log()` |
+| truth | `truth_log(version, range)`, `state(version)`, `object(version, key)`, `subscribe(version, filter)` |
+| logs | `event_timeline()`, `steps_taken()`, `delivery_log()`, `fault_log()` |
+| health | `validation_failures()` (empty without the `validate-payloads` feature), `driver_failure()` (wall mode) |
 
 **Truth reads.** Every truth read takes an API version and returns rendered objects. The internal structs never leave the world crate. **[C]**
 
 - An object is rendered exactly as an unexpanded read would serve it at that version, embedded lists cut to `nested_list_page_size` included. A type with no retrieve endpoint (invoice lines) is rendered as its sub-list serves it.
 - `truth_log(version, range)` returns the entries of section 8.1 with `state` rendered.
 - `state(version)` returns, per (scope, type, id), the latest object or a deleted marker. This is what a verifier compares against.
-- `subscribe(version, filter)` streams the current state of every object, a `synced` marker, then every change; a slow subscriber is told it lagged and must resubscribe. Messages carry the rendered state and the per-object version; a consumer may skip versions and must never regress. This is the surface the engine design's verifier uses.
+- `subscribe(version, filter)` streams the current state of every object, a `synced` marker, then every change; a slow subscriber is told it lagged and must resubscribe. Messages carry the rendered state and the per-object version; a consumer may skip versions and must never regress. This is the surface the engine design's verifier uses. A message is its own object's rendering at that entry: an object that embeds another (a subscription or subscription item embedding its price; at acacia also `plan` and invoice lines) gets no entry when only the embedded object changes, so a verifier that accumulates `subscribe` messages holds stale embedded bodies and must compare against `state(version)`.
 
 ### 12.2 Reproducibility **[C]**
 
