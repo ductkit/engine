@@ -47,8 +47,9 @@ pub(crate) struct Shared {
     /// scope header.
     pub(crate) platform: AccountId,
     request_ids: RequestIds,
-    /// The fault settings, the transport faults' state and the fault log: locked on their
-    /// own, never with the world.
+    /// The fault settings, the transport faults' state and the fault log, behind their own
+    /// locks: taken on their own (the transport faults decide without the world), or briefly
+    /// while the world lock is held (the world, then these), never the reverse.
     pub(crate) faults: Faults,
     /// Payload validation failures (feature `validate-payloads`).
     pub(crate) failures: Mutex<Vec<String>>,
@@ -377,7 +378,7 @@ impl MockStripe {
     /// Turns activity back on after `settle`, whether still settled or stepped since: the
     /// generator draws from now and the scheduled tasks that fell due run at once, in due
     /// order. `MockError::NotSettled` when activity is on: a mock never settled, or resumed
-    /// already.
+    /// already; `MockError::Driver` once the wall-mode driver has died.
     pub async fn resume(&self) -> Result<(), MockError> {
         settle::resume(&self.shared).await
     }
@@ -704,6 +705,7 @@ mod tests {
         assert!(is_driver(m.step(Duration::from_secs(1)).await));
         assert!(is_driver(m.advance_to(SimTime(0)).await));
         assert!(is_driver(m.settle().await));
+        assert!(is_driver(m.resume().await));
         let d = DestinationConfig {
             name: "a".to_string(),
             url: "http://127.0.0.1:9/a".to_string(),

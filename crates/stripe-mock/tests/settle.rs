@@ -291,7 +291,32 @@ async fn after_settle_every_read_equals_truth() {
         .filter(|r| r.kind == FaultKind::StaleRead)
         .count();
     assert!(stale > 100, "the reads were not stale: {stale}");
+    assert_every_fault_fired(m);
     assert_eq!(m.validation_failures(), Vec::<String>::new());
+}
+
+/// Every fault `faulty_config` turns on fired at least once in the run and its reads.
+fn assert_every_fault_fired(m: &MockStripe) {
+    let kinds: BTreeSet<String> = m
+        .fault_log()
+        .iter()
+        .map(|r| format!("{:?}", r.kind))
+        .collect();
+    for kind in [
+        FaultKind::StaleRead,
+        FaultKind::Error500,
+        FaultKind::LateTail,
+        FaultKind::Shuffle,
+        FaultKind::Duplicate,
+        FaultKind::Reorder,
+        FaultKind::SignatureSkew,
+        FaultKind::InvalidSignature,
+    ] {
+        assert!(
+            kinds.contains(&format!("{kind:?}")),
+            "{kind:?} never fired: {kinds:?}"
+        );
+    }
 }
 
 /// After settle, both event APIs of every connected scope list every event of the timeline
@@ -345,6 +370,11 @@ async fn after_settle_no_delivery_is_pending() {
     assert!(deliveries > 1_000, "{deliveries}");
     let report = m.last_settle().expect("a settle ran");
     assert_eq!(report.abandoned, abandoned_at_settle(&log).len() as u64);
+    // A duplicate delivery went through the settle, in its loop or its final pass.
+    assert!(
+        log[before..].iter().any(|r| r.duplicate),
+        "no duplicate delivery in the settle"
+    );
     // Settle waited for every first attempt: none was sent before it was due.
     for r in &log {
         if r.attempt == 1
@@ -584,6 +614,13 @@ async fn settle_terminates_with_dense_renewals() {
     m.settle().await.unwrap();
     let moved = Duration::from_millis((m.now().0 - before.0) as u64);
     assert!(moved < window + MINUTE, "settle moved the clock {moved:?}");
+    // It did work: it moved the clock to a quiet time it computed, at least the stale lag
+    // after the last change (the renewals' fill-ins included).
+    let report = m.last_settle().expect("settle ran");
+    let quiet = report.quiet_at.expect("settle waited for something");
+    assert!(report.moves >= 1, "{report:?}");
+    assert_eq!(report.began, before);
+    assert!(m.now() >= quiet && quiet > before, "{report:?}");
     assert_eq!(steps_named(&m, "renew_subscription"), renewed);
 }
 
@@ -628,9 +665,11 @@ async fn settle_waits_for_first_attempts_and_sends_retries_at_once() {
     assert_eq!(report.ended, first_due.plus(Duration::from_millis(1)));
 }
 
-/// A destination whose receiver is gone: settle sends one attempt to it, and when that
-/// fails to connect gives up every delivery to it, each named in the log, with no request.
-/// So settle costs one connection attempt per dead destination, not one per delivery.
+/// A destination whose receiver is gone, its 20 first attempts and their retries all due
+/// inside the settle's 5-minute window: settle sends one attempt to it, and when that gets no
+/// answer marks it dead for the rest of the settle. Nothing more is sent to it, in the loop
+/// or the final pass, and every delivery to it is given up, each named in the log. So the
+/// whole settle costs one connection attempt per dead destination, not one per attempt.
 #[tokio::test]
 async fn settle_with_a_dead_receiver_returns_and_records_abandonment() {
     let port = {
@@ -638,30 +677,29 @@ async fn settle_with_a_dead_receiver_returns_and_records_abandonment() {
         l.local_addr().unwrap().port()
     };
     let mut c = Config::new(7, V);
+    c.api.faults.stale_read = StaleRead {
+        probability: 1.0,
+        max_lag: 5 * MINUTE,
+    };
+    c.webhooks.retry_schedule = vec![MINUTE];
     c.destinations
         .push(snapshot("dead", format!("http://127.0.0.1:{port}/")));
     let m = mock(c).await;
-    // The first attempts fail without a request during an outage, and their retries are
-    // due a minute later; the outage ends, and the receiver is still gone.
-    m.start_outage("dead").unwrap();
     for _ in 0..20 {
         customer(&m);
     }
-    m.step(SEC).await.unwrap();
-    m.end_outage("dead").unwrap();
-    let before = m.delivery_log().len();
-    assert_eq!(before, 20);
+    assert!(m.delivery_log().is_empty());
     let start = Instant::now();
     m.settle().await.unwrap();
     let took = start.elapsed();
+    // One refused connection is about 2 s on Windows; 120 of them would be minutes.
     assert!(took < Duration::from_secs(30), "settle took {took:?}");
     let log = m.delivery_log();
-    let pass = &log[before..];
-    let sent: Vec<_> = pass
+    let sent: Vec<_> = log
         .iter()
         .filter(|r| matches!(r.outcome, AttemptOutcome::Failed { .. }))
         .collect();
-    assert_eq!(sent.len(), 1, "{pass:?}");
+    assert_eq!(sent.len(), 1, "{log:?}");
     assert!(
         matches!(&sent[0].outcome, AttemptOutcome::Failed { status: None, reason }
             if reason == "connection failed" || reason == "timeout"),
@@ -674,7 +712,69 @@ async fn settle_with_a_dead_receiver_returns_and_records_abandonment() {
     assert_eq!(named, events);
     assert!(abandoned.iter().all(|r| r.destination == "dead"));
     assert_eq!(m.last_settle().unwrap().abandoned, 20);
+    assert_eq!(m.last_settle().unwrap().sent, 0);
     every_delivery_ended(&log).unwrap();
+    // The mark ends with the settle: a new delivery after resume is attempted.
+    m.resume().await.unwrap();
+    customer(&m);
+    m.step(SEC).await.unwrap();
+    assert_eq!(m.delivery_log().len(), log.len() + 1);
+}
+
+/// A receiver that answers 500 is alive: every attempt due inside the window is sent (the
+/// first and five retries a minute apart), then one more in the final pass, after which the
+/// delivery is given up by the pass's rule.
+#[tokio::test]
+async fn a_failing_but_answering_receiver_gets_every_attempt() {
+    let rx = Receiver::start(|_| (500, Duration::ZERO)).await;
+    let mut c = Config::new(7, V);
+    c.api.faults.stale_read = StaleRead {
+        probability: 1.0,
+        max_lag: 5 * MINUTE,
+    };
+    c.webhooks.retry_schedule = vec![MINUTE];
+    c.destinations.push(snapshot("failing", rx.url("/")));
+    let m = mock(c).await;
+    for _ in 0..3 {
+        customer(&m);
+    }
+    m.settle().await.unwrap();
+    assert_eq!(rx.requests().len(), 3 * 7);
+    let log = m.delivery_log();
+    let abandoned = abandoned_at_settle(&log);
+    assert_eq!(abandoned.len(), 3);
+    assert!(abandoned.iter().all(|r| r.attempt == 7), "{abandoned:?}");
+    let report = m.last_settle().unwrap();
+    assert_eq!((report.sent, report.abandoned), (3, 3));
+    every_delivery_ended(&log).unwrap();
+}
+
+/// A delivery in the final pass ends the destination's run of failures for
+/// `disable_after`, as any delivery does: one failure before the settle and one after it are
+/// not two in a row.
+#[tokio::test]
+async fn a_delivery_at_settle_ends_the_run_of_failures() {
+    let rx = Receiver::start(|n| (if n == 1 { 200 } else { 500 }, Duration::ZERO)).await;
+    let mut c = Config::new(7, V);
+    c.webhooks.faults.disable_after = Some(DisableAfter {
+        failures: 2,
+        within: DAY,
+    });
+    c.destinations.push(snapshot("flaky", rx.url("/")));
+    let m = mock(c).await;
+    customer(&m);
+    m.step(SEC).await.unwrap();
+    m.settle().await.unwrap();
+    assert_eq!(m.last_settle().unwrap().sent, 1);
+    assert_eq!(
+        m.delivery_log().last().unwrap().outcome,
+        AttemptOutcome::Delivered { status: 200 }
+    );
+    m.resume().await.unwrap();
+    customer(&m);
+    m.step(SEC).await.unwrap();
+    assert_eq!(rx.requests().len(), 3);
+    assert!(!m.destination_status("flaky").unwrap().disabled);
 }
 
 /// A destination in an outage and a disabled one: settle gives up their deliveries, held
@@ -787,29 +887,44 @@ async fn operations_while_settled_are_typed_errors() {
         .unwrap();
 }
 
-/// A step after settle ends the settled state and leaves activity off: the clock moves, but
-/// nothing is generated and the renewal stays frozen; `resume` then turns activity on.
+/// A step after settle ends the settled state and leaves activity off (paused): the clock
+/// moves, nothing is generated and scheduled tasks stay frozen. `run` works while paused,
+/// and the scheduled tasks it queues wait for `resume` too. Rates updated while settled
+/// apply from `resume`, which turns activity on.
 #[tokio::test]
 async fn a_step_after_settle_pauses_and_resume_still_turns_activity_on() {
-    let mut c = Config::new(7, V);
-    c.rates.create_customer = 60.0;
-    let m = mock(c).await;
+    let m = mock(Config::new(7, V)).await;
     let cus = customer(&m);
     let daily = price(&m, Interval::Day);
     subscribe(&m, &cus, &daily);
     m.settle().await.unwrap();
+    m.update_rates(ductkit_stripe_mock::Rates {
+        create_customer: 60.0,
+        ..Default::default()
+    });
+    assert!(m.is_settled());
     let truth = m.truth_log(V, 0..u64::MAX).len();
     m.step(2 * DAY).await.unwrap();
     assert!(!m.is_settled());
     assert_eq!(m.truth_log(V, 0..u64::MAX).len(), truth, "the world moved");
-    // Not settled, so `run` is allowed; its scheduled work would wait for resume.
+    // Paused: a run works, and its subscription's renewal, due a day later, waits.
+    subscribe(&m, &cus, &daily);
+    assert!(m.truth_log(V, 0..u64::MAX).len() > truth);
+    m.step(2 * DAY).await.unwrap();
+    assert_eq!(steps_named(&m, "renew_subscription"), 0);
+    assert_eq!(
+        steps_named(&m, "create_customer"),
+        1,
+        "generated while paused"
+    );
     m.resume().await.unwrap();
-    assert!(steps_named(&m, "renew_subscription") >= 1);
+    // Both subscriptions renew at once, each catching up the periods that ended meanwhile.
+    assert!(steps_named(&m, "renew_subscription") >= 2);
     assert!(matches!(m.resume().await, Err(MockError::NotSettled)));
     m.step(HOUR).await.unwrap();
     assert!(
         steps_named(&m, "create_customer") > 1,
-        "the generator is off"
+        "the rates set while settled do not apply"
     );
 }
 
@@ -901,40 +1016,83 @@ async fn concurrent_calls_during_settle() {
     assert_eq!(rx.requests().len(), 3);
 }
 
-/// In wall-clock mode settle jumps the clock past every lag, everything is listed and
-/// nothing is pending; after resume the clock follows real time from there.
+/// In wall-clock mode settle jumps the clock: at speed 1, waiting out a 1-hour visibility
+/// lag in real time would take an hour, yet settle returns at once with the clock moved past
+/// it, everything listed and nothing pending. The clock is anchored where settle left it: it
+/// follows real time from there while settled and after `resume` (not frozen at the jump,
+/// not back before it).
 #[tokio::test]
 async fn wall_mode_settles_and_the_clock_continues_after_resume() {
     let rx = Receiver::ok().await;
     let mut c = Config::new(7, V);
     c.clock.mode = ClockMode::Wall;
-    c.clock.speed = 100.0;
-    c.events.visibility_lag = Some(Distribution::Fixed { ms: 120_000 });
-    c.webhooks.delivery_delay = Distribution::Fixed { ms: 60_000 };
+    c.clock.speed = 1.0;
+    c.events.visibility_lag = Some(Distribution::Fixed { ms: 3_600_000 });
+    c.webhooks.delivery_delay = Distribution::Fixed { ms: 600_000 };
     c.destinations.push(snapshot("wall", rx.url("/")));
     let m = mock(c).await;
     for _ in 0..3 {
         customer(&m);
     }
+    let created = m.event_timeline().iter().map(|e| e.created).max().unwrap();
+    let real = Instant::now();
     m.settle().await.unwrap();
+    let took = real.elapsed();
+    // Far below the hour a real-time wait would take: the clock jumped.
+    assert!(took < Duration::from_secs(600), "settle took {took:?}");
     let settled = m.last_settle().unwrap().ended;
-    // Every event lists 2 minutes after it was created: settle jumped past that.
-    let latest = m
-        .event_timeline()
-        .iter()
-        .map(|e| e.visible_at)
-        .max()
-        .unwrap();
-    assert!(settled > latest, "{settled:?} {latest:?}");
+    assert!(settled.0 - created.0 > 3_600_000, "{settled:?} {created:?}");
     assert!(m.is_settled());
     let listed = by_id(page_all(&m, "/v1/events?limit=100", &[]).await);
     assert_eq!(listed.len(), 3);
     assert_eq!(rx.requests().len(), 3);
     every_delivery_ended(&m.delivery_log()).unwrap();
+    // Anchored at the jump: real time moves it on from there while settled...
+    assert!(
+        eventually(Duration::from_secs(10), || m.now().0 >= settled.0 + 200).await,
+        "the clock is frozen at the jump"
+    );
     m.resume().await.unwrap();
     let resumed = m.now();
+    assert!(resumed >= settled);
+    // ...and after resume, at speed 1: not frozen, nowhere near another hour.
     assert!(
-        eventually(Duration::from_secs(5), || m.now().0 >= resumed.0 + 1_000).await,
+        eventually(Duration::from_secs(10), || m.now().0 >= resumed.0 + 200).await,
         "the clock did not move after resume"
     );
+    assert!(m.now().0 < resumed.0 + 600_000);
+}
+
+/// The same config and the same handle calls through a busy run, a settle, a resume and a
+/// further step give the same truth, delivery log and fault log.
+#[tokio::test]
+async fn settle_is_deterministic() {
+    async fn run() -> (
+        Vec<ductkit_stripe_mock::TruthEntry>,
+        Vec<DeliveryRecord>,
+        Vec<String>,
+    ) {
+        let rx = Receiver::start(|n| (if n % 5 == 2 { 500 } else { 200 }, Duration::ZERO)).await;
+        let mut c = faulty_config();
+        c.accounts.initial = 1;
+        c.destinations.push(snapshot("snap", rx.url("/snap")));
+        c.destinations.push(thin("thin", rx.url("/thin")));
+        let m = mock(c).await;
+        m.step(2 * HOUR).await.unwrap();
+        m.settle().await.unwrap();
+        m.resume().await.unwrap();
+        m.step(HOUR).await.unwrap();
+        let faults = m
+            .fault_log()
+            .iter()
+            .map(|r| format!("{:?} {:?} {} {}", r.at, r.kind, r.subject, r.detail))
+            .collect();
+        (m.truth_log(V, 0..u64::MAX), m.delivery_log(), faults)
+    }
+    let (truth, deliveries, faults) = run().await;
+    assert!(!truth.is_empty() && !deliveries.is_empty() && !faults.is_empty());
+    let again = run().await;
+    assert!(truth == again.0, "the truth differs");
+    assert_eq!(deliveries, again.1);
+    assert_eq!(faults, again.2);
 }

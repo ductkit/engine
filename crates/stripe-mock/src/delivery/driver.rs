@@ -7,7 +7,6 @@
 //! (a caller's timeout, a `select!`), a guard puts the attempt back as due, with its number
 //! and body, and logs nothing for it: the next advance sends it again.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,12 +109,11 @@ pub(crate) async fn advance_turn(
 
 /// `settle`'s final pass (module doc of `delivery`): sends every pending delivery's next
 /// attempt now, one at a time with the world lock released, until nothing is pending; a
-/// failure gives the delivery up. A destination whose attempt got no answer (a connection
-/// failure or a timeout, `status: None`) is sent nothing more in the pass: its remaining
-/// deliveries are given up without a request. The caller holds the stepping turn. Returns the
-/// number of attempts sent.
+/// failure gives the delivery up. A destination found dead in the settle (an attempt got no
+/// answer, here or earlier in it) is sent nothing: its deliveries are given up without a
+/// request. The caller holds the stepping turn, between `begin_settle` and `end_settle`.
+/// Returns the number of attempts sent.
 pub(crate) async fn settle_pass(shared: &Shared) -> u64 {
-    let mut dead = BTreeSet::new();
     let mut sent = 0;
     loop {
         let attempt = {
@@ -124,7 +122,7 @@ pub(crate) async fn settle_pass(shared: &Shared) -> u64 {
                 world, delivery, ..
             } = &mut *guard;
             let now = world.now();
-            delivery.settle_next(world, now, &dead)
+            delivery.settle_next(world, now)
         };
         let Some(attempt) = attempt else {
             return sent;
@@ -136,9 +134,6 @@ pub(crate) async fn settle_pass(shared: &Shared) -> u64 {
         let attempt = out.attempt.as_ref().expect("just set");
         validate(shared, attempt);
         let outcome = sender::send(&shared.client, attempt).await;
-        if let AttemptOutcome::Failed { status: None, .. } = outcome {
-            dead.insert(attempt.key.rank);
-        }
         sent += 1;
         out.record(outcome);
     }

@@ -551,17 +551,26 @@ fn settle_claims() -> Vec<Claim> {
         claim(
             "settle",
             "settle ends: fill-ins queue nothing and scheduled tasks and the generator are \
-             frozen, so each turn runs a pending fill-in or is the last; the clock moves at \
-             most to the last fill-in's due time or the quiet time, whose terms the fault caps \
-             bound",
+             frozen, so with n fill-ins pending it moves the clock at most 2n + 1 times: each \
+             move runs a fill-in or reaches the quiet time, after which the next goes to a \
+             fill-in or ends; the clock moves at most to the last fill-in's due time or the \
+             quiet time, whose terms the fault caps bound",
             own,
         ),
         claim(
             "settle",
             "settle's final pass sends every pending delivery's next attempt at once, in send \
-             order; one that fails is given up as AbandonedAtSettle; a destination in an \
-             outage or disabled gets no request, and one whose attempt got no answer gets no \
-             further request in the pass, their deliveries given up the same way",
+             order; one that fails is given up as AbandonedAtSettle and counts toward no \
+             disabling, one delivered ends the destination's run of failures; a destination \
+             in an outage or disabled gets no request, its deliveries given up the same way",
+            own,
+        ),
+        claim(
+            "settle",
+            "during a settle, the first attempt to a destination that gets no answer (a \
+             connection failure or a timeout, not a status) marks it dead until the settle \
+             ends: its later attempts are not sent and the final pass gives them up, so a \
+             settle spends at most one slow failure per dead destination",
             own,
         ),
         claim(

@@ -20,10 +20,14 @@
 //! - `settle` (`crate::settle`) ends with one pass (`settle_pass`): every pending delivery's
 //!   next attempt is sent at once, in send order, however late it is due; a failure gives the
 //!   delivery up (`AbandonedAtSettle`) instead of queueing a retry. A destination in an
-//!   outage or disabled gets no request: its pending and held deliveries are given up. A
-//!   destination whose attempt in the pass got no answer (a connection failure or a timeout)
-//!   gets no further request in it either, so a dead receiver costs the pass at most one
-//!   `connect_timeout` or `response_timeout`, not one per delivery.
+//!   outage or disabled gets no request: its pending and held deliveries are given up.
+//! - A dead receiver costs a whole settle at most one slow failure per destination: from the
+//!   moment a settle begins until it ends, the first attempt to a destination that gets no
+//!   answer (a connection failure, or no response within `response_timeout`; an answer with
+//!   any status, a 500 included, is a live receiver) marks it dead. Its attempts falling due
+//!   later in the settle are set aside unsent, and the final pass gives them up with the rest
+//!   of its deliveries, without a request. So a settle spends at most one `connect_timeout`
+//!   (or `response_timeout`) per dead destination, wherever the first failure happens.
 //! - Everything that decides what is sent when is simulated; the HTTP exchange, its
 //!   `response_timeout` and the signature's `t` are real (spec 10, Timing).
 
@@ -37,7 +41,7 @@ pub(crate) use driver::{advance, advance_turn, settle_pass, spawn_wall_driver};
 pub use log::{AttemptOutcome, DeliveryRecord};
 pub use signing::verify_signature;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,7 +79,7 @@ pub(crate) struct Destination {
     pub(crate) faults: DestinationState,
     /// While disabled: its queued attempts, taken out of the send order, with their due
     /// times.
-    held: Vec<(JobKey, SimTime)>,
+    held: VecDeque<(JobKey, SimTime)>,
 }
 
 impl Destination {
@@ -156,6 +160,17 @@ pub(crate) struct Delivery {
     counts: HashMap<AccountId, u64>,
     queue: Queue,
     log: DeliveryLog,
+    /// While a settle runs: the ranks of the destinations found dead (an attempt got no
+    /// answer: a connection failure or a timeout), and their attempts taken out of the send
+    /// order unsent, which the final pass gives up. `None` outside a settle.
+    settling: Option<Settling>,
+}
+
+/// The dead destinations of the settle running, and their attempts set aside.
+#[derive(Default)]
+struct Settling {
+    dead: BTreeSet<u64>,
+    parked: VecDeque<(JobKey, SimTime)>,
 }
 
 impl Delivery {
@@ -174,6 +189,7 @@ impl Delivery {
             counts: HashMap::new(),
             queue: Queue::default(),
             log: DeliveryLog::default(),
+            settling: None,
         };
         d.scan(world, f);
         for dest in &config.destinations {
@@ -306,7 +322,7 @@ impl Delivery {
     /// disabled.
     fn requeue(&mut self, key: JobKey, due: SimTime) {
         match self.destinations.iter_mut().find(|d| d.rank == key.rank) {
-            Some(d) if d.faults.disabled => d.held.push((key, due)),
+            Some(d) if d.faults.disabled => d.held.push_back((key, due)),
             _ => self.queue.requeue(key, due),
         }
     }
@@ -354,7 +370,7 @@ impl Delivery {
             updated: now,
             retiring: Vec::new(),
             faults: DestinationState::default(),
-            held: Vec::new(),
+            held: VecDeque::new(),
         });
         Ok(())
     }
@@ -422,10 +438,17 @@ impl Delivery {
 
     /// Takes the first attempt due at or before `now` and prepares it (`start`). An attempt
     /// due to a destination in an outage is failed and recorded here, with no request, and
-    /// the next is taken.
+    /// the next is taken; so is, while a settle runs, an attempt due to a destination found
+    /// dead in it, set aside unsent for the final pass to give up.
     fn prepare(&mut self, world: &World, now: SimTime, f: &Faults) -> Option<Attempt> {
         loop {
             let (key, due) = self.queue.pop_due(now)?;
+            if let Some(settling) = &mut self.settling
+                && settling.dead.contains(&key.rank)
+            {
+                settling.parked.push_back((key, due));
+                continue;
+            }
             if self.destination(key.rank).faults.outage {
                 let attempt = self.start(world, key, due, now, false);
                 let outcome = AttemptOutcome::Failed {
@@ -442,10 +465,7 @@ impl Delivery {
     /// The destination of rank `rank`, which has a job taken from the queue: a removed
     /// destination's jobs are dropped with it.
     fn destination(&self, rank: u64) -> &Destination {
-        self.destinations
-            .iter()
-            .find(|d| d.rank == rank)
-            .expect("a removed destination's jobs are dropped")
+        destination(&self.destinations, rank)
     }
 
     /// Starts the job's next attempt, taken from the queue (due at `due`), at `now`: its
@@ -461,11 +481,7 @@ impl Delivery {
         now: SimTime,
         request: bool,
     ) -> Attempt {
-        let dest = self
-            .destinations
-            .iter()
-            .find(|d| d.rank == key.rank)
-            .expect("a removed destination's jobs are dropped");
+        let dest = destination(&self.destinations, key.rank);
         let rec = &world.events()[key.ordinal as usize - 1];
         let pending = self.queue.pending_snapshot(key.ordinal);
         let version = match dest.config.payload {
@@ -530,10 +546,28 @@ impl Delivery {
         attempt
     }
 
-    /// Whether any delivery is pending: an attempt queued, or held for a disabled
-    /// destination.
+    /// Whether any delivery is pending: an attempt queued, held for a disabled destination,
+    /// or set aside for a dead one while a settle runs.
     pub(crate) fn pending(&self) -> bool {
-        self.queue.next_due().is_some() || self.destinations.iter().any(|d| !d.held.is_empty())
+        self.queue.next_due().is_some()
+            || self.destinations.iter().any(|d| !d.held.is_empty())
+            || self.settling.as_ref().is_some_and(|s| !s.parked.is_empty())
+    }
+
+    /// A settle begins: from now until `end_settle`, a destination whose attempt gets no
+    /// answer is dead, and its attempts are set aside unsent.
+    pub(crate) fn begin_settle(&mut self) {
+        self.settling = Some(Settling::default());
+    }
+
+    /// The settle ended (or was interrupted): no destination is dead any more, and the
+    /// attempts set aside, if any are left, are queued again at their due times.
+    pub(crate) fn end_settle(&mut self) {
+        if let Some(settling) = self.settling.take() {
+            for (key, due) in settling.parked {
+                self.requeue(key, due);
+            }
+        }
     }
 
     /// The latest due time of a queued first attempt; `None` when every delivery has had
@@ -544,27 +578,29 @@ impl Delivery {
 
     /// `settle`'s final pass: the next pending delivery to attempt now, whenever its attempt
     /// is due, prepared and marked `at_settle`; `None` once nothing is pending. Queued
-    /// attempts go in send order, then the attempts held for disabled destinations. A
-    /// delivery to a destination in an outage, disabled, or in `dead` (one whose attempt in
-    /// this pass got no answer) is given up here without a request
-    /// (`AttemptOutcome::AbandonedAtSettle`), and the next is taken.
-    pub(crate) fn settle_next(
-        &mut self,
-        world: &World,
-        now: SimTime,
-        dead: &BTreeSet<u64>,
-    ) -> Option<Attempt> {
+    /// attempts go in send order, then those set aside for dead destinations, then those held
+    /// for disabled ones. A delivery to a destination in an outage, disabled or dead is given
+    /// up here without a request (`AttemptOutcome::AbandonedAtSettle`), and the next is
+    /// taken.
+    pub(crate) fn settle_next(&mut self, world: &World, now: SimTime) -> Option<Attempt> {
         loop {
-            let (key, due) = match self.queue.pop_first() {
-                Some(next) => next,
-                None => self
-                    .destinations
-                    .iter_mut()
-                    .find(|d| !d.held.is_empty())
-                    .map(|d| d.held.remove(0))?,
-            };
+            let next = self.queue.pop_first().or_else(|| {
+                self.settling
+                    .as_mut()
+                    .and_then(|s| s.parked.pop_front())
+                    .or_else(|| {
+                        self.destinations
+                            .iter_mut()
+                            .find_map(|d| d.held.pop_front())
+                    })
+            });
+            let (key, due) = next?;
             let dest = self.destination(key.rank);
-            if dest.faults.outage || dest.faults.disabled || dead.contains(&key.rank) {
+            let dead = self
+                .settling
+                .as_ref()
+                .is_some_and(|s| s.dead.contains(&key.rank));
+            if dest.faults.outage || dest.faults.disabled || dead {
                 self.abandon_at_settle(world, key, due, now);
                 continue;
             }
@@ -578,11 +614,7 @@ impl Delivery {
     /// destination, the number of the last attempt made (0 if none was) and the due time of
     /// the attempt it would have made.
     fn abandon_at_settle(&mut self, world: &World, key: JobKey, due: SimTime, now: SimTime) {
-        let dest = self
-            .destinations
-            .iter()
-            .find(|d| d.rank == key.rank)
-            .expect("a removed destination's jobs are dropped");
+        let dest = destination(&self.destinations, key.rank);
         let rec = &world.events()[key.ordinal as usize - 1];
         let job = self.queue.job_mut(key).expect("a pending job exists");
         job.state = JobState::Abandoned;
@@ -622,7 +654,10 @@ impl Delivery {
     /// disabling the destination under the `disable_after` in force. A job whose destination
     /// was removed while the attempt was out is only logged. An attempt of `settle`'s final
     /// pass (`at_settle`) that failed gives its job up at once (`AbandonedAtSettle`, after
-    /// the attempt's record), and counts toward no disabling: no attempt follows it.
+    /// the attempt's record), and counts toward no disabling: no attempt follows it; one
+    /// delivered there ends the destination's run of failures, as any delivery does. While a
+    /// settle runs, an attempt that got no answer (a connection failure or a timeout) marks
+    /// its destination dead (`settle_next`, `prepare`).
     fn record(&mut self, a: Attempt, outcome: AttemptOutcome, f: &Faults) {
         let record = |outcome| DeliveryRecord {
             destination: a.destination.clone(),
@@ -637,6 +672,19 @@ impl Delivery {
         self.log.push(record(outcome.clone()));
         let who = who(&a.destination, a.key.copy, Some(a.attempt));
         let failed = !matches!(outcome, AttemptOutcome::Delivered { .. });
+        // While a settle runs, no answer at all (not a status, not an outage) marks the
+        // destination dead for the rest of it.
+        if let (
+            Some(settling),
+            AttemptOutcome::Failed {
+                status: None,
+                reason,
+            },
+        ) = (&mut self.settling, &outcome)
+            && reason != "outage"
+        {
+            settling.dead.insert(a.key.rank);
+        }
         if matches!(&outcome, AttemptOutcome::Failed { reason, .. } if reason == "outage") {
             let detail = format!("{who}: failed without a request (outage)");
             f.record(a.sent_at, FaultKind::Outage, &a.event_id, detail);
@@ -683,13 +731,18 @@ impl Delivery {
                 }
             }
         }
-        if a.at_settle {
-            return;
-        }
         let rule = f.webhooks_config().disable_after;
         let Some(d) = self.destinations.iter_mut().find(|d| d.rank == a.key.rank) else {
             return;
         };
+        if a.at_settle {
+            // A delivery in the final pass ends the destination's run of failures; a failure
+            // there counts toward nothing: no attempt follows it.
+            if !failed {
+                d.faults.note(false, a.sent_at, rule);
+            }
+            return;
+        }
         if d.faults.note(failed, a.sent_at, rule) {
             d.updated = a.sent_at;
             d.held.extend(self.queue.hold_destination(d.rank));
@@ -701,6 +754,15 @@ impl Delivery {
             f.record(a.sent_at, FaultKind::Disabled, &a.event_id, detail);
         }
     }
+}
+
+/// The destination of rank `rank` among `destinations`, which has a job taken from the
+/// queue: a removed destination's jobs are dropped with it.
+fn destination(destinations: &[Destination], rank: u64) -> &Destination {
+    destinations
+        .iter()
+        .find(|d| d.rank == rank)
+        .expect("a removed destination's jobs are dropped")
 }
 
 fn config_error(key: &str, message: String) -> MockError {

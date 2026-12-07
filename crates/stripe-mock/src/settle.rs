@@ -30,19 +30,31 @@
 //! 3. The final pass (`delivery::settle_pass`): every delivery still pending (a retry due
 //!    later, a delivery held for a disabled destination) is attempted once, now, in send
 //!    order; one that fails is given up, logged `AttemptOutcome::AbandonedAtSettle` after its
-//!    attempt. A destination in an outage or disabled gets no request: its deliveries are
-//!    given up the same way. Once an attempt gets no answer (a connection failure or a
-//!    timeout), the destination's remaining deliveries are given up without a request: a
-//!    dead receiver costs the pass one `connect_timeout` (or `response_timeout`), not one
-//!    per delivery. Sends happen with the world lock released, as in `step`.
+//!    attempt; one delivered there ends the destination's run of failures for
+//!    `disable_after`, as any delivery does, and a failure there counts toward nothing. A
+//!    destination in an outage or disabled gets no request: its deliveries are given up the
+//!    same way. Sends happen with the world lock released, as in `step`.
+//!
+//!    **A dead receiver.** From step 1 to the end of the settle, the first attempt to a
+//!    destination that gets no answer (a connection failure, or no response within
+//!    `response_timeout`), in the loop or in the pass, marks it dead for this settle. A
+//!    receiver that answers, whatever the status (a 500 included), is alive and is sent every
+//!    attempt. A dead destination's attempts falling due later in the loop are set aside
+//!    unsent, and the pass gives them, and the rest of its deliveries, up without a request.
+//!    So one settle spends at most one `connect_timeout` (or `response_timeout`) per dead
+//!    destination in all. The mark ends with the settle (an interrupted settle queues the
+//!    attempts set aside again).
 //! 4. If the world is still quiet (a concurrent `update_faults` may have widened the stale
 //!    window meanwhile), the clock is anchored where it ended (wall mode) and the mock is
 //!    settled; otherwise the loop runs again.
 //!
 //! **Termination.** Activity off leaves fill-ins as the only work that runs, and a fill-in
 //! queues nothing (spec 8.5; `World::queue_task` panics in debug builds if one does). So the
-//! fill-ins pending when settle begins are all that can run: each turn of step 2 runs at
-//! least one of them or is the last move, so there are at most that many turns plus one.
+//! fill-ins pending when settle begins are all that can run. A turn moves either to the next
+//! fill-in, which runs, or to the quiet time when it is earlier: such a move runs no fill-in,
+//! but after it the quiet time is reached, so the next turn goes to a fill-in (whose run may
+//! raise the quiet time again) or ends the loop. So with `n` fill-ins pending there are at
+//! most `2n + 1` moves, and the last turn ends the loop.
 //! The clock ends at most at the latest of: the last fill-in's due time (seconds after the
 //! step that queued it), and the quiet time, whose terms are capped by validation (a stale
 //! lag at most `MAX_STALE_LAG`, a visibility lag and a late tail each at most
@@ -241,6 +253,7 @@ pub(crate) async fn settle(shared: &Shared) -> Result<(), MockError> {
             return Ok(());
         }
         sim.world.set_activity(false);
+        sim.delivery.begin_settle();
         sim.settle = SettleState::Settling;
         (sim.world.now(), sim.delivery.log().len())
     };
@@ -290,6 +303,7 @@ pub(crate) async fn settle(shared: &Shared) -> Result<(), MockError> {
             .filter(|r| r.outcome == AttemptOutcome::AbandonedAtSettle)
             .count() as u64;
         sim.last_settle = Some(report);
+        sim.delivery.end_settle();
         sim.settle = SettleState::Settled;
         interrupted.done = true;
         return Ok(());
@@ -297,9 +311,12 @@ pub(crate) async fn settle(shared: &Shared) -> Result<(), MockError> {
 }
 
 /// Turns activity on again after a settle (settled, or paused by a step since): the
-/// scheduled tasks that fell due run at once. `MockError::NotSettled` when activity is on.
+/// scheduled tasks that fell due run at once. `MockError::NotSettled` when activity is on;
+/// `MockError::Driver` once the wall-mode driver has died, as for `step`.
 pub(crate) async fn resume(shared: &Shared) -> Result<(), MockError> {
+    shared.check_driver()?;
     let _turn = shared.stepping.lock().await;
+    shared.check_driver()?;
     {
         let mut sim = shared.lock();
         if sim.settle == SettleState::Running {
@@ -330,6 +347,7 @@ impl Drop for Interrupted<'_> {
             && let Some(mut sim) = self.shared.raw_if_sound()
             && sim.settle == SettleState::Settling
         {
+            sim.delivery.end_settle();
             sim.settle = SettleState::Paused;
         }
     }
