@@ -11,15 +11,19 @@
 //! 5. the path exists in the spec of the served version, else 404; a `/v2/` path in the
 //!    newest version's spec, as Stripe serves `/v2/` at every version (T.7) though the
 //!    acacia spec lists no `/v2/` path;
-//! 6. the handler.
+//! 6. the transport faults (`faults/transport.rs`): a forced storm, the rate-limit bucket,
+//!    a drawn error, latency; each may answer an error or drop the connection instead;
+//! 7. the handler.
 //!
-//! Every error of a `/v2/` path, from the gate, the fallback or a handler, leaves in the v2
-//! envelope (`error.rs`).
+//! Every error of a `/v2/` path, from the gate, a fault, the fallback or a handler, leaves
+//! in the v2 envelope (`error.rs`). A fault's error never reaches payload validation, which
+//! checks the handler's 2xx bodies only.
 
 use std::sync::Arc;
 
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ductkit_stripe_schema::ApiVersion;
@@ -27,6 +31,7 @@ use ductkit_stripe_schema::spec::resolve_path;
 
 use crate::api::error::ApiError;
 use crate::api::scope::{Scope, select};
+use crate::faults::transport::{self, Conn, Verdict};
 use crate::handle::Shared;
 
 /// Set on a response by a handler that renders at a version other than the request's
@@ -54,25 +59,50 @@ pub(crate) async fn gate(
 ) -> Response {
     let request_id = shared.request_id();
     let v2 = req.uri().path().starts_with("/v2/");
+    let mut retry_after = false;
+    let mut should_retry = false;
     let mut response = match check(&shared, &req) {
         Err(e) => e.into_response(),
-        Ok(served) => {
-            let version = served.version;
-            req.extensions_mut().insert(served);
-            let path = req.uri().path().to_string();
-            let response = next.run(req).await;
-            validate(&shared, version, &path, response).await
-        }
+        Ok(served) => match transport::apply(&shared, served.scope.key(), &request_id).await {
+            Verdict::Pass => {
+                let version = served.version;
+                req.extensions_mut().insert(served);
+                let path = req.uri().path().to_string();
+                let response = next.run(req).await;
+                validate(&shared, version, &path, response).await
+            }
+            Verdict::Refuse(fault) => {
+                should_retry = true;
+                retry_after = fault.retry_after;
+                fault.error.into_response()
+            }
+            Verdict::Drop => {
+                let ConnectInfo(conn) = req
+                    .extensions()
+                    .get::<ConnectInfo<Conn>>()
+                    .expect("the server's listener gives every connection a Conn");
+                conn.drop_now();
+                // Never written: the dropped connection fails the write and closes.
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        },
     };
     if let Some(e) = response.extensions_mut().remove::<ApiError>()
         && v2
     {
         response = e.into_v2_response();
     }
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         "Request-Id",
         HeaderValue::from_str(&request_id).expect("a request ID is a valid header value"),
     );
+    if should_retry {
+        headers.insert("Stripe-Should-Retry", HeaderValue::from_static("true"));
+    }
+    if retry_after {
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     response
 }
 

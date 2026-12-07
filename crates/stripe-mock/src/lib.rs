@@ -9,6 +9,7 @@ mod clock;
 mod config;
 mod delivery;
 mod events;
+mod faults;
 mod handle;
 mod truth;
 
@@ -26,6 +27,10 @@ pub use ductkit_stripe_world::{
     Origin, Rates, Recurring, SimTime, StepRecord, Tag,
 };
 pub use events::{EventInfo, thin_event_types};
+pub use faults::{
+    ApiErrors, ApiFaults, EventsConfig, FaultKind, FaultRecord, FaultsConfig, RateLimit, StaleRead,
+    WebhookFaults,
+};
 pub use handle::{AccountInfo, MockStripe};
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};
 

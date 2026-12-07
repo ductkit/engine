@@ -21,6 +21,8 @@ use crate::clock::Clock;
 use crate::config::DestinationConfig;
 use crate::delivery::{self, Delivery, DeliveryRecord};
 use crate::events::EventInfo;
+use crate::faults::transport::{self, Conn};
+use crate::faults::{FaultRecord, Faults, FaultsConfig};
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{ClockMode, Config, MockError};
 
@@ -43,6 +45,9 @@ pub(crate) struct Shared {
     /// scope header.
     pub(crate) platform: AccountId,
     request_ids: RequestIds,
+    /// The fault settings, the transport faults' state and the fault log: locked on their
+    /// own, never with the world.
+    pub(crate) faults: Faults,
     /// Payload validation failures (feature `validate-payloads`).
     pub(crate) failures: Mutex<Vec<String>>,
     /// Sends webhook attempts.
@@ -135,6 +140,7 @@ impl Shared {
                 streams: RngStreams::new(config.seed),
                 next: AtomicU64::new(0),
             },
+            faults: Faults::new(config.seed, config.faults()),
             failures: Mutex::new(Vec::new()),
             // A redirect is an answer like any other: a non-2xx one fails the attempt.
             client: reqwest::Client::builder()
@@ -233,7 +239,9 @@ impl MockStripe {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (tx, rx) = oneshot::channel::<()>();
-        let app = crate::api::router(shared.clone());
+        // Each connection carries a `Conn`, through which a transport fault drops it.
+        let listener = transport::Listener(listener);
+        let app = crate::api::router(shared.clone()).into_make_service_with_connect_info::<Conn>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
@@ -423,6 +431,25 @@ impl MockStripe {
     /// attempt of a delivery given up.
     pub fn delivery_log(&self) -> Vec<DeliveryRecord> {
         self.shared.lock().delivery.log().to_vec()
+    }
+
+    /// Every fault firing so far, in firing order.
+    pub fn fault_log(&self) -> Vec<FaultRecord> {
+        self.shared.faults.log()
+    }
+
+    /// Changes the fault settings from now on: `f` edits a copy of the current ones, which
+    /// replaces them if valid, at once, while the server runs. An invalid result is a
+    /// `Config` error naming the TOML key, such as `api.errors.p500`, and changes nothing.
+    /// A changed `rate_limit` refills every scope's bucket.
+    pub fn update_faults(&self, f: impl FnOnce(&mut FaultsConfig)) -> Result<(), MockError> {
+        self.shared.faults.update(f)
+    }
+
+    /// Answers every request that passes the gate, in every scope, 429 for `real` of real
+    /// time from now (a rate-limit storm). A storm already running ends at the later end.
+    pub fn force_rate_limit(&self, real: Duration) {
+        transport::force_rate_limit(&self.shared, real);
     }
 
     /// The payload validation failures so far: always empty without the

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ductkit_stripe_mock::{
-    ApiVersion, ClockMode, Config, HistoryConfig, MockError, Rates, SimTime,
+    ApiErrors, ApiVersion, ClockMode, Config, HistoryConfig, MockError, Rates, SimTime,
 };
 
 /// The key of a config error; panics on any other result.
@@ -67,7 +67,7 @@ fn unknown_key_is_an_error() {
 
 #[test]
 fn defaults_have_every_fault_off() {
-    // No fault exists yet; each fault's block is asserted here as it arrives.
+    // Each fault's block is asserted here as it arrives.
     let c = Config::new(3, ApiVersion::Dahlia);
     assert_eq!(c.seed, 3);
     assert_eq!(c.api_version, ApiVersion::Dahlia);
@@ -79,6 +79,22 @@ fn defaults_have_every_fault_off() {
     assert_eq!(c.rates, Rates::default());
     assert_eq!(c.payloads.nested_list_page_size, 10);
     assert_eq!(c.api.keys, ["sk_test_mock"]);
+    let api = &c.api.faults;
+    assert_eq!(api.latency, None);
+    assert_eq!(api.rate_limit, None);
+    assert_eq!(api.errors, ApiErrors::default());
+    assert_eq!(
+        [
+            api.errors.p500,
+            api.errors.p503,
+            api.errors.timeout,
+            api.errors.reset
+        ],
+        [0.0; 4]
+    );
+    assert_eq!(api.timeout_hold, Duration::from_secs(2));
+    assert_eq!(api.stale_read.probability, 0.0);
+    assert_eq!(api.pagination_writes, 0.0);
     c.validate().unwrap();
     // TOML gives the same defaults.
     let t = Config::from_toml_str("seed = 3\napi_version = \"2026-08-26.dahlia\"\n").unwrap();

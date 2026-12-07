@@ -527,8 +527,109 @@ pub fn claims() -> Vec<Claim> {
     .into_iter()
     .chain(webhook_claims())
     .chain(connect_claims())
+    .chain(fault_claims())
     .chain(snapshot_only)
     .collect()
+}
+
+/// The claims of the fault framework and the transport faults (spec 10).
+fn fault_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "faults",
+            "every fault is off by default: with the defaults nothing is drawn, nothing is \
+             logged, and every response is the handler's",
+            Tag::Assumed("the mock's own rule (spec 12.3)"),
+        ),
+        claim(
+            "faults",
+            "every firing is logged, in firing order, with the simulated time, the fault, the \
+             request's Request-Id and what it did; the log is unbounded, as the truth log",
+            Tag::Assumed("the mock's own record (spec 10)"),
+        ),
+        claim(
+            "faults.transport",
+            "a request's ordinal counts its scope's requests that passed the gate, from 0; which \
+             request draws an error or a latency depends only on the seed, the scope, that \
+             ordinal and the fault's name, never on time, the world or other scopes",
+            Tag::Assumed("the mock's own determinism rule (spec 10)"),
+        ),
+        claim(
+            "faults.transport",
+            "faults apply only to a request that passed the gate's checks: a bad method, key, \
+             version, scope or path is answered as without faults and takes no ordinal",
+            Tag::Assumed("spec 10's order; the order Stripe checks in is not observed"),
+        ),
+        claim(
+            "faults.transport",
+            "order per request: forced storm, rate-limit bucket, drawn error, latency, handler; \
+             an error or a dropped connection ends the request, so latency is added only to \
+             requests the handler answers",
+            Tag::Assumed("the mock's own pipeline (spec 10)"),
+        ),
+        claim(
+            "faults.transport",
+            "the forced storm and the bucket run on real time and are not reproducible; a \
+             request they refuse still takes its ordinal, so they never change which later \
+             requests draw errors",
+            Tag::Assumed("the mock's own rule (spec 10, 12.2)"),
+        ),
+        claim(
+            "faults.transport",
+            "the rate-limit bucket is per scope: a connected account's requests take no tokens \
+             from the platform's; a forced storm refuses every scope",
+            Tag::Assumed(
+                "G.6 found no limit at about 30 requests a second; how Stripe counts Connect requests is not observed",
+            ),
+        ),
+        claim(
+            "faults.transport",
+            "a 429 is invalid_request_error with code rate_limit, Retry-After: 1 and \
+             Stripe-Should-Retry: true",
+            Tag::Assumed(
+                "G.6 saw no 429 and G.5 did not read the headers; the spec's error type enum has no rate_limit_error",
+            ),
+        ),
+        claim(
+            "faults.transport",
+            "a drawn 500 or 503 is api_error with no code and Stripe-Should-Retry: true",
+            Tag::Assumed("no 500 or 503 was observed; G.5 did not read the headers"),
+        ),
+        claim(
+            "faults.transport",
+            "on /v2/ a fault's error has the v2 shape: code rate_limit for a 429, \
+             internal_server_error for a 500, service_unavailable for a 503",
+            Tag::Assumed(
+                "G.5 and T.7 show the v2 shape for 400 and 404 only; these codes are not observed",
+            ),
+        ),
+        claim(
+            "faults.transport",
+            "a timeout holds the connection timeout_hold of real time (2 s by default), then \
+             closes it without a response; a reset closes it at once; the client's other \
+             connections keep working",
+            Tag::Assumed("the mock's fault, not a Stripe observation"),
+        ),
+        claim(
+            "faults.transport",
+            "reset, timeout, 503 and 500 each have their own draw; when several fire for one \
+             request, reset applies over timeout, timeout over 503, 503 over 500",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.transport",
+            "latency is a real-time sleep before the handler, drawn per request from its \
+             distribution",
+            Tag::Assumed("the mock's fault (spec 10); Stripe's latency is not calibrated"),
+        ),
+        claim(
+            "faults.transport",
+            "a fault's error response is not checked by payload validation, which checks 2xx \
+             bodies only",
+            Tag::Assumed("the mock's own rule (spec 13.1)"),
+        ),
+    ]
 }
 
 /// The claims of Connect scopes (spec 5.2, 9.2).

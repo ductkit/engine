@@ -3,7 +3,7 @@
 
 mod accounts;
 mod destinations;
-mod error;
+pub(crate) mod error;
 mod events_v1;
 mod events_v2;
 mod expand;

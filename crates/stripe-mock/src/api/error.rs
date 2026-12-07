@@ -156,6 +156,40 @@ impl ApiError {
         ApiError::invalid_request(StatusCode::BAD_REQUEST, message.to_string())
     }
 
+    /// A request a rate limit refused: 429 `invalid_request_error` / `rate_limit`. The type
+    /// is one the spec's error enum allows (it has no `rate_limit_error`); the code and the
+    /// message are assumed (G.6 saw no 429).
+    pub(crate) fn rate_limited() -> ApiError {
+        ApiError::invalid_request(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests hit the API too quickly. We recommend an exponential backoff of \
+             your requests."
+                .to_string(),
+        )
+        .with_code("rate_limit")
+    }
+
+    /// A drawn 500: `api_error`, no code (assumed: no 500 was observed).
+    pub(crate) fn server_error() -> ApiError {
+        ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "api_error",
+            code: None,
+            message: "An unknown error occurred while processing the request.".to_string(),
+            param: None,
+            invalid_field: None,
+        }
+    }
+
+    /// A drawn 503: `api_error`, no code (assumed: no 503 was observed).
+    pub(crate) fn unavailable() -> ApiError {
+        ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "The service is temporarily unavailable. Please try again later.".to_string(),
+            ..ApiError::server_error()
+        }
+    }
+
     /// A `/v2/` retrieve of an unknown ID: 404 `not_found` (G.5).
     pub(crate) fn v2_not_found(message: String) -> ApiError {
         ApiError::invalid_request(StatusCode::NOT_FOUND, message).with_code("not_found")
@@ -201,6 +235,7 @@ impl ApiError {
             StatusCode::UNAUTHORIZED => "unauthorized",
             StatusCode::FORBIDDEN => "forbidden",
             StatusCode::NOT_FOUND => "not_found",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
             _ => "internal_server_error",
         });
         let mut error = json!({ "code": code, "message": self.message });

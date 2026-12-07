@@ -15,6 +15,7 @@ use serde_path_to_error::Segment;
 
 use crate::MockError;
 use crate::events::thin_event_types;
+use crate::faults::{ApiErrors, ApiFaults, FaultsConfig, RateLimit};
 
 /// The largest `clock.speed`: simulated seconds per real second.
 pub const MAX_SPEED: f64 = 1_000_000.0;
@@ -111,17 +112,63 @@ impl Default for PayloadsConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The `[api]` block: the keys, and the API faults, whose keys sit in the same block in TOML
+/// (`latency`, `rate_limit`, `errors`, `timeout_hold`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(from = "ApiToml")]
 pub struct ApiConfig {
     /// The API keys the server accepts as `Authorization: Bearer <key>`.
     pub keys: Vec<String>,
+    /// The API faults, all off by default; changed later by `MockStripe::update_faults`.
+    pub faults: ApiFaults,
 }
 
 impl Default for ApiConfig {
     fn default() -> ApiConfig {
         ApiConfig {
             keys: vec!["sk_test_mock".to_string()],
+            faults: ApiFaults::default(),
+        }
+    }
+}
+
+/// The `[api]` block as TOML spells it: flat. Stale reads and pagination writes are not
+/// keys yet: they arrive with their behaviour.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApiToml {
+    keys: Vec<String>,
+    latency: Option<Distribution>,
+    rate_limit: Option<RateLimit>,
+    errors: ApiErrors,
+    #[serde(deserialize_with = "duration")]
+    timeout_hold: Duration,
+}
+
+impl Default for ApiToml {
+    fn default() -> ApiToml {
+        let ApiConfig { keys, faults } = ApiConfig::default();
+        ApiToml {
+            keys,
+            latency: faults.latency,
+            rate_limit: faults.rate_limit,
+            errors: faults.errors,
+            timeout_hold: faults.timeout_hold,
+        }
+    }
+}
+
+impl From<ApiToml> for ApiConfig {
+    fn from(t: ApiToml) -> ApiConfig {
+        ApiConfig {
+            keys: t.keys,
+            faults: ApiFaults {
+                latency: t.latency,
+                rate_limit: t.rate_limit,
+                errors: t.errors,
+                timeout_hold: t.timeout_hold,
+                ..ApiFaults::default()
+            },
         }
     }
 }
@@ -335,6 +382,14 @@ impl Config {
         }
     }
 
+    /// The fault settings the mock starts with.
+    pub(crate) fn faults(&self) -> FaultsConfig {
+        FaultsConfig {
+            api: self.api.faults.clone(),
+            ..FaultsConfig::default()
+        }
+    }
+
     /// Parses and validates a TOML config. An error names the TOML key path.
     pub fn from_toml_str(s: &str) -> Result<Config, MockError> {
         let de = toml::Deserializer::parse(s).map_err(|e| MockError::Config {
@@ -459,6 +514,9 @@ impl Config {
         }
         if self.api.keys.is_empty() {
             return invalid("api.keys", "must hold at least one key".to_string());
+        }
+        if let Err((key, message)) = self.faults().check() {
+            return invalid(&key, message);
         }
         if self.payloads.nested_list_page_size == 0 {
             return invalid(

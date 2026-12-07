@@ -51,6 +51,12 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
+    /// The account the request names, as the gate judged it: for keying what is counted per
+    /// scope (the fault ordinals), never for reading the world, which goes through `resolve`.
+    pub(crate) fn key(&self) -> &AccountId {
+        &self.id
+    }
+
     /// The account whose objects and events the request reads, judged in `world` as the
     /// handler holds it: the platform, or a connected account that is still connected.
     pub(crate) fn resolve(&self, world: &World) -> Result<AccountId, ApiError> {
