@@ -394,6 +394,11 @@ const CASES: &[Case] = &[
         id: subscription(w, 500, Some(false)).1,
         at_period_end: true,
     }),
+    // Canceled while its renewal is a draft: the draft stops advancing.
+    ("cancel_subscription", |w| Flow::CancelSubscription {
+        id: renewed(w, 500).1,
+        at_period_end: false,
+    }),
     ("update_subscription", |w| Flow::UpdateSubscription {
         id: subscription(w, 500, Some(false)).1,
         note: "vip".into(),
@@ -917,11 +922,11 @@ fn a_one_off_invoice_declares_its_steps_and_outcomes() {
     }
 }
 
-/// The declared steps and outcomes of `flow`: per step, its name and per outcome its name,
-/// events and tag.
 /// A step's name and its outcomes' names, events and tags.
 type DeclaredStep = (&'static str, Vec<(&'static str, &'static [Ev], Tag)>);
 
+/// The declared steps and outcomes of `flow`: per step, its name and per outcome its name,
+/// events and tag.
 fn declared(flow: &str) -> Vec<DeclaredStep> {
     flow_decls()
         .into_iter()
@@ -1075,6 +1080,7 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
                 One("payment_intent.payment_failed"),
                 One("invoice.updated"),
                 One("invoice.payment_failed"),
+                Each("invoice.updated"),
                 One("customer.subscription.deleted"),
             ][..],
         ]]
@@ -1094,13 +1100,21 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
     assert_eq!(
         declared_events("cancel_subscription"),
         [vec![
-            &[One("customer.subscription.deleted")][..],
+            &[
+                Each("invoice.updated"),
+                One("customer.subscription.deleted")
+            ][..],
             &[One("customer.subscription.updated")][..],
         ]]
     );
     assert_eq!(
         declared_events("end_at_period_end"),
-        [vec![&[One("customer.subscription.deleted")][..]]]
+        [vec![
+            &[
+                Each("invoice.updated"),
+                One("customer.subscription.deleted")
+            ][..]
+        ]]
     );
     assert_eq!(
         declared_events("update_subscription"),

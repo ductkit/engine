@@ -18,7 +18,7 @@ use crate::tags::Tag;
 use crate::time::SimTime;
 use crate::truth::{Announced, Cause, ChangeKind, Origin};
 use crate::types::price::Recurring;
-use crate::world::{Continued, World};
+use crate::world::{Continued, StepRecord, World};
 use crate::write::Step;
 
 pub use customers::CustomerChange;
@@ -682,7 +682,17 @@ impl Run<'_> {
         let r = self
             .world
             .step_of(&self.scope, self.decl.name, cause, request_id.as_deref(), f);
-        order_step_events(self.world, first_event, first_seq, self.decl, n);
+        let outcome = order_step_events(self.world, first_event, first_seq, self.decl, n);
+        let last_seq = self.world.truth.len();
+        self.world.steps.push(StepRecord {
+            scope: self.scope.clone(),
+            flow: self.decl.name,
+            step: n,
+            outcome,
+            cause,
+            before_seq: first_seq,
+            last_seq,
+        });
         r
     }
 }
@@ -690,8 +700,8 @@ impl Run<'_> {
 /// Sorts the events step `n` emitted (from `first_event` on; its writes are from `first_seq`
 /// on) into the order of the step's declaration and renumbers them, keeping the truth's
 /// references to them. The events must fit one of the step's outcomes; the first that fits
-/// gives the order. In debug and test builds, panics if they fit none: `One` exactly once,
-/// `Opt` zero or once, `Each` zero or more.
+/// gives the order, and its name is returned. In debug and test builds, panics if they fit
+/// none: `One` exactly once, `Opt` zero or once, `Each` zero or more.
 ///
 /// The events of one name keep their emission order: they fill that name's slots in
 /// declaration order, an earlier event never in a later slot than a later event. An `Opt`
@@ -703,7 +713,7 @@ fn order_step_events(
     first_seq: u64,
     flow: &FlowDecl,
     n: u32,
-) {
+) -> &'static str {
     let outcomes = flow.steps[n as usize - 1].outcomes();
     let emitted = &world.events[first_event..];
     let mut fitted = None;
@@ -711,14 +721,14 @@ fn order_step_events(
     for outcome in &outcomes {
         match slots_of(outcome.events, emitted) {
             Ok(slots) => {
-                fitted = Some(slots);
+                fitted = Some((slots, outcome.name));
                 break;
             }
             Err((slots, why)) => misfits.push((slots, outcome, why)),
         }
     }
-    let slots = match fitted {
-        Some(slots) => slots,
+    let (slots, name) = match fitted {
+        Some(fitted) => fitted,
         None => {
             if cfg!(debug_assertions) {
                 match &misfits[..] {
@@ -736,13 +746,14 @@ fn order_step_events(
                     }
                 }
             }
-            misfits.swap_remove(0).0
+            let (slots, outcome, _) = misfits.swap_remove(0);
+            (slots, outcome.name)
         }
     };
     let mut order: Vec<usize> = (0..slots.len()).collect();
     order.sort_by_key(|&i| slots[i]);
     if order.iter().enumerate().all(|(pos, &i)| pos == i) {
-        return;
+        return name;
     }
     // The ordinal of emitted event `i` after sorting.
     let base = first_event as u64;
@@ -765,6 +776,7 @@ fn order_step_events(
             }
         }
     }
+    name
 }
 
 /// The declared slot of each of `emitted` in `declared` (see `order_step_events`), or, if

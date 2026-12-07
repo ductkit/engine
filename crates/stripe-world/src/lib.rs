@@ -42,7 +42,7 @@ pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
 pub use types::price::{Interval, Recurring};
 pub use view::{Found, Obj, View};
-pub use world::World;
+pub use world::{StepRecord, World};
 pub use write::{Evidence, WhenOff};
 
 /// For this crate's tests only: reaches the crate-internal write interface.

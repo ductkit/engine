@@ -424,8 +424,31 @@ fn invoice_upcoming_has_no_truth_entry_and_no_id() {
         let Some(Found::Live(obj)) = view.find(ObjectType::Invoice, &renewal) else {
             panic!("the renewal is live at the event");
         };
+        // It names no invoice anywhere: not in its lines' url, nor as their invoice.
+        assert!(
+            !preview.to_string().contains(&renewal),
+            "at {}: {preview}",
+            v.as_str()
+        );
+        assert_eq!(
+            preview["lines"]["url"],
+            format!("/v1/invoices/upcoming/lines?subscription={id}")
+        );
+        assert!(
+            preview["lines"]["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["invoice"].is_null())
+        );
+        // Otherwise it is the draft.
         let mut draft = render(&view, &obj, &ExpandTree::default());
-        draft.as_object_mut().unwrap().remove("id");
+        let fields = draft.as_object_mut().unwrap();
+        fields.remove("id");
+        fields["lines"]["url"] = preview["lines"]["url"].clone();
+        for line in fields["lines"]["data"].as_array_mut().unwrap() {
+            line["invoice"] = serde_json::Value::Null;
+        }
         assert_eq!(preview, draft, "at {}", v.as_str());
     }
 }
@@ -1352,4 +1375,235 @@ fn subscription_objects_render_at_every_version() {
                 .unwrap_or_else(|e| panic!("{}: {e:?}", v.as_str()));
         }
     }
+}
+
+/// A recovery clears only what no other failed invoice holds: with two subscriptions of one
+/// customer in dunning, the one that recovers is active again, the customer stays
+/// delinquent until the other recovers too.
+#[test]
+fn a_recovery_leaves_the_customer_delinquent_while_another_subscription_is_in_dunning() {
+    let mut w = failing_world(vec![3 * DAY]);
+    let cus = customer(&mut w);
+    let price = monthly(&mut w, 1000);
+    let a = one(
+        &start(&mut w, &cus, &[(&price, 1)], Some(false)).created,
+        ObjectType::Subscription,
+    );
+    w.advance_to(day(2026, 1, 3)).unwrap();
+    let b = one(
+        &start(&mut w, &cus, &[(&price, 1)], Some(false)).created,
+        ObjectType::Subscription,
+    );
+    w.advance_to(day(2026, 2, 3).plus(2 * HOUR)).unwrap();
+    assert_eq!(sub(&w, &a).status, SubStatus::PastDue);
+    assert_eq!(sub(&w, &b).status, SubStatus::PastDue);
+    w.set_rates(Rates {
+        payment_failure_probability: 0.0,
+        retry_schedule: vec![3 * DAY],
+        ..Rates::default()
+    });
+    let from = w.events().len();
+    w.advance_to(day(2026, 2, 4).plus(HOUR)).unwrap();
+    // The paid retry makes its subscription active; the customer's change is held back.
+    assert_eq!(
+        names(&w, from),
+        [
+            "charge.succeeded",
+            "payment_intent.succeeded",
+            "invoice_payment.paid",
+            "invoice.updated",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+            "customer.subscription.updated",
+        ]
+    );
+    assert_eq!(sub(&w, &a).status, SubStatus::Active);
+    assert_eq!(sub(&w, &b).status, SubStatus::PastDue);
+    assert!(latest!(w, Customer, &cus).delinquent);
+    w.advance_to(day(2026, 2, 6).plus(HOUR)).unwrap();
+    assert_eq!(sub(&w, &b).status, SubStatus::Active);
+    assert!(!latest!(w, Customer, &cus).delinquent);
+}
+
+/// One subscription with two failed renewals: the older one's recovery leaves it past due;
+/// the newer one's makes it active.
+#[test]
+fn a_recovered_older_renewal_leaves_the_subscription_past_due_while_a_newer_one_failed() {
+    let mut w = failing_world(vec![40 * DAY]);
+    let (cus, id) = paid_subscription(&mut w);
+    w.advance_to(day(2026, 3, 1).plus(2 * HOUR)).unwrap();
+    let invoices = invoices_of(&w, &id);
+    let (older, newer) = (invoices[1].id.clone(), invoices[2].id.clone());
+    assert_eq!(latest!(w, Invoice, &older).status, InvStatus::Open);
+    assert_eq!(latest!(w, Invoice, &newer).status, InvStatus::Open);
+    w.set_rates(Rates {
+        payment_failure_probability: 0.0,
+        retry_schedule: vec![40 * DAY],
+        ..Rates::default()
+    });
+    let from = w.events().len();
+    // The older one's retry: 40 days after 1 February, 1 h.
+    w.advance_to(day(2026, 3, 13).plus(HOUR)).unwrap();
+    assert_eq!(latest!(w, Invoice, &older).status, InvStatus::Paid);
+    assert!(!names(&w, from).contains(&"customer.subscription.updated"));
+    assert!(!names(&w, from).contains(&"customer.updated"));
+    assert_eq!(sub(&w, &id).status, SubStatus::PastDue);
+    assert!(latest!(w, Customer, &cus).delinquent);
+    w.advance_to(day(2026, 4, 10).plus(HOUR)).unwrap();
+    assert_eq!(latest!(w, Invoice, &newer).status, InvStatus::Paid);
+    assert_eq!(sub(&w, &id).status, SubStatus::Active);
+    assert!(!latest!(w, Customer, &cus).delinquent);
+}
+
+/// The draft of a subscription that ended stops advancing, stays a draft, and is never
+/// collected.
+fn assert_stopped(i: &Invoice) {
+    assert_eq!(i.status, InvStatus::Draft);
+    assert!(!i.auto_advance);
+    assert_eq!(i.automatically_finalizes_at, None);
+}
+
+#[test]
+fn canceling_now_stops_a_renewal_draft() {
+    let mut w = world();
+    let (_, id) = paid_subscription(&mut w);
+    w.advance_to(day(2026, 2, 1)).unwrap();
+    let draft = invoices_of(&w, &id)[1].id.clone();
+    let from = w.events().len();
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: id.clone(),
+            at_period_end: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        names(&w, from),
+        ["invoice.updated", "customer.subscription.deleted"]
+    );
+    assert_stopped(&latest!(w, Invoice, &draft));
+    assert_quiet_for(&mut w, 70 * DAY);
+    assert_stopped(&latest!(w, Invoice, &draft));
+}
+
+#[test]
+fn ending_at_the_period_end_stops_a_draft() {
+    let mut w = world();
+    let (cus, id) = paid_subscription(&mut w);
+    advance(&mut w, DAY);
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: id.clone(),
+            at_period_end: true,
+        },
+    )
+    .unwrap();
+    // A draft of the subscription that no flow leaves at its end: written directly.
+    let draft = with_step(&mut w, |s| {
+        draft_invoice(s, &cus, Some(&id), "usd", Vec::new(), false)
+    });
+    assert!(latest!(w, Invoice, &draft).auto_advance);
+    let from = w.events().len();
+    w.advance_to(day(2026, 2, 1)).unwrap();
+    assert_eq!(
+        names(&w, from),
+        ["invoice.updated", "customer.subscription.deleted"]
+    );
+    assert_stopped(&latest!(w, Invoice, &draft));
+    assert_quiet_for(&mut w, 70 * DAY);
+}
+
+#[test]
+fn the_end_of_dunning_stops_a_renewal_draft() {
+    // The one retry falls half an hour into the next renewal's draft hour.
+    let mut w = failing_world(vec![28 * DAY - Duration::from_secs(1800)]);
+    let (_, id) = paid_subscription(&mut w);
+    w.advance_to(day(2026, 3, 1)).unwrap();
+    let invoices = invoices_of(&w, &id);
+    let (failed, draft) = (invoices[1].id.clone(), invoices[2].id.clone());
+    assert_eq!(latest!(w, Invoice, &draft).status, InvStatus::Draft);
+    let from = w.events().len();
+    w.advance_to(day(2026, 3, 1).plus(Duration::from_secs(1800)))
+        .unwrap();
+    assert_eq!(
+        names(&w, from),
+        [
+            "charge.failed",
+            "payment_intent.payment_failed",
+            "invoice.updated",
+            "invoice.payment_failed",
+            "invoice.updated",
+            "customer.subscription.deleted",
+        ]
+    );
+    assert_eq!(
+        sub(&w, &id).cancellation_reason.as_deref(),
+        Some("payment_failed")
+    );
+    assert_eq!(latest!(w, Invoice, &failed).status, InvStatus::Open);
+    assert_stopped(&latest!(w, Invoice, &draft));
+    assert_quiet_for(&mut w, 70 * DAY);
+}
+
+/// The cascade keeps the reason and time of a cancel at the period end requested before;
+/// otherwise it gives no reason.
+#[test]
+fn the_cascade_keeps_an_earlier_request_s_reason_and_time() {
+    let mut w = world();
+    let (cus, requested) = paid_subscription(&mut w);
+    let price = monthly(&mut w, 300);
+    let plain = one(
+        &start(&mut w, &cus, &[(&price, 1)], Some(false)).created,
+        ObjectType::Subscription,
+    );
+    advance(&mut w, DAY);
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: requested.clone(),
+            at_period_end: true,
+        },
+    )
+    .unwrap();
+    advance(&mut w, DAY);
+    run(&mut w, Flow::DeleteCustomer { id: cus }).unwrap();
+    let r = sub(&w, &requested);
+    assert_eq!(r.status, SubStatus::Canceled);
+    assert_eq!(
+        r.cancellation_reason.as_deref(),
+        Some("cancellation_requested")
+    );
+    assert_eq!(r.canceled_at, Some(START.plus(DAY)));
+    assert_eq!(r.ended_at, Some(START.plus(2 * DAY)));
+    let p = sub(&w, &plain);
+    assert_eq!(p.cancellation_reason, None);
+    assert_eq!(p.canceled_at, Some(START.plus(2 * DAY)));
+    assert_quiet_for(&mut w, 70 * DAY);
+}
+
+/// An end at the period end that falls while activity is off happens on resume, its
+/// `ended_at` the period end.
+#[test]
+fn an_end_due_while_activity_is_off_ends_at_the_period_end() {
+    let mut w = world();
+    let (_, id) = paid_subscription(&mut w);
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: id.clone(),
+            at_period_end: true,
+        },
+    )
+    .unwrap();
+    w.set_activity(false);
+    w.advance_to(day(2026, 2, 10)).unwrap();
+    assert_eq!(sub(&w, &id).status, SubStatus::Active);
+    w.set_activity(true);
+    let s = sub(&w, &id);
+    assert_eq!(s.status, SubStatus::Canceled);
+    assert_eq!(s.ended_at, Some(day(2026, 2, 1)));
+    let entry = latest_entry(&w, ObjectType::Subscription, &id);
+    assert_eq!(entry.at, day(2026, 2, 10), "written on resume");
 }

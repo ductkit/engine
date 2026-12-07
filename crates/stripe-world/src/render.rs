@@ -125,7 +125,9 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
 
 /// The payload of `invoice.upcoming` for the subscription: a preview of its next invoice, as
 /// an invoice without an `id`. The preview is the renewal's draft the event's step created,
-/// the subscription's `latest_invoice`, as the view sees it. `None` if the view sees no
+/// the subscription's `latest_invoice`, as the view sees it, rendered so that it names no
+/// invoice: its lines' `url` is the upcoming invoice's lines and each line's `invoice` is
+/// null. `None` if the view sees no
 /// such subscription or invoice.
 pub fn render_upcoming(view: &View, subscription: &str) -> Option<Value> {
     let Some(Found::Live(sub) | Found::Deleted(sub)) =
@@ -142,10 +144,22 @@ pub fn render_upcoming(view: &View, subscription: &str) -> Option<Value> {
         return None;
     };
     let mut preview = render(view, &inv, &ExpandTree::default());
-    preview
+    let fields = preview
         .as_object_mut()
-        .expect("an invoice renders as an object")
-        .remove("id");
+        .expect("an invoice renders as an object");
+    fields.remove("id");
+    // The preview names no invoice: its lines' list is the upcoming invoice's, and each
+    // line belongs to no invoice yet.
+    if let Some(lines) = fields.get_mut("lines") {
+        lines["url"] = Value::from(format!(
+            "/v1/invoices/upcoming/lines?subscription={subscription}"
+        ));
+        for line in lines["data"].as_array_mut().into_iter().flatten() {
+            if let Some(invoice) = line.get_mut("invoice") {
+                *invoice = Value::Null;
+            }
+        }
+    }
     Some(preview)
 }
 

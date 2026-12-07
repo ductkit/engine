@@ -2,83 +2,190 @@
 //! consumer syncing only from events can reproduce every object, because every truth entry
 //! is named by an event of its object, or of its declared parent, in the same step and at
 //! or after it.
+//!
+//! Two worlds with the switch off are checked: one driven by the generator at every rate
+//! for 45 simulated days, past the first renewals, so that renewals, collections, retries,
+//! the end of dunning, ends at the period end and expiries all run; and one driven by hand
+//! through the endings the generator reaches only by chance (a customer deleted, or a
+//! subscription ending, while a renewal is a draft). Together they take a step of every
+//! declared flow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ductkit_stripe_world::testing::{Invoice, InvoiceItem, PaymentMethod, state};
+use ductkit_stripe_world::testing::{
+    Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
+};
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, ObjectKey, ObjectType, Rates, SimTime, Subject, World,
-    WorldConfig,
+    AccountId, Announced, ChangeKind, Flow, Interval, ObjectKey, ObjectType, Rates, Recurring,
+    SimTime, Subject, World, WorldConfig, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
-/// Every rate of the flows built so far (Tasks 7-19), busy enough that every flow runs.
+/// Every rate of the flows built so far (Tasks 7-19): enough that every generated flow and
+/// every subscription ending runs within the window, few enough objects that the run stays
+/// quick.
 fn every_rate() -> Rates {
     Rates {
-        create_customer: 6.0,
-        update_customer: 2.0,
-        delete_customer: 0.5,
-        create_product: 1.0,
-        update_product: 0.5,
-        archive_product: 0.2,
-        delete_product: 0.2,
-        create_price: 2.0,
-        update_price: 0.5,
-        archive_price: 0.2,
-        start_subscription: 3.0,
-        cancel_subscription: 0.3,
-        update_subscription: 0.5,
-        one_off_invoice: 2.0,
-        update_invoice: 1.0,
-        create_invoice_item: 2.0,
-        delete_invoice_item: 0.5,
-        one_off_payment: 3.0,
-        refund: 1.0,
-        detach_payment_method: 0.5,
+        create_customer: 1.0,
+        update_customer: 0.3,
+        delete_customer: 0.2,
+        create_product: 0.5,
+        update_product: 0.3,
+        archive_product: 0.05,
+        delete_product: 0.1,
+        create_price: 0.5,
+        update_price: 0.3,
+        archive_price: 0.05,
+        start_subscription: 1.0,
+        cancel_subscription: 0.2,
+        update_subscription: 0.3,
+        one_off_invoice: 0.3,
+        update_invoice: 0.5,
+        create_invoice_item: 0.3,
+        delete_invoice_item: 0.3,
+        one_off_payment: 0.4,
+        refund: 0.5,
+        detach_payment_method: 0.2,
+        // Dunning runs to its end inside the window: three declines in a row are common
+        // enough among the renewals.
         payment_failure_probability: 0.3,
         retry_schedule: vec![DAY, 2 * DAY],
         ..Rates::default()
     }
 }
 
-fn busy_world(silent_changes: bool) -> World {
-    let mut w = World::new(WorldConfig {
+fn config(silent_changes: bool, rates: Rates) -> WorldConfig {
+    WorldConfig {
         seed: 7,
         start: START,
         silent_changes,
         platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
         nested_list_page_size: 10,
-        rates: every_rate(),
+        rates,
         history: None,
-    });
-    w.advance_to(START.plus(10 * DAY)).unwrap();
+    }
+}
+
+fn busy_world(silent_changes: bool, days: u32) -> World {
+    let mut w = World::new(config(silent_changes, every_rate()));
+    w.advance_to(START.plus(days * DAY)).unwrap();
     w
 }
 
-#[test]
-fn silent_switch_off_names_every_truth_entry() {
-    let w = busy_world(false);
-    let entries = w.entries(0..w.truth_len());
-    assert!(entries.len() > 2_000, "{} entries", entries.len());
-    // The run is busy enough to mean something: every billing type was written.
-    let types: BTreeSet<ObjectType> = entries.iter().map(|e| e.key.ty).collect();
-    for ty in [
-        ObjectType::Subscription,
-        ObjectType::SubscriptionItem,
-        ObjectType::Invoice,
-        ObjectType::InvoiceLineItem,
-        ObjectType::InvoiceItem,
-        ObjectType::InvoicePayment,
-        ObjectType::PaymentMethod,
-        ObjectType::Refund,
-    ] {
-        assert!(types.contains(&ty), "no {ty:?} written");
-    }
+fn run(w: &mut World, flow: Flow) -> String {
+    let scope = w.platform().clone();
+    let r = w.run(&scope, flow).expect("the flow runs");
+    r.created.first().map(|k| k.id.clone()).unwrap_or_default()
+}
+
+fn created(w: &mut World, flow: Flow, ty: ObjectType) -> String {
+    let scope = w.platform().clone();
+    let r = w.run(&scope, flow).expect("the flow runs");
+    r.created.iter().find(|k| k.ty == ty).unwrap().id.clone()
+}
+
+/// A world with the switch off and no generator, through the endings that need a renewal
+/// draft: a customer deleted while its renewal is a draft (the draft becomes
+/// uncollectible) with an incomplete subscription too (it expires); a cancel now while a
+/// renewal is a draft; an end at the period end with a draft; and the end of dunning while
+/// the next renewal is a draft. Every collection is declined.
+fn ending_world() -> World {
+    let mut w = World::new(config(
+        false,
+        Rates {
+            payment_failure_probability: 1.0,
+            // The one retry falls half an hour into the next renewal's draft hour.
+            retry_schedule: vec![28 * DAY - Duration::from_secs(1800)],
+            ..Rates::default()
+        },
+    ));
+    let product = created(
+        &mut w,
+        Flow::CreateProduct {
+            name: "Plan".into(),
+        },
+        ObjectType::Product,
+    );
+    let price = created(
+        &mut w,
+        Flow::CreatePrice {
+            product,
+            unit_amount: 1000,
+            currency: "usd".into(),
+            recurring: Some(Recurring {
+                interval: Interval::Month,
+                interval_count: 1,
+            }),
+        },
+        ObjectType::Price,
+    );
+    let customer = |w: &mut World| {
+        created(
+            w,
+            Flow::CreateCustomer {
+                email: None,
+                name: Some("Ends".into()),
+            },
+            ObjectType::Customer,
+        )
+    };
+    let start = |w: &mut World, cus: &str, fail: bool| {
+        created(
+            w,
+            Flow::StartSubscription {
+                customer: cus.to_owned(),
+                items: vec![(price.clone(), 1)],
+                fail: Some(fail),
+            },
+            ObjectType::Subscription,
+        )
+    };
+    let (deleted, canceled, at_end, dunned) = (
+        customer(&mut w),
+        customer(&mut w),
+        customer(&mut w),
+        customer(&mut w),
+    );
+    start(&mut w, &deleted, false);
+    let now = start(&mut w, &canceled, false);
+    let ends = start(&mut w, &at_end, false);
+    start(&mut w, &dunned, false);
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: ends.clone(),
+            at_period_end: true,
+        },
+    );
+    // A draft of the subscription ending at its period end: no flow leaves one there.
+    with_step(&mut w, |s| {
+        draft_invoice(s, &at_end, Some(&ends), "usd", Vec::new(), false)
+    });
+    // The period ends; the renewals are drafts for an hour.
+    w.advance_to(START.plus(31 * DAY)).unwrap();
+    start(&mut w, &deleted, true);
+    run(&mut w, Flow::DeleteCustomer { id: deleted });
+    run(
+        &mut w,
+        Flow::CancelSubscription {
+            id: now,
+            at_period_end: false,
+        },
+    );
+    // The dunned subscription's collection is declined an hour later; its one retry, at the
+    // next renewal, ends dunning.
+    w.advance_to(START.plus(60 * DAY)).unwrap();
+    w
+}
+
+/// Every truth entry of `w` is named by an event of its object or of its declared parent,
+/// in its own step and at or after it; none is silent.
+fn assert_every_entry_named(w: &World) {
     // Per subject, the steps (as `(before_seq, seq]` ranges) whose events name it.
-    let mut named: std::collections::BTreeMap<&ObjectKey, Vec<(u64, u64)>> = Default::default();
+    let mut named: BTreeMap<&ObjectKey, Vec<(u64, u64)>> = BTreeMap::new();
     for e in w.events() {
         if let Subject::Object(key) = &e.subject {
             named.entry(key).or_default().push((e.before_seq, e.seq));
@@ -92,7 +199,7 @@ fn silent_switch_off_names_every_truth_entry() {
         })
     };
     let mut unnamed = Vec::new();
-    for entry in entries {
+    for entry in w.entries(0..w.truth_len()) {
         assert_ne!(
             entry.announced,
             Announced::Silent,
@@ -117,29 +224,114 @@ fn silent_switch_off_names_every_truth_entry() {
     assert!(unnamed.is_empty(), "entries no event names: {unnamed:#?}");
 }
 
-/// The mirror: with the switch on, the declared silent writes happen, without an event, so
-/// the test above cannot pass because nothing was ever silent.
+/// The `(flow, outcome)` of every step `w` took.
+fn outcomes(w: &World) -> BTreeSet<(&'static str, &'static str)> {
+    w.steps().iter().map(|s| (s.flow, s.outcome)).collect()
+}
+
+#[test]
+fn silent_switch_off_names_every_truth_entry() {
+    let busy = busy_world(false, 45);
+    let ending = ending_world();
+    assert_every_entry_named(&busy);
+    assert_every_entry_named(&ending);
+
+    // A step of every declared flow ran, continuations and fill-ins included.
+    let mut taken = outcomes(&busy);
+    let generated = taken.clone();
+    taken.extend(outcomes(&ending));
+    let flows: BTreeSet<&str> = taken.iter().map(|(f, _)| *f).collect();
+    for decl in flow_decls() {
+        assert!(flows.contains(decl.name), "no step of {}", decl.name);
+    }
+    // The subscription lifecycle ran in the generated world on its own: renewals (with
+    // their items' new period), both collections, retries both ways, the end of dunning,
+    // expiry, both cancels and the end at the period end.
+    for wanted in [
+        ("renew_subscription", "renew"),
+        ("collect_invoice", "collect (paid)"),
+        ("collect_invoice", "collect (declined)"),
+        ("retry_payment", "retry (paid)"),
+        ("retry_payment", "retry (declined)"),
+        ("retry_payment", "retry (declined, end of dunning)"),
+        ("expire_incomplete", "expire"),
+        ("cancel_subscription", "cancel now"),
+        ("cancel_subscription", "cancel at period end"),
+        ("end_at_period_end", "end"),
+        ("delete_customer", "cancel a subscription"),
+    ] {
+        assert!(
+            generated.contains(&wanted),
+            "the generator never took {wanted:?}"
+        );
+    }
+    let moved = busy
+        .entries(0..busy.truth_len())
+        .iter()
+        .any(|e| e.key.ty == ObjectType::SubscriptionItem && e.kind == ChangeKind::Updated);
+    assert!(moved, "no item moved to a new period");
+
+    // The endings with a draft ran in the other world, each once.
+    let steps = |flow: &str, outcome: &str| {
+        ending
+            .steps()
+            .iter()
+            .filter(|s| s.flow == flow && s.outcome == outcome)
+            .map(|s| (s.before_seq, s.last_seq))
+            .collect::<Vec<_>>()
+    };
+    let invoice_writes = |(before, last): (u64, u64)| {
+        ending
+            .entries(before..last)
+            .iter()
+            .filter(|e| e.key.ty == ObjectType::Invoice)
+            .count()
+    };
+    for (flow, outcome) in [
+        ("delete_customer", "cancel a subscription"),
+        ("cancel_subscription", "cancel now"),
+        ("end_at_period_end", "end"),
+    ] {
+        let found = steps(flow, outcome);
+        assert_eq!(found.len(), 1, "{flow} {outcome}");
+        assert_eq!(invoice_writes(found[0]), 1, "{flow} {outcome}: its draft");
+    }
+    let dunned = steps("retry_payment", "retry (declined, end of dunning)");
+    assert_eq!(dunned.len(), 1);
+    // The declined attempt's write and the draft's.
+    assert_eq!(invoice_writes(dunned[0]), 2);
+    assert_eq!(
+        steps("delete_customer", "expire an incomplete subscription").len(),
+        1
+    );
+}
+
+/// The mirror: with the switch on, each declared silent write happens, without an event, so
+/// the test above cannot pass because nothing was ever silent. The declared silent writes
+/// are `Announce::Silent` in `flows/invoices.rs` (`DELIVERED`, `ITEM_JOINED`) and
+/// `flows/payments.rs` (`PM_UNATTACHED`).
 #[test]
 fn silent_switch_on_keeps_the_declared_silent_writes_silent() {
-    let w = busy_world(true);
+    let w = busy_world(true, 10);
     let entries = w.entries(0..w.truth_len());
     let silent: Vec<_> = entries
         .iter()
         .filter(|e| e.announced == Announced::Silent)
         .collect();
-    // `webhooks_delivered_at` set (S.d).
-    assert!(
-        silent.iter().any(|e| state::<Invoice>(e).is_some()),
-        "no silent invoice write"
-    );
-    // A pending item joining an invoice (no `invoiceitem.updated` exists).
+    // `DELIVERED`: `webhooks_delivered_at` set (S.d).
     assert!(
         silent
             .iter()
-            .any(|e| e.kind == ChangeKind::Updated && state::<InvoiceItem>(e).is_some()),
+            .any(|e| state::<Invoice>(e).is_some_and(|i| i.webhooks_delivered_at.is_some())),
+        "no silent invoice write"
+    );
+    // `ITEM_JOINED`: a pending item joining an invoice (no `invoiceitem.updated` exists).
+    assert!(
+        silent.iter().any(|e| e.kind == ChangeKind::Updated
+            && state::<InvoiceItem>(e).is_some_and(|i| i.invoice.is_some())),
         "no item joined silently"
     );
-    // An unattached card for a payment without a customer (no `payment_method.created`).
+    // `PM_UNATTACHED`: an unattached card for a payment without a customer.
     assert!(
         silent.iter().any(|e| e.kind == ChangeKind::Created
             && state::<PaymentMethod>(e).is_some_and(|pm| pm.customer.is_none())),

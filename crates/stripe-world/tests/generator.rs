@@ -831,15 +831,17 @@ fn pagination_write_on_an_invoice_type_runs_an_invoice_flow() {
 }
 
 /// Subscriptions and the catalog and customers they need.
+///
+/// Lean: a world's cost grows with its size, and these run past the first renewals.
 fn subscription_rates() -> Rates {
     Rates {
-        create_customer: 2.0,
-        update_customer: 0.5,
-        create_product: 0.5,
-        create_price: 1.0,
-        start_subscription: 2.0,
-        cancel_subscription: 0.2,
-        update_subscription: 0.5,
+        create_customer: 1.0,
+        update_customer: 0.3,
+        create_product: 0.3,
+        create_price: 0.5,
+        start_subscription: 1.0,
+        cancel_subscription: 0.15,
+        update_subscription: 0.3,
         payment_failure_probability: 0.3,
         retry_schedule: vec![DAY, 2 * DAY],
         ..Rates::default()
@@ -847,25 +849,30 @@ fn subscription_rates() -> Rates {
 }
 
 #[test]
+/// Past the first renewals, so that the queued renewals, collections and retries replay
+/// too. (That another seed gives another world is `same_config_and_seed_give_the_same_truth_log`'s.)
 fn same_config_and_seed_give_the_same_subscriptions() {
-    let a = advanced(config(7, subscription_rates()), 40 * DAY);
-    let b = advanced(config(7, subscription_rates()), 40 * DAY);
+    let a = advanced(config(7, subscription_rates()), 34 * DAY);
+    let b = advanced(config(7, subscription_rates()), 34 * DAY);
     let sa = signature(&a);
     for ty in [ObjectType::Subscription, ObjectType::SubscriptionItem] {
         assert!(sa.iter().any(|(_, _, key, ..)| key.ty == ty), "no {ty:?}");
     }
+    for flow in ["renew_subscription", "collect_invoice", "retry_payment"] {
+        assert!(a.steps().iter().any(|s| s.flow == flow), "no {flow}");
+    }
     assert_eq!(sa, signature(&b));
     assert_eq!(a.events(), b.events());
-    let c = advanced(config(8, subscription_rates()), 40 * DAY);
-    assert_ne!(sa, signature(&c));
+    assert_eq!(a.steps(), b.steps());
 }
 
-/// The subscription flows run from the generator, in both switch positions, and every
-/// lifecycle event appears: renewals, failures, retries, the end of dunning, expiry, both
-/// kinds of cancel, updates and the cascade.
+/// The subscription flows run from the generator, and every lifecycle event appears:
+/// renewals, failures, retries, the end of dunning, expiry, both kinds of cancel, updates and
+/// the cascade. With silent changes on; `silent_switch.rs` runs them with the switch off.
 #[test]
 fn every_generated_subscription_flow_runs() {
-    for silent_changes in [true, false] {
+    {
+        let silent_changes = true;
         let w = advanced(
             WorldConfig {
                 silent_changes,
@@ -873,11 +880,13 @@ fn every_generated_subscription_flow_runs() {
                     7,
                     Rates {
                         delete_customer: 0.2,
+                        // Dunning ends within the window at these lean rates.
+                        payment_failure_probability: 0.6,
                         ..subscription_rates()
                     },
                 )
             },
-            40 * DAY,
+            45 * DAY,
         );
         let entries = w.entries(0..w.truth_len());
         for flow in [
@@ -986,8 +995,9 @@ fn customer_writes_but_billing(w: &World) -> Vec<CustomerWrite> {
 /// As `invoice_rates_leave_one_off_payments_and_the_other_lanes_unchanged`, for the
 /// subscription lanes: each lane draws from a stream of its own, a subscription's payments
 /// draw their outcome from the subscription flows' streams, and its renewals and retries
-/// are queued tasks, so turning them on changes no other lane's draws. Compared with and
-/// without them, for one seed:
+/// are queued tasks, so turning them on changes no other lane's draws. The run goes past
+/// the first renewals, with declined collections and retries, so the queued work is in it.
+/// Compared with and without them, for one seed:
 ///
 /// - the one-off payment lane's every write, IDs of payment objects aside (subscriptions make
 ///   intents, charges and cards too, from the same per-type ID streams);
@@ -1004,33 +1014,45 @@ fn customer_writes_but_billing(w: &World) -> Vec<CustomerWrite> {
 #[test]
 fn subscription_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
     let base = Rates {
-        create_customer: 30.0,
-        update_customer: 10.0,
-        delete_customer: 2.0,
-        create_product: 2.0,
-        update_product: 1.0,
-        create_price: 4.0,
-        update_price: 1.0,
-        archive_price: 0.5,
-        one_off_payment: 20.0,
+        create_customer: 1.5,
+        update_customer: 0.5,
+        delete_customer: 0.1,
+        create_product: 0.3,
+        update_product: 0.1,
+        create_price: 0.5,
+        update_price: 0.1,
+        archive_price: 0.05,
+        one_off_payment: 1.0,
         payment_failure_probability: 0.5,
         retry_schedule: vec![DAY],
         ..Rates::default()
     };
-    let without = advanced(config(7, base.clone()), 3 * DAY);
+    let without = advanced(config(7, base.clone()), 34 * DAY);
     let with = advanced(
         config(
             7,
             Rates {
-                start_subscription: 6.0,
-                cancel_subscription: 1.0,
-                update_subscription: 2.0,
+                start_subscription: 1.0,
+                cancel_subscription: 0.1,
+                update_subscription: 0.3,
                 ..base
             },
         ),
-        3 * DAY,
+        34 * DAY,
     );
     let entries = with.entries(0..with.truth_len());
+    for (flow, outcome) in [
+        ("renew_subscription", "renew"),
+        ("collect_invoice", "collect (declined)"),
+        ("retry_payment", "retry (paid)"),
+    ] {
+        assert!(
+            with.steps()
+                .iter()
+                .any(|s| s.flow == flow && s.outcome == outcome),
+            "no {flow} {outcome}"
+        );
+    }
     assert!(
         entries.iter().any(|e| e.cause.flow == "start_subscription"),
         "no subscription"

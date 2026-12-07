@@ -51,7 +51,8 @@ impl fmt::Display for ClockError {
             ),
             ClockError::TooFar { now, target } => write!(
                 f,
-                "cannot move the clock that far: it is {}, the target is {} ms since the epoch,                  more than 1,000 years after the start",
+                "cannot move the clock that far: it is {}, the target is {} ms since the epoch, \
+                 more than 1,000 years after the start",
                 now.rfc3339_millis(),
                 target.0
             ),

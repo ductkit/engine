@@ -51,6 +51,8 @@ const PAYMENT_FAILED: &str = "payment_failed";
 
 /// A customer's first subscription sets its currency (A.4); a later one does not.
 const CURRENCY_SET: Ev = Ev::Opt("customer.updated");
+/// A subscription that ends stops each of its drafts advancing (see `stop_drafts`).
+const DRAFTS_STOPPED: Ev = Ev::Each("invoice.updated");
 /// A card is attached when the customer has none (a first payment, or a card detached
 /// since).
 const CARD_ATTACHED: Ev = Ev::Opt("payment_method.attached");
@@ -234,6 +236,7 @@ pub(crate) static RETRY_PAYMENT: FlowDecl = FlowDecl {
                     Ev::One("payment_intent.payment_failed"),
                     Ev::One("invoice.updated"),
                     Ev::One("invoice.payment_failed"),
+                    DRAFTS_STOPPED,
                     Ev::One("customer.subscription.deleted"),
                 ],
                 tag: Tag::Assumed(
@@ -276,7 +279,7 @@ pub(crate) static CANCEL_SUBSCRIPTION: FlowDecl = FlowDecl {
         name: "cancel now",
         origin: Origin::Request,
         request: Request::Own,
-        events: &[Ev::One("customer.subscription.deleted")],
+        events: &[DRAFTS_STOPPED, Ev::One("customer.subscription.deleted")],
         tag: Tag::Calibrated("A.8"),
         otherwise: &[Outcome {
             name: "cancel at period end",
@@ -293,7 +296,7 @@ pub(crate) static END_AT_PERIOD_END: FlowDecl = FlowDecl {
         name: "end",
         origin: Origin::Time,
         request: Request::Own,
-        events: &[Ev::One("customer.subscription.deleted")],
+        events: &[DRAFTS_STOPPED, Ev::One("customer.subscription.deleted")],
         tag: Tag::Calibrated("A.8"),
         otherwise: &[],
     }],
@@ -351,7 +354,9 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "renew_subscription",
             what: "invoice.upcoming is sent at the renewal, its payload the renewal's draft \
-                   without an ID; it has no truth entry and no thin twin",
+                   without an ID, its lines' invoice null and its lines' url \
+                   /v1/invoices/upcoming/lines?subscription=..., so it names no invoice; it \
+                   has no truth entry and no thin twin",
             tag: Tag::Assumed(
                 "A.5 saw invoice.upcoming in the renewal's second; its payload was not read, \
                  and Stripe sends it days before a renewal by default",
@@ -389,9 +394,33 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "retry_payment",
-            what: "a successful retry clears the customer's delinquent and makes the \
-                   subscription active again",
+            what: "a successful retry of a customer's only failed invoice clears its \
+                   delinquent and makes the subscription active again",
             tag: Tag::Calibrated("A.7"),
+        },
+        Claim {
+            area: "retry_payment",
+            what: "with several failed invoices, a successful retry clears delinquent only \
+                   when the customer has no other open invoice whose collection failed, and \
+                   makes the subscription active only when it has no other such invoice",
+            tag: Tag::Assumed("A.7 recorded one failed invoice"),
+        },
+        Claim {
+            area: "cancel_subscription",
+            what: "a subscription ending by a cancel, at its period end or by the end of \
+                   dunning stops its drafts advancing (auto_advance false, \
+                   automatically_finalizes_at null, invoice.updated); they stay drafts and \
+                   its open invoices stay open",
+            tag: Tag::Assumed(
+                "Stripe documents that a canceled subscription's unpaid invoices stop \
+                 advancing; not observed in calibration",
+            ),
+        },
+        Claim {
+            area: "end_at_period_end",
+            what: "a subscription set to cancel at its period end ends at the period end: run \
+                   late (activity was off), ended_at is still the period end",
+            tag: Tag::Assumed("spec 8.5 freezes scheduled tasks; the timestamp is decided"),
         },
         Claim {
             area: "retry_payment",
@@ -438,7 +467,8 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "delete_customer",
             what: "a subscription canceled by its customer's deletion has no cancellation \
-                   reason",
+                   reason, unless a cancel at its period end was requested before: that \
+                   request's reason and canceled_at are kept",
             tag: Tag::Assumed("A.3 did not read cancellation_details"),
         },
         Claim {
@@ -467,6 +497,7 @@ const CUSTOMER_UPDATED: Announce = Announce::Events(&["customer.updated"]);
 const SUB_CREATED: Announce = Announce::Events(&["customer.subscription.created"]);
 const SUB_UPDATED: Announce = Announce::Events(&["customer.subscription.updated"]);
 const SUB_DELETED: Announce = Announce::Events(&["customer.subscription.deleted"]);
+const INVOICE_UPDATED: Announce = Announce::Events(&["invoice.updated"]);
 
 /// `anchor` plus `k` times `every`: calendar months (a year is twelve) with the day kept or
 /// clamped to the month's last day, or days (a week is seven). Keeps the time of day.
@@ -809,6 +840,15 @@ pub(crate) fn collect(run: &mut Run, invoice: &str) -> Result<(), FlowError> {
     Ok(())
 }
 
+/// The customer's open invoices whose collection failed (attempted, still open).
+fn failed_invoices(st: &Step, customer: &str) -> Vec<Invoice> {
+    st.all::<Invoice>()
+        .into_iter()
+        .filter(|i| i.customer == customer && i.status == InvStatus::Open && i.attempt_count > 0)
+        .cloned()
+        .collect()
+}
+
 /// The customer delinquent and the subscription past due, each announced if it changed.
 fn fall_past_due(st: &mut Step, customer: &str, sub: &str) {
     st.update::<Customer>(customer, |c| c.delinquent = true, CUSTOMER_UPDATED);
@@ -830,8 +870,17 @@ pub(crate) fn retry_payment(run: &mut Run, invoice: &str, attempt: u32) -> Resul
     }
     run.step(1, |st| {
         if pay_as(st, invoice, None, PayEvents::Updated) {
-            st.update::<Customer>(&inv.customer, |c| c.delinquent = false, CUSTOMER_UPDATED);
-            st.update::<Subscription>(&sub, |x| x.status = SubStatus::Active, SUB_UPDATED);
+            // Recovery clears what no other failed invoice still holds (see `claims`).
+            let failed = failed_invoices(st, &inv.customer);
+            if failed.iter().all(|i| i.customer != inv.customer) {
+                st.update::<Customer>(&inv.customer, |c| c.delinquent = false, CUSTOMER_UPDATED);
+            }
+            if failed
+                .iter()
+                .all(|i| i.subscription.as_deref() != Some(&sub))
+            {
+                st.update::<Subscription>(&sub, |x| x.status = SubStatus::Active, SUB_UPDATED);
+            }
             return;
         }
         let next = usize::try_from(attempt)
@@ -850,6 +899,7 @@ pub(crate) fn retry_payment(run: &mut Run, invoice: &str, attempt: u32) -> Resul
             // the customer delinquent.
             None => {
                 let now = st.now();
+                stop_drafts(st, &sub);
                 st.update::<Subscription>(
                     &sub,
                     |x| {
@@ -929,6 +979,7 @@ pub(crate) fn cancel(run: &mut Run, id: &str, at_period_end: bool) -> Result<(),
                 },
             );
         } else {
+            stop_drafts(st, id);
             st.update::<Subscription>(
                 id,
                 |x| {
@@ -944,20 +995,46 @@ pub(crate) fn cancel(run: &mut Run, id: &str, at_period_end: bool) -> Result<(),
     Ok(())
 }
 
+/// A subscription ending by a cancel, its period end or the end of dunning: each of its
+/// drafts stops advancing (`auto_advance: false`, `automatically_finalizes_at` cleared),
+/// announced by `invoice.updated`, and stays a draft, so its queued collection is stale.
+/// Its open invoices are left as they are. (The customer-delete cascade marks its drafts
+/// uncollectible instead: A.3.)
+fn stop_drafts(st: &mut Step, sub: &str) {
+    let drafts: Vec<String> = st
+        .all::<Invoice>()
+        .into_iter()
+        .filter(|i| i.subscription.as_deref() == Some(sub) && i.status == InvStatus::Draft)
+        .map(|i| i.id.clone())
+        .collect();
+    for draft in drafts {
+        st.update::<Invoice>(
+            &draft,
+            |i| {
+                i.auto_advance = false;
+                i.automatically_finalizes_at = None;
+            },
+            INVOICE_UPDATED,
+        );
+    }
+}
+
 /// Stale unless the subscription is still set to cancel at its period end and has not
-/// ended.
+/// ended. It ends at its period end: run late (activity was off), `ended_at` is still the
+/// period end.
 pub(crate) fn end_at_period_end(run: &mut Run, sub: &str) -> Result<(), FlowError> {
     let s = running(run, sub)?;
     if !s.cancel_at_period_end {
         return Err(FlowError::Stale("the subscription no longer cancels"));
     }
+    let end = period_end(&items_of(run.all::<SubscriptionItem>(), sub)).min(run.now());
     run.step(1, |st| {
-        let now = st.now();
+        stop_drafts(st, sub);
         st.update::<Subscription>(
             sub,
             |x| {
                 x.status = SubStatus::Canceled;
-                x.ended_at = Some(now);
+                x.ended_at = Some(end);
             },
             SUB_DELETED,
         );
@@ -1014,11 +1091,12 @@ pub(crate) fn end_with_customer(st: &mut Step, sub: &Subscription) {
             SUB_UPDATED,
         );
     } else {
+        // A cancel at the period end requested before keeps its reason and time.
         st.update::<Subscription>(
             &sub.id,
             |x| {
                 x.status = SubStatus::Canceled;
-                x.canceled_at = Some(now);
+                x.canceled_at = x.canceled_at.or(Some(now));
                 x.ended_at = Some(now);
             },
             SUB_DELETED,

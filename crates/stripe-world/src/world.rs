@@ -37,6 +37,26 @@ pub struct World {
     pub(crate) continued: BTreeMap<u64, Continued>,
     /// The named random streams drawn from so far.
     pub(crate) rngs: BTreeMap<String, SimRng>,
+    /// Every flow step taken so far, in order.
+    pub(crate) steps: Vec<StepRecord>,
+}
+
+/// One flow step taken: which declared step of which flow it was, the outcome its events
+/// fitted, its cause and the truth entries it wrote. A queued task's step names its own
+/// flow (`renew_subscription`), while its cause names the run it continues.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StepRecord {
+    pub scope: AccountId,
+    /// The flow whose declaration the step is a step of.
+    pub flow: &'static str,
+    /// The declared step, from 1.
+    pub step: u32,
+    /// The name of the outcome its events fitted.
+    pub outcome: &'static str,
+    pub cause: Cause,
+    /// The `seq` of the entry before the step's first; its entries are `(before_seq, last_seq]`.
+    pub before_seq: u64,
+    pub last_seq: u64,
 }
 
 /// A run with queued tasks pending.
@@ -49,6 +69,11 @@ pub(crate) struct Continued {
 }
 
 impl World {
+    /// Every flow step taken so far, in order.
+    pub fn steps(&self) -> &[StepRecord] {
+        &self.steps
+    }
+
     /// A world at `config.start`. With `history`, the generator first runs from
     /// `start - history.duration` up to `start` at every rate times `history.scale`.
     pub fn new(config: WorldConfig) -> World {
@@ -70,6 +95,7 @@ impl World {
             in_task: None,
             continued: BTreeMap::new(),
             rngs: BTreeMap::new(),
+            steps: Vec::new(),
         };
         match history {
             Some(h) => {

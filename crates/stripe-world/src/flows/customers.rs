@@ -69,7 +69,8 @@ pub(crate) static DELETE_CUSTOMER: FlowDecl = FlowDecl {
                     Ev::One("customer.subscription.updated"),
                 ],
                 tag: Tag::Assumed(
-                    "A.3 deleted a customer with an active subscription only; an incomplete                      one expiring is assumed",
+                    "A.3 deleted a customer with an active subscription only; an incomplete \
+                     one expiring is assumed",
                 ),
             }],
         },
