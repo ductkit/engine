@@ -264,7 +264,7 @@ Our guesses, not observed on Stripe: each one is a to-do. Many are the mock's ow
 - on /v1/ a repeated paging parameter (limit, starting_after, ending_before) takes its last value; a repeated filter applies every value, so two different values list nothing. *Note:* Stripe's answer to a repeated v1 query parameter is unchecked
 - on /v1/ every created bound given is kept, in any order: repeated bounds and a bare created= mixed with created\[gt|gte|lt|lte\] intersect (the larger lower bound, the smaller upper bound). *Note:* T.13 read a bare created= alone; Stripe's answer to repeated bounds and to a bare value mixed with brackets was not observed
 - status=canceled and status=ended on subscriptions show canceled ones. *Note:* H.3 recorded status=all only
-- subscription.items embeds every item at any count and at every version, in creation order, with the url of their list. *Note:* T.16 tried 11 and 12 items at endive only, and read only that an added item is last
+- subscription.items embeds every item at any count and at every version, in creation order, with the url of their list. *Note:* T.16 tried 11 and 12 items at endive only; of the order it read only that an added item is last, in an event the mock never sends
 - subscriptions show incomplete_expired ones by default. *Note:* H.3 saw canceled hidden; no incomplete_expired subscription was listed
 - that 404 is resource_missing, No such charge, param charge. *Note:* H.8 recorded the status only; as a required parent parameter (T.8)
 - the invoice items list's created filter reads date. *Note:* invoice items have no created; H.7 tried created on other lists
@@ -680,7 +680,7 @@ Observed on a Stripe sandbox.
 - invoice.lines is cut at the page in event payloads as in a retrieve: with 11 lines, invoice.created's lines hold 10, has_more true, total_count 11, so a line past the page is in no retrieve body and no event payload, only in the lines list. *Rows:* T.17
 - limit defaults to 10 and ranges over 1 to 100. *Rows:* H.1
 - newest first by creation. *Rows:* H.1
-- subscription.items is not cut at the page: with 11 or 12 items at 2026-11-18.endive, a retrieve and customer.subscription.created embed every item with has_more false and total_count the number of items, and customer.subscription.updated's items.data holds every item, an added item last. *Rows:* T.16
+- subscription.items is not cut at the page: at 2026-11-18.endive a retrieve with 11 or 12 items and customer.subscription.created with 11 items embed every item with has_more false and total_count the number of items, and a customer.subscription.updated's items.data holds all 12 items. *Rows:* T.16
 - subscriptions hide canceled ones unless status=all; invoices hide none. *Rows:* H.3
 
 ### rest.request

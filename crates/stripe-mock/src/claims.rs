@@ -230,14 +230,14 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "subscription.items is not cut at the page: with 11 or 12 items at 2026-11-18.endive, a retrieve and customer.subscription.created embed every item with has_more false and total_count the number of items, and customer.subscription.updated's items.data holds every item, an added item last",
+            "subscription.items is not cut at the page: at 2026-11-18.endive a retrieve with 11 or 12 items and customer.subscription.created with 11 items embed every item with has_more false and total_count the number of items, and a customer.subscription.updated's items.data holds all 12 items",
             Tag::Calibrated("T.16"),
         ),
         claim(
             "rest.list",
             "subscription.items embeds every item at any count and at every version, in creation order, with the url of their list",
             Tag::Assumed(
-                "T.16 tried 11 and 12 items at endive only, and read only that an added item is last",
+                "T.16 tried 11 and 12 items at endive only; of the order it read only that an added item is last, in an event the mock never sends",
             ),
         ),
         claim(

@@ -12,7 +12,7 @@
 //! `next_payment_attempt` modelled, with a second `invoice.updated` after a declined attempt
 //! and `auto_advance` false at the end of dunning and once paid (A.6, A.7, T.15); one-off
 //! invoices no longer take up pending items (T.9); a draft's customer copies taken at
-//! finalization only (T.11); renewal invoice periods (T.15); and the currency rule for
+//! finalization only (the name: T.11; the email: the API reference); renewal invoice periods (T.15); and the currency rule for
 //! subscriptions with the generator's matching price pick (T.10). The bug fixes A1-A11 of
 //! the same wave left it equal (checked at their commit, c79bd3d).
 

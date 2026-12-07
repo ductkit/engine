@@ -747,7 +747,7 @@ pub(crate) enum PayEvents {
 }
 
 /// `pay`, announcing the invoice as `events` says. A declined attempt's invoice write also
-/// sets `next_payment_attempt` to `next` when it is given (the retry the caller queues, A.6);
+/// sets `next_payment_attempt` to `next` when it is given (the retry the caller queues; A.6 records that the field is set, its value is assumed);
 /// otherwise it leaves it as it is.
 pub(crate) fn pay_as(
     step: &mut Step,
