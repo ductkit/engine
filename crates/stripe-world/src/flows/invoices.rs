@@ -25,7 +25,7 @@ use crate::types::invoice::{BillingReason, CollectionMethod, InvStatus, Invoice}
 use crate::types::invoice_item::InvoiceItem;
 use crate::types::invoice_line_item::InvoiceLineItem;
 use crate::types::invoice_payment::{InpayStatus, InvoicePayment};
-use crate::types::payment_intent::{PaymentIntent, PiStatus};
+use crate::types::payment_intent::{CancellationReason, PaymentIntent, PiStatus};
 use crate::types::price::Price;
 use crate::write::{Announce, Evidence, Step, WhenOff};
 
@@ -84,7 +84,7 @@ const DELETE_DRAFT: u32 = 7;
 /// Each step is a request of its own, as each is its own API call (A.9): create the draft,
 /// add each item, then by outcome finalize and pay; finalize, fail and void; finalize and
 /// mark uncollectible; or delete the draft. A zero-amount invoice has no intent, invoice
-/// payment or charge (A.12), so the payment events of `finalize` and `pay` are optional.
+/// payment or charge, and finalizing it pays it (A.12): its run takes no pay step.
 pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
     name: "one_off_invoice",
     steps: &[
@@ -93,7 +93,9 @@ pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
             origin: Origin::Request,
             request: Request::Own,
             events: &[CURRENCY_SET, Ev::One("invoice.created")],
-            tag: Tag::Calibrated("A.9, A.4"),
+            // A.9 records `invoice.created` first; the customer's currency, set by a first
+            // invoice, is a claim of its own (assumed).
+            tag: Tag::Calibrated("A.9"),
             otherwise: &[],
         },
         StepDecl {
@@ -109,12 +111,25 @@ pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
             origin: Origin::Request,
             request: Request::Own,
             events: &[
-                Ev::Opt("payment_intent.created"),
+                Ev::One("payment_intent.created"),
                 Ev::One("invoice.updated"),
                 Ev::One("invoice.finalized"),
             ],
             tag: Tag::Calibrated("A.9"),
-            otherwise: &[],
+            otherwise: &[Outcome {
+                name: "finalize (zero amount)",
+                events: &[
+                    Ev::One("invoice.updated"),
+                    Ev::One("invoice.finalized"),
+                    Ev::One("invoice.paid"),
+                    Ev::One("invoice.payment_succeeded"),
+                ],
+                tag: Tag::Assumed(
+                    "A.12 recorded a zero-total invoice paid directly when finalized \
+                     (invoice.updated, invoice.paid, invoice.payment_succeeded, no payment \
+                     objects); the place of invoice.finalized was not recorded",
+                ),
+            }],
         },
         StepDecl {
             name: "pay (paid)",
@@ -122,9 +137,9 @@ pub(crate) static ONE_OFF_INVOICE: FlowDecl = FlowDecl {
             request: Request::Own,
             events: &[
                 Ev::Opt("payment_method.attached"),
-                Ev::Opt("charge.succeeded"),
-                Ev::Opt("payment_intent.succeeded"),
-                Ev::Opt("invoice_payment.paid"),
+                Ev::One("charge.succeeded"),
+                Ev::One("payment_intent.succeeded"),
+                Ev::One("invoice_payment.paid"),
                 Ev::One("invoice.updated"),
                 Ev::One("invoice.paid"),
                 Ev::One("invoice.payment_succeeded"),
@@ -261,8 +276,30 @@ pub(crate) fn claims() -> Vec<Claim> {
         },
         Claim {
             area: "one_off_invoice",
-            what: "a zero-amount invoice creates no payment intent, invoice payment or charge",
+            what: "a zero-amount invoice creates no payment intent, invoice payment or charge, \
+                   and is paid when it is finalized (invoice.paid, invoice.payment_succeeded)",
             tag: Tag::Calibrated("A.12"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a zero-amount invoice cannot be failed and voided or marked uncollectible: \
+                   named, the outcome is refused; drawn, it is paid",
+            tag: Tag::Assumed("follows from A.12: an open zero-amount invoice never exists"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "an intent canceled by voiding its invoice has cancellation_reason void_invoice",
+            tag: Tag::Calibrated("A.11"),
+        },
+        Claim {
+            area: "one_off_invoice",
+            what: "a deleted customer's draft can still be finalized: its number uses the \
+                   customer's last invoice prefix, and the customer email and name taken at \
+                   creation stay",
+            tag: Tag::Assumed(
+                "A.3 saw a hand-made draft stay a draft when its customer was deleted; \
+                 finalizing it was not tried",
+            ),
         },
         Claim {
             area: "one_off_invoice",
@@ -307,7 +344,10 @@ pub(crate) fn claims() -> Vec<Claim> {
         Claim {
             area: "update_invoice",
             what: "an invoice's metadata may change in every status",
-            tag: Tag::Assumed("not tried in calibration"),
+            tag: Tag::Assumed(
+                "carried from v1 (churn.invoice.update changed any live invoice's \
+                 metadata.note); not tried in calibration",
+            ),
         },
         Claim {
             area: "delete_invoice_item",
@@ -321,6 +361,12 @@ const CUSTOMER_UPDATED: Announce = Announce::Events(&["customer.updated"]);
 const INVOICE_CREATED: Announce = Announce::Events(&["invoice.created"]);
 const INVOICE_UPDATED: Announce = Announce::Events(&["invoice.updated"]);
 const INVOICE_FINALIZED: Announce = Announce::Events(&["invoice.updated", "invoice.finalized"]);
+const INVOICE_FINALIZED_PAID: Announce = Announce::Events(&[
+    "invoice.updated",
+    "invoice.finalized",
+    "invoice.paid",
+    "invoice.payment_succeeded",
+]);
 const INVOICE_PAID: Announce = Announce::Events(&[
     "invoice.updated",
     "invoice.paid",
@@ -352,16 +398,16 @@ const DELIVERED: Announce = Announce::Silent {
 /// `webhooks_delivered_at` is set (spec 8.4: assumed).
 const WEBHOOKS_DELAY: Duration = Duration::from_secs(5);
 
-/// A line to bill on an invoice.
-pub(crate) struct NewLine {
-    pub(crate) price: String,
-    pub(crate) quantity: u64,
+/// A line to bill on an invoice, at its price's current unit amount.
+pub struct NewLine {
+    pub price: String,
+    pub quantity: u64,
     /// The subscription item billed, for a subscription's line.
-    pub(crate) subscription_item: Option<String>,
+    pub subscription_item: Option<String>,
     /// The invoice item billed, for an item's line.
-    pub(crate) invoice_item: Option<String>,
-    pub(crate) period_start: SimTime,
-    pub(crate) period_end: SimTime,
+    pub invoice_item: Option<String>,
+    pub period_start: SimTime,
+    pub period_end: SimTime,
 }
 
 /// Creates a draft in `currency` with `lines`, then, with `join` and while silent changes
@@ -425,11 +471,13 @@ pub(crate) fn draft_invoice(
     id
 }
 
-/// Draft to open: numbers the invoice, copies the customer's email and name, and, unless
-/// its total is 0, creates its payment intent (`payment_intent.created`) and an open invoice
-/// payment, announced by the invoice (B.11). Queues `WebhooksDelivered` 5 s later.
+/// Draft to open: numbers the invoice, refreshes the customer's email and name (kept as
+/// they were if the customer is deleted), creates its payment intent
+/// (`payment_intent.created`) and an open invoice payment, announced by the invoice (B.11).
+/// A zero-amount invoice is paid instead, with no payment objects (A.12): it is never open.
+/// Queues `WebhooksDelivered` 5 s later.
 ///
-/// Panics if the invoice is not a live draft.
+/// Panics if the invoice is not a live draft, or its customer never existed.
 pub(crate) fn finalize(step: &mut Step, invoice: &str) {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Draft, "finalizing {invoice}");
@@ -444,15 +492,24 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) {
     step.update::<Invoice>(
         invoice,
         |i| {
-            i.status = InvStatus::Open;
             i.number = Some(number);
             i.finalized_at = Some(now);
             if let Some((email, name)) = copies {
                 i.customer_email = email;
                 i.customer_name = name;
             }
+            if total == 0 {
+                i.status = InvStatus::Paid;
+                i.paid_at = Some(now);
+            } else {
+                i.status = InvStatus::Open;
+            }
         },
-        INVOICE_FINALIZED,
+        if total == 0 {
+            INVOICE_FINALIZED_PAID
+        } else {
+            INVOICE_FINALIZED
+        },
     );
     if total > 0 {
         let intent = create_intent(
@@ -480,28 +537,22 @@ pub(crate) fn finalize(step: &mut Step, invoice: &str) {
 }
 
 /// One attempt to pay an open invoice; whether it is paid. The customer pays with its
-/// attached card, attaching one first if it has none. A zero-amount invoice is paid with no
-/// payment objects (A.12). Paid: its invoice payment is paid (`invoice_payment.paid`) and
-/// `WebhooksDelivered` is queued 5 s later. `fail: None` draws from
-/// `payment_failure_probability`, on the stream of the calling flow.
+/// attached card, attaching one first if it has none. Every attempt confirms the invoice
+/// payment's one intent again, with a new charge (A.7), and counts in `attempt_count`; a
+/// declined attempt leaves the invoice payment open. Paid: the invoice payment is paid
+/// (`invoice_payment.paid`) and `WebhooksDelivered` is queued 5 s later. `fail: None` draws
+/// from `payment_failure_probability`, on the stream of the calling flow.
 ///
-/// Panics if the invoice is not live and open, or has a total but no open invoice payment.
+/// Panics if the invoice is not live and open, or has no open invoice payment (an open
+/// invoice always has one: a zero-amount invoice is paid when finalized).
 pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
     let inv = live_invoice(step, invoice);
     assert_eq!(inv.status, InvStatus::Open, "paying {invoice}");
     let now = step.now();
     let payment = payments_of(step, invoice)
         .into_iter()
-        .find(|p| p.status == InpayStatus::Open);
-    let Some(payment) = payment else {
-        assert_eq!(
-            subtotal(step, invoice),
-            0,
-            "{invoice} has a total but no open invoice payment"
-        );
-        mark_paid(step, invoice, false);
-        return true;
-    };
+        .find(|p| p.status == InpayStatus::Open)
+        .unwrap_or_else(|| panic!("{invoice} is open but has no open invoice payment"));
     let attempt = attempt_payment(step, &payment.payment_intent, true, fail);
     if attempt.succeeded {
         debug_assert!(payment.status.can_become(InpayStatus::Paid));
@@ -514,7 +565,7 @@ pub(crate) fn pay(step: &mut Step, invoice: &str, fail: Option<bool>) -> bool {
             },
             INPAY_PAID,
         );
-        mark_paid(step, invoice, true);
+        mark_paid(step, invoice);
     } else {
         step.update::<Invoice>(invoice, |i| i.attempt_count += 1, INVOICE_PAYMENT_FAILED);
     }
@@ -543,6 +594,7 @@ pub(crate) fn void(step: &mut Step, invoice: &str) {
                 |pi| {
                     pi.status = PiStatus::Canceled;
                     pi.canceled_at = Some(now);
+                    pi.cancellation_reason = Some(CancellationReason::VoidInvoice);
                 },
                 PI_CANCELED,
             );
@@ -579,18 +631,16 @@ pub(crate) fn mark_uncollectible(step: &mut Step, invoice: &str) {
     );
 }
 
-/// The open invoice paid: `invoice.paid`, `invoice.payment_succeeded`. `attempted`: a charge
-/// paid it, which counts as an attempt.
-fn mark_paid(step: &mut Step, invoice: &str, attempted: bool) {
+/// The open invoice paid by a charge, which counts as an attempt: `invoice.paid`,
+/// `invoice.payment_succeeded`.
+fn mark_paid(step: &mut Step, invoice: &str) {
     let now = step.now();
     step.update::<Invoice>(
         invoice,
         |i| {
             i.status = InvStatus::Paid;
             i.paid_at = Some(now);
-            if attempted {
-                i.attempt_count += 1;
-            }
+            i.attempt_count += 1;
         },
         INVOICE_PAID,
     );
@@ -637,12 +687,13 @@ fn payments_of(step: &Step, invoice: &str) -> Vec<InvoicePayment> {
 }
 
 /// The customer's next invoice number: its invoice prefix and the count of its numbered
-/// invoices so far plus one, in four digits (`A1B2C3D4-0001`).
+/// invoices so far plus one, in four digits (`A1B2C3D4-0001`). A deleted customer's prefix is
+/// read from its last state (see `claims`).
 fn next_number(step: &Step, customer: &str) -> String {
     let prefix = step
-        .get::<Customer>(customer)
+        .last::<Customer>(customer)
         .map(|c| c.invoice_prefix.clone())
-        .unwrap_or_else(|| panic!("numbering an invoice of {customer}, which is not live"));
+        .unwrap_or_else(|| panic!("numbering an invoice of {customer}, which never existed"));
     let numbered = step
         .all::<Invoice>()
         .into_iter()
@@ -667,12 +718,15 @@ fn set_customer_currency(step: &mut Step, customer: &str, currency: &str) {
 
 /// Creates a line of `invoice`, announced by it; returns its ID. It bills the price's unit
 /// amount, frozen.
+///
+/// Panics if the price is not live or is in another currency than the invoice: callers
+/// check both before their first write.
 fn add_line(step: &mut Step, invoice: &str, line: NewLine) -> String {
     let price = step
         .get::<Price>(&line.price)
         .unwrap_or_else(|| panic!("a line of {}, which is not live", line.price))
         .clone();
-    debug_assert_eq!(
+    assert_eq!(
         step.get::<Invoice>(invoice).map(|i| i.currency.as_str()),
         Some(price.currency.as_str()),
         "a line of {invoice} in another currency"
@@ -751,19 +805,34 @@ fn join_pending(step: &mut Step, invoice: &str) {
             |i| i.invoice = Some(invoice.to_owned()),
             ITEM_JOINED,
         );
-        add_line(
-            step,
-            invoice,
-            NewLine {
-                price: item.price,
-                quantity: item.quantity,
-                subscription_item: None,
-                invoice_item: Some(item.id),
-                period_start: item.period_start,
-                period_end: item.period_end,
-            },
-        );
+        item_line(step, invoice, &item);
     }
+}
+
+/// Creates the line of `invoice` that bills the invoice item, announced by the invoice: the
+/// item's own frozen unit amount, quantity and amount, which the cap was checked against.
+fn item_line(step: &mut Step, invoice: &str, item: &InvoiceItem) {
+    assert_eq!(
+        step.get::<Invoice>(invoice).map(|i| i.currency.as_str()),
+        Some(item.currency.as_str()),
+        "a line of {invoice} in another currency"
+    );
+    let id = step.new_id(ObjectType::InvoiceLineItem);
+    let line = InvoiceLineItem {
+        id: id.clone(),
+        invoice: invoice.to_owned(),
+        amount: item.amount,
+        currency: item.currency.clone(),
+        description: item.description.clone(),
+        quantity: item.quantity,
+        unit_amount: item.unit_amount,
+        price: item.price.clone(),
+        subscription_item: None,
+        invoice_item: Some(item.id.clone()),
+        period_start: item.period_start,
+        period_end: item.period_end,
+    };
+    step.create(id, line, Announce::ByParent);
 }
 
 /// A one-off invoice's line: an invoice item on the draft, its `invoice` already set (A.9),
@@ -791,19 +860,8 @@ fn add_item(step: &mut Step, invoice: &str, price: &str, quantity: u64) {
         period_end: now,
         metadata: BTreeMap::new(),
     };
-    step.create(id.clone(), item, ITEM_CREATED);
-    add_line(
-        step,
-        invoice,
-        NewLine {
-            price: p.id,
-            quantity,
-            subscription_item: None,
-            invoice_item: Some(id),
-            period_start: now,
-            period_end: now,
-        },
-    );
+    step.create(id, item.clone(), ITEM_CREATED);
+    item_line(step, invoice, &item);
     step.touch(ObjectType::Invoice, invoice, INVOICE_UPDATED);
 }
 
@@ -949,24 +1007,29 @@ pub(crate) fn one_off_invoice(
     };
     // A finalized invoice is joined by the customer's pending items, while the switch is on.
     let joins = run.silent_on() && outcome != InvoiceOutcome::DeletedDraft;
-    if outcome == InvoiceOutcome::FailedThenVoid {
-        let joined: i64 = if joins {
-            joining(run.all::<InvoiceItem>(), customer, &currency, total)
-                .iter()
-                .map(|i| i.amount)
-                .sum()
-        } else {
-            0
-        };
-        // A zero-amount invoice is paid at once (A.12): there is no payment to fail.
-        if total + joined == 0 {
-            if named {
-                return Err(FlowError::Refused(
-                    "a zero-amount invoice has no payment to fail",
-                ));
-            }
-            outcome = InvoiceOutcome::Paid;
+    let joined: i64 = if joins {
+        joining(run.all::<InvoiceItem>(), customer, &currency, total)
+            .iter()
+            .map(|i| i.amount)
+            .sum()
+    } else {
+        0
+    };
+    // Finalizing a zero-amount invoice pays it (A.12): it is never open, so it can be
+    // neither failed and voided nor marked uncollectible.
+    let zero = total + joined == 0;
+    if zero
+        && matches!(
+            outcome,
+            InvoiceOutcome::FailedThenVoid | InvoiceOutcome::Uncollectible
+        )
+    {
+        if named {
+            return Err(FlowError::Refused(
+                "a zero-amount invoice is paid when it is finalized",
+            ));
         }
+        outcome = InvoiceOutcome::Paid;
     }
 
     let invoice = run.step(CREATE, |s| {
@@ -989,6 +1052,8 @@ pub(crate) fn one_off_invoice(
         finalize(s, &invoice);
     });
     match outcome {
+        // Finalizing paid a zero-amount invoice.
+        InvoiceOutcome::Paid if zero => {}
         InvoiceOutcome::Paid => {
             let paid = run.step(PAY, |s| pay(s, &invoice, Some(false)));
             debug_assert!(paid);

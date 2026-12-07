@@ -163,6 +163,15 @@ impl<'w> Step<'w> {
             .and_then(T::of)
     }
 
+    /// The object's latest state, deleted or not (a deleted object's entry keeps its last
+    /// state); `None` if it never existed.
+    pub(crate) fn last<T: Model>(&self, id: &str) -> Option<&T> {
+        self.world
+            .truth
+            .latest(&self.key(T::TYPE, id))
+            .and_then(|e| T::of(&e.state))
+    }
+
     pub fn create<T: Model>(&mut self, id: String, obj: T, how: Announce) {
         let key = ObjectKey {
             scope: self.scope.clone(),

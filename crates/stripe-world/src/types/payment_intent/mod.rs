@@ -7,4 +7,4 @@ pub(crate) mod render;
 
 pub(crate) use descriptor::DESCRIPTOR;
 pub use model::PaymentIntent;
-pub use model::{PaymentError, PiStatus};
+pub use model::{CancellationReason, PaymentError, PiStatus};

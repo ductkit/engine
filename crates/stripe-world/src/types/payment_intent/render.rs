@@ -176,7 +176,10 @@ fn acacia(view: &View, p: &PaymentIntent, l: Links) -> acacia::PaymentIntent {
         application_fee_amount: Some(None),
         automatic_payment_methods: Some(None),
         canceled_at: Some(p.canceled_at.map(SimTime::unix_seconds)),
-        cancellation_reason: Some(None),
+        cancellation_reason: Some(
+            p.cancellation_reason
+                .map(|_| acacia::PaymentIntentCancellationReason::VoidInvoice),
+        ),
         capture_method: acacia::PaymentIntentCaptureMethod::Automatic,
         client_secret: Some(None),
         confirmation_method: acacia::PaymentIntentConfirmationMethod::Automatic,
@@ -223,7 +226,10 @@ fn dahlia(view: &View, p: &PaymentIntent, l: Links) -> dahlia::PaymentIntent {
         application_fee_amount: Some(None),
         automatic_payment_methods: Some(None),
         canceled_at: Some(p.canceled_at.map(SimTime::unix_seconds)),
-        cancellation_reason: Some(None),
+        cancellation_reason: Some(
+            p.cancellation_reason
+                .map(|_| dahlia::PaymentIntentCancellationReason::VoidInvoice),
+        ),
         capture_method: Some(dahlia::PaymentIntentCaptureMethod::Automatic),
         client_secret: Some(None),
         confirmation_method: Some(dahlia::PaymentIntentConfirmationMethod::Automatic),
@@ -275,7 +281,10 @@ fn endive(view: &View, p: &PaymentIntent, l: Links) -> endive::PaymentIntent {
         application_fee_amount: Some(None),
         automatic_payment_methods: Some(None),
         canceled_at: Some(p.canceled_at.map(SimTime::unix_seconds)),
-        cancellation_reason: Some(None),
+        cancellation_reason: Some(
+            p.cancellation_reason
+                .map(|_| endive::PaymentIntentCancellationReason::VoidInvoice),
+        ),
         capture_method: Some(endive::PaymentIntentCaptureMethod::Automatic),
         client_secret: Some(None),
         confirmation_method: Some(endive::PaymentIntentConfirmationMethod::Automatic),

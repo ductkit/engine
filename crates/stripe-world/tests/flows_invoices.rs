@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
-    Announce, Charge, ChargeStatus, Customer, InpayStatus, InvStatus, Invoice, InvoiceItem,
-    InvoiceLineItem, InvoicePayment, PaymentIntent, PiStatus, queue, state, with_step,
+    Announce, CancellationReason, Charge, ChargeStatus, Customer, InpayStatus, InvStatus, Invoice,
+    InvoiceItem, InvoiceLineItem, InvoicePayment, NewLine, PaymentIntent, PiStatus, draft_invoice,
+    finalize, pay, queue, state, with_step,
 };
 use ductkit_stripe_world::{
     AccountId, Announced, ChangeKind, Entry, ExpandTree, Flow, FlowError, FlowRun, Found,
@@ -604,6 +605,12 @@ fn voiding_leaves_the_invoice_payment_open_and_cancels_the_intent() {
     );
     assert_eq!(pi.status, PiStatus::Canceled);
     assert_eq!(pi.canceled_at, Some(START));
+    assert_eq!(
+        pi.cancellation_reason,
+        Some(CancellationReason::VoidInvoice)
+    );
+    let body = rendered(&w, ObjectType::PaymentIntent, &pi.id);
+    assert_eq!(body["cancellation_reason"], "void_invoice");
     let inpay = latest!(
         w,
         InvoicePayment,
@@ -635,6 +642,7 @@ fn voiding_leaves_the_invoice_payment_open_and_cancels_the_intent() {
         &one(&r.created, ObjectType::PaymentIntent)
     );
     assert_eq!(pi.status, PiStatus::RequiresPaymentMethod);
+    assert_eq!(pi.cancellation_reason, None);
     let inpay = latest!(
         w,
         InvoicePayment,
@@ -658,13 +666,14 @@ fn zero_amount_invoice_creates_no_payment_objects() {
             ("invoice.created", 1),
             ("invoiceitem.created", 2),
             ("invoice.updated", 2),
+            // Finalizing pays it: no pay step (A.12).
             ("invoice.updated", 3),
             ("invoice.finalized", 3),
-            ("invoice.updated", 4),
-            ("invoice.paid", 4),
-            ("invoice.payment_succeeded", 4),
+            ("invoice.paid", 3),
+            ("invoice.payment_succeeded", 3),
         ]
     );
+    assert_eq!(r.steps, [1, 2, 3]);
     for ty in [
         ObjectType::PaymentIntent,
         ObjectType::Charge,
@@ -675,22 +684,101 @@ fn zero_amount_invoice_creates_no_payment_objects() {
     }
     let inv = latest!(w, Invoice, &one(&r.created, ObjectType::Invoice));
     assert_eq!(inv.status, InvStatus::Paid);
-    assert_eq!(rendered(&w, ObjectType::Invoice, &inv.id)["total"], 0);
+    assert_eq!((inv.finalized_at, inv.paid_at), (Some(START), Some(START)));
+    let prefix = latest!(w, Customer, &cus).invoice_prefix;
+    assert_eq!(inv.number, Some(format!("{prefix}-0001")));
+    // No charge attempted it.
+    assert_eq!(inv.attempt_count, 0);
+    // One write took it from draft to paid: it was never open.
+    let versions: Vec<InvStatus> = w
+        .entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.key.id == inv.id)
+        .map(|e| state::<Invoice>(e).unwrap().status)
+        .collect();
+    assert_eq!(
+        versions,
+        [InvStatus::Draft, InvStatus::Draft, InvStatus::Paid]
+    );
+    let body = rendered(&w, ObjectType::Invoice, &inv.id);
+    assert_eq!(body["total"], 0);
+    assert_eq!(body["amount_paid"], 0);
+    assert_eq!(body["amount_remaining"], 0);
+    assert_eq!(body["status_transitions"]["paid_at"], START.unix_seconds());
     let acacia = rendered_at(&w, ApiVersion::Acacia, ObjectType::Invoice, &inv.id);
     assert_eq!(acacia["payment_intent"], Value::Null);
     assert_eq!(acacia["charge"], Value::Null);
-    // A zero-amount invoice has no payment to fail.
-    let before = w.truth_len();
-    assert_eq!(
-        run(
+    // Its delivery time is set once.
+    advance(&mut w, 10 * SECOND);
+    assert!(latest!(w, Invoice, &inv.id).webhooks_delivered_at.is_some());
+    assert_eq!(w.next_due(), None);
+    // A zero-amount invoice is never open: it can be neither failed nor uncollectible.
+    let before = (w.truth_len(), w.events().len());
+    for outcome in [
+        InvoiceOutcome::FailedThenVoid,
+        InvoiceOutcome::Uncollectible,
+    ] {
+        assert_eq!(
+            run(&mut w, invoice_flow(&cus, &[(&free, 1)], outcome)),
+            Err(FlowError::Refused(
+                "a zero-amount invoice is paid when it is finalized"
+            ))
+        );
+    }
+    assert_eq!((w.truth_len(), w.events().len()), before);
+}
+
+/// A drawn outcome that needs an open invoice is drawn as paid for a zero-amount invoice,
+/// and the joined pending items count: a zero-amount invoice joined by an item is not zero.
+#[test]
+fn a_zero_amount_invoice_drawn_to_fail_or_be_uncollectible_is_paid() {
+    let mut w = world();
+    let cus = customer(&mut w);
+    let free = price(&mut w, 0, "usd");
+    let stream = format!("{}/one_off_invoice/outcome", w.platform().as_str());
+    let mut expected = RngStreams::new(7).stream(&stream);
+    let mut converted = 0;
+    for _ in 0..40 {
+        let u = expected.uniform();
+        let r = run(
             &mut w,
-            invoice_flow(&cus, &[(&free, 1)], InvoiceOutcome::FailedThenVoid)
-        ),
-        Err(FlowError::Refused(
-            "a zero-amount invoice has no payment to fail"
-        ))
+            Flow::OneOffInvoice {
+                customer: cus.clone(),
+                lines: vec![(free.clone(), 1)],
+                outcome: None,
+            },
+        )
+        .unwrap();
+        let e = latest_entry(
+            &w,
+            ObjectType::Invoice,
+            &one(&r.created, ObjectType::Invoice),
+        );
+        if u >= 0.9 {
+            assert_eq!(e.kind, ChangeKind::Deleted);
+            continue;
+        }
+        assert_eq!(
+            state::<Invoice>(e).unwrap().status,
+            InvStatus::Paid,
+            "u = {u}"
+        );
+        if u >= 0.7 {
+            converted += 1;
+        }
+    }
+    assert!(converted > 0, "no draw needed converting");
+    // Joined, it is no longer zero: it may be marked uncollectible.
+    let p = price(&mut w, 300, "usd");
+    let pending = item(&mut w, &cus, &p, 1);
+    let r = invoice_run(&mut w, &cus, &[(&free, 1)], InvoiceOutcome::Uncollectible);
+    let inv = latest!(w, Invoice, &one(&r.created, ObjectType::Invoice));
+    assert_eq!(inv.status, InvStatus::Uncollectible);
+    assert_eq!(
+        latest!(w, InvoiceItem, &pending).invoice,
+        Some(inv.id.clone())
     );
-    assert_eq!(w.truth_len(), before);
+    assert_eq!(rendered(&w, ObjectType::Invoice, &inv.id)["total"], 300);
 }
 
 #[test]
@@ -1090,4 +1178,188 @@ fn an_unnamed_outcome_is_drawn() {
             .is_some_and(|i| i.status == InvStatus::Paid);
         assert_eq!(paid, expected.uniform() < 0.7);
     }
+}
+
+/// A line of `price` (quantity 2) for `draft_invoice`. It bills no item, which the renderer
+/// refuses: the tests that use it never render its invoice.
+fn new_line(price: &str) -> NewLine {
+    NewLine {
+        price: price.to_owned(),
+        quantity: 2,
+        subscription_item: None,
+        invoice_item: None,
+        period_start: START,
+        period_end: START,
+    }
+}
+
+/// The invoice item each line bills, in list order (newest first); `None` for a line of
+/// no item.
+fn listed_items_or_none(w: &World, invoice: &str) -> Vec<Option<String>> {
+    rendered(w, ObjectType::Invoice, invoice)["lines"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            l["parent"]["invoice_item_details"]["invoice_item"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// `draft_invoice` with `join`, the path the subscription flows take: the pending items join
+/// at once (after the given lines, here none, as a line must bill an item), silently; with the switch off they do not. A joined line
+/// bills its item's own frozen amounts, whatever its price says.
+#[test]
+fn a_draft_joins_pending_items_when_asked() {
+    for silent_changes in [true, false] {
+        let mut w = world_with(silent_changes);
+        let cus = customer(&mut w);
+        let p = price(&mut w, 100, "usd");
+        let pending = item(&mut w, &cus, &p, 1);
+        // An item whose amounts differ from its price's: the line takes the item's.
+        let now = w.now();
+        with_step(&mut w, |s| {
+            let odd = InvoiceItem {
+                id: "ii_odd".into(),
+                date: now,
+                customer: cus.clone(),
+                invoice: None,
+                amount: 750,
+                currency: "usd".into(),
+                description: Some("Setup".into()),
+                quantity: 3,
+                price: p.clone(),
+                unit_amount: 250,
+                period_start: now,
+                period_end: now,
+                metadata: BTreeMap::new(),
+            };
+            s.create(
+                "ii_odd".into(),
+                odd,
+                Announce::Events(&["invoiceitem.created"]),
+            );
+        });
+        let from = w.events().len();
+        let inv = with_step(&mut w, |s| {
+            draft_invoice(s, &cus, None, "usd", Vec::new(), true)
+        });
+        assert_eq!(event_names(&w, from), ["invoice.created"]);
+        assert_eq!(latest!(w, Invoice, &inv).status, InvStatus::Draft);
+        if !silent_changes {
+            assert_eq!(listed_items_or_none(&w, &inv), Vec::<Option<String>>::new());
+            assert_eq!(latest!(w, InvoiceItem, &pending).invoice, None);
+            assert_eq!(rendered(&w, ObjectType::Invoice, &inv)["total"], 0);
+            continue;
+        }
+        // Newest first: the items joined oldest first.
+        assert_eq!(
+            listed_items_or_none(&w, &inv),
+            [Some("ii_odd".to_owned()), Some(pending.clone())]
+        );
+        assert_eq!(
+            latest!(w, InvoiceItem, &pending).invoice.as_deref(),
+            Some(inv.as_str())
+        );
+        let odd = w
+            .keys()
+            .filter(|k| k.ty == ObjectType::InvoiceLineItem)
+            .filter_map(|k| state::<InvoiceLineItem>(w.latest(k).unwrap()))
+            .find(|l| l.invoice_item.as_deref() == Some("ii_odd"))
+            .unwrap()
+            .clone();
+        assert_eq!((odd.amount, odd.unit_amount, odd.quantity), (750, 250, 3));
+        assert_eq!(odd.description.as_deref(), Some("Setup"));
+        assert_eq!(rendered(&w, ObjectType::Invoice, &inv)["total"], 100 + 750);
+        for id in [pending.as_str(), "ii_odd"] {
+            let e = latest_entry(&w, ObjectType::InvoiceItem, id);
+            assert_eq!(e.announced, Announced::Silent);
+        }
+    }
+}
+
+/// A second attempt after a decline confirms the same intent with a new charge (A.7) and
+/// counts again; the invoice payment stays open after the decline and is the one paid.
+#[test]
+fn a_second_attempt_reuses_the_intent_with_a_new_charge() {
+    let mut w = world();
+    let cus = customer(&mut w);
+    let p = price(&mut w, 400, "usd");
+    let inv = with_step(&mut w, |s| {
+        draft_invoice(s, &cus, None, "usd", vec![new_line(&p)], false)
+    });
+    with_step(&mut w, |s| finalize(s, &inv));
+    assert!(!with_step(&mut w, |s| pay(s, &inv, Some(true))));
+    let after_decline = latest!(w, Invoice, &inv);
+    assert_eq!(
+        (after_decline.status, after_decline.attempt_count),
+        (InvStatus::Open, 1)
+    );
+    let payments: Vec<InvoicePayment> = w
+        .keys()
+        .filter(|k| k.ty == ObjectType::InvoicePayment)
+        .filter_map(|k| state::<InvoicePayment>(w.latest(k).unwrap()).cloned())
+        .collect();
+    assert_eq!(payments.len(), 1);
+    assert_eq!(payments[0].status, InpayStatus::Open);
+    let intent = payments[0].payment_intent.clone();
+    let first_charge = latest!(w, PaymentIntent, &intent).latest_charge.unwrap();
+    assert_eq!(
+        latest!(w, Charge, &first_charge).status,
+        ChargeStatus::Failed
+    );
+
+    let from = w.events().len();
+    assert!(with_step(&mut w, |s| pay(s, &inv, Some(false))));
+    assert_eq!(
+        event_names(&w, from),
+        [
+            "charge.succeeded",
+            "payment_intent.succeeded",
+            "invoice_payment.paid",
+            "invoice.updated",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+        ]
+    );
+    let pi = latest!(w, PaymentIntent, &intent);
+    assert_eq!(pi.status, PiStatus::Succeeded);
+    let second_charge = pi.latest_charge.unwrap();
+    assert_ne!(second_charge, first_charge);
+    assert_eq!(latest!(w, Charge, &second_charge).payment_intent, intent);
+    let paid = latest!(w, Invoice, &inv);
+    assert_eq!((paid.status, paid.attempt_count), (InvStatus::Paid, 2));
+    let payment = latest!(w, InvoicePayment, &payments[0].id);
+    assert_eq!(
+        (payment.status, payment.amount_paid),
+        (InpayStatus::Paid, Some(800))
+    );
+    let count = w
+        .keys()
+        .filter(|k| k.ty == ObjectType::InvoicePayment)
+        .count();
+    assert_eq!(count, 1);
+}
+
+/// A deleted customer's draft stays a draft (A.3) and can still be finalized: numbered with
+/// the customer's last prefix, its customer email and name as taken at creation.
+#[test]
+fn a_deleted_customer_s_draft_is_finalized_with_its_last_prefix() {
+    let mut w = world();
+    let cus = customer(&mut w);
+    let p = price(&mut w, 400, "usd");
+    let prefix = latest!(w, Customer, &cus).invoice_prefix;
+    let inv = with_step(&mut w, |s| {
+        draft_invoice(s, &cus, None, "usd", vec![new_line(&p)], false)
+    });
+    run(&mut w, Flow::DeleteCustomer { id: cus.clone() }).unwrap();
+    assert_eq!(latest!(w, Invoice, &inv).status, InvStatus::Draft);
+    with_step(&mut w, |s| finalize(s, &inv));
+    let open = latest!(w, Invoice, &inv);
+    assert_eq!(open.status, InvStatus::Open);
+    assert_eq!(open.number, Some(format!("{prefix}-0001")));
+    assert_eq!(open.customer_email.as_deref(), Some("jo@example.com"));
+    assert_eq!(open.customer_name.as_deref(), Some("Jo"));
 }

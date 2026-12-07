@@ -65,8 +65,11 @@ pub mod testing {
     pub use crate::types::invoice_item::InvoiceItem;
     pub use crate::types::invoice_line_item::InvoiceLineItem;
     pub use crate::types::invoice_payment::{InpayStatus, InvoicePayment};
-    pub use crate::types::payment_intent::{PaymentError, PaymentIntent, PiStatus};
+    pub use crate::types::payment_intent::{
+        CancellationReason, PaymentError, PaymentIntent, PiStatus,
+    };
     pub use crate::types::payment_method::PaymentMethod;
+    pub use crate::types::price::Price;
     pub use crate::types::product::Product;
     pub use crate::types::refund::{Refund, RefundStatus};
     pub use crate::types::subscription::{SubStatus, Subscription};
@@ -105,6 +108,41 @@ pub mod testing {
     pub fn run_unchecked(world: &mut World, flow: Flow) -> Result<FlowRun, FlowError> {
         let scope = world.platform().clone();
         world.run_as(&scope, flow, None)
+    }
+
+    pub use crate::flows::NewLine;
+
+    /// The invoice primitives of `flows::invoices`, for tests that need a state no flow
+    /// leaves (a draft, an open invoice between attempts); each writes in `step`.
+    pub fn draft_invoice(
+        step: &mut Step<'_>,
+        customer: &str,
+        subscription: Option<&str>,
+        currency: &str,
+        lines: Vec<NewLine>,
+        join: bool,
+    ) -> String {
+        crate::flows::draft_invoice(step, customer, subscription, currency, lines, join)
+    }
+
+    /// See `draft_invoice`.
+    pub fn finalize(step: &mut Step<'_>, invoice: &str) {
+        crate::flows::finalize(step, invoice);
+    }
+
+    /// See `draft_invoice`.
+    pub fn pay(step: &mut Step<'_>, invoice: &str, fail: Option<bool>) -> bool {
+        crate::flows::pay(step, invoice, fail)
+    }
+
+    /// See `draft_invoice`.
+    pub fn void(step: &mut Step<'_>, invoice: &str) {
+        crate::flows::void(step, invoice);
+    }
+
+    /// See `draft_invoice`.
+    pub fn mark_uncollectible(step: &mut Step<'_>, invoice: &str) {
+        crate::flows::mark_uncollectible(step, invoice);
     }
 
     /// The entry's state, if it is a `T`.

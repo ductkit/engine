@@ -3,11 +3,12 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use ductkit_stripe_world::testing::{
-    Charge, ChargeStatus, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent, state,
+    Charge, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent, PaymentMethod, Price,
+    Product, state,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime, World,
-    WorldConfig,
+    AccountId, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime,
+    World, WorldConfig,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -522,69 +523,131 @@ fn same_config_and_seed_give_the_same_invoices() {
     assert_ne!(sa, signature(&c));
 }
 
-/// Each one-off payment's charge, by when it was made: its amount, currency, customer and
-/// outcome. IDs aside: the invoices' payments draw intent and charge IDs from the same
-/// streams.
-fn one_off_payments(w: &World) -> Vec<(SimTime, i64, String, Option<String>, bool)> {
+/// `s` with every object ID whose prefix is in `prefixes` replaced by its order of first
+/// appearance (`#0`, `#1`, ...), counted over all of `seen`.
+fn without_ids(s: &str, prefixes: &[&str], seen: &mut BTreeMap<String, usize>) -> String {
+    let mut out = String::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String, seen: &mut BTreeMap<String, usize>| {
+        let is_id = prefixes
+            .iter()
+            .any(|p| token.starts_with(p) && token.len() > p.len() + 8);
+        if is_id {
+            let n = seen.len();
+            let n = *seen.entry(token.clone()).or_insert(n);
+            out.push_str(&format!("#{n}"));
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out, seen);
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out, seen);
+    out
+}
+
+/// The entry's state, formatted, for the types these lanes write.
+fn debug_state(e: &Entry) -> String {
+    None.or_else(|| state::<PaymentIntent>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Charge>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<PaymentMethod>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Product>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Price>(e).map(|x| format!("{x:?}")))
+        .unwrap_or_else(|| panic!("an unexpected {:?}", e.key.ty))
+}
+
+/// One write, IDs of the lane's own objects aside: when, what type, what change, which
+/// version, and the state.
+type LaneWrite = (SimTime, ObjectType, ChangeKind, u64, String);
+
+/// Every write of the one-off payment lane (its intents, charges and cards, and the
+/// charges' fill-ins), in order, with the IDs of payment objects replaced by their order of
+/// first appearance.
+fn one_off_payment_writes(w: &World) -> Vec<LaneWrite> {
+    let mut seen = BTreeMap::new();
     w.entries(0..w.truth_len())
         .iter()
-        .filter(|e| e.kind == ChangeKind::Created && e.cause.flow == "one_off_payment")
-        .filter_map(|e| {
-            let c = state::<Charge>(e)?;
-            let failed = c.status == ChargeStatus::Failed;
-            Some((
-                e.at,
-                c.amount,
-                c.currency.clone(),
-                c.customer.clone(),
-                failed,
-            ))
+        .filter(|e| e.cause.flow == "one_off_payment")
+        .map(|e| {
+            let state = without_ids(
+                &debug_state(e),
+                &["pi_", "ch_", "pm_", "txn_", "py_"],
+                &mut seen,
+            );
+            let id = without_ids(&e.key.id, &["pi_", "ch_", "pm_"], &mut seen);
+            (e.at, e.key.ty, e.kind, e.version, format!("{id} {state}"))
         })
         .collect()
 }
 
-/// Every product and price entry, `seq` aside.
-fn product_and_price_entries(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind)> {
+/// Every product and price entry, `seq` aside: their IDs too are the same with and
+/// without invoices, which create neither.
+fn product_and_price_entries(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind, String)> {
     w.entries(0..w.truth_len())
         .iter()
         .filter(|e| matches!(e.key.ty, ObjectType::Product | ObjectType::Price))
-        .map(|e| (e.at, e.key.clone(), e.version, e.kind))
+        .map(|e| (e.at, e.key.clone(), e.version, e.kind, debug_state(e)))
         .collect()
 }
 
-/// A customer lane's write: when, which, what change, and the name and email.
-type CustomerWrite = (
-    SimTime,
-    ObjectKey,
-    ChangeKind,
-    Option<String>,
-    Option<String>,
-);
+/// A customer write: when, which, what change, and the state with `currency` cleared.
+type CustomerWrite = (SimTime, ObjectKey, ChangeKind, Customer);
 
-/// Every write of the customer lanes, versions aside (an invoice sets a customer's
-/// currency, which adds versions).
-fn customer_lane_writes(w: &World) -> Vec<CustomerWrite> {
+/// Every customer write but the invoice flows': `currency` cleared and versions left out,
+/// because an invoice flow sets a customer's currency, which adds a version and changes
+/// every later state's `currency`.
+fn customer_writes(w: &World) -> Vec<CustomerWrite> {
     w.entries(0..w.truth_len())
         .iter()
-        .filter(|e| e.cause.flow.ends_with("_customer"))
+        .filter(|e| e.key.ty == ObjectType::Customer && !is_invoice_flow(e.cause.flow))
         .map(|e| {
-            let c = state::<Customer>(e).expect("a customer lane writes customers");
-            (e.at, e.key.clone(), e.kind, c.name.clone(), c.email.clone())
+            let mut c = state::<Customer>(e).unwrap().clone();
+            c.currency = None;
+            (e.at, e.key.clone(), e.kind, c)
         })
         .collect()
 }
 
-/// The invoice lanes draw from streams of their own, and an invoice's payment draws its
-/// outcome from the invoice flow's stream: turning them on leaves the one-off payments, the
-/// catalog and the customer lanes as they were. (Refunds and detaches are left out: they
-/// pick among all charges and cards, which the invoices add to.)
+fn is_invoice_flow(flow: &str) -> bool {
+    matches!(
+        flow,
+        "one_off_invoice" | "create_invoice_item" | "delete_invoice_item" | "update_invoice"
+    )
+}
+
+/// Each lane draws from a stream of its own, and an invoice's payment draws its outcome
+/// from the invoice flow's stream, so turning the invoice lanes on changes no other lane's
+/// draws. Compared with and without them, for one seed:
+///
+/// - the one-off payment lane's every write (intents, charges, cards, fill-ins): time, type,
+///   change, version and state. Excluded: the IDs of the payment objects, because object
+///   IDs come from per-type streams that every flow shares, and invoices make intents,
+///   charges and cards too.
+/// - every product and price entry, IDs, versions and states included.
+/// - every customer write: the invoice flows' own writes are excluded (each only sets the
+///   customer's `currency`, which is checked), and so are versions and `currency`, which
+///   those writes change.
+///
+/// The refund and detach lanes are not run: a lane that picks among existing objects (a
+/// refund picks a charge, a detach a card) depends on what the other lanes created.
 #[test]
 fn invoice_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
     let base = Rates {
         create_customer: 30.0,
         update_customer: 10.0,
+        delete_customer: 2.0,
         create_product: 2.0,
+        update_product: 1.0,
         create_price: 4.0,
+        update_price: 1.0,
+        archive_price: 0.5,
         one_off_payment: 20.0,
         payment_failure_probability: 0.5,
         ..Rates::default()
@@ -603,21 +666,49 @@ fn invoice_rates_leave_one_off_payments_and_the_other_lanes_unchanged() {
         ),
         DAY,
     );
+    let entries = with.entries(0..with.truth_len());
     assert!(
-        with.entries(0..with.truth_len())
-            .iter()
-            .any(|e| e.cause.flow == "one_off_invoice"),
+        entries.iter().any(|e| e.cause.flow == "one_off_invoice"),
         "no invoice"
     );
-    let payments = one_off_payments(&without);
-    assert!(payments.len() > 100, "{} payments", payments.len());
-    assert!(payments.iter().any(|p| p.4) && payments.iter().any(|p| !p.4));
-    assert_eq!(one_off_payments(&with), payments);
+    let payments = one_off_payment_writes(&without);
+    let charges = payments
+        .iter()
+        .filter(|p| p.1 == ObjectType::Charge && p.2 == ChangeKind::Created)
+        .count();
+    assert!(charges > 100, "{charges} payments");
+    assert!(payments.iter().any(|p| p.1 == ObjectType::PaymentMethod));
+    assert_eq!(one_off_payment_writes(&with), payments);
     assert_eq!(
         product_and_price_entries(&with),
         product_and_price_entries(&without)
     );
-    assert_eq!(customer_lane_writes(&with), customer_lane_writes(&without));
+    assert_eq!(customer_writes(&with), customer_writes(&without));
+    // The invoice flows' customer writes set the currency and nothing else.
+    let mut currency_sets = 0;
+    for e in entries
+        .iter()
+        .filter(|e| e.key.ty == ObjectType::Customer && is_invoice_flow(e.cause.flow))
+    {
+        let after = state::<Customer>(e).unwrap();
+        let before = entries
+            .iter()
+            .rev()
+            .find(|p| p.key == e.key && p.seq < e.seq)
+            .and_then(state::<Customer>)
+            .unwrap();
+        assert_eq!(before.currency, None);
+        assert!(after.currency.is_some());
+        assert_eq!(
+            Customer {
+                currency: None,
+                ..after.clone()
+            },
+            *before
+        );
+        currency_sets += 1;
+    }
+    assert!(currency_sets > 0);
 }
 
 /// The invoice flows run from the generator, in both switch positions; every invoice they

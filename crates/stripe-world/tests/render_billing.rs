@@ -395,6 +395,7 @@ fn pay_full_invoice(w: &mut World, customer: &str) {
             invoice: Some("in_full".into()),
             last_payment_error: None,
             canceled_at: None,
+            cancellation_reason: None,
             metadata: BTreeMap::new(),
         };
         s.create(

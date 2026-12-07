@@ -7,9 +7,9 @@ use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::schema_fields;
 use ductkit_stripe_schema::validator::validate_schema;
 use ductkit_stripe_world::testing::{
-    Announce, BillingReason, Charge, ChargeStatus, CollectionMethod, Evidence, InpayStatus,
-    InvStatus, Invoice, InvoicePayment, PaymentError, PaymentIntent, PaymentMethod, PiStatus,
-    Refund, RefundStatus, WhenOff, with_step,
+    Announce, BillingReason, CancellationReason, Charge, ChargeStatus, CollectionMethod, Evidence,
+    InpayStatus, InvStatus, Invoice, InvoicePayment, PaymentError, PaymentIntent, PaymentMethod,
+    PiStatus, Refund, RefundStatus, WhenOff, with_step,
 };
 use ductkit_stripe_world::{
     AccountId, ExpandError, ExpandTree, Flow, Found, Obj, ObjectType, Presence, REGISTRY, Rates,
@@ -120,6 +120,7 @@ fn paid(
         invoice: invoice.map(str::to_owned),
         last_payment_error: None,
         canceled_at: None,
+        cancellation_reason: None,
         metadata: BTreeMap::new(),
     };
     let charge = Charge {
@@ -252,6 +253,7 @@ fn payments() -> Payments {
                 message: "Your card was declined.".into(),
             }),
             canceled_at: Some(at(2)),
+            cancellation_reason: Some(CancellationReason::VoidInvoice),
             metadata: BTreeMap::from([("attempt".to_owned(), "1".to_owned())]),
         };
         s.create(canceled.id.clone(), canceled, PI_CREATED);
@@ -288,6 +290,7 @@ fn payments() -> Payments {
             invoice: None,
             last_payment_error: None,
             canceled_at: None,
+            cancellation_reason: None,
             metadata: BTreeMap::new(),
         };
         s.create(new.id.clone(), new, PI_CREATED);
@@ -381,6 +384,7 @@ const MODEL_OPTIONAL: &[(ObjectType, &[&str])] = &[
             "invoice",
             "last_payment_error",
             "canceled_at",
+            "cancellation_reason",
         ],
     ),
     (

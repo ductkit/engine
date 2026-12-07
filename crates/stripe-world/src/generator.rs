@@ -1,6 +1,11 @@
 //! The rate-driven generator (spec 8.5): per scope and flow, arrivals form a Poisson process
 //! at the flow's hourly rate, drawn from the stream `"{scope}/generate/{flow}"` alone, so
 //! changing one rate leaves every other flow's draws as they were.
+//!
+//! What stays the same is the draws, not every object: object IDs come from per-type
+//! streams that every flow shares, so a lane's objects get other IDs when another lane
+//! creates objects of the same type; and a lane that picks among existing objects (a
+//! refund picks a charge, a detach a card) picks among what every lane created.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};

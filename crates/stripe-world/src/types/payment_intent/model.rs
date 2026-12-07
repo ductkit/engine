@@ -28,6 +28,8 @@ pub struct PaymentIntent {
     pub invoice: Option<String>,
     pub last_payment_error: Option<PaymentError>,
     pub canceled_at: Option<SimTime>,
+    /// Why it was canceled; set exactly when `canceled_at` is.
+    pub cancellation_reason: Option<CancellationReason>,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -38,6 +40,13 @@ pub enum PiStatus {
     RequiresPaymentMethod,
     Succeeded,
     Canceled,
+}
+
+/// Why an intent was canceled: the only cancellation the flows make is voiding its invoice
+/// (calibration A.11).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CancellationReason {
+    VoidInvoice,
 }
 
 /// Why the latest charge failed: a card error.

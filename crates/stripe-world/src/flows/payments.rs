@@ -216,6 +216,7 @@ pub(crate) fn create_intent(
         invoice: invoice.map(str::to_owned),
         last_payment_error: None,
         canceled_at: None,
+        cancellation_reason: None,
         metadata: BTreeMap::new(),
     };
     step.create(id.clone(), intent, PI_CREATED);

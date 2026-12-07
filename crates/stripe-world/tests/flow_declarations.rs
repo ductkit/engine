@@ -647,20 +647,29 @@ fn a_one_off_invoice_declares_its_steps_and_outcomes() {
         ),
         (
             "finalize",
-            vec![&[
-                Opt("payment_intent.created"),
-                One("invoice.updated"),
-                One("invoice.finalized"),
-            ]],
+            vec![
+                &[
+                    One("payment_intent.created"),
+                    One("invoice.updated"),
+                    One("invoice.finalized"),
+                ],
+                // A zero-amount invoice is paid when finalized (A.12).
+                &[
+                    One("invoice.updated"),
+                    One("invoice.finalized"),
+                    One("invoice.paid"),
+                    One("invoice.payment_succeeded"),
+                ],
+            ],
         ),
         (
             "pay (paid)",
             vec![
                 &[
                     Opt("payment_method.attached"),
-                    Opt("charge.succeeded"),
-                    Opt("payment_intent.succeeded"),
-                    Opt("invoice_payment.paid"),
+                    One("charge.succeeded"),
+                    One("payment_intent.succeeded"),
+                    One("invoice_payment.paid"),
                     One("invoice.updated"),
                     One("invoice.paid"),
                     One("invoice.payment_succeeded"),
@@ -693,7 +702,7 @@ fn a_one_off_invoice_declares_its_steps_and_outcomes() {
     ];
     assert_eq!(steps, want);
     assert!(decl.steps.iter().all(|s| s.request == Request::Own));
-    assert_eq!(decl.steps[0].tag, Tag::Calibrated("A.9, A.4"));
+    assert_eq!(decl.steps[0].tag, Tag::Calibrated("A.9"));
     assert_eq!(decl.steps[6].tag, Tag::Calibrated("A.10"));
     assert_eq!(decl.steps[4].tag, Tag::Calibrated("A.11"));
     // The silent write of the fill-in, and joining, carry their evidence as claims.
