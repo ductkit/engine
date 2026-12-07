@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::{
-    AccountId, Flow, FlowRun, ObjectKey, Rates, RngStreams, SimTime, World, WorldConfig, new_id,
+    AccountId, Flow, FlowRun, ObjectKey, Rates, RngStreams, SimTime, StepRecord, World,
+    WorldConfig, new_id,
 };
 use futures_core::Stream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -294,6 +295,12 @@ impl MockStripe {
     /// a test compares the events a consumer saw with.
     pub fn event_timeline(&self) -> Vec<EventInfo> {
         crate::events::timeline(&self.shared.lock().world)
+    }
+
+    /// Every flow step the world has taken, in order: which declared step of which flow,
+    /// and the outcome its events fitted. What a test checks a scenario's coverage with.
+    pub fn steps_taken(&self) -> Vec<StepRecord> {
+        self.shared.lock().world.steps().to_vec()
     }
 
     /// Adds a webhook destination now. It receives the events created from now on, its

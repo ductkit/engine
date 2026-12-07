@@ -140,28 +140,29 @@ pub(crate) fn render_snapshot(
         world.platform(),
         "connected accounts' events are rendered once Connect arrives"
     );
-    let key = match &rec.subject {
-        Subject::Object(key) => Some(key),
-        Subject::UpcomingInvoice { .. } => None,
-        Subject::Application => unimplemented!(
-            "account.application.* events are rendered from Task 21 (application events)"
-        ),
-    };
-    let object = match (&rec.subject, key) {
-        (_, Some(key)) => render_object(world, key, version, rec.seq)
-            .unwrap_or_else(|| panic!("{key:?} does not exist as of its event's seq {}", rec.seq)),
+    // The subject's key, if it is an object, and the rendered `data.object`.
+    let (key, object) = match &rec.subject {
+        Subject::Object(key) => {
+            let object = render_object(world, key, version, rec.seq).unwrap_or_else(|| {
+                panic!("{key:?} does not exist as of its event's seq {}", rec.seq)
+            });
+            (Some(key), object)
+        }
         // A preview of the subscription's next invoice, as of the event: no ID, and no
         // previous attributes (its type is no `*.updated`).
-        (Subject::UpcomingInvoice { subscription }, None) => {
+        Subject::UpcomingInvoice { subscription } => {
             let view = world.view(rec.scope.clone(), version, rec.seq);
-            render_upcoming(&view, subscription).unwrap_or_else(|| {
+            let object = render_upcoming(&view, subscription).unwrap_or_else(|| {
                 panic!(
                     "{subscription} has no invoice to preview as of seq {}",
                     rec.seq
                 )
-            })
+            });
+            (None, object)
         }
-        _ => unreachable!("only an upcoming invoice's event has no object key"),
+        Subject::Application => unimplemented!(
+            "account.application.* events are rendered from Task 21 (application events)"
+        ),
     };
     let mut data = Map::new();
     if let Some(key) = key

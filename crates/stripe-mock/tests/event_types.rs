@@ -16,6 +16,9 @@ use ductkit_stripe_mock::{
 use ductkit_stripe_world::{CustomerChange, Interval, REGISTRY, Recurring, flow_decls};
 use serde_json::Value;
 
+const DAY: Duration = Duration::from_secs(24 * 3600);
+const HOUR: Duration = Duration::from_secs(3600);
+
 /// Every event type some outcome of some flow step declares.
 fn declared_types() -> BTreeSet<&'static str> {
     flow_decls()
@@ -192,13 +195,39 @@ fn invoices(m: &MockStripe) {
     run(m, invoice(vec![(free, 1)], InvoiceOutcome::Paid));
 }
 
-const DAY: Duration = Duration::from_secs(24 * 3600);
-const HOUR: Duration = Duration::from_secs(3600);
+/// The end of the subscription's current period, from acacia's `current_period_end`.
+async fn period_end(m: &MockStripe, sub: &str) -> SimTime {
+    let r = get_with(
+        m,
+        &format!("/v1/subscriptions/{sub}"),
+        &[("Stripe-Version", ApiVersion::Acacia.as_str())],
+    )
+    .await;
+    SimTime(json(r).await["current_period_end"].as_i64().unwrap() * 1000)
+}
 
-/// Every subscription flow and outcome: a start paid, declined (it expires after 23 hours)
-/// and free; an update; a cancel now and one at the period end; a renewal whose collection
-/// fails and whose one retry fails, ending dunning; a free renewal; and a customer deleted
-/// while its renewal is a draft (the cascade). `invoice.upcoming` comes with each renewal.
+/// Sets the drawn payment outcome: every attempt declined, or none.
+fn declined(m: &MockStripe, all: bool) {
+    m.update_rates(Rates {
+        payment_failure_probability: if all { 1.0 } else { 0.0 },
+        retry_schedule: vec![DAY, DAY],
+        ..Rates::default()
+    });
+}
+
+/// Every subscription flow and every outcome of its steps, and the customer-delete
+/// cascade's, with the drawn payment outcome switched between steps:
+///
+/// - day 0: starts paid, declined (it expires after 23 hours) and free; an update; a cancel
+///   now and one at the period end (it ends at the period end);
+/// - at the first period end, a paid collection and a free renewal and collection;
+/// - a day later, a subscription renews and its customer, with an incomplete subscription
+///   too, is deleted while the renewal is a draft (the cascade's both outcomes);
+/// - another subscription's collection and first retry are declined (a retry left), its
+///   second retry paid;
+/// - a third's collection and both retries are declined: the end of dunning.
+///
+/// `invoice.upcoming` comes with each renewal.
 async fn subscriptions(m: &MockStripe) {
     let customer = |name: &str| {
         created(
@@ -244,17 +273,16 @@ async fn subscriptions(m: &MockStripe) {
             ObjectType::Subscription,
         )
     };
+    declined(m, false);
+    let collected = start(&customer("Collected"), &paid, Some(false));
     let at_end = start(&customer("At end"), &paid, Some(false));
     start(&customer("Declined"), &paid, Some(true));
-    let dunned = start(&customer("Dunned"), &paid, Some(false));
-    let deleted = customer("Deleted");
-    let cascaded = start(&deleted, &paid, Some(false));
     let now = start(&customer("Now"), &paid, Some(false));
     start(&customer("Free"), &free, None);
     run(
         m,
         Flow::UpdateSubscription {
-            id: dunned.clone(),
+            id: collected.clone(),
             note: "vip".into(),
         },
     );
@@ -272,24 +300,33 @@ async fn subscriptions(m: &MockStripe) {
             at_period_end: true,
         },
     );
-    // Every renewal's collection and retry is declined; one retry.
-    m.update_rates(Rates {
-        payment_failure_probability: 1.0,
-        retry_schedule: vec![DAY],
-        ..Rates::default()
-    });
-    // The period end, from acacia's `current_period_end`.
-    let r = get_with(
-        m,
-        &format!("/v1/subscriptions/{cascaded}"),
-        &[("Stripe-Version", ApiVersion::Acacia.as_str())],
-    )
-    .await;
-    let end = json(r).await["current_period_end"].as_i64().unwrap();
-    m.advance_to(SimTime(end * 1000)).await.unwrap();
-    // The renewal is a draft: deleting its customer marks it uncollectible.
+    m.step(DAY).await.unwrap();
+    let deleted = customer("Deleted");
+    let cascaded = start(&deleted, &paid, Some(false));
+    let recovers = start(&customer("Recovers"), &paid, Some(false));
+    m.step(4 * DAY).await.unwrap();
+    let dunned = start(&customer("Dunned"), &paid, Some(false));
+    // The first period ends, read before any renews.
+    let first = period_end(m, &collected).await;
+    let cascaded = period_end(m, &cascaded).await;
+    let recovers = period_end(m, &recovers).await;
+    let dunned = period_end(m, &dunned).await;
+
+    // The first period end: paid and free collections, and the end at the period end.
+    m.advance_to(first.plus(HOUR)).await.unwrap();
+    // Every attempt from here on is declined, unless switched back.
+    declined(m, true);
+    // The cascade on a draft, with an incomplete subscription too.
+    m.advance_to(cascaded).await.unwrap();
+    start(&deleted, &paid, Some(true));
     run(m, Flow::DeleteCustomer { id: deleted });
-    m.step(HOUR + DAY).await.unwrap();
+    // Declined collection, declined first retry; the second retry is paid.
+    m.advance_to(recovers.plus(HOUR + DAY)).await.unwrap();
+    declined(m, false);
+    m.advance_to(recovers.plus(HOUR + 2 * DAY)).await.unwrap();
+    // Declined collection and retries: the end of dunning.
+    declined(m, true);
+    m.advance_to(dunned.plus(HOUR + 2 * DAY)).await.unwrap();
 }
 
 #[tokio::test]
@@ -327,6 +364,25 @@ async fn every_declared_event_type_is_served_and_delivered() {
     subscriptions(&m).await;
     // The fill-ins run, and every event is delivered.
     m.step(Duration::from_secs(10)).await.unwrap();
+
+    // Every outcome of every declared step was reached: the type set alone cannot show a
+    // missing outcome whose types other outcomes emit too.
+    let reached: BTreeSet<(&str, u32, &str)> = m
+        .steps_taken()
+        .iter()
+        .map(|s| (s.flow, s.step, s.outcome))
+        .collect();
+    let mut missing = Vec::new();
+    for d in flow_decls() {
+        for (i, step) in d.steps.iter().enumerate() {
+            for o in step.outcomes() {
+                if !reached.contains(&(d.name, i as u32 + 1, o.name)) {
+                    missing.push((d.name, i + 1, o.name));
+                }
+            }
+        }
+    }
+    assert_eq!(missing, Vec::new(), "outcomes the scenario never reached");
 
     let declared = declared_types();
     let timeline = m.event_timeline();

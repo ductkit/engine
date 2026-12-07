@@ -300,6 +300,17 @@ async fn invoice_upcoming_renders_a_preview_without_an_id_at_every_version() {
         assert_eq!(preview["customer"], cus.as_str());
         assert_eq!(preview["total"], 2000);
         assert_eq!(preview["billing_reason"], "subscription_cycle");
+        // It names no invoice, not even the renewal draft it previews.
+        let draft =
+            json(get(&m, &format!("/v1/subscriptions/{sub}")).await).await["latest_invoice"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(!preview.to_string().contains(&draft), "{preview}");
+        assert_eq!(
+            preview["lines"]["url"],
+            format!("/v1/invoices/upcoming/lines?subscription={sub}")
+        );
         // By ID too.
         let id = e["id"].as_str().unwrap();
         let one = json(get(&m, &format!("/v1/events/{id}")).await).await;
