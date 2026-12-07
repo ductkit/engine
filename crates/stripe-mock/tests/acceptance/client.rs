@@ -38,6 +38,14 @@ impl Reply {
     }
 }
 
+/// One answer, as sent.
+pub struct Raw {
+    pub status: u16,
+    pub body: Value,
+    pub retry_after: Option<String>,
+    pub should_retry: bool,
+}
+
 pub struct Client {
     http: reqwest::Client,
     base: String,
@@ -119,6 +127,34 @@ impl Client {
             };
         }
         panic!("GET {path} (context {context:?}) kept failing");
+    }
+
+    /// `GET path` once, with no retry: what the mock answered.
+    pub async fn get_once(&self, path: &str, context: Option<&str>) -> Raw {
+        let mut req = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(KEY);
+        if let Some(c) = context {
+            req = req.header("Stripe-Context", c);
+        }
+        let resp = req.send().await.expect("a response");
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let status = resp.status().as_u16();
+        let retry_after = header("retry-after");
+        let should_retry = header("stripe-should-retry").as_deref() == Some("true");
+        let body = resp.json().await.expect("a JSON body");
+        Raw {
+            status,
+            body,
+            retry_after,
+            should_retry,
+        }
     }
 
     /// Every item of the list at `path` (which may carry its own query), following

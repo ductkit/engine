@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use ductkit_stripe_mock::{AccountId, ObjectKey};
+use ductkit_stripe_mock::{AccountId, ObjectKey, SimTime};
 use serde_json::Value;
 
 use crate::client::{Client, Scope};
@@ -22,8 +22,8 @@ pub enum Source {
     Backfill { request_id: String },
     /// The `n`th webhook the endpoint accepted (from 0), carrying `event`.
     Webhook { n: usize, event: String },
-    /// A page of the events poller.
-    Poll { event: String },
+    /// A page of the events poller, read at simulated time `at`.
+    Poll { event: String, at: SimTime },
 }
 
 impl Source {
@@ -31,7 +31,7 @@ impl Source {
     pub fn event(&self) -> Option<&str> {
         match self {
             Source::Backfill { .. } => None,
-            Source::Webhook { event, .. } | Source::Poll { event } => Some(event),
+            Source::Webhook { event, .. } | Source::Poll { event, .. } => Some(event),
         }
     }
 }
@@ -40,6 +40,8 @@ pub struct Naive {
     pub target: Target,
     /// Per object, where its last write (an upsert or a removal) came from.
     pub source: BTreeMap<ObjectKey, Source>,
+    /// Per object, where each of its writes came from, in order.
+    pub history: BTreeMap<ObjectKey, Vec<Source>>,
     hooks: Hooks,
     /// How many webhooks it has taken.
     taken: usize,
@@ -52,6 +54,7 @@ impl Naive {
         Naive {
             target: Target::new(),
             source: BTreeMap::new(),
+            history: BTreeMap::new(),
             hooks,
             taken: 0,
             newest: BTreeMap::new(),
@@ -63,7 +66,7 @@ impl Naive {
     pub async fn backfill(&mut self, c: &Client, scopes: &[Scope]) {
         for (key, (obj, request_id)) in c.backfill(scopes).await {
             self.target.insert(key.clone(), obj);
-            self.source.insert(key, Source::Backfill { request_id });
+            self.record(key, Source::Backfill { request_id });
         }
         for scope in scopes {
             let page = c.get("/v1/events?limit=1", scope.context()).await;
@@ -74,8 +77,8 @@ impl Naive {
     }
 
     /// Applies every webhook received, then polls each scope for the events newer than the
-    /// newest it has seen, applying each page oldest first.
-    pub async fn tick(&mut self, c: &Client, scopes: &[Scope], platform: &AccountId) {
+    /// newest it has seen, applying each page oldest first. `now` is the simulated time.
+    pub async fn tick(&mut self, c: &Client, scopes: &[Scope], platform: &AccountId, now: SimTime) {
         for e in self.hooks.take() {
             // A connected account's event names it in `account`.
             let scope = match e["account"].as_str() {
@@ -104,7 +107,7 @@ impl Naive {
                 }
                 for e in data.iter().rev() {
                     let event = e["id"].as_str().unwrap().to_string();
-                    self.apply(scope.id.clone(), e, Source::Poll { event });
+                    self.apply(scope.id.clone(), e, Source::Poll { event, at: now });
                 }
                 if page.body["has_more"] != true {
                     break;
@@ -133,6 +136,14 @@ impl Naive {
         } else {
             self.target.insert(key.clone(), obj.clone());
         }
+        self.record(key, source);
+    }
+
+    fn record(&mut self, key: ObjectKey, source: Source) {
+        self.history
+            .entry(key.clone())
+            .or_default()
+            .push(source.clone());
         self.source.insert(key, source);
     }
 

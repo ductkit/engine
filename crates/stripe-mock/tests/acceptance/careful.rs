@@ -18,10 +18,13 @@
 //!    batch is in, is as new as one per hint.
 //! 5. **A fetch can be stale, and nothing in the body says so.** Stripe objects carry no
 //!    version, so a stale read cannot be told from a fresh one, and a fetch may put an
-//!    older body over a newer one. The consumer does not guess with timestamps: once the
-//!    mock is settled, when every read returns the latest truth, it re-lists everything and
+//!    older body over a newer one. The consumer does not guess with timestamps, so under
+//!    stale reads it is only eventually right: a stale fetch can regress its copy (an older
+//!    body, a deleted object back, a new one missing) until the re-list. Once the mock is
+//!    settled, when every read returns the latest truth, it re-lists everything and
 //!    replaces its copy (`relist`). The same re-list catches changes no event announces
-//!    (silent changes, rule 6).
+//!    (silent changes, rule 6). Before the re-list, every difference from the truth is a
+//!    stale read or a silent change (the main acceptance test checks this).
 //! 6. **Not every change has an event.** Silent changes (an invoice's
 //!    `webhooks_delivered_at`) send no hint; only the re-list sees them. Of the compared
 //!    types, every announced change has a thin event: the snapshot-only types
@@ -32,7 +35,7 @@
 //!    about an object is also a hint about every stored object that embeds it, in the same
 //!    scope, and those are fetched again too.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ductkit_stripe_mock::{AccountId, ObjectKey};
 use serde_json::Value;
@@ -47,6 +50,9 @@ pub struct Careful {
     /// How many hints it has taken, and how many fetches it made.
     pub hints: u64,
     pub fetches: u64,
+    /// Per object, the `Request-Id` of the last read that stored or removed it: a backfill
+    /// page or a fetch.
+    pub last_read: BTreeMap<ObjectKey, String>,
 }
 
 impl Careful {
@@ -56,17 +62,17 @@ impl Careful {
             hooks,
             hints: 0,
             fetches: 0,
+            last_read: BTreeMap::new(),
         }
     }
 
     /// Rule 1.
     pub async fn backfill(&mut self, c: &Client, scopes: &[Scope]) {
-        self.target = c
-            .backfill(scopes)
-            .await
-            .into_iter()
-            .map(|(k, (obj, _))| (k, obj))
-            .collect();
+        self.target.clear();
+        for (k, (obj, request_id)) in c.backfill(scopes).await {
+            self.last_read.insert(k.clone(), request_id);
+            self.target.insert(k, obj);
+        }
     }
 
     /// Rules 2 to 4 and 7: takes the thin events received, and fetches once each object they
@@ -77,10 +83,9 @@ impl Careful {
         for e in self.hooks.take() {
             self.hints += 1;
             let related = &e["related_object"];
-            // A delivery's `context` is the bare account ID; a listed event's the path
-            // `{platform}/{account}`. Either names the scope.
+            // A delivery's `context` is the bare account ID of the event's scope.
             let context = e["context"].as_str().expect("a context");
-            let scope = AccountId::parse(context.rsplit('/').next().unwrap()).expect("an ID");
+            let scope = AccountId::parse(context).expect("an account ID");
             let id = related["id"].as_str().unwrap().to_string();
             hinted.insert((scope.clone(), id.clone()));
             let Some(ty) = related["type"].as_str().and_then(compared_type) else {
@@ -106,6 +111,7 @@ impl Careful {
             }
             self.fetches += 1;
             let reply = c.get(&url, Some(key.scope.as_str())).await;
+            self.last_read.insert(key.clone(), reply.request_id.clone());
             if reply.gone() {
                 self.target.remove(&key);
             } else {
@@ -128,7 +134,7 @@ impl Careful {
 /// The IDs of the objects `body` embeds whole, at any depth below its own top level: every
 /// nested JSON object with an `object` and an `id`. A bare ID string is a link, which a
 /// change to its object does not alter.
-fn embedded(body: &Value) -> Vec<String> {
+pub fn embedded(body: &Value) -> Vec<String> {
     fn walk(v: &Value, top: bool, out: &mut Vec<String>) {
         match v {
             Value::Object(map) => {

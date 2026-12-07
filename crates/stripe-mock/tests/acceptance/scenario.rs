@@ -3,9 +3,12 @@
 //! Everything runs on the virtual clock from a fixed seed, and the test drives the consumers
 //! itself (step the mock, then let each drain its webhooks and poll), one request at a time:
 //! so the mock draws the same faults for the same requests, and two runs end with the same
-//! counts. The one real-time fault, the rate limit, is a storm forced just before a
-//! consumer's first request, shorter than the `Retry-After` the client waits: it refuses
-//! exactly that request, once, in every run.
+//! counts. The one real-time fault, the rate limit, would break that: how many requests a
+//! storm refuses depends on how fast the machine is, and every refused request takes a
+//! fault ticket, shifting the draws of the scope's later requests. So the run forces its
+//! storm last, when every request that matters has been made, as a storm that never ends,
+//! and sends exactly one request into it (`rate_limit_last`): one 429, whatever the
+//! machine's speed, and no real-time sleep.
 
 use std::time::Duration;
 
@@ -31,10 +34,6 @@ const TICKS: usize = 36;
 const SCRIPT_AT: usize = 18;
 /// How many platform customers the script updates and then deletes.
 const SCRIPTED: usize = 6;
-/// The storm forced before a consumer's first request: shorter than the `Retry-After: 1`
-/// the client then waits, so its retry always passes and the storm refuses exactly one
-/// request; long enough that the request always arrives inside it.
-const STORM: Duration = Duration::from_millis(800);
 
 /// What a run varies.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +43,8 @@ pub struct Options {
     pub stale_reads: bool,
     /// Whether the naive consumer runs too.
     pub naive: bool,
+    /// Whether the careful consumer re-lists everything after settle (its rule 5).
+    pub relist: bool,
 }
 
 /// A finished run: settled, every consumer caught up with what settle delivered.
@@ -53,6 +54,12 @@ pub struct Run {
     pub scopes: Vec<Scope>,
     pub naive: Option<Naive>,
     pub careful: Careful,
+    /// The careful consumer's copy after settle and its last tick, before any re-list.
+    pub before_relist: crate::compare::Target,
+    /// The careful consumer's `last_read` then.
+    pub read_before_relist: std::collections::BTreeMap<ObjectKey, String>,
+    /// Whether it re-listed.
+    pub careful_relisted: bool,
     /// The simulated time the backfills ran at: the clock's start.
     pub start: SimTime,
     /// The platform customers updated with a failing event, then deleted.
@@ -174,10 +181,8 @@ pub async fn run(o: Options) -> Run {
     let mut careful = Careful::new(careful_hooks);
 
     if let Some(n) = &mut naive {
-        m.force_rate_limit(STORM);
         n.backfill(&client, &scopes).await;
     }
-    m.force_rate_limit(STORM);
     careful.backfill(&client, &scopes).await;
 
     let mut scripted = Vec::new();
@@ -187,13 +192,13 @@ pub async fn run(o: Options) -> Run {
         }
         m.step(TICK).await.expect("the clock steps");
         if let Some(n) = &mut naive {
-            n.tick(&client, &scopes, &platform).await;
+            n.tick(&client, &scopes, &platform, m.now()).await;
         }
         careful.tick(&client).await;
     }
     let silent = script_silent_lag(&m).await;
     if let Some(n) = &mut naive {
-        n.tick(&client, &scopes, &platform).await;
+        n.tick(&client, &scopes, &platform, m.now()).await;
     }
     careful.tick(&client).await;
 
@@ -204,25 +209,46 @@ pub async fn run(o: Options) -> Run {
         "settle gave deliveries up: the endpoints must be alive and accept a retry"
     );
     if let Some(n) = &mut naive {
-        n.tick(&client, &scopes, &platform).await;
+        n.tick(&client, &scopes, &platform, m.now()).await;
     }
     careful.tick(&client).await;
-    let storms = m
-        .fault_log()
-        .iter()
-        .filter(|r| r.kind == FaultKind::RateLimit)
-        .count();
-    assert_eq!(storms, 1 + usize::from(o.naive), "one 429 per storm");
+    let before_relist = careful.target.clone();
+    let read_before_relist = careful.last_read.clone();
+    if o.relist {
+        careful.relist(&client, &scopes).await;
+    }
+    rate_limit_last(&m, &client).await;
     Run {
         m,
         client,
         scopes,
         naive,
         careful,
+        before_relist,
+        read_before_relist,
+        careful_relisted: o.relist,
         start,
         scripted,
         silent,
     }
+}
+
+/// Forces a storm that never ends and sends one request into it: a 429 with
+/// `Retry-After: 1` and `Stripe-Should-Retry: true`, logged once. After it every request
+/// is refused, so it comes after the run's last request. (The client's wait on a 429 is
+/// shown by `hazards::the_client_waits_out_a_rate_limit`.)
+async fn rate_limit_last(m: &MockStripe, client: &Client) {
+    m.force_rate_limit(Duration::MAX);
+    let r = client.get_once("/v1/customers?limit=1", None).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(r.retry_after.as_deref(), Some("1"));
+    assert!(r.should_retry);
+    let storms = m
+        .fault_log()
+        .iter()
+        .filter(|r| r.kind == FaultKind::RateLimit)
+        .count();
+    assert_eq!(storms, 1, "one 429, the last request's");
 }
 
 /// The snapshot event the last write to `id` emitted of type `ty`.
