@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Receiver, get, get_with, json, mock, page_all};
+use common::{Receiver, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
     ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectKey, ObjectType,
     PayloadFormat, thin_event_types,
@@ -180,24 +180,6 @@ async fn embedded_lines_are_the_first_page_of_the_lines_sub_list() {
         )
         .await;
         assert_eq!(ids(&before["data"]), newest_first[8..11]);
-    }
-    assert_valid(&m);
-}
-
-/// A lines cursor must name a line of the same invoice (cursor confinement, as E.3).
-#[tokio::test]
-async fn a_child_list_cursor_from_another_parent_is_404() {
-    let m = mock(config()).await;
-    let (cus, p) = (customer(&m), price(&m, 100));
-    let first = invoice(&m, &cus, &p, 2, InvoiceOutcome::Paid);
-    let second = invoice(&m, &cus, &p, 2, InvoiceOutcome::Paid);
-    let other_line = &all_of(&first, ObjectType::InvoiceLineItem)[0];
-    let inv = one(&second, ObjectType::Invoice);
-    for param in ["starting_after", "ending_before"] {
-        let path = format!("/v1/invoices/{inv}/lines?{param}={other_line}");
-        let r = get(&m, &path).await;
-        assert_eq!(r.status(), 404, "{path}");
-        assert_eq!(json(r).await["error"]["code"], "resource_missing");
     }
     assert_valid(&m);
 }
@@ -491,8 +473,8 @@ async fn deleted_drafts_items_and_their_lines_are_404() {
 /// Invoice payments exist from dahlia (spec 5.3). At acacia no snapshot shows one: not its
 /// routes, nor an invoice's `payments`, nor `/v1/events` of an acacia account, nor a
 /// delivery to an acacia destination, nor the truth reads. The acacia invoice names its
-/// intent and charge instead. Thin events are unversioned, so the payment's thin twin is
-/// still listed and delivered.
+/// intent and charge instead. The mock lists and delivers thin events whatever the
+/// account's version (assumed), so the payment's thin twin still is.
 #[tokio::test]
 async fn invoice_payments_are_absent_at_acacia_everywhere() {
     let rx = Receiver::ok().await;
@@ -579,9 +561,9 @@ async fn invoice_payments_are_absent_at_acacia_everywhere() {
     assert!(delivered("/acacia").contains(&"invoice.paid".to_owned()));
     assert!(!delivered("/acacia").contains(&"invoice_payment.paid".to_owned()));
     assert!(delivered("/dahlia").contains(&"invoice_payment.paid".to_owned()));
-    // Thin events carry no object and are served alike at every version (T.7), so the
-    // payment's thin twin is listed and delivered even here; its related object is served
-    // from dahlia only.
+    // Thin events carry no object, and the mock lists and delivers them whatever the
+    // account's version (an assumed claim, not observed), so the payment's thin twin is
+    // listed and delivered even here; its related object is served from dahlia only.
     let thin = page_all(&m, "/v2/core/events").await;
     let twin = thin
         .iter()
@@ -612,4 +594,28 @@ async fn invoice_payments_are_absent_at_acacia_everywhere() {
             .all(|e| e.key.ty != ObjectType::InvoicePayment)
     );
     assert_valid(&m);
+}
+
+/// Voiding an invoice cancels its intent with `cancellation_reason: void_invoice` (A.11), as
+/// `payment_intent.canceled`'s `data.object` shows on every version's account.
+#[tokio::test]
+async fn payment_intent_canceled_by_a_void_shows_void_invoice() {
+    for v in ApiVersion::ALL {
+        let m = mock(Config::new(7, v)).await;
+        let (cus, p) = (customer(&m), price(&m, 500));
+        let created = invoice(&m, &cus, &p, 1, InvoiceOutcome::FailedThenVoid);
+        let pi = one(&created, ObjectType::PaymentIntent);
+        let events = page_all(&m, "/v1/events?type=payment_intent.canceled").await;
+        assert_eq!(events.len(), 1, "at {}", v.as_str());
+        let object = &events[0]["data"]["object"];
+        assert_eq!(object["id"], pi.as_str());
+        assert_eq!(object["status"], "canceled");
+        assert_eq!(object["cancellation_reason"], "void_invoice");
+        // An intent that was not canceled has none.
+        let paid = invoice(&m, &cus, &p, 1, InvoiceOutcome::Paid);
+        let paid_pi = one(&paid, ObjectType::PaymentIntent);
+        let body = ok_at(&m, &format!("/v1/payment_intents/{paid_pi}"), v).await;
+        assert_eq!(body["cancellation_reason"], Value::Null);
+        assert_valid(&m);
+    }
 }

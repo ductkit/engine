@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use common::{get, get_with, json, mock, page_all, send};
 use ductkit_stripe_mock::{
-    ApiVersion, ClockError, ClockMode, Config, Flow, MockError, MockStripe, Rates, SimTime,
+    ApiVersion, ClockError, ClockMode, Config, Flow, InvoiceOutcome, MockError, MockStripe,
+    ObjectType, Rates, SimTime, TruthState,
 };
 use ductkit_stripe_schema::validator::validate_response;
 use serde_json::Value;
@@ -727,6 +728,72 @@ async fn child_lists_naming_an_unknown_parent_are_404() {
             "{path}"
         );
         assert_eq!(error["param"], param, "{path}");
+    }
+    assert_valid(&m);
+}
+
+/// The lines of a new one-off invoice of `lines` lines (paid) for `customer`, in creation
+/// order.
+fn invoice_lines(m: &MockStripe, customer: &str, price: &str, lines: u32) -> Vec<String> {
+    let run = m
+        .run(
+            &m.platform(),
+            Flow::OneOffInvoice {
+                customer: customer.to_string(),
+                lines: (1..=lines).map(|q| (price.to_string(), q)).collect(),
+                outcome: Some(InvoiceOutcome::Paid),
+            },
+        )
+        .expect("invoice run");
+    run.created
+        .iter()
+        .filter(|k| k.ty == ObjectType::InvoiceLineItem)
+        .map(|k| k.id.clone())
+        .collect()
+}
+
+/// A sub-list cursor must name a child of the same parent (cursor confinement, as E.3): a
+/// line of another invoice is 404 on `/v1/invoices/{id}/lines`, either way.
+#[tokio::test]
+async fn a_child_list_cursor_from_another_parent_is_404() {
+    let m = mock(config()).await;
+    let customer = create_customer(&m, None);
+    let product = create_product(&m, "Hours");
+    let price = m
+        .run(
+            &m.platform(),
+            Flow::CreatePrice {
+                product,
+                unit_amount: 100,
+                currency: "usd".into(),
+                recurring: None,
+            },
+        )
+        .unwrap()
+        .created[0]
+        .id
+        .clone();
+    let other = invoice_lines(&m, &customer, &price, 2);
+    let own = invoice_lines(&m, &customer, &price, 2);
+    let invoice = m
+        .state(ApiVersion::Endive)
+        .into_iter()
+        .find_map(|(k, s)| match s {
+            TruthState::Live(x) if k.ty == ObjectType::InvoiceLineItem && k.id == own[0] => {
+                Some(x["invoice"].as_str().unwrap().to_string())
+            }
+            _ => None,
+        })
+        .unwrap();
+    // A cursor of the invoice's own works.
+    let path = format!("/v1/invoices/{invoice}/lines?starting_after={}", own[1]);
+    assert_eq!(get(&m, &path).await.status(), 200, "{path}");
+    for param in ["starting_after", "ending_before"] {
+        let path = format!("/v1/invoices/{invoice}/lines?{param}={}", other[0]);
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 404, "{path}");
+        let body = json(r).await;
+        assert_eq!(error_of(&body)["code"], "resource_missing", "{path}");
     }
     assert_valid(&m);
 }

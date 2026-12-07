@@ -479,6 +479,11 @@ pub fn claims() -> Vec<Claim> {
             Tag::Assumed("T.7 read the shape per version, not which events are listed"),
         ),
         claim(
+            "events.thin",
+            "thin events are listed on /v2/core/events and delivered to thin destinations whatever the account's API version, including events about a type that version lacks (v1.invoice_payment.paid on an acacia account)",
+            Tag::Assumed("not observed: T.7 records the per-version shapes only"),
+        ),
+        claim(
             "events.thin_list",
             "GET /v2/core/events lists every thin event with no filter needed; types and object_id filter; it pages by next_page_url",
             Tag::Calibrated("E.6"),

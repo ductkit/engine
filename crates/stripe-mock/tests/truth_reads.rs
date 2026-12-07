@@ -171,8 +171,9 @@ async fn page_all_at(m: &MockStripe, path: &str, v: ApiVersion) -> Vec<Value> {
 }
 
 /// Line items have no retrieve: each is compared with its entry in its invoice's lines
-/// sub-list, and a deleted one's invoice is deleted too, so its sub-list is 404. Invoice
-/// payments exist from dahlia: acacia's state has none.
+/// sub-list. A deleted one is absent from its invoice's sub-list, or the sub-list is 404 if
+/// the invoice is deleted too, as the invoice's own state says. Invoice payments exist from
+/// dahlia: acacia's state has none.
 #[tokio::test]
 async fn state_equals_the_api_for_every_object() {
     let m = mock(busy_config()).await;
@@ -217,8 +218,27 @@ async fn state_equals_the_api_for_every_object() {
                     }
                     TruthState::Deleted => {
                         deleted += 1;
+                        // A deleted draft takes its lines along; a draft that lost an item
+                        // keeps the others. The invoice's own state says which.
+                        let invoice_key = ObjectKey {
+                            ty: ObjectType::Invoice,
+                            id: invoice.clone(),
+                            ..key.clone()
+                        };
                         let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
-                        assert_eq!(r.status(), 404, "{path} of a deleted line's invoice");
+                        match &state[&invoice_key] {
+                            TruthState::Deleted => {
+                                assert_eq!(r.status(), 404, "{path} of a deleted invoice");
+                            }
+                            TruthState::Live(_) => {
+                                assert_eq!(r.status(), 200, "{path}");
+                                let listed = page_all_at(&m, &path, v).await;
+                                assert!(
+                                    listed.iter().all(|l| l["id"] != key.id.as_str()),
+                                    "deleted {key:?} still listed in {path}"
+                                );
+                            }
+                        }
                     }
                 }
                 continue;
