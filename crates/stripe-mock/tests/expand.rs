@@ -251,8 +251,8 @@ async fn expanding_a_charge_balance_transaction_is_400() {
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
-/// The arrays of references the mock always leaves empty or null (discounts, an invoice's
-/// account_tax_ids) expand as no-ops (calibration T.12), on retrieve and on lists.
+/// The arrays of references the mock always leaves empty or null (discounts, an invoice
+/// item's included, and an invoice's account_tax_ids) expand as no-ops (calibration T.12), on retrieve and on lists.
 #[tokio::test]
 async fn expanding_an_always_empty_reference_array_is_a_no_op() {
     use ductkit_stripe_mock::{Interval, ObjectType, Recurring};
@@ -292,6 +292,28 @@ async fn expanding_an_always_empty_reference_array_is_a_no_op() {
         },
         ObjectType::Customer,
     );
+    let one_time = first(
+        Flow::CreatePrice {
+            product: first(
+                Flow::CreateProduct {
+                    name: "Setup".into(),
+                },
+                ObjectType::Product,
+            ),
+            unit_amount: 500,
+            currency: "usd".into(),
+            recurring: None,
+        },
+        ObjectType::Price,
+    );
+    let item = first(
+        Flow::CreateInvoiceItem {
+            customer: customer.clone(),
+            price: one_time,
+            quantity: 1,
+        },
+        ObjectType::InvoiceItem,
+    );
     let sub = first(
         Flow::StartSubscription {
             customer,
@@ -312,6 +334,8 @@ async fn expanding_an_always_empty_reference_array_is_a_no_op() {
         "/v1/subscriptions?expand[]=data.discounts".to_string(),
         format!("/v1/subscription_items?subscription={sub}&expand[]=data.discounts"),
         format!("/v1/invoices/{invoice}/lines?expand[]=data.discounts"),
+        format!("/v1/invoiceitems/{item}?expand[]=discounts"),
+        "/v1/invoiceitems?expand[]=data.discounts".to_string(),
     ] {
         let r = get(&m, &path).await;
         assert_eq!(r.status(), 200, "{path}");
