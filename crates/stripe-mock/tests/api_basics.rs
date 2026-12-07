@@ -1099,6 +1099,15 @@ async fn repeated_list_parameters_and_an_empty_email() {
     assert_eq!(ids(&body), Vec::<String>::new());
     let body = json(get(&m, "/v1/customers?created[gt]=0&created[gt]=99999999999").await).await;
     assert_eq!(ids(&body), Vec::<String>::new());
+    // The smaller upper bound first: under "the last value wins" this would list both.
+    let body = json(get(&m, "/v1/customers?created[lt]=1&created[lt]=99999999999").await).await;
+    assert_eq!(ids(&body), Vec::<String>::new());
+    let body = json(get(&m, "/v1/customers?created[lt]=99999999999").await).await;
+    assert_eq!(
+        ids(&body),
+        vec![b.clone(), a.clone()],
+        "the larger bound alone"
+    );
     // `/v1/events` too: a bare `created=` after a larger lower bound does not lower it.
     let b_created = json(get(&m, &format!("/v1/customers/{b}")).await).await["created"]
         .as_i64()
