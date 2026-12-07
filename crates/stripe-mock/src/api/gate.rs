@@ -13,7 +13,8 @@
 //!    acacia spec lists no `/v2/` path;
 //! 6. the transport faults (`faults/transport.rs`): a forced storm, the rate-limit bucket,
 //!    a drawn error, latency; each may answer an error or drop the connection instead;
-//! 7. the handler.
+//! 7. the handler, with the request's `Ticket` and `RequestId` in its extensions; an object
+//!    handler's view may be stale, and a cursor list may write first (`faults::reading`).
 //!
 //! Every error of a `/v2/` path, from the gate, a fault, the fallback or a handler, leaves
 //! in the v2 envelope (`error.rs`). A fault's error never reaches payload validation, which
@@ -42,6 +43,11 @@ pub(crate) struct RenderedAt(
     #[cfg_attr(not(feature = "validate-payloads"), allow(dead_code))] pub(crate) ApiVersion,
 );
 
+/// The `Request-Id` the response will carry, in the request's extensions from the gate on,
+/// with its `Ticket`: what a handler's fault names in the fault log.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestId(pub(crate) String);
+
 /// What the gate resolved for a request, for its handler.
 #[derive(Clone, Debug)]
 pub(crate) struct Served {
@@ -69,8 +75,10 @@ pub(crate) async fn gate(
                 Verdict::Pass => {
                     let version = served.version;
                     req.extensions_mut().insert(served);
-                    // A fault inside a handler draws by the same ticket.
+                    // A fault inside a handler draws by the same ticket, and logs the
+                    // response's `Request-Id`.
                     req.extensions_mut().insert(ticket);
+                    req.extensions_mut().insert(RequestId(request_id.clone()));
                     let path = req.uri().path().to_string();
                     let response = next.run(req).await;
                     validate(&shared, version, &path, response).await

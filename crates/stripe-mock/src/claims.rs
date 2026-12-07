@@ -653,6 +653,118 @@ fn fault_claims() -> Vec<Claim> {
             Tag::Assumed("the mock's own rule (spec 13.1)"),
         ),
     ]
+    .into_iter()
+    .chain(consistency_claims())
+    .collect()
+}
+
+/// The claims of stale reads and pagination writes (spec 10).
+fn consistency_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "faults.stale_read",
+            "a read can return an older state than one already written: with the configured \
+             probability, drawn per request by its ordinal, the request reads the truth as of \
+             the last seq at or before now minus a lag uniform in 1 ms to max_lag of \
+             simulated time",
+            Tag::Assumed(
+                "H.6 saw no stale read in 25 write-then-read pairs; the mock's fault, off by default",
+            ),
+        ),
+        claim(
+            "faults.stale_read",
+            "a stale response reads one seq throughout: the object, its embedded lists, \
+             expansions of any type, list membership, has_more, sub-lists, filters and \
+             total_count; rendering by version is unchanged",
+            Tag::Assumed("spec 9.1's one view per response; Stripe's replicas are not observed"),
+        ),
+        claim(
+            "faults.stale_read",
+            "a stale view can hide an object created inside the lag (its retrieve is 404 \
+             resource_missing) and show one deleted inside it as live; a cursor naming an \
+             object the stale view does not have is 404 resource_missing, as an unknown one",
+            Tag::Assumed("follows from reading an older seq; not observed (H.6)"),
+        ),
+        claim(
+            "faults.stale_read",
+            "every object read can be stale, GET /v1/account and the accounts endpoints \
+             included; the events APIs and the webhook destination views never are",
+            Tag::Assumed("spec 10's rule; not observed (H.6)"),
+        ),
+        claim(
+            "faults.stale_read",
+            "the scope is judged on the current world, never a stale one: a disconnected \
+             account is account_invalid whatever the lag, and a stale view never shows \
+             another scope's objects",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.stale_read",
+            "an account connected inside the lag window is not there yet: GET /v1/account in \
+             its scope and the platform's GET /v1/accounts/{id} are 403 account_invalid, and \
+             its scope lists nothing; an account disconnected inside the window still \
+             retrieves and lists from the platform",
+            Tag::Assumed(
+                "follows from reading an older seq; Stripe's behaviour right after a connect is not observed",
+            ),
+        ),
+        claim(
+            "faults.stale_read",
+            "a lag reaching before the first truth entry reads the empty world of the start; \
+             the platform's own account is fixed and the same stale or not",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.stale_read",
+            "each stale read is in the fault log with the request's Request-Id, the lag and \
+             the seq it read as of",
+            Tag::Assumed("the mock's own fault log (spec 10)"),
+        ),
+        claim(
+            "faults.pagination_write",
+            "objects of the listed type can be created, changed or deleted while a client \
+             pages: with the configured probability, drawn per request by its ordinal, a \
+             list request carrying starting_after or ending_before first runs one flow of the \
+             listed type in its scope; a first page never does",
+            Tag::Assumed(
+                "H.5 saw no duplicate or missed customer in 10 passes during a burst; the mock's fault, off by default",
+            ),
+        ),
+        claim(
+            "faults.pagination_write",
+            "the listed type of a sub-list of children is the parent (an invoice's lines: \
+             invoice), of a sub-list selected by a filter the type itself (a customer's \
+             payment methods, a charge's refunds); a type with no flow (accounts, invoice \
+             payments) writes and records nothing",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.pagination_write",
+            "the write runs before the page and before any stale view of the same request, \
+             under the same world lock; a stale view (lag at least 1 ms) then predates it",
+            Tag::Assumed("the mock's own rule"),
+        ),
+        claim(
+            "faults.pagination_write",
+            "the events APIs and the webhook destination views never run a pagination write, \
+             cursors included",
+            Tag::Assumed("spec 10 names lists of a listed type; the mock's own rule for the rest"),
+        ),
+        claim(
+            "faults.pagination_write",
+            "a pagination write is an ordinary flow: it emits its events, queues its tasks \
+             and is delivered to webhook destinations; the same seed and request sequence \
+             make the same writes",
+            Tag::Assumed("the mock's own rule (spec 10, 12.2)"),
+        ),
+        claim(
+            "faults.pagination_write",
+            "each pagination write is in the fault log with the request's Request-Id and the \
+             flow and run it ran",
+            Tag::Assumed("the mock's own fault log (spec 10)"),
+        ),
+    ]
 }
 
 /// The claims of Connect scopes (spec 5.2, 9.2).

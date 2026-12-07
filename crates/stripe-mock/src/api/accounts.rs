@@ -8,6 +8,11 @@
 //! - `/v1/accounts/{id}` (platform only; `scope.rs` refuses it in a connected scope): a
 //!   connected account; the platform's own ID, the platform's account (assumed). An
 //!   unknown or disconnected account is 403 `account_invalid` (I.5, G.7), not 404.
+//!
+//! Both read the platform's view through `faults::reading`, so they may be stale: an account
+//! connected inside the lag window is not there yet (`account_invalid`, on `/v1/account` in
+//! its own scope too), and one disconnected inside it is still there. The platform's own
+//! account is fixed, the same stale or not.
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -20,6 +25,7 @@ use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::Served;
 use crate::api::list::decode;
+use crate::faults::{RequestFaults, reading};
 use crate::handle::Shared;
 
 /// `expand[]` is the only parameter, and an account has no expandable field the mock
@@ -33,35 +39,42 @@ fn no_parameters(query: Option<&str>) -> Result<ExpandTree, ApiError> {
 }
 
 /// `GET /v1/account`.
-pub(crate) fn own(shared: &Shared, served: Served, query: Option<&str>) -> Response {
+pub(crate) fn own(
+    shared: &Shared,
+    served: Served,
+    request: &RequestFaults,
+    query: Option<&str>,
+) -> Response {
     let tree = match no_parameters(query) {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
     let body = {
-        let sim = shared.lock();
-        let world = &sim.world;
-        served.scope.resolve(world).and_then(|scope| {
-            let view = world.view(world.platform().clone(), served.version, world.truth_len());
-            account(&view, scope.as_str(), &tree)
+        let mut sim = shared.lock();
+        reading(shared, &mut sim.world, &served, request, None).and_then(|read| {
+            let view = read.view_of(read.world.platform().clone());
+            account(&view, read.scope.as_str(), &tree)
         })
     };
     respond(body)
 }
 
 /// `GET /v1/accounts/{id}`, in the platform's scope.
-pub(crate) fn retrieve(shared: &Shared, served: Served, id: &str, query: Option<&str>) -> Response {
+pub(crate) fn retrieve(
+    shared: &Shared,
+    served: Served,
+    request: &RequestFaults,
+    id: &str,
+    query: Option<&str>,
+) -> Response {
     let tree = match no_parameters(query) {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
     let body = {
-        let sim = shared.lock();
-        let world = &sim.world;
-        served.scope.resolve(world).and_then(|scope| {
-            let view = world.view(scope, served.version, world.truth_len());
-            account(&view, id, &tree)
-        })
+        let mut sim = shared.lock();
+        reading(shared, &mut sim.world, &served, request, None)
+            .and_then(|read| account(&read.view(), id, &tree))
     };
     respond(body)
 }

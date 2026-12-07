@@ -25,9 +25,13 @@
 //!   order: a stamp older than the last record's is raised to it.
 //!
 //! The faults themselves: `transport.rs` (rate limits, 500 and 503, timeouts, resets,
-//! latency), called by the gate after its checks.
+//! latency), called by the gate after its checks; `pagination_write.rs` and `stale_read.rs`,
+//! called by the object handlers through `reading`, which gives a handler the view its
+//! request reads.
 
 mod log;
+pub(crate) mod pagination_write;
+pub(crate) mod stale_read;
 pub(crate) mod transport;
 
 pub use log::{FaultKind, FaultRecord};
@@ -36,11 +40,17 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ductkit_stripe_world::{AccountId, Distribution, RngStreams, SimRng, SimTime};
+use ductkit_stripe_schema::ApiVersion;
+use ductkit_stripe_world::{
+    AccountId, Distribution, ObjectType, RngStreams, SimRng, SimTime, View, World,
+};
 use serde::Deserialize;
 
 use crate::MockError;
+use crate::api::error::ApiError;
+use crate::api::gate::Served;
 use crate::faults::log::FaultLog;
+use crate::handle::Shared;
 
 /// Every fault's settings (spec 12.3). In TOML the API faults sit in the `[api]` block, next
 /// to `keys`; the events and webhook blocks arrive with their faults.
@@ -54,6 +64,10 @@ pub struct FaultsConfig {
 /// The longest real-time wait a fault may add: the cap of `api.latency` and the most
 /// `api.timeout_hold`. A fault exists to test a consumer's handling, not to hang it.
 pub const MAX_FAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// The most `api.stale_read.max_lag`, in simulated time. A stale read models a lagging
+/// replica, seconds behind; `settle` waits out the largest lag, so the bound keeps it short.
+pub const MAX_STALE_LAG: Duration = Duration::from_secs(3600);
 
 /// The faults of the REST API.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,9 +83,11 @@ pub struct ApiFaults {
     /// How long a timed-out request holds its connection before dropping it, in real time;
     /// longer than 0 and at most `MAX_FAULT_WAIT`.
     pub timeout_hold: Duration,
-    /// Not built yet: stale reads arrive in task 23. Must stay at its default.
+    /// Stale reads (`stale_read.rs`): a request's objects read from an older truth `seq`.
     pub stale_read: StaleRead,
-    /// Not built yet: pagination writes arrive in task 23. Must stay 0.
+    /// The probability that a list request with a cursor runs one flow of the listed type
+    /// before its page (`pagination_write.rs`); in 0..=1. TOML:
+    /// `[api.pagination_writes] probability`.
     pub pagination_writes: f64,
 }
 
@@ -115,10 +131,14 @@ pub struct ApiErrors {
     pub reset: f64,
 }
 
-/// Stale reads (spec 10): built by task 23.
+/// Stale reads (spec 10): with `probability`, drawn per request, the request reads the
+/// world as it was `lag` ago in simulated time, `lag` uniform in whole milliseconds from 1 ms
+/// to `max_lag`. Unlike `latency`, `max_lag` is simulated time: it delays nothing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StaleRead {
+    /// In 0..=1.
     pub probability: f64,
+    /// At least 1 ms when `probability` is above 0; at most `MAX_STALE_LAG`.
     pub max_lag: Duration,
 }
 
@@ -207,20 +227,103 @@ impl FaultsConfig {
                 ),
             );
         }
-        if *stale_read != StaleRead::default() {
+        let StaleRead {
+            probability,
+            max_lag,
+        } = *stale_read;
+        if !(0.0..=1.0).contains(&probability) {
             return fail(
-                "api.stale_read",
-                "stale reads are not built yet; leave the default".to_string(),
+                "api.stale_read.probability",
+                format!("must be between 0 and 1, got {probability}"),
             );
         }
-        if *pagination_writes != 0.0 {
+        if probability > 0.0 && max_lag < Duration::from_millis(1) {
             return fail(
-                "api.pagination_writes",
-                "pagination writes are not built yet; leave 0".to_string(),
+                "api.stale_read.max_lag",
+                format!("must be at least 1ms when the probability is above 0, got {max_lag:?}"),
+            );
+        }
+        if max_lag > MAX_STALE_LAG {
+            return fail(
+                "api.stale_read.max_lag",
+                format!("must be at most {MAX_STALE_LAG:?}, got {max_lag:?}"),
+            );
+        }
+        if !(0.0..=1.0).contains(pagination_writes) {
+            return fail(
+                "api.pagination_writes.probability",
+                format!("must be between 0 and 1, got {pagination_writes}"),
             );
         }
         Ok(())
     }
+}
+
+/// A handler's request as its faults see it: its ticket, and the `Request-Id` its response
+/// carries, which names the request in the fault log.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestFaults {
+    pub(crate) ticket: Ticket,
+    pub(crate) request_id: String,
+}
+
+/// What an object handler reads (spec 9.1): one view's world, scope, version and truth
+/// `seq`, so a whole response (the object, its embedded lists, expansions, list membership,
+/// cursors, filters) reads one point of the truth.
+pub(crate) struct Reading<'w> {
+    pub(crate) world: &'w World,
+    /// The request's scope, judged under the lock the handler reads with.
+    pub(crate) scope: AccountId,
+    pub(crate) version: ApiVersion,
+    /// The truth `seq` the response reads: the latest, or an older one when a stale read
+    /// fired.
+    pub(crate) as_of: u64,
+}
+
+impl<'w> Reading<'w> {
+    /// The view of the request's scope.
+    pub(crate) fn view(&self) -> View<'w> {
+        self.view_of(self.scope.clone())
+    }
+
+    /// The view of `scope` at the same version and `seq`: the platform's, for an account
+    /// object (accounts live in the platform's scope).
+    pub(crate) fn view_of(&self, scope: AccountId) -> View<'w> {
+        self.world.view(scope, self.version, self.as_of)
+    }
+}
+
+/// The view an object request reads, in `world` as its handler holds it under its one lock:
+///
+/// 1. the scope, judged again (`Scope::resolve`): a scope disconnected since the gate is
+///    `account_invalid`, and no fault fires;
+/// 2. with `listed` (a list request carrying a cursor, and the type its write is of), a
+///    pagination write, if drawn (`pagination_write.rs`);
+/// 3. the `seq` to read: the latest, or, if a stale read is drawn, an older one
+///    (`stale_read.rs`).
+///
+/// So on one request the write comes first and the stale view is taken after it; a lag of
+/// at least 1 ms puts the view before the write, which ran at the current time. Never called
+/// by the events APIs or the destination views, which are never stale and never write.
+pub(crate) fn reading<'w>(
+    shared: &Shared,
+    world: &'w mut World,
+    served: &Served,
+    request: &RequestFaults,
+    listed: Option<ObjectType>,
+) -> Result<Reading<'w>, ApiError> {
+    let scope = served.scope.resolve(world)?;
+    if let Some(ty) = listed {
+        pagination_write::apply(shared, world, &scope, ty, request);
+    }
+    let world: &'w World = world;
+    let as_of = stale_read::as_of(&shared.faults, world, request);
+    Ok(Reading {
+        world,
+        scope,
+        version: served.version,
+        as_of,
+    })
 }
 
 /// The fault state the handle and the server share: its own locks, never the world's, so a

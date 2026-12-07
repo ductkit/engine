@@ -7,7 +7,7 @@ pub(crate) mod error;
 mod events_v1;
 mod events_v2;
 mod expand;
-mod gate;
+pub(crate) mod gate;
 mod list;
 mod resources;
 mod scope;
@@ -23,7 +23,8 @@ use axum::routing::get;
 use ductkit_stripe_world::{ObjectType, REGISTRY};
 
 use crate::api::error::ApiError;
-use crate::api::gate::Served;
+use crate::api::gate::{RequestId, Served};
+use crate::faults::{RequestFaults, Ticket};
 use crate::handle::Shared;
 
 #[cfg(feature = "validate-payloads")]
@@ -92,8 +93,11 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             get(
                 |State(s): State<Arc<Shared>>,
                  Extension(served): Extension<Served>,
+                 Extension(ticket): Extension<Ticket>,
+                 Extension(RequestId(request_id)): Extension<RequestId>,
                  RawQuery(q): RawQuery| async move {
-                    accounts::own(&s, served, q.as_deref())
+                    let request = RequestFaults { ticket, request_id };
+                    accounts::own(&s, served, &request, q.as_deref())
                 },
             ),
         )
@@ -146,14 +150,19 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                 get(
                     move |State(s): State<Arc<Shared>>,
                           Extension(served): Extension<Served>,
+                          Extension(ticket): Extension<Ticket>,
+                          Extension(RequestId(request_id)): Extension<RequestId>,
                           id: Result<Path<String>, PathRejection>,
                           RawQuery(q): RawQuery| async move {
+                        let request = RequestFaults { ticket, request_id };
                         match id {
                             // An unknown or disconnected account is `account_invalid`.
                             Ok(Path(id)) if d.ty == ObjectType::Account => {
-                                accounts::retrieve(&s, served, &id, q.as_deref())
+                                accounts::retrieve(&s, served, &request, &id, q.as_deref())
                             }
-                            Ok(Path(id)) => resources::retrieve(&s, d, served, &id, q.as_deref()),
+                            Ok(Path(id)) => {
+                                resources::retrieve(&s, d, served, &request, &id, q.as_deref())
+                            }
                             Err(_) => ApiError::invalid_path().into_response(),
                         }
                     },
@@ -167,8 +176,11 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                 get(
                     move |State(s): State<Arc<Shared>>,
                           Extension(served): Extension<Served>,
+                          Extension(ticket): Extension<Ticket>,
+                          Extension(RequestId(request_id)): Extension<RequestId>,
                           RawQuery(q): RawQuery| async move {
-                        resources::list(&s, d, served, path, q.as_deref())
+                        let request = RequestFaults { ticket, request_id };
+                        resources::list(&s, d, served, &request, path, q.as_deref())
                     },
                 ),
             );
@@ -179,15 +191,19 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                 get(
                     move |State(s): State<Arc<Shared>>,
                           Extension(served): Extension<Served>,
+                          Extension(ticket): Extension<Ticket>,
+                          Extension(RequestId(request_id)): Extension<RequestId>,
                           id: Result<Path<String>, PathRejection>,
                           uri: axum::http::Uri,
                           RawQuery(q): RawQuery| async move {
+                        let request = RequestFaults { ticket, request_id };
                         match id {
                             Ok(Path(id)) => resources::sublist(
                                 &s,
                                 d,
                                 sub,
                                 served,
+                                &request,
                                 &id,
                                 uri.path(),
                                 q.as_deref(),
@@ -251,20 +267,24 @@ mod tests {
             .find_map(|d| d.sublists.first().map(|s| (*d, s)))
             .expect("a type has a sub-list");
         let calls = |s: &Shared| -> Vec<(&str, Response)> {
+            let r = RequestFaults {
+                ticket: s.faults.ticket(v1.scope.key()),
+                request_id: "req_test".to_string(),
+            };
             vec![
                 (
                     "list",
-                    resources::list(s, customers, v1.clone(), "/v1/customers", None),
+                    resources::list(s, customers, v1.clone(), &r, "/v1/customers", None),
                 ),
                 (
                     "retrieve",
-                    resources::retrieve(s, customers, v1.clone(), "cus_x", None),
+                    resources::retrieve(s, customers, v1.clone(), &r, "cus_x", None),
                 ),
                 (
                     "sublist",
-                    resources::sublist(s, owner, sub, v1.clone(), "x", sub.path, None),
+                    resources::sublist(s, owner, sub, v1.clone(), &r, "x", sub.path, None),
                 ),
-                ("account", accounts::own(s, v1.clone(), None)),
+                ("account", accounts::own(s, v1.clone(), &r, None)),
                 ("events v1", events_v1::list(s, &v1.scope, None)),
                 ("event v1", events_v1::retrieve(s, &v1.scope, "evt_x", None)),
                 ("events v2", events_v2::list(s, v2.version, &v2.scope, None)),

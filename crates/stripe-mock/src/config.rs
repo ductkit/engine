@@ -15,7 +15,7 @@ use serde_path_to_error::Segment;
 
 use crate::MockError;
 use crate::events::thin_event_types;
-use crate::faults::{ApiErrors, ApiFaults, FaultsConfig, RateLimit};
+use crate::faults::{ApiErrors, ApiFaults, FaultsConfig, RateLimit, StaleRead};
 
 /// The largest `clock.speed`: simulated seconds per real second.
 pub const MAX_SPEED: f64 = 1_000_000.0;
@@ -113,7 +113,7 @@ impl Default for PayloadsConfig {
 }
 
 /// The `[api]` block: the keys, and the API faults, whose keys sit in the same block in TOML
-/// (`latency`, `rate_limit`, `errors`, `timeout_hold`).
+/// (`latency`, `rate_limit`, `errors`, `timeout_hold`, `stale_read`, `pagination_writes`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(from = "ApiToml")]
 pub struct ApiConfig {
@@ -132,8 +132,8 @@ impl Default for ApiConfig {
     }
 }
 
-/// The `[api]` block as TOML spells it: flat. Stale reads and pagination writes are not
-/// keys yet: they arrive with their behaviour.
+/// The `[api]` block as TOML spells it: flat, with `stale_read { probability, max_lag }` and
+/// `pagination_writes { probability }` as tables (spec 12.3).
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ApiToml {
@@ -143,6 +143,45 @@ struct ApiToml {
     errors: ApiErrors,
     #[serde(deserialize_with = "duration")]
     timeout_hold: Duration,
+    stale_read: StaleReadToml,
+    pagination_writes: PaginationWritesToml,
+}
+
+/// `[api.stale_read]`: `max_lag` a duration string such as `"2s"`.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StaleReadToml {
+    probability: f64,
+    #[serde(deserialize_with = "duration")]
+    max_lag: Duration,
+}
+
+impl Default for StaleReadToml {
+    fn default() -> StaleReadToml {
+        let StaleRead {
+            probability,
+            max_lag,
+        } = ApiFaults::default().stale_read;
+        StaleReadToml {
+            probability,
+            max_lag,
+        }
+    }
+}
+
+/// `[api.pagination_writes]`.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PaginationWritesToml {
+    probability: f64,
+}
+
+impl Default for PaginationWritesToml {
+    fn default() -> PaginationWritesToml {
+        PaginationWritesToml {
+            probability: ApiFaults::default().pagination_writes,
+        }
+    }
 }
 
 impl Default for ApiToml {
@@ -154,6 +193,8 @@ impl Default for ApiToml {
             rate_limit: faults.rate_limit,
             errors: faults.errors,
             timeout_hold: faults.timeout_hold,
+            stale_read: StaleReadToml::default(),
+            pagination_writes: PaginationWritesToml::default(),
         }
     }
 }
@@ -167,7 +208,11 @@ impl From<ApiToml> for ApiConfig {
                 rate_limit: t.rate_limit,
                 errors: t.errors,
                 timeout_hold: t.timeout_hold,
-                ..ApiFaults::default()
+                stale_read: StaleRead {
+                    probability: t.stale_read.probability,
+                    max_lag: t.stale_read.max_lag,
+                },
+                pagination_writes: t.pagination_writes.probability,
             },
         }
     }

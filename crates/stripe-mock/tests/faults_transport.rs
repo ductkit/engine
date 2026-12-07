@@ -534,7 +534,7 @@ fn key_of(r: Result<(), MockError>) -> String {
 #[tokio::test]
 async fn fault_settings_are_validated() {
     type Edit = fn(&mut ApiFaults);
-    let cases: [(Edit, &str); 16] = [
+    let cases: [(Edit, &str); 14] = [
         (
             |f| f.latency = Some(Distribution::Fixed { ms: u64::MAX }),
             "api.latency",
@@ -601,8 +601,6 @@ async fn fault_settings_are_validated() {
             "api.rate_limit.burst",
         ),
         (|f| f.timeout_hold = Duration::ZERO, "api.timeout_hold"),
-        (|f| f.stale_read.probability = 0.5, "api.stale_read"),
-        (|f| f.pagination_writes = 0.1, "api.pagination_writes"),
         (|f| f.errors.p500 = f64::NAN, "api.errors.p500"),
     ];
     let m = mock(config()).await;
@@ -684,11 +682,5 @@ reset = 0.02
     assert_eq!(
         key("[api.rate_limit]\nrequests_per_second = 1.0\n"),
         "api.rate_limit.burst"
-    );
-    // Stale reads and pagination writes are not keys until they are built.
-    assert_eq!(key("[api]\nstale_read = 0.1\n"), "api.stale_read");
-    assert_eq!(
-        key("[api]\npagination_writes = 0.1\n"),
-        "api.pagination_writes"
     );
 }
