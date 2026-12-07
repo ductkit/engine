@@ -44,10 +44,10 @@ const SUBSCRIPTION_PROBABILITY: f64 = 0.3;
 const TIME_TO_PAY: std::ops::RangeInclusive<u64> = 60..=1800;
 
 /// A card attached to the customer: in payment mode only with the switch off (as
-/// `one_off_payment`); in subscription mode when the customer has none (as
-/// `start_subscription`).
+/// `one_off_payment`); in subscription mode when the customer has no attached card yet
+/// (the subscription start pays with the customer's attached card, attaching one first).
 const ATTACHED: Ev = Ev::Opt("payment_method.attached");
-/// The subscription start's optional currency set (see `subscriptions::START_SUBSCRIPTION`).
+/// The customer's currency, set by the first invoice it has (see `invoices::draft_invoice_as`).
 const CURRENCY_SET: Ev = Ev::Opt("customer.updated");
 
 /// B.12, A.15: opening a session sends no event and creates no payment intent.
@@ -65,8 +65,9 @@ pub(crate) static CHECKOUT: FlowDecl = FlowDecl {
 
 /// Queued by `checkout`, 1 to 30 minutes after it opened. Payment mode is two steps, as
 /// `one_off_payment` is (A.13, L.1), so that `payment_intent.created` shows the intent
-/// `requires_payment_method`; A.15's row records the events' order, not that status.
-/// Subscription mode is one step, as the subscription start is.
+/// `requires_payment_method`, as the A.15 log saw it. Subscription mode is one step, the
+/// subscription start's writes, its events declared in the order the A.15 log saw them
+/// (a step's events are sorted into its declared order, whatever the write order).
 pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
     name: "complete_checkout",
     steps: &[
@@ -74,14 +75,9 @@ pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
             name: "pay (intent created)",
             origin: Origin::Time,
             request: Request::Own,
+            // `payment_method.attached` only with silent changes off (see the claims).
             events: &[ATTACHED, Ev::One("payment_intent.created")],
-            tag: Tag::Assumed(
-                "two steps of one payment, as one_off_payment's (A.13, L.1), so that \
-                 payment_intent.created shows the intent requires_payment_method: A.15's row \
-                 records payment_intent.created first, not the intent's status; \
-                 payment_method.attached happens only with silent changes off (see the \
-                 switch-off claim), where A.15 saw no card attached",
-            ),
+            tag: Tag::Calibrated("A.15"),
             otherwise: &[],
         },
         StepDecl {
@@ -101,30 +97,20 @@ pub(crate) static COMPLETE_CHECKOUT: FlowDecl = FlowDecl {
             origin: Origin::Time,
             request: Request::Own,
             events: &[
-                ATTACHED,
                 Ev::One("payment_intent.created"),
                 Ev::One("charge.succeeded"),
+                ATTACHED,
                 Ev::One("payment_intent.succeeded"),
                 CURRENCY_SET,
                 Ev::One("invoice.created"),
                 Ev::One("invoice.finalized"),
-                Ev::One("invoice_payment.paid"),
                 Ev::One("invoice.paid"),
                 Ev::One("invoice.payment_succeeded"),
                 Ev::One("customer.subscription.created"),
                 Ev::One("checkout.session.completed"),
+                Ev::One("invoice_payment.paid"),
             ],
-            tag: Tag::Assumed(
-                "the subscription start's order (A.4), then checkout.session.completed. \
-                 A.15 recorded payment_intent.created, charge.succeeded, \
-                 payment_method.attached, payment_intent.succeeded, invoice.created, \
-                 invoice.finalized, invoice.paid, invoice.payment_succeeded, \
-                 customer.subscription.created, checkout.session.completed, and \
-                 invoice_payment.paid about 20 s later. The mock differs: \
-                 payment_method.attached comes first, customer.updated (the currency set, \
-                 which A.15 did not see) may come before invoice.created, and \
-                 invoice_payment.paid comes in the same step, before invoice.paid",
-            ),
+            tag: Tag::Calibrated("A.15"),
             otherwise: &[],
         },
         StepDecl {
@@ -155,34 +141,72 @@ pub(crate) static EXPIRE_CHECKOUT: FlowDecl = FlowDecl {
     }],
 };
 
-/// The claims of these flows beyond their steps' event orders.
+/// The claims of these flows beyond their steps' event orders. "The A.15 log" is
+/// `docs/stripe-mock-calibration-log.md`'s A.15 entries.
 pub(crate) fn claims() -> Vec<Claim> {
     vec![
         Claim {
             area: "checkout",
-            what: "opening a session sends no event and creates no payment intent; \
-                   expires_at is 24 hours after created",
+            what: "opening a session sends no event and creates no payment intent \
+                   (payment_intent null while open); expires_at is 24 hours after created",
             tag: Tag::Calibrated("A.15, B.12"),
         },
         Claim {
             area: "checkout",
             what: "an open session has status open, payment_status unpaid and its hosted \
                    page's url",
-            tag: Tag::Assumed("A.15's row does not record an open session's fields"),
+            tag: Tag::Assumed("the A.15 log does not record an open session's fields"),
         },
         Claim {
             area: "checkout",
-            what: "payment mode emits payment_intent.created, charge.succeeded, \
-                   payment_intent.succeeded, checkout.session.completed, in that order, and \
-                   does not attach the card to the customer",
+            what: "in payment mode payment_intent.created shows the intent \
+                   requires_payment_method; charge.updated follows about 3 s after \
+                   checkout.session.completed; the card is not attached to the customer and \
+                   there is no invoice",
             tag: Tag::Calibrated("A.15"),
         },
         Claim {
             area: "checkout",
-            what: "subscription mode emits checkout.session.completed last; by then \
-                   customer.subscription.created shows the subscription active and the \
-                   invoice events show the invoice paid",
+            what: "payment mode is modelled as two steps, the intent's creation and the \
+                   payment, as one_off_payment is",
+            tag: Tag::Assumed(
+                "a modelling device (A.13, L.1) for the status the A.15 log saw; the log \
+                 does not say how many requests Checkout made",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "in subscription mode the invoice events already show the invoice paid and \
+                   customer.subscription.created shows the subscription active; the card is \
+                   attached and becomes the subscription's default_payment_method; the \
+                   customer's own default is unchanged",
             tag: Tag::Calibrated("A.15"),
+        },
+        Claim {
+            area: "checkout",
+            what: "in subscription mode invoice_payment.paid is sent in the completing step, \
+                   after checkout.session.completed",
+            tag: Tag::Assumed(
+                "the A.15 log saw it about 20 s after the rest; the delay is not modelled",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "in subscription mode payment_method.attached is sent only when the \
+                   customer had no attached card: one it has is reused, not attached again",
+            tag: Tag::Assumed(
+                "the A.15 log's customer had no card; the subscription start reuses an \
+                 attached card (A.4)",
+            ),
+        },
+        Claim {
+            area: "checkout",
+            what: "in subscription mode customer.updated is sent, before invoice.created, \
+                   only when the first invoice sets the customer's currency",
+            tag: Tag::Assumed(
+                "the A.15 log's sequence has no customer.updated: its customer showed no \
+                 change; a currency set is announced as for any first invoice (A.4)",
+            ),
         },
         Claim {
             area: "checkout",
@@ -195,7 +219,7 @@ pub(crate) fn claims() -> Vec<Claim> {
             area: "checkout",
             what: "a completed session's customer_details are copied from its customer: \
                    email, name and address",
-            tag: Tag::Assumed("A.15's row and L.5's do not record customer_details"),
+            tag: Tag::Assumed("the A.15 log and L.5 do not record customer_details"),
         },
         Claim {
             area: "checkout",
@@ -208,25 +232,20 @@ pub(crate) fn claims() -> Vec<Claim> {
             what: "an unpaid session expires at expires_at, with status expired and \
                    payment_status unpaid",
             tag: Tag::Assumed(
-                "A.15 expired its session through the API and recorded the event and url only",
+                "the A.15 log expired its session through the API and recorded the event \
+                 and url only",
             ),
         },
         Claim {
             area: "checkout",
             what: "neither a payment-mode session's payment nor a Checkout subscription's \
                    first invoice takes the customer's pending invoice items",
-            tag: Tag::Calibrated("K.10"),
+            tag: Tag::Calibrated("A.15, K.10"),
         },
         Claim {
             area: "checkout",
             what: "in payment mode the card is created silently, as a one-off payment's",
-            tag: Tag::Assumed("A.15 recorded no event for the card; as one_off_payment"),
-        },
-        Claim {
-            area: "checkout",
-            what: "in subscription mode the card that paid becomes the subscription's \
-                   default_payment_method; the customer's own default is unchanged",
-            tag: Tag::Assumed("A.15's row records neither"),
+            tag: Tag::Assumed("the A.15 log recorded no event for the card; as one_off_payment"),
         },
         Claim {
             area: "checkout",
@@ -266,8 +285,13 @@ pub(crate) fn claims() -> Vec<Claim> {
             area: "checkout",
             what: "a session sells one line, of an active price with a positive unit amount \
                    (one-time in payment mode, recurring in subscription mode), of a quantity \
-                   from 1 to 5, lowered to keep the total within 99,999,999",
-            tag: Tag::Assumed("a modelling choice"),
+                   from 1 to 5, lowered to keep the total within 99,999,999; so no session \
+                   has a zero total",
+            tag: Tag::Assumed(
+                "a modelling choice: the A.15 log's zero-total session read paid, with no \
+                 payment intent and no invoice, and announced customer.discount.created; the \
+                 mock does not sell one",
+            ),
         },
     ]
 }

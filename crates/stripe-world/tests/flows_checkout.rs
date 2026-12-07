@@ -351,18 +351,20 @@ fn completed_subscription_session_links_subscription_and_invoice() {
     until_done(&mut w);
     assert_eq!(
         names(&w, from),
+        // The A.15 log's order. The customer's currency was set by its pending item, so
+        // no customer.updated.
         [
-            "payment_method.attached",
             "payment_intent.created",
             "charge.succeeded",
+            "payment_method.attached",
             "payment_intent.succeeded",
             "invoice.created",
             "invoice.finalized",
-            "invoice_payment.paid",
             "invoice.paid",
             "invoice.payment_succeeded",
             "customer.subscription.created",
             "checkout.session.completed",
+            "invoice_payment.paid",
         ]
     );
     let steps: BTreeSet<u32> = w.events()[from..]
@@ -414,6 +416,12 @@ fn completed_subscription_session_links_subscription_and_invoice() {
     let charge = all(&w, ObjectType::Charge, state::<Charge>);
     assert_eq!(charge.len(), 1);
     assert_eq!(charge[0].payment_method, card);
+    // The customer's own default is unchanged.
+    let customer = rendered(&w, ApiVersion::Endive, ObjectType::Customer, &cus, &[]);
+    assert_eq!(
+        customer["invoice_settings"]["default_payment_method"],
+        Value::Null
+    );
     // One line, the subscription's; the pending item stays pending.
     let lines: Vec<InvoiceLineItem> =
         all(&w, ObjectType::InvoiceLineItem, state::<InvoiceLineItem>)
@@ -1148,4 +1156,51 @@ fn with_the_switch_off_sessions_list_by_when_they_ended() {
         assert_eq!(listed, expected, "silent changes {silent_changes}");
         assert_eq!(session(&w, &abandoned.id).created, abandoned.created);
     }
+}
+
+/// A customer with no currency yet has it set by the Checkout subscription's first invoice:
+/// customer.updated, just before invoice.created, which the A.15 log did not see.
+#[test]
+fn a_checkout_subscription_sets_a_new_customer_s_currency() {
+    let mut w = world(true);
+    let cus = customer(&mut w);
+    price(&mut w, 2000, true);
+    open(&mut w, &cus, CheckoutMode::Subscription, true);
+    let from = w.events().len();
+    until_done(&mut w);
+    assert_eq!(
+        names(&w, from),
+        [
+            "payment_intent.created",
+            "charge.succeeded",
+            "payment_method.attached",
+            "payment_intent.succeeded",
+            "customer.updated",
+            "invoice.created",
+            "invoice.finalized",
+            "invoice.paid",
+            "invoice.payment_succeeded",
+            "customer.subscription.created",
+            "checkout.session.completed",
+            "invoice_payment.paid",
+        ]
+    );
+}
+
+/// A customer that already has an attached card pays with it: it is not attached again.
+#[test]
+fn a_checkout_subscription_reuses_an_attached_card() {
+    let mut w = world(true);
+    let cus = customer(&mut w);
+    price(&mut w, 2000, true);
+    for _ in 0..2 {
+        open(&mut w, &cus, CheckoutMode::Subscription, true);
+        until_done(&mut w);
+    }
+    let attached = w
+        .events()
+        .iter()
+        .filter(|e| e.ty == "payment_method.attached")
+        .count();
+    assert_eq!(attached, 1);
 }
