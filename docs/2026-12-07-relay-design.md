@@ -1,0 +1,622 @@
+# Relay: design
+
+Date: 2026-12-07. Status: draft 2, not yet approved. Draft 2 replaces draft 1 fully.
+
+The relay lets the engine use a customer's Postgres database. The customer does not give us the database credentials, and does not open a firewall port. The customer runs one or more agents in their own network. Each agent makes an outbound connection to a relay. The engine opens streams through the relay to an agent, and the agent connects each stream to Postgres.
+
+Every decision here is marked as one of:
+
+- **[D]** decided by Violet in the design conversation;
+- **[C]** a call made while writing, to be reviewed with this document.
+
+Section 15 lists all of them in one place.
+
+## 1. Purpose
+
+The engine must read from and write to a customer's Postgres database. Usually that database is in a private network. A direct connection has two problems:
+
+1. The customer must open an inbound path through their firewall.
+2. The customer must give us the database credentials.
+
+The relay removes both problems. The agent is the only component that reaches the database, and the only component that knows the credentials. All connections from the customer network are outbound.
+
+## 2. Requirements
+
+1. The agent does the Postgres authentication. The credentials stay in the customer network. **[D]**
+2. More than one agent can be connected to a relay at the same time. **[D]**
+3. The relay is very simple. It shows which agents are connected, and it moves bytes to and from them. **[D]**
+4. The transport can change: in-memory, WebSocket, TCP or QUIC. **[D]**
+5. The agent enforces rules, for example which databases the engine can open. **[D]**
+6. The throughput is high. The relay is not the bottleneck, except at very large scale. **[D]**
+7. The host trait is simple. **[D]**
+8. The agent is generic over the transport: `Agent::new(config, transport)`, then `agent.start().await`. **[D]**
+9. The engine sees agent IDs only. There is no source ID. **[D]**
+10. The relay cannot read the traffic. The customer gives the agent one token, and the agent uses it to authenticate with the relay. **[D]**
+
+**The model [D]**
+
+- One engine instance syncs into one database.
+- All agents that an engine instance can reach have the same configuration, and they all serve that database.
+- All those agents share one token.
+
+**Not in this design**
+
+- Protocols other than Postgres.
+- Replication connections. Change data capture is not necessary now. **[D]**
+- Connection pooling in the agent. Each session has its own connection to Postgres.
+- Rules at the level of queries, for example read-only access.
+- Moving a live session from one agent to another.
+- Certificates, a certificate authority and an enrollment API. The token replaces them.
+
+## 3. Architecture
+
+```
+        engine side                                    customer network
+ ┌─────────────────────────────┐              ┌──────────────────────────────┐
+ │                             │              │                              │
+ │  engine ──► Relay ◄─────────┼── outbound ──┼── agent ──┐                  │
+ │            (host trait)     │     from     │           ├──► Postgres      │
+ │               ▲             │   customer   │           │   (local         │
+ │               └─────────────┼──────────────┼── agent ──┘    credentials)  │
+ │                             │              │                              │
+ └─────────────────────────────┘              └──────────────────────────────┘
+```
+
+There are four layers. Each layer knows nothing about the layer above it.
+
+| Layer             | Between             | What it does                                                         |
+|-------------------|---------------------|----------------------------------------------------------------------|
+| 1. Transport      | agent and relay     | Carries many byte streams on one connection (section 5).             |
+| 2. Relay          | engine and agent    | Authenticates agents, lists them, and copies bytes (section 6).      |
+| 3. Secure channel | engine and agent    | Encrypts each stream end to end with a key from the token (section 7).|
+| 4. Postgres       | engine and Postgres | The agent logs in, then copies the wire protocol (section 8).        |
+
+**Opening a session**
+
+1. The engine reads the list of connected agents from `Relay::agents`.
+2. The engine picks an agent at random and calls `Relay::open` with its agent ID.
+3. The relay opens a stream on the connection of that agent, and copies bytes in both directions.
+4. The engine and the agent do the handshake of the secure channel inside the stream.
+5. The engine runs `tokio-postgres` over the secure channel.
+6. The agent reads the Postgres start-up, checks its rules, logs in to Postgres, and then copies bytes.
+7. If a step fails in a way that a different agent can fix, the engine tries the next agent (section 9).
+
+## 4. The host trait
+
+The engine gets its relay from the host, in the same way as `ConfigProvider`, `SecretStore` and `Observer`. The trait is in `ductkit-engine`.
+
+```rust
+/// One connected agent. The relay gives each agent connection a new ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AgentId(pub String);
+
+/// A byte stream.
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Duplex for T {}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    /// The agent is not connected.
+    #[error("agent {0:?} is not connected")]
+    NotConnected(AgentId),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// A Postgres session through the relay.
+pub struct RelaySession {
+    pub client: tokio_postgres::Client,
+    /// The caller spawns this, as for each `tokio-postgres` connection.
+    pub connection: tokio_postgres::Connection<SecureStream, NoTlsStream>,
+    /// The agent that serves the session. A cancel goes to this agent.
+    pub agent: AgentId,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("no agent is connected")]
+    NoAgents,
+    /// The handshake of the secure channel failed for each agent.
+    #[error("the secure channel failed: {0}")]
+    Channel(String),
+    #[error(transparent)]
+    Relay(#[from] RelayError),
+    #[error(transparent)]
+    Postgres(#[from] tokio_postgres::Error),
+}
+
+/// The host implements this trait. It gives the engine its agents.
+#[async_trait]
+pub trait Relay: Send + Sync + 'static {
+    /// Returns a receiver that holds the agents that are connected now.
+    async fn agents(&self) -> watch::Receiver<Vec<AgentId>>;
+
+    /// Opens one new byte stream to an agent. The stream is not encrypted yet.
+    async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError>;
+
+    /// Returns the current key of the secure channel (section 7).
+    fn channel_key(&self) -> ChannelKey;
+}
+
+/// The engine calls only this trait. Each `Relay` gets it automatically.
+#[async_trait]
+pub trait RelayExt: Relay {
+    /// Picks an agent, opens a stream, does the secure channel, and logs in to Postgres.
+    async fn connect(
+        &self,
+        config: &tokio_postgres::Config,
+    ) -> Result<RelaySession, ConnectError>;
+
+    /// Cancels the query that runs on a session.
+    async fn cancel(
+        &self,
+        agent: &AgentId,
+        token: tokio_postgres::CancelToken,
+    ) -> Result<(), ConnectError>;
+}
+
+#[async_trait]
+impl<R: Relay + ?Sized> RelayExt for R { /* section 9 */ }
+```
+
+- The traits have no source ID and no address. **[D]** The host gives the engine a relay that reaches only the agents of the engine's project.
+- An implementation of `Relay` writes three methods: the agent list, the byte stream, and the key. **[D]**
+- `RelayExt` has the encryption and the Postgres connection. The only implementation is the blanket implementation in `ductkit-engine`, so no `Relay` can replace or skip the encryption. **[D]**
+- The host's relay object holds the `ChannelKey`. **[D]** The key is not in `Secrets`. To rotate the key, the object returns the new key from `channel_key`.
+- `RelayExt` works on `Arc<dyn Relay>`, so the engine keeps its relay in the same way as its other host traits.
+
+## 5. Transport
+
+A transport gives connections, and each connection carries many independent byte streams. The agent, the relay and the relay client are generic over these traits. The traits are in `ductkit-relay-proto`.
+
+```rust
+/// One connection between two parts. Each side can open and accept streams.
+#[async_trait]
+pub trait Connection: Send + Sync + 'static {
+    type Stream: Duplex;
+    async fn open(&self) -> io::Result<Self::Stream>;
+    async fn accept(&self) -> io::Result<Self::Stream>;
+}
+
+/// The side that dials: the agent, and the relay client.
+#[async_trait]
+pub trait Transport: Send + Sync + 'static {
+    type Connection: Connection;
+    async fn connect(&self) -> io::Result<Self::Connection>;
+}
+
+/// The side that listens: the relay.
+#[async_trait]
+pub trait Listener: Send + 'static {
+    type Connection: Connection;
+    async fn accept(&mut self) -> io::Result<Self::Connection>;
+}
+```
+
+Each transport must do these things:
+
+1. Give each stream its own flow control, so a slow stream does not stop the other streams.
+2. Find a dead connection, and then fail `open` and `accept`. The transport sends its own keep-alive messages.
+3. On a network, encrypt the connection and authenticate the relay server. The hello message of section 6.1 carries a key.
+
+**The transports [C]**
+
+| Transport  | Connection                    | Streams         | Notes                                                    |
+|------------|-------------------------------|-----------------|----------------------------------------------------------|
+| In-memory  | A channel in one process      | `tokio::io::duplex` | For tests, and for an agent in the engine process.   |
+| TCP        | TLS 1.3 over TCP              | yamux           | The default. Port 443.                                   |
+| WebSocket  | `wss://`                      | yamux           | For customers whose proxy permits only HTTP.             |
+| QUIC       | QUIC (`quinn`)                | QUIC streams    | The best throughput. Many firewalls block UDP.           |
+
+The in-memory transport and the TCP transport come first. The WebSocket and QUIC transports can come later, and they need no change to the agent or the relay.
+
+## 6. The relay
+
+The relay has three jobs: authenticate each connection, keep the list of connected agents, and copy bytes. It does not understand the secure channel or Postgres. It keeps no session count and enforces no limit.
+
+### 6.1 Agent connections
+
+1. The agent connects and opens the first stream of the connection. This is the control stream.
+2. The agent sends a hello frame. A frame is a 4-byte big-endian length, then a JSON body.
+
+   ```json
+   { "v": 1, "role": "agent", "token_id": "…", "auth_key": "…" }
+   ```
+
+3. The relay checks the `auth_key` (section 7.1). If the check passes, it makes a new random agent ID and answers:
+
+   ```json
+   { "v": 1, "type": "welcome", "agent_id": "agt_…" }
+   { "v": 1, "type": "refused", "reason": "bad_token" | "bad_version" }
+   ```
+
+4. The relay adds the agent ID to the list of the token's project (section 6.3). When the connection closes, the relay removes the agent ID.
+5. The control stream stays open and carries nothing more. If no hello arrives in 10 seconds, the relay closes the connection.
+
+The relay makes the agent ID, so two connections never have the same ID. **[C]** An agent gets a new agent ID each time it connects. **[C]**
+
+### 6.2 Streams
+
+For `open(agent_id)`, the relay opens a new stream on the connection of that agent. It sends no frame of its own on the stream. It copies bytes in both directions until one side closes, then it closes the other side. **[C]**
+
+If the agent ID is not in the list, the relay returns `RelayError::NotConnected`.
+
+### 6.3 Tokens and projects
+
+A relay can serve many projects. Each token belongs to one project, and the relay learns the project from the token. **[D]** The relay gets its token records from a small trait. **[C]**
+
+```rust
+/// The tenant of the relay: one engine instance and its agents.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectId(pub String);
+
+pub struct TokenRecord {
+    pub project: ProjectId,
+    pub agent_auth_hash: [u8; 32],
+    pub engine_auth_hash: [u8; 32],
+}
+
+#[async_trait]
+pub trait TokenStore: Send + Sync + 'static {
+    async fn lookup(&self, token_id: &str) -> Option<TokenRecord>;
+}
+```
+
+- The relay keeps one list of agents for each project. An engine sees only the list of its own project.
+- The project ID stays in the relay and the host. The engine and the agent never see it.
+- A token record holds hashes only, so the relay cannot make the channel key (section 7.1).
+- A project can have two tokens for a short time, during a rotation (section 7.1).
+
+A `TokenStore` can read from a config file or from a database. **[D]**
+
+When a token is removed, the relay closes the connections of that token. To find a removed token, the relay calls `lookup` again every 30 seconds for each token that has a connection. **[C]**
+
+### 6.4 Agent events **[C]**
+
+The relay calls a second small trait each time an agent connects or disconnects. A relay service uses it to write its agents to a database (section 6.7).
+
+```rust
+#[async_trait]
+pub trait AgentEvents: Send + Sync + 'static {
+    /// If this fails, the relay refuses the agent.
+    async fn connected(&self, project: &ProjectId, agent: &AgentId) -> io::Result<()>;
+    async fn disconnected(&self, project: &ProjectId, agent: &AgentId);
+}
+```
+
+The trait is optional. A relay without it keeps its agents only in memory.
+
+### 6.5 The two forms of the relay
+
+**Local relay.** The relay runs in the engine process. The host makes it, gives it a `Listener`, and gives the engine a handle for one project. The handle implements `Relay` directly.
+
+**Relay service.** The relay runs as a separate process. The engine process uses the **relay client**, which implements `Relay` and is generic over `Transport`. It uses the same connection and frame rules as an agent:
+
+1. The relay client connects and sends a hello frame with `"role": "engine"` and the engine `auth_key`.
+2. On the control stream, the relay sends an `agents` frame at once, and again each time the list of the project changes.
+3. For `open`, the relay client opens a stream and sends `{ "v": 1, "type": "open", "agent_id": "agt_…" }`. The relay answers `ok` or `not_connected`. After `ok`, the stream carries only bytes.
+4. If the connection is lost, the relay client connects again.
+
+The relay joins an engine to the agents of the same project. There is no other binding. **[C]**
+
+### 6.6 Stopping
+
+When a relay stops, its streams fail. Agents and relay clients connect again. There is no drain protocol in this version. **[C]** The engine can run each unit of sync work again (section 10).
+
+### 6.7 More than one instance
+
+A relay service can have more than one instance. **[D]** Each instance is the relay of sections 6.1 to 6.6, with no change. The instances do not connect to each other. **[C]**
+
+**The instances**
+
+1. Agents connect to any instance, for example through a load balancer.
+2. All instances read the token records from one database, through `TokenStore`. **[D]**
+3. Each instance writes its agents to the same database, through `AgentEvents`. **[D]** A row holds the project, the agent ID and the address of the instance. The instance adds the row when the agent connects, and deletes it when the agent disconnects.
+4. Agent IDs are random, so two instances never make the same agent ID.
+
+**The engine side [C]**
+
+The engine side does the routing. `MultiRelayClient` implements `Relay` across the instances:
+
+```rust
+pub struct MultiRelayClient<T: Transport> { /* one RelayClient for each instance */ }
+
+impl<T: Transport> MultiRelayClient<T> {
+    pub fn new(
+        /// The addresses of the instances that have agents of the project.
+        instances: watch::Receiver<Vec<SocketAddr>>,
+        /// Makes a transport for one instance.
+        dial: impl Fn(SocketAddr) -> T + Send + Sync + 'static,
+        auth_key: EngineAuthKey,
+        key: ChannelKey,
+    ) -> Self;
+}
+```
+
+- The host reads the instance addresses of its project from the database, and sends them on the `watch` channel.
+- `MultiRelayClient` keeps one `RelayClient` for each address.
+- `agents` gives the lists of all the `RelayClient`s as one list.
+- `open` goes to the `RelayClient` whose list has the agent.
+
+So `MultiRelayClient` uses the database only to find the instances. The list of agents comes from the instances, and it is always current.
+
+**Consequences**
+
+- The engine must be able to reach the address of each instance.
+- If an instance stops without a clean end, its rows stay in the database. This causes no wrong routing: the `RelayClient` for that address cannot connect, so it lists no agents. To clean the table, each instance writes a heartbeat, and a job deletes the rows of an instance with an old heartbeat. **[C]**
+- The other option is that an instance sends a stream to a different instance. Then the engine needs only one address, but each relay needs a client for its peers and a database query for each `open`. This design does not use that option, because of requirement 3.
+
+## 7. The token and the secure channel
+
+### 7.1 The token **[C]**
+
+The host or the control plane makes each token, for one project. **[D]** A token has a public ID and a 32-byte random secret:
+
+```
+dkr_<token_id>_<secret>
+```
+
+HKDF-SHA256 makes three keys from the secret. Each key has its own `info` string.
+
+| Key               | Who has it                    | Use                                                        |
+|-------------------|-------------------------------|------------------------------------------------------------|
+| `agent_auth_key`  | The agent. The relay has its SHA-256 hash. | The agent authenticates with the relay.       |
+| `engine_auth_key` | The relay client. The relay has its SHA-256 hash. | The relay client authenticates with the relay service. |
+| `channel_key`     | The agent and the engine.     | The secure channel between the engine and the agent.       |
+
+- The relay sees the two auth keys. It cannot make the `channel_key` from them.
+- The agent has the full token, and makes its keys from it.
+- The host puts the `channel_key` in its relay object, and `Relay::channel_key` returns it (section 4).
+- Whoever has the token can read the traffic. **[D]** The host or the control plane shows the token to the customer one time. After that, it keeps only the token record and the `channel_key`.
+
+To revoke access, remove the token record from the relay.
+
+To rotate, make a new token for the project, and give it to the agents and to the host. During the rotation, the project has agents with the old key and agents with the new key. The handshake fails for an agent with the other key, and `connect` tries the next agent (section 9). **[C]**
+
+### 7.2 The secure channel **[C]**
+
+Inside each stream, the engine and the agent use the Noise protocol `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` (the `snow` crate). The engine starts the handshake.
+
+- The pre-shared key is the `channel_key`. Only a part that has the key can finish the handshake, so each side authenticates the other side.
+- The prologue is `ductkit-relay/1` and the agent ID. If the relay connects the stream to a different agent, the handshake fails.
+- Each handshake uses new ephemeral keys. A key that leaks later does not decrypt old sessions.
+- After the handshake, each record is a 2-byte length and at most 65535 bytes of ciphertext.
+
+The secure channel code is in `ductkit-relay-proto`. The engine and the agent use the same code.
+
+**What an attacker with control of the relay can do.** The attacker can stop or slow the traffic, and can see how many bytes go to each agent. The attacker cannot read or change the traffic, and cannot open a session to Postgres.
+
+**The limit of the shared key.** All agents of a token have the same key. So the engine cannot tell one agent of the token from another by cryptography. This is correct for the model, because the agents are identical.
+
+## 8. The agent
+
+### 8.1 Use **[D]**
+
+```rust
+let agent = Agent::new(config, transport);
+agent.start().await;
+```
+
+`Agent<T: Transport>` is generic over the transport. `start` runs until the caller drops it. It connects, serves streams, and connects again when the connection is lost. It waits 1 second before it connects again, then doubles the wait each time, to at most 60 seconds, with a random part of up to 20%.
+
+The agent keeps no state on disk. **[C]**
+
+### 8.2 Config **[C]**
+
+`AgentConfig` is a plain struct. The agent binary reads it from a TOML file. Secrets can come from environment variables.
+
+```toml
+token_env = "DUCTKIT_AGENT_TOKEN"
+connections = 1                        # connections to the relay (section 11)
+
+[postgres]
+host = "db.internal"
+port = 5432
+user = "ductkit_sync"
+password_env = "DUCTKIT_PG_PASSWORD"
+sslmode = "verify-full"                # disable | prefer | require | verify-full
+
+[rules]
+databases = ["app"]                    # the databases that the engine can open
+max_sessions = 10
+```
+
+The address of the relay is part of the transport, not of this config.
+
+### 8.3 Handling a stream
+
+The agent accepts each stream that the relay opens. It does the handshake of the secure channel as the responder. Then it reads the first Postgres message:
+
+| First message                     | What the agent does                                                    |
+|-----------------------------------|------------------------------------------------------------------------|
+| `SSLRequest`, `GSSENCRequest`     | Sends `N`. The stream is already encrypted. Reads the next message.    |
+| `CancelRequest`                   | Handles the cancel (section 8.5). Closes the stream.                   |
+| `StartupMessage`, protocol 3.0    | Logs in (below).                                                       |
+| Anything else                     | Sends an `ErrorResponse` with SQLSTATE `08P01` and closes the stream.  |
+
+**Logging in**
+
+1. If the `database` parameter is not in `rules.databases`, send an `ErrorResponse` with SQLSTATE `3D000` and close.
+2. If the `replication` parameter is present, send an `ErrorResponse` with SQLSTATE `0A000` and close.
+3. If the agent already has `max_sessions` sessions, send an `ErrorResponse` with SQLSTATE `53300` and close.
+4. Open a connection to Postgres with the configured `sslmode`.
+5. Send a `StartupMessage` with protocol 3.0. Use the configured `user`, the requested `database`, and the other parameters from the engine. The agent ignores the `user` from the engine.
+6. Do the authentication that the server asks for: SCRAM-SHA-256, MD5 or cleartext password. If it fails, send the server's `ErrorResponse` to the engine and close.
+7. Send `AuthenticationOk` to the engine.
+8. Copy each message from the server to the engine, until `ReadyForQuery`. Replace the `BackendKeyData` (section 8.5).
+9. From now on, copy bytes in both directions without inspecting them. When either side closes, close the other side.
+
+The agent refuses with a normal `ErrorResponse`, so the engine sees a normal Postgres error.
+
+### 8.4 Limits **[C]**
+
+- A session starts at step 4 and ends when its Postgres connection closes. The agent permits `max_sessions` sessions.
+- The handshake and the first Postgres message must arrive in 10 seconds. The login must finish in 30 seconds. If not, the agent closes the stream.
+- The agent permits at most 32 streams that are not yet sessions. It closes each stream above that number.
+
+### 8.5 Cancel requests
+
+A Postgres cancel opens a new connection and sends the `BackendKeyData` of the session. This is a process ID and a secret key, 8 bytes in total. The agent replaces the two values with random values of its own, and keeps a map from its values to the server's values. When a `CancelRequest` arrives with values in the map, the agent opens a new connection to Postgres and sends the `CancelRequest` with the server's values.
+
+The map is in the memory of one agent process. So the engine sends a cancel to the agent ID of the session. If that agent ID is not connected, the session is already lost, and no cancel is necessary.
+
+### 8.6 Postgres versions
+
+The agent supports Postgres 14 to Postgres 18. **[D]**
+
+- Postgres 18 adds protocol 3.2, which has cancel keys of up to 256 bytes. A Postgres 18 server also accepts protocol 3.0, and the agent asks for protocol 3.0. So the agent needs no protocol change for Postgres 18. **[C]**
+- The agent has two independent sides: the engine side and the server side. The agent makes its own keys for the engine side, so the two sides can use different protocol versions.
+- The map of section 8.5 keeps the server's key as bytes of any length. So the server side can change to protocol 3.2 later, and the engine side does not change. **[C]**
+- Postgres 18 deprecates MD5 passwords but still accepts them. The agent keeps MD5 for older servers, and SCRAM-SHA-256 is the usual method.
+- The agent tests run against Postgres 14 and Postgres 18 (section 13). They confirm the first point. **[D]**
+
+## 9. `RelayExt`
+
+`RelayExt::connect` and `RelayExt::cancel` are the only methods that the engine calls. Their code is in `ductkit-engine`, and it uses the three methods of `Relay`. **[D]**
+
+`connect` does these steps:
+
+1. Read the key from `Relay::channel_key` and the current list from `Relay::agents`. Put the list in a random order.
+2. For each agent ID in the list: call `open`, do the handshake, and run `tokio_postgres::Config::connect_raw` with `NoTls`.
+3. Go to the next agent ID if `open` fails, if the handshake fails, if the stream closes before the login finishes, or if the login fails with SQLSTATE `53300`.
+4. Return each other Postgres error to the caller. A different agent gives the same error, because the agents are identical.
+5. If the list is empty, return `ConnectError::NoAgents`. If no agent accepts, return the last error.
+
+`cancel` opens a stream to the agent of the session, does the handshake, and sends the `CancelRequest`.
+
+```rust
+let session = relay.connect(&pg_config).await?;
+tokio::spawn(session.connection);
+// Use session.client as a normal tokio-postgres client.
+
+relay.cancel(&session.agent, session.client.cancel_token()).await?;
+```
+
+The engine picks the agent. The relay does not. So the relay needs no status from the agents, and a full agent costs one more attempt. **[C]**
+
+## 10. Failures
+
+| Failure                         | What happens                                                                                    |
+|---------------------------------|-------------------------------------------------------------------------------------------------|
+| An agent stops                  | Its sessions fail. Its agent ID leaves the list. New sessions go to the other agents.           |
+| The relay stops                 | All its sessions fail. Agents and relay clients connect again with backoff.                     |
+| One of many instances stops     | Its sessions fail. Its agents connect to a different instance and get new agent IDs.            |
+| The agent cannot reach Postgres | The agent sends the error to the engine as an `ErrorResponse`.                                  |
+| An agent is at its limit        | The login fails with `53300`, and `connect` tries the next agent.                               |
+| All agents are at their limit   | `connect` returns the `53300` error.                                                            |
+| A wrong `channel_key`           | The handshake fails for each agent. `connect` returns `ConnectError::Channel`.                  |
+| No agent is connected           | `connect` returns `ConnectError::NoAgents` at once.                                             |
+
+A session cannot move to a different agent. If a session fails during a transaction, Postgres rolls the transaction back. So the engine must be able to run each unit of sync work again. **[C]**
+
+## 11. Throughput
+
+The design keeps the cost for each byte low:
+
+- The relay copies bytes and does nothing more. It does no encryption above the transport.
+- Each stream has its own flow control. A slow session does not stop the other sessions.
+- The secure channel uses ChaCha20-Poly1305 with records of up to 64 KiB.
+- The agent copies bytes after the login and does not parse them.
+
+Two things limit throughput on the TCP and WebSocket transports:
+
+1. **The yamux window.** The default window is small for bulk data. The transport sets a larger window. **[C]**
+2. **One TCP connection.** All streams of a connection share it, so one lost packet delays all of them. To reduce this, set `connections` in the agent config. The agent then keeps that number of connections. Each connection has its own agent ID, and the engine spreads sessions across them at random. This needs no change to the relay. **[C]**
+
+QUIC has neither limit.
+
+A benchmark measures one large `COPY` through the in-memory transport and the TCP transport on one machine, and compares it with a direct connection. **[C]** Section 14 lists the target as an open question.
+
+## 12. Observability
+
+The engine sends relay events to its `Observer`, for the audit trail and for billing **[C]**:
+
+- `RelaySessionOpened { agent }`
+- `RelaySessionClosed { agent, bytes_sent, bytes_received, duration }`
+- `RelayConnectFailed { error }`
+
+The relay and the agent write their own logs. The agent logs each session with the database name and the result of the login. It never logs the token, credentials or query text.
+
+## 13. Crates and tests
+
+**Crates [C]**
+
+| Crate                    | Package                    | Contents                                                                              |
+|--------------------------|----------------------------|---------------------------------------------------------------------------------------|
+| `crates/relay-proto`     | `ductkit-relay-proto`      | The transport traits, the in-memory transport, the frames, the token, the secure channel. |
+| `crates/relay-transport` | `ductkit-relay-transport`  | The TCP, WebSocket and QUIC transports, each behind a feature.                        |
+| `crates/relay`           | `ductkit-relay`            | The relay: the server, the registry, `TokenStore`, `AgentEvents`. A thin binary for a relay with a config file. |
+| `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle, `RelayClient`, `MultiRelayClient`. |
+| `crates/agent`           | `ductkit-agent`            | The agent: config, the Postgres login, the rules, cancel. A thin binary.              |
+
+`ductkit-engine` gets the `Relay` trait and the `RelayExt` trait (section 9). It depends on `ductkit-relay-proto` for the secure channel, and on `tokio-postgres`.
+
+`ductkit-relay` does not depend on `ductkit-engine`, so a relay service has no engine code and no Postgres code. For this, `AgentId` and `Duplex` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again. Only `ductkit-relay-client` depends on both `ductkit-relay` and `ductkit-engine`.
+
+A relay service with a database is a host binary. It uses `ductkit-relay` as a library, with its own `TokenStore` and `AgentEvents`. The agent uses the `postgres-protocol` crate for the Postgres messages and for SCRAM.
+
+**Tests**
+
+1. **Relay tests**, with the in-memory transport: the list of agents, `open`, a bad token, an agent that disconnects, a removed token, two projects that cannot see each other, two tokens of one project.
+2. **Secure channel tests**: a wrong key, a wrong agent ID, a relay that changes one byte. Each one must fail.
+3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel.
+4. **`RelayExt` tests**: a full agent, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent.
+5. **Transport tests**: one set of tests that runs against each transport.
+6. **Tests for more than one instance**, with the in-memory transport: two relays with one token store, agents on each relay, a `MultiRelayClient` that lists all agents and opens a stream to each one, an instance that stops, and an address that goes away.
+7. **End-to-end test**: the engine, the local relay, two agents and Postgres in one process, with the in-memory transport.
+
+## 14. Open questions
+
+1. **Throughput target.** There is no number yet for the benchmark of section 11.
+2. **Drain.** A relay or an agent that stops fails its sessions. A drain protocol can come later.
+## 15. Decision record
+
+**Decided by Violet [D]**
+
+1. The agent does the Postgres authentication.
+2. More than one agent can be connected at the same time.
+3. The relay is very simple: it lists agents and moves bytes.
+4. The transport can change: in-memory, WebSocket, TCP, QUIC.
+5. The agent enforces rules, for example the allowed databases.
+6. High throughput.
+7. A simple host trait.
+8. `Agent::new(config, transport)` and `agent.start().await`.
+9. The engine sees agent IDs only. There is no source ID.
+10. The relay cannot read the traffic. One token authenticates the agent with the relay.
+11. The relay moves byte streams, not packets.
+12. One engine instance syncs into one database. All its agents are identical.
+13. All agents of an engine share one token.
+14. The end-to-end key comes from the token.
+15. Each token belongs to one project, and a multi-tenant relay learns the project from the token.
+16. The host or the control plane makes the token.
+17. `ductkit-engine` has the encryption. An implementation writes only the transport and the agent connections. `connect` returns a `tokio-postgres` connection.
+18. The host's relay object holds the channel key.
+19. `connect` and `cancel` are in a second trait, `RelayExt`, that each `Relay` gets automatically.
+20. A relay service can have more than one instance. The instances read the tokens from a database, and write to it which instance has each agent of each project.
+21. Change data capture is not necessary now. The agent refuses replication connections.
+22. The tests get Postgres from Docker.
+23. The agent supports Postgres 14 to Postgres 18. The agent tests run on the two versions.
+
+**Calls made while writing [C]**
+
+1. `Relay::channel_key` is a third method of `Relay`, and it returns the current key.
+2. Three transport traits: `Connection`, `Transport`, `Listener`. In-memory and TCP come first.
+3. The relay makes the agent ID. Each connection gets a new ID.
+4. The relay sends no frame on a session stream.
+5. The relay gets token records from a `TokenStore`. A removed token closes its connections.
+6. The relay service joins an engine and agents by project. The relay client authenticates with its own key from the token. During a rotation, `connect` skips the agents with the other key.
+7. No drain protocol.
+8. The token format, and three keys from HKDF-SHA256.
+9. Noise `NNpsk0` with the agent ID in the prologue.
+10. The agent keeps no state on disk.
+11. The agent config, its time limits, and its limit of 32 streams before login.
+12. The engine picks the agent at random, and tries the next agent on `53300`.
+13. A larger yamux window, and the `connections` setting for throughput.
+14. Relay events go to the engine's `Observer`.
+15. Five new crates. The `Relay` trait is in `ductkit-engine`. `ductkit-relay` does not depend on `ductkit-engine`.
+16. The engine must be able to run each unit of sync work again.
+17. The relay calls `lookup` again every 30 seconds to find a removed token.
+18. The `AgentEvents` trait.
+19. Instances do not connect to each other. The engine side does the routing, with `MultiRelayClient`.
+20. A heartbeat for each instance cleans the rows of an instance that stopped.
+21. The agent asks Postgres for protocol 3.0, also on Postgres 18. The cancel map keeps keys of any length.
