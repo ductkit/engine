@@ -7,7 +7,8 @@
 //!    ones.
 //! 2. **An event is a hint, never data.** A thin event says which object changed; the
 //!    consumer fetches `related_object.url` in the event's scope (`Stripe-Context` from its
-//!    `context`, the bare account ID in a delivery) and stores what the fetch returns. So a
+//!    `context`, the bare account ID in a delivery of a connected account's event, absent on
+//!    the platform's) and stores what the fetch returns. So a
 //!    late retry, a duplicate, a reordered delivery or a webhook that arrives before its
 //!    event is listed all lead to the same fetch of the current object, whatever order they
 //!    come in; a retry's outdated body is never read.
@@ -53,16 +54,19 @@ pub struct Careful {
     /// Per object, the `Request-Id` of the last read that stored or removed it: a backfill
     /// page or a fetch.
     pub last_read: BTreeMap<ObjectKey, String>,
+    /// The scope of a delivery without `context`.
+    platform: AccountId,
 }
 
 impl Careful {
-    pub fn new(hooks: Hooks) -> Careful {
+    pub fn new(hooks: Hooks, platform: AccountId) -> Careful {
         Careful {
             target: Target::new(),
             hooks,
             hints: 0,
             fetches: 0,
             last_read: BTreeMap::new(),
+            platform,
         }
     }
 
@@ -83,9 +87,13 @@ impl Careful {
         for e in self.hooks.take() {
             self.hints += 1;
             let related = &e["related_object"];
-            // A delivery's `context` is the bare account ID of the event's scope.
-            let context = e["context"].as_str().expect("a context");
-            let scope = AccountId::parse(context).expect("an account ID");
+            // A delivery's `context` is the bare ID of a connected account; a platform
+            // event's delivery has none (D.8, F.2).
+            let scope = match e.get("context") {
+                Some(Value::String(c)) => AccountId::parse(c).expect("an account ID"),
+                None => self.platform.clone(),
+                Some(other) => panic!("a delivery's context is {other}"),
+            };
             let id = related["id"].as_str().unwrap().to_string();
             hinted.insert((scope.clone(), id.clone()));
             let Some(ty) = related["type"].as_str().and_then(compared_type) else {

@@ -701,7 +701,7 @@ async fn connected_events_carry_account_and_context_path() {
 }
 
 #[tokio::test]
-async fn thin_delivery_context_is_the_bare_id() {
+async fn thin_delivery_context_is_the_bare_id_and_absent_for_the_platform() {
     let rx = Receiver::ok().await;
     let m = mock(config()).await;
     m.add_destination(thin("both", rx.url("/both"), &["@self", "@accounts"]))
@@ -715,11 +715,15 @@ async fn thin_delivery_context_is_the_bare_id() {
     assert_eq!(got[0]["related_object"]["id"], in_a.as_str());
     assert_eq!(got[0]["context"], a.as_str());
     assert_eq!(got[1]["related_object"]["id"], mine.as_str());
-    assert_eq!(got[1]["context"], m.platform().as_str());
-    // Listed, the same thin event's context is the path.
+    // A platform event's delivery has no `context` (D.8, F.2).
+    assert!(got[1].get("context").is_none(), "{}", got[1]);
+    // Listed, the same thin event's context is the path; the platform's, its ID (T.7).
     let listed = thin_events(&m, &[("Stripe-Context", a.as_str())]).await;
     assert_eq!(listed[0]["id"], got[0]["id"]);
     assert_eq!(listed[0]["context"], path(&m, &a));
+    let own = thin_events(&m, &[]).await;
+    assert_eq!(own[0]["id"], got[1]["id"]);
+    assert_eq!(own[0]["context"], m.platform().as_str());
     assert_valid(&m);
 }
 
@@ -779,13 +783,15 @@ async fn connect_true_destination_receives_account_events() {
     customer_in(&m, &m.platform(), "Platform's");
     m.step(Duration::from_secs(1)).await.unwrap();
     let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let platform = m.platform();
     for r in rx.requests() {
         let body = r.json();
+        // A platform event's thin delivery has no `context` (D.8, F.2).
         let scope = body
             .get("account")
             .and_then(Value::as_str)
             .or(body.get("context").and_then(Value::as_str))
-            .unwrap_or("")
+            .unwrap_or(platform.as_str())
             .to_string();
         by_path.entry(r.path.clone()).or_default().push(format!(
             "{} {}",

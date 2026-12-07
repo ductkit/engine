@@ -320,7 +320,7 @@ Sequences marked with a row ID are calibrated. The rest are carried from v1's co
 | `finalize_invoice` (A.9) | a one-off invoice finalized on its own: `payment_intent.created`, `invoice.updated`, `invoice.finalized` |
 | `pay_invoice`, success | an already finalized invoice: `payment_method.attached` (if the customer has no card), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.updated`, `invoice.paid`, `invoice.payment_succeeded` |
 | `pay_invoice`, failure | `charge.failed`, `payment_intent.payment_failed`, `invoice.updated`, `invoice.payment_failed` |
-| `retry_payment` (A.7) | `pay_invoice` on the same intent with a new charge; on success also `customer.updated` (`delinquent` cleared) and `customer.subscription.updated` (`active`) |
+| `retry_payment` (A.7) | `pay_invoice` on the same intent with a new charge. On success, in A.7's logged order: `customer.updated` (`delinquent` cleared), `charge.succeeded`, `payment_intent.succeeded`, `invoice_payment.paid`, `invoice.updated`, `invoice.paid`, `invoice.payment_succeeded`, `customer.subscription.updated` (`active`) |
 | end of dunning (A.7) | `customer.subscription.deleted` with `cancellation_details.reason: payment_failed`; the invoice stays `open` |
 | `cancel_subscription` | now: `customer.subscription.deleted`. At period end: `customer.subscription.updated`, then `customer.subscription.deleted` at the end. |
 | `update_subscription`, `update_invoice` | `customer.subscription.updated`; `invoice.updated` (metadata) |
@@ -415,7 +415,7 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 - Both `/v2/core/events` endpoints answer at every supported API version (T.7). Error bodies have the v2 shape: `{error: {code, message, invalid_fields?}}` (T.7).
 - A webhook notification keeps the D.8 shape.
 - Thin-only event types, such as `v1.product.deactivated` (T.7, C.12), are not modelled.
-- `context` is the platform's account ID for platform events and `{platform}/{account}` for a connected account's (D.6, D.9); in a delivery it is the bare account ID (F.1).
+- `context` is the platform's account ID for platform events and `{platform}/{account}` for a connected account's (D.6, D.9); in a delivery it is the bare account ID of a connected account's event (F.1), and a platform event's delivery has no `context` (D.8, F.2), though the API lists and retrieves the same event with the platform's ID (D.9, T.7).
 - `GET /v2/core/events`: `types`, `object_id`, `created`, `limit`, paging by `next_page_url` (E.6). Ordered by `created` in milliseconds. **[C]**
 - A registry test fetches `related_object.url` of every thin event type with the event's context and requires 200, a stub, or 404 for a deleted object, never another error.
 

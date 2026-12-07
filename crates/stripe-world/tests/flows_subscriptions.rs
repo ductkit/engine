@@ -509,17 +509,18 @@ fn successful_retry_clears_both() {
     });
     let from = w.events().len();
     w.advance_to(collected.plus(3 * DAY)).unwrap();
-    // A.7: the same intent, a new charge; recovery clears `delinquent` and `past_due`.
+    // A.7: the same intent, a new charge; recovery clears `delinquent` and `past_due`, in
+    // A.7's logged order.
     assert_eq!(
         names(&w, from),
         [
+            "customer.updated",
             "charge.succeeded",
             "payment_intent.succeeded",
             "invoice_payment.paid",
             "invoice.updated",
             "invoice.paid",
             "invoice.payment_succeeded",
-            "customer.updated",
             "customer.subscription.updated",
         ]
     );

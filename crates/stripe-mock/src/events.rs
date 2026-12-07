@@ -331,7 +331,7 @@ pub(crate) fn render_thin(
     // The newest shape; each rendering takes its keys from it.
     let event = V2CoreEvent {
         changes: None,
-        context: Some(thin_context(world, &rec.scope, delivery)),
+        context: thin_context(world, &rec.scope, delivery),
         created: rec.created.rfc3339_millis(),
         data: None,
         id,
@@ -367,14 +367,17 @@ pub(crate) fn render_thin(
     Value::Object(out)
 }
 
-/// A thin event's `context`: as the snapshot event's when listed (the platform's ID, or
-/// `{platform}/{account}` for a connected account's, D.6); in a delivery the bare ID of the
-/// event's account, the platform's included (F.1, D.9).
-fn thin_context(world: &World, scope: &AccountId, delivery: bool) -> String {
-    if delivery {
-        scope.as_str().to_string()
+/// A thin event's `context`: as the snapshot event's when listed or retrieved (the
+/// platform's ID, or `{platform}/{account}` for a connected account's, D.6, D.9, T.7); in a
+/// delivery the bare ID of a connected account's event, and none on a platform event's
+/// (D.8, F.2: the `self` destination's notification had no `context`).
+fn thin_context(world: &World, scope: &AccountId, delivery: bool) -> Option<String> {
+    if !delivery {
+        Some(context_path(world, scope))
+    } else if scope == world.platform() {
+        None
     } else {
-        context_path(world, scope)
+        Some(scope.as_str().to_string())
     }
 }
 
@@ -583,11 +586,15 @@ mod tests {
             ductkit_stripe_schema::validator::validate_schema(newest, "v2.core.event", &thin)
                 .unwrap();
         }
-        // A delivery renders the platform's event the same way.
-        assert_eq!(
-            render_thin(&sim.world, &timed, false, true, ApiVersion::Endive),
-            render_thin(&sim.world, &timed, false, false, ApiVersion::Endive)
-        );
+        // A delivery renders the platform's event the same way, but with no `context` (D.8,
+        // F.2), which the schema allows.
+        let delivered = render_thin(&sim.world, &timed, false, true, ApiVersion::Endive);
+        let mut listed = render_thin(&sim.world, &timed, false, false, ApiVersion::Endive);
+        assert_eq!(listed["context"], sim.world.platform().as_str());
+        listed.as_object_mut().unwrap().remove("context");
+        assert_eq!(delivered, listed);
+        ductkit_stripe_schema::validator::validate_schema(newest, "v2.core.event", &delivered)
+            .unwrap();
     }
 
     #[test]

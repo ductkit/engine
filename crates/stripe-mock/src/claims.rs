@@ -509,15 +509,8 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.thin",
-            "a delivered thin notification has id, object v2.core.event, type, created, livemode, related_object {id, type, url} with url the object's retrieve path, reason for a request-caused event, and no object data; a connected account's has context",
+            "a delivered thin notification has id, object v2.core.event, type, created, livemode, related_object {id, type, url} with url the object's retrieve path, reason for a request-caused event, and no object data; a connected account's has context, a platform event's has none",
             Tag::Calibrated("D.8, F.2"),
-        ),
-        claim(
-            "events.thin",
-            "a delivered thin notification of a platform event carries context, the platform's account ID",
-            Tag::Assumed(
-                "known deviation: the D.8 and F.2 logs saw no context on the platform's delivered thin notifications; the mock gives the platform's ID, as the API lists it (D.9). Found in the wrap-up, not yet changed",
-            ),
         ),
         claim(
             "events.thin",
@@ -1290,7 +1283,7 @@ fn connect_claims() -> Vec<Claim> {
         ),
         claim(
             "events.scope",
-            "a delivered thin notification's context is the bare account ID",
+            "a delivered thin notification of a connected account's event has context, the bare account ID",
             Tag::Calibrated("F.1"),
         ),
         claim(

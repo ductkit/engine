@@ -1166,13 +1166,13 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
         [vec![
             &[
                 Opt("payment_method.attached"),
+                Opt("customer.updated"),
                 One("charge.succeeded"),
                 One("payment_intent.succeeded"),
                 One("invoice_payment.paid"),
                 One("invoice.updated"),
                 One("invoice.paid"),
                 One("invoice.payment_succeeded"),
-                Opt("customer.updated"),
                 Opt("customer.subscription.updated"),
             ][..],
             failed,
@@ -1187,11 +1187,9 @@ fn subscription_flows_declare_their_steps_and_outcomes() {
             ][..],
         ]]
     );
-    // The order is A.7's but for customer.updated, which A.7's log lists first.
-    assert!(matches!(
-        declared("retry_payment")[0].1[0].2,
-        Tag::Assumed(_)
-    ));
+    // A.7's logged recovery order, event for event; the optional card attach before it has
+    // its own claim.
+    assert_eq!(declared("retry_payment")[0].1[0].2, Tag::Calibrated("A.7"));
     assert_eq!(
         declared_events("expire_incomplete"),
         [vec![

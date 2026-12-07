@@ -204,21 +204,18 @@ pub(crate) static RETRY_PAYMENT: FlowDecl = FlowDecl {
         request: Request::Own,
         events: &[
             CARD_ATTACHED,
+            Ev::Opt("customer.updated"),
             Ev::One("charge.succeeded"),
             Ev::One("payment_intent.succeeded"),
             Ev::One("invoice_payment.paid"),
             Ev::One("invoice.updated"),
             Ev::One("invoice.paid"),
             Ev::One("invoice.payment_succeeded"),
-            Ev::Opt("customer.updated"),
             Ev::Opt("customer.subscription.updated"),
         ],
-        tag: Tag::Assumed(
-            "known deviation: A.7's log lists a recovery's events in this order but for \
-             customer.updated (delinquent), which it lists first, before charge.succeeded; \
-             the mock lists it after invoice.payment_succeeded. Found in the wrap-up, not yet \
-             changed",
-        ),
+        // A.7's logged recovery, event for event. The optional card attach first is not in
+        // it (A.7's card was attached before the retry); that has its own claim.
+        tag: Tag::Calibrated("A.7"),
         otherwise: &[
             Outcome {
                 name: "retry (declined)",

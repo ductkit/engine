@@ -178,7 +178,7 @@ pub async fn run(o: Options) -> Run {
     let platform = m.platform();
     let start = m.now();
     let mut naive = naive_hooks.map(Naive::new);
-    let mut careful = Careful::new(careful_hooks);
+    let mut careful = Careful::new(careful_hooks, platform.clone());
 
     if let Some(n) = &mut naive {
         n.backfill(&client, &scopes).await;
