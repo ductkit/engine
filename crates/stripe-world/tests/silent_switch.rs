@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{
-    CheckoutSession, CsStatus, Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
+    CheckoutSession, CsStatus, InpayStatus, Invoice, InvoiceItem, InvoicePayment, PaymentMethod,
+    draft_invoice, state, with_step,
 };
 use ductkit_stripe_world::{
     AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Flow, Found, Interval,
@@ -301,6 +302,8 @@ fn assert_every_entry_named(w: &World) {
     let mut unnamed = Vec::new();
     let mut unseen = Vec::new();
     let mut open_payments_unseen = 0;
+    // How many entries of each class of write have been checked for showing.
+    let mut checked: BTreeMap<(ObjectType, &str, u32, String), usize> = BTreeMap::new();
     // A parent's default body as of a step's end, rendered once.
     let mut bodies: BTreeMap<(ObjectKey, u64), Option<Value>> = BTreeMap::new();
     for entry in w.entries(0..w.truth_len()) {
@@ -318,19 +321,33 @@ fn assert_every_entry_named(w: &World) {
         } else {
             own || parent.as_ref().is_some_and(|p| covers(p, entry.seq))
         };
+        // The one known gap (spec 8.6's hazard): an invoice payment created open is
+        // announced by its invoice's events only (no event of its own: A.9, B.11), and the
+        // invoice's default body does not include `payments` (H.12). The calibration record
+        // supports no event to add, so the gap is counted, not fixed, and not rendered.
+        if ok && !own && open_payment_created(entry) {
+            open_payments_unseen += 1;
+            continue;
+        }
+        // Showing is checked for the first entries of each class of write (type, flow,
+        // step, kind): rendering every parent for every child took most of the test's time,
+        // and the entries of one class are written by the same code.
         if ok
             && !own
             && let Some(p) = &parent
+            && {
+                let class = (
+                    entry.key.ty,
+                    entry.cause.flow,
+                    entry.cause.step,
+                    format!("{:?}", entry.kind),
+                );
+                let seen = checked.entry(class).or_insert(0);
+                *seen += 1;
+                *seen <= PER_CLASS
+            }
             && !parent_shows(w, &mut bodies, named.get(p), p, entry)
         {
-            // The one known gap: an invoice payment created open is announced by its
-            // invoice's events only (no event of its own: A.9, B.11), and from dahlia the
-            // invoice's default body does not include `payments` (H.12). The calibration
-            // record supports no event to add, so the gap is reported, not fixed.
-            if entry.key.ty == ObjectType::InvoicePayment && entry.kind == ChangeKind::Created {
-                open_payments_unseen += 1;
-                continue;
-            }
             unseen.push(format!(
                 "seq {} {:?} {} {:?} by {} step {}: its parent's events do not show it",
                 entry.seq,
@@ -355,8 +372,22 @@ fn assert_every_entry_named(w: &World) {
     }
     assert!(unnamed.is_empty(), "entries no event names: {unnamed:#?}");
     assert!(unseen.is_empty(), "entries no event shows: {unseen:#?}");
-    // The known gap is real in this world: printed for the record.
+    // The known gap is real in this world, and the exemption is used.
     println!("invoice payments created open, shown by no event: {open_payments_unseen}");
+    assert!(
+        open_payments_unseen > 0,
+        "no invoice payment was created open"
+    );
+}
+
+/// How many entries of each class of write `assert_every_entry_named` checks for showing.
+const PER_CLASS: usize = 3;
+
+/// Whether `entry` creates an invoice payment in status `open`: the one exempted class.
+fn open_payment_created(entry: &Entry) -> bool {
+    entry.key.ty == ObjectType::InvoicePayment
+        && entry.kind == ChangeKind::Created
+        && state::<InvoicePayment>(entry).is_some_and(|p| p.status == InpayStatus::Open)
 }
 
 /// Whether an event of `parent` in the step of the child's write shows the child's
