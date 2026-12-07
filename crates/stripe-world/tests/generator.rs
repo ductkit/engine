@@ -1517,11 +1517,53 @@ fn history_equals_live_stepping() {
         first_difference, None,
         "history and live stepping write different objects at entry {first_difference:?}"
     );
-    let events = |w: &World| -> Vec<(&'static str, String, SimTime)> {
-        w.events()
+    // And how each entry was announced.
+    let announced = |w: &World| -> Vec<Announced> {
+        w.entries(0..w.truth_len())
             .iter()
-            .map(|e| (e.ty, e.id.clone(), e.created))
+            .map(|e| e.announced.clone())
             .collect()
     };
-    assert_eq!(events(&history), events(&live));
+    assert_eq!(announced(&history), announced(&live));
+    // The events: their names, times, subjects, the truth range they show, the request
+    // that caused them and whether they have a thin twin.
+    type EventSig = (
+        &'static str,
+        String,
+        SimTime,
+        String,
+        Option<u64>,
+        u64,
+        u64,
+        Option<String>,
+        bool,
+    );
+    let events = |w: &World| -> Vec<EventSig> {
+        w.events()
+            .iter()
+            .map(|e| {
+                (
+                    e.ty,
+                    e.id.clone(),
+                    e.created,
+                    format!("{:?}", e.subject),
+                    e.write_seq,
+                    e.seq,
+                    e.before_seq,
+                    e.request_id.clone(),
+                    e.thin,
+                )
+            })
+            .collect()
+    };
+    let (he, le) = (events(&history), events(&live));
+    let first_difference = he.iter().zip(&le).position(|(a, b)| a != b);
+    assert_eq!(
+        first_difference,
+        None,
+        "history and live stepping emit different events at {first_difference:?}: {:?} vs {:?}",
+        first_difference.map(|i| &he[i]),
+        first_difference.map(|i| &le[i])
+    );
+    assert_eq!(he.len(), le.len());
 }
