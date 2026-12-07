@@ -77,7 +77,11 @@ fn config(silent_changes: bool, rates: Rates) -> WorldConfig {
 /// each with its own generator at every rate.
 fn busy_world(silent_changes: bool, days: u32) -> World {
     let mut c = config(silent_changes, every_rate());
-    c.accounts.initial = 1;
+    // The switch-off run names every entry, a connected account's included; the mirror
+    // run checks the declared silent writes only, and needs no account.
+    if !silent_changes {
+        c.accounts.initial = 1;
+    }
     let mut w = World::new(c);
     w.advance_to(START.plus(days * DAY)).unwrap();
     w

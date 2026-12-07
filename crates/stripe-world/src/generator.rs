@@ -7,7 +7,9 @@
 //! two more lanes, after its flow lanes: accounts connect at `accounts.connect_rate` and
 //! disconnect at `accounts.disconnect_rate`, drawn from `"{platform}/generate/connect_account"`
 //! and `"{platform}/generate/disconnect_account"`. Since every stream is a scope's own,
-//! accounts never change what the platform's lanes draw.
+//! accounts never change what the platform's lanes draw. Run numbers are global, though
+//! (one counter for every scope's runs): connecting accounts changes the platform's request
+//! IDs and its events' `cause.run`, while its draws and its objects' states are unchanged.
 //!
 //! What stays the same is the draws, not every object: object IDs come from per-type
 //! streams that every flow shares, so a lane's objects get other IDs when another lane
