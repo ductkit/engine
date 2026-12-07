@@ -526,8 +526,148 @@ pub fn claims() -> Vec<Claim> {
     ]
     .into_iter()
     .chain(webhook_claims())
+    .chain(connect_claims())
     .chain(snapshot_only)
     .collect()
+}
+
+/// The claims of Connect scopes (spec 5.2, 9.2).
+fn connect_claims() -> Vec<Claim> {
+    let claim = |area, what, tag| Claim { area, what, tag };
+    vec![
+        claim(
+            "rest.scope",
+            "on /v1/, Stripe-Account or Stripe-Context alone selects a connected account's scope",
+            Tag::Calibrated("G.1"),
+        ),
+        claim(
+            "rest.scope",
+            "on /v1/, Stripe-Account and Stripe-Context naming different accounts are not refused;              Stripe-Account wins",
+            Tag::Assumed("G.1 saw no error, and did not read which account was served"),
+        ),
+        claim(
+            "rest.scope",
+            "on /v2/, only Stripe-Context selects the scope; Stripe-Account is ignored, not a 400",
+            Tag::Calibrated("G.1"),
+        ),
+        claim(
+            "rest.scope",
+            "an empty Stripe-Account or Stripe-Context value is no header",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "Stripe-Context takes an account ID or the path form <platform>/<account> its events'              context shows; the platform's own ID is the platform's scope",
+            Tag::Assumed("the path form is D.6's context; sending it was not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "an unknown or disconnected account in the header is an error of type api_error,              code account_invalid, on every path, events included",
+            Tag::Calibrated("G.2"),
+        ),
+        claim(
+            "rest.scope",
+            "the account_invalid error is a 403",
+            Tag::Assumed("G.2 did not read the status"),
+        ),
+        claim(
+            "rest.scope",
+            "the scope is judged after the method, the key and Stripe-Version, and before the              path: a bad version wins over a bad scope, a bad scope over an unknown path",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.scope",
+            "GET /v1/accounts under a scope header is refused",
+            Tag::Calibrated("G.3"),
+        ),
+        claim(
+            "rest.scope",
+            "the refusal is a 400 \"Accounts endpoints must be called by the platform.\", and so              is GET /v1/accounts/{id} under a scope header",
+            Tag::Assumed("G.3 read the list only, and not its status or message"),
+        ),
+        claim(
+            "rest.scope",
+            "GET /v1/webhook_endpoints in a connected scope is an error",
+            Tag::Calibrated("G.3"),
+        ),
+        claim(
+            "rest.scope",
+            "that error is a 400, and GET /v2/core/event_destinations in a connected scope is              one too",
+            Tag::Assumed("G.3 did not read the status, nor try the v2 destinations"),
+        ),
+        claim(
+            "rest.accounts",
+            "GET /v1/account returns the calling scope's account",
+            Tag::Calibrated("G.4"),
+        ),
+        claim(
+            "rest.accounts",
+            "the platform's own account is a Standard account with the platform's ID, created at              the clock's start",
+            Tag::Assumed("the platform's account fields were not compared"),
+        ),
+        claim(
+            "rest.accounts",
+            "GET /v1/accounts/{id} of an unknown account is account_invalid, not resource_missing",
+            Tag::Calibrated("G.7"),
+        ),
+        claim(
+            "rest.accounts",
+            "a disconnected account is gone from /v1/accounts, and its retrieve is account_invalid",
+            Tag::Calibrated("I.5"),
+        ),
+        claim(
+            "rest.accounts",
+            "GET /v1/accounts/{id} of the platform's own ID is the platform's account",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.accounts",
+            "an account renders with a Standard controller (type application, is_controller,              fees.payer account, losses.payments stripe, requirement_collection stripe, full              dashboard) and an external_accounts list",
+            Tag::Calibrated("J.4"),
+        ),
+        claim(
+            "rest.accounts",
+            "an account has no company, individual or groups",
+            Tag::Assumed(
+                "M.1 saw Stripe return company and individual for an account; the mock has no                  business_type to fill them from",
+            ),
+        ),
+        claim(
+            "events.scope",
+            "a connected account's snapshot event carries account (its ID) and context              <platform>/<account>",
+            Tag::Calibrated("D.6"),
+        ),
+        claim(
+            "events.scope",
+            "a connected account's thin event lists context <platform>/<account>",
+            Tag::Assumed("D.6 read snapshot events; the thin list's context is taken to match"),
+        ),
+        claim(
+            "events.scope",
+            "a delivered thin notification's context is the bare account ID",
+            Tag::Calibrated("F.1"),
+        ),
+        claim(
+            "events.scope",
+            "events are listed and retrieved only in their own scope; another scope's is 404",
+            Tag::Calibrated("E.5"),
+        ),
+        claim(
+            "events.scope",
+            "a disconnected account's events can no longer be read (account_invalid), and none              is created in its scope after the disconnect",
+            Tag::Calibrated("E.7"),
+        ),
+        claim(
+            "events.scope",
+            "an account's events from before its disconnect, account.application.deauthorized              included, are still delivered after it",
+            Tag::Assumed("J.2 saw deauthorized delivered; later retries were not observed"),
+        ),
+        claim(
+            "events.scope",
+            "account.application.* data.object is the platform's application ca_…",
+            Tag::Calibrated("A.35"),
+        ),
+    ]
 }
 
 /// The claims of webhook delivery and the destination views (spec 9.5).

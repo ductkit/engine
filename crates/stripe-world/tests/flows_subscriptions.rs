@@ -13,9 +13,9 @@ use ductkit_stripe_world::testing::{
     with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, Entry, ExpandTree, Flow, FlowError, FlowRun, Found, Interval,
-    InvoiceOutcome, ObjectKey, ObjectType, Origin, Rates, Recurring, SimTime, Subject, TaskClass,
-    World, WorldConfig, render, render_upcoming,
+    AccountId, AccountsConfig, Announced, ChangeKind, Entry, ExpandTree, Flow, FlowError, FlowRun,
+    Found, Interval, InvoiceOutcome, ObjectKey, ObjectType, Origin, Rates, Recurring, SimTime,
+    Subject, TaskClass, World, WorldConfig, render, render_upcoming,
 };
 use serde_json::Value;
 
@@ -39,7 +39,10 @@ fn config_at(start: SimTime, silent_changes: bool, rates: Rates) -> WorldConfig 
         seed: 7,
         start,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates,
         history: None,

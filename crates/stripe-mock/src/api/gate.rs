@@ -4,8 +4,10 @@
 //! 1. method: anything but `GET` is 400 (the mock is read-only);
 //! 2. key: a missing or unknown bearer key is 401;
 //! 3. `Stripe-Version`: an unsupported one is 400; none means the config's version;
-//! 4. scope: the platform (connected-account scopes arrive later; their headers are
-//!    ignored until then);
+//! 4. scope (`scope.rs`): the platform, or the connected account `Stripe-Account` or
+//!    `Stripe-Context` names; an unknown or disconnected one is 403 `account_invalid`, and
+//!    a platform-only endpoint in a connected scope 400. So a bad version is judged before
+//!    a bad scope, and a bad scope before an unknown path;
 //! 5. the path exists in the spec of the served version, else 404; a `/v2/` path in the
 //!    newest version's spec, as Stripe serves `/v2/` at every version (T.7) though the
 //!    acacia spec lists no `/v2/` path;
@@ -22,8 +24,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::resolve_path;
+use ductkit_stripe_world::AccountId;
 
 use crate::api::error::ApiError;
+use crate::api::scope::select;
 use crate::handle::Shared;
 
 /// Set on a response by a handler that renders at a version other than the request's
@@ -35,10 +39,12 @@ pub(crate) struct RenderedAt(
 );
 
 /// What the gate resolved for a request, for its handler.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Served {
     /// The API version the response is rendered at.
     pub(crate) version: ApiVersion,
+    /// The account whose objects and events the request reads.
+    pub(crate) scope: AccountId,
 }
 
 pub(crate) async fn gate(
@@ -51,10 +57,11 @@ pub(crate) async fn gate(
     let mut response = match check(&shared, &req) {
         Err(e) => e.into_response(),
         Ok(served) => {
+            let version = served.version;
             req.extensions_mut().insert(served);
             let path = req.uri().path().to_string();
             let response = next.run(req).await;
-            validate(&shared, served.version, &path, response).await
+            validate(&shared, version, &path, response).await
         }
     };
     if let Some(e) = response.extensions_mut().remove::<ApiError>()
@@ -92,7 +99,7 @@ fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
             ApiVersion::parse(&given).ok_or_else(|| ApiError::bad_version(&given))?
         }
     };
-    // Scope: the platform. `Stripe-Account` and `Stripe-Context` are not read yet.
+    let scope = select(shared, req)?;
     let path = req.uri().path();
     let spec_version = if path.starts_with("/v2/") {
         ApiVersion::ALL[ApiVersion::ALL.len() - 1]
@@ -102,7 +109,7 @@ fn check(shared: &Shared, req: &Request) -> Result<Served, ApiError> {
     if resolve_path(spec_version, path).is_none() {
         return Err(ApiError::unrecognized_url(req.method().as_str(), path));
     }
-    Ok(Served { version })
+    Ok(Served { version, scope })
 }
 
 /// With `validate-payloads`: checks a 2xx JSON body against the response schema of `path`

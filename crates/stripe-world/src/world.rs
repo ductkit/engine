@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use crate::config::WorldConfig;
 use crate::events::EventRecord;
+use crate::flows::{Flow, FlowError};
 use crate::generator::Generator;
 use crate::id::AccountId;
 use crate::registry::ObjectKey;
@@ -23,9 +24,11 @@ pub struct World {
     pub(crate) events: Vec<EventRecord>,
     /// The number of the last flow run.
     pub(crate) runs: u64,
-    /// The world's accounts in tie order: the platform first. Connected accounts, when
-    /// they arrive, follow in connection order.
+    /// The world's accounts in tie order: the platform first, then every account that
+    /// ever connected, in connection order. A disconnected account keeps its place.
     pub(crate) scopes: Vec<AccountId>,
+    /// Per scope in `scopes`, whether it is connected; the platform always is.
+    pub(crate) connected: Vec<bool>,
     pub(crate) tasks: TaskQueue,
     pub(crate) generator: Generator,
     /// Off: the generator stops and scheduled tasks freeze (spec 8.5, 11.2).
@@ -74,22 +77,24 @@ impl World {
         &self.steps
     }
 
-    /// A world at `config.start`. With `history`, the generator first runs from
+    /// A world at `config.start`. The `accounts.initial` accounts connect first, at the
+    /// clock's first time, in order. With `history`, the generator then runs from
     /// `start - history.duration` up to `start` at every rate times `history.scale`.
     pub fn new(config: WorldConfig) -> World {
         let start = config.start;
         let history = config.history.clone().filter(|h| !h.duration.is_zero());
         let began = history.as_ref().map_or(start, |h| start.minus(h.duration));
-        let scopes = vec![config.platform_account.clone()];
+        let scopes = vec![config.accounts.platform_account.clone()];
         let mut world = World {
             now: began,
             began,
-            generator: Generator::new(config.rates.clone(), &scopes),
+            generator: Generator::new(config.rates.clone(), &config.accounts, &scopes),
             config,
             truth: Truth::default(),
             events: Vec::new(),
             runs: 0,
             scopes,
+            connected: vec![true],
             tasks: TaskQueue::default(),
             activity: true,
             in_task: None,
@@ -97,18 +102,85 @@ impl World {
             rngs: BTreeMap::new(),
             steps: Vec::new(),
         };
-        match history {
-            Some(h) => {
-                world.generator.set_scale(h.scale);
-                world.retune();
-                world.run_due(start.minus(std::time::Duration::from_millis(1)));
-                world.now = start;
-                world.generator.set_scale(1.0);
-                world.retune();
-            }
-            None => world.retune(),
+        if let Some(h) = &history {
+            world.generator.set_scale(h.scale);
+        }
+        for _ in 0..world.config.accounts.initial {
+            world.connect_account();
+        }
+        world.retune();
+        if history.is_some() {
+            world.run_due(start.minus(std::time::Duration::from_millis(1)));
+            world.now = start;
+            world.generator.set_scale(1.0);
+            world.retune();
         }
         world
+    }
+
+    /// Connects a new account now (the flow `connect_account`, in the platform's scope):
+    /// its account object is written in the platform's scope, `account.application.authorized`
+    /// is emitted in its own, and its generator starts drawing from now at the world's rates.
+    /// Its ID is new: never one an account of the world has or had.
+    pub fn connect_account(&mut self) -> AccountId {
+        let platform = self.platform().clone();
+        let run = self
+            .run(&platform, Flow::ConnectAccount)
+            .expect("the platform can always connect an account");
+        let id = &run.created[0].id;
+        AccountId::parse(id).expect("an account's ID is an account ID")
+    }
+
+    /// Disconnects the connected account `id` now (the flow `disconnect_account`): its
+    /// account object is deleted, `account.application.deauthorized` is emitted in its scope,
+    /// and its generator and queued tasks are dropped. Its objects stay. Refused, before any
+    /// write, for the platform, an unknown account and one already disconnected.
+    pub fn disconnect_account(&mut self, id: &AccountId) -> Result<(), FlowError> {
+        let platform = self.platform().clone();
+        self.run(&platform, Flow::DisconnectAccount { id: id.clone() })
+            .map(|_| ())
+    }
+
+    /// Every account of the world in tie order, the platform first, each with whether it
+    /// is connected.
+    pub fn scopes(&self) -> Vec<(AccountId, bool)> {
+        self.scopes
+            .iter()
+            .cloned()
+            .zip(self.connected.iter().copied())
+            .collect()
+    }
+
+    /// Whether `scope` is a connected account of the world or the platform.
+    pub fn is_connected(&self, scope: &AccountId) -> bool {
+        self.scopes
+            .iter()
+            .position(|s| s == scope)
+            .is_some_and(|rank| self.connected[rank])
+    }
+
+    /// Adds a connected scope last in tie order; its generator lanes draw from now.
+    pub(crate) fn add_scope(&mut self, id: AccountId) {
+        self.scopes.push(id.clone());
+        self.connected.push(true);
+        self.generator.add_scope(&id);
+        self.retune();
+    }
+
+    /// Closes the scope of rank `rank`: its generator lanes and queued tasks are dropped.
+    pub(crate) fn drop_scope(&mut self, rank: usize) {
+        self.connected[rank] = false;
+        self.disarm_scope(rank);
+        for run in self.tasks.drop_scope(rank) {
+            let c = self
+                .continued
+                .get_mut(&run)
+                .expect("a queued task's run is continued");
+            c.pending -= 1;
+            if c.pending == 0 {
+                self.continued.remove(&run);
+            }
+        }
     }
 
     /// The simulated clock.
@@ -117,7 +189,7 @@ impl World {
     }
 
     pub fn platform(&self) -> &AccountId {
-        &self.config.platform_account
+        &self.config.accounts.platform_account
     }
 
     /// The number of truth entries, which is also the last `seq`.

@@ -6,9 +6,9 @@ use ductkit_stripe_world::testing::{
     PaymentMethod, pending_flows, run_unchecked, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, CheckoutMode, CustomerChange, Ev, Flow, FlowDecl, FlowError, Interval,
-    InvoiceOutcome, ObjectType, Rates, Recurring, Request, SimTime, Tag, World, WorldConfig,
-    claims, flow_decls,
+    AccountId, AccountsConfig, CheckoutMode, CustomerChange, Ev, Flow, FlowDecl, FlowError,
+    Interval, InvoiceOutcome, ObjectType, Rates, Recurring, Request, SimTime, Tag, World,
+    WorldConfig, claims, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -22,7 +22,10 @@ fn world_with(silent_changes: bool) -> World {
         seed: 7,
         start: START,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates: Rates::default(),
         history: None,
@@ -491,6 +494,11 @@ const CASES: &[Case] = &[
             invoice: invoice_of(w, flow),
         }
     }),
+    // Run in the platform's scope, as every account flow is; the event is the account's.
+    ("connect_account", |_| Flow::ConnectAccount),
+    ("disconnect_account", |w| Flow::DisconnectAccount {
+        id: w.connect_account(),
+    }),
 ];
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -754,6 +762,38 @@ fn every_flow_emits_what_it_declares_with(silent_changes: bool) {
                 );
             }
         }
+    }
+}
+
+/// Each account flow is one request step whose one event is the account's application
+/// event (A.35), emitted in the connected account's scope while the account object is
+/// written, announced by it, in the platform's.
+#[test]
+fn account_flows_declare_their_application_event() {
+    for (name, event) in [
+        ("connect_account", "account.application.authorized"),
+        ("disconnect_account", "account.application.deauthorized"),
+    ] {
+        let decl = flow_decls().into_iter().find(|d| d.name == name).unwrap();
+        assert_eq!(decl.steps.len(), 1, "{name}");
+        let step = &decl.steps[0];
+        assert_eq!(step.origin, ductkit_stripe_world::Origin::Request);
+        assert_eq!(step.events, [Ev::One(event)]);
+        assert_eq!(step.tag, Tag::Calibrated("A.35"));
+        assert!(step.otherwise.is_empty());
+    }
+    let mut w = world();
+    let acct = w.connect_account();
+    w.disconnect_account(&acct).unwrap();
+    for (i, e) in w.events().iter().enumerate() {
+        assert_eq!(e.scope, acct);
+        let entry = &w.entries(e.seq - 1..e.seq)[0];
+        assert_eq!(entry.key.scope, *w.platform());
+        assert_eq!(entry.key.id, acct.as_str());
+        assert_eq!(
+            entry.cause.flow,
+            ["connect_account", "disconnect_account"][i]
+        );
     }
 }
 

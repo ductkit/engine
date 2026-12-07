@@ -20,7 +20,7 @@ mod view;
 mod world;
 mod write;
 
-pub use config::{HistoryConfig, Rates, WorldConfig, parse_duration};
+pub use config::{AccountsConfig, HistoryConfig, Rates, WorldConfig, parse_duration};
 pub use dist::Distribution;
 pub use events::{EventRecord, SNAPSHOT_ONLY, Subject, has_thin_twin};
 pub use flows::{
@@ -33,7 +33,8 @@ pub use registry::{
     Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
 };
 pub use render::{
-    ExpandError, ExpandTree, Presence, field_presence, render, render_deleted, render_upcoming,
+    ExpandError, ExpandTree, Presence, field_presence, render, render_application, render_deleted,
+    render_platform_account, render_upcoming,
 };
 pub use rng::{RngStreams, SimRng};
 pub use tags::{Claim, Tag, claims};
@@ -63,6 +64,7 @@ pub mod testing {
     use crate::truth::{Cause, Entry, Origin};
     use crate::world::World;
 
+    pub use crate::types::account::Account;
     pub use crate::types::charge::{Charge, ChargeStatus};
     pub use crate::types::checkout_session::{
         CheckoutLine, CheckoutSession, CsPaymentStatus, CsStatus, CustomerDetails,

@@ -79,8 +79,10 @@ impl Destination {
             .collect()
     }
 
-    /// Whether the destination takes `rec`. Connected accounts' events are rendered once
-    /// Connect arrives; until then no event is outside the platform's scope.
+    /// Whether the destination takes `rec`: the platform's events, and connected accounts'
+    /// with `connect` (snapshot) or `@accounts` in `events_from` (thin). An account's events
+    /// from before its disconnect are delivered after it too: nothing is emitted in its
+    /// scope after it.
     fn takes(&self, rec: &EventRecord, platform: &AccountId, default: ApiVersion) -> bool {
         if rec.ordinal <= self.from_ordinal {
             return false;

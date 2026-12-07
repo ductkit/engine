@@ -133,6 +133,29 @@ impl ApiError {
         ApiError::invalid_request(StatusCode::BAD_REQUEST, message).with_param(param)
     }
 
+    /// A scope header naming an account the platform has not, or no longer has, connected:
+    /// `api_error` / `account_invalid` (calibration G.2), 403 (assumed: G.2 did not read
+    /// the status). `given` is the header's value as sent.
+    pub(crate) fn account_invalid(given: &str) -> ApiError {
+        ApiError {
+            status: StatusCode::FORBIDDEN,
+            kind: "api_error",
+            code: Some("account_invalid"),
+            message: format!(
+                "The provided key does not have access to account '{given}' (or that account \
+                 does not exist). Application access may have been revoked."
+            ),
+            param: None,
+            invalid_field: None,
+        }
+    }
+
+    /// An endpoint only the platform may call, called in a connected account's scope:
+    /// `message` says which (G.3).
+    pub(crate) fn platform_only(message: &str) -> ApiError {
+        ApiError::invalid_request(StatusCode::BAD_REQUEST, message.to_string())
+    }
+
     /// A `/v2/` retrieve of an unknown ID: 404 `not_found` (G.5).
     pub(crate) fn v2_not_found(message: String) -> ApiError {
         ApiError::invalid_request(StatusCode::NOT_FOUND, message).with_code("not_found")

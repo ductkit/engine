@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use ductkit_stripe_world::testing::{Charge, Customer, Product, queue, queue_from_one_step, state};
 use ductkit_stripe_world::{
-    AccountId, ChangeKind, ClockError, Flow, ObjectType, Origin, Rates, SimTime, TaskClass, World,
-    WorldConfig,
+    AccountId, AccountsConfig, ChangeKind, ClockError, Flow, ObjectType, Origin, Rates, SimTime,
+    TaskClass, World, WorldConfig,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -14,7 +14,10 @@ fn world(rates: Rates) -> World {
         seed: 7,
         start: START,
         silent_changes: true,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates,
         history: None,

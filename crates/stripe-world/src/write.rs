@@ -25,9 +25,8 @@ pub enum Announce {
     Events(&'static [&'static str]),
     /// A child write announced by its parent's event in the same step.
     ByParent,
-    /// A scope object's write, announced by the step's `account.application.*` event.
-    // Without the `testing` feature no flow writes this way yet; later flows will.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    /// A scope object's write, announced by the step's `account.application.*` event (an
+    /// account's, by the event of the account's own scope).
     ScopeEvent,
     /// No event.
     Silent {
@@ -126,6 +125,22 @@ impl<'w> Step<'w> {
             panic!(
                 "Announce::ScopeEvent on {key:?}, but the step emitted no account.application.* event"
             );
+        }
+        // An account is announced in its own scope.
+        if cfg!(debug_assertions) {
+            for key in self
+                .scope_writes
+                .iter()
+                .filter(|k| k.ty == ObjectType::Account)
+            {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e.ty.starts_with("account.application.")
+                            && e.scope.as_str() == key.id),
+                    "Announce::ScopeEvent on {key:?}, but no account.application.* event of its scope"
+                );
+            }
         }
         // A child change is a parent change (spec 6.1).
         for child in &self.by_parent {
@@ -228,7 +243,15 @@ impl<'w> Step<'w> {
 
     /// An event with no write of its own (`invoice.upcoming`, `account.application.*`).
     pub fn emit(&mut self, event: &'static str, subject: Subject) {
-        self.push_event(event, subject, None);
+        let scope = self.scope.clone();
+        self.push_event(&scope, event, subject, None);
+    }
+
+    /// `emit`, of an event of another scope: a connected account's `account.application.*`,
+    /// emitted by the platform's step that writes the account. Its IDs come from that
+    /// scope's streams.
+    pub(crate) fn emit_in(&mut self, scope: &AccountId, event: &'static str, subject: Subject) {
+        self.push_event(scope, event, subject, None);
     }
 
     /// Queues `flow` to run `after` from now in this step's scope, continuing this step's
@@ -348,9 +371,12 @@ impl<'w> Step<'w> {
         let announced = match how {
             Resolved::Events(names) => {
                 let seq = self.world.truth.len() + 1;
+                let scope = self.scope.clone();
                 let ordinals = names
                     .iter()
-                    .map(|name| self.push_event(name, Subject::Object(key.clone()), Some(seq)))
+                    .map(|name| {
+                        self.push_event(&scope, name, Subject::Object(key.clone()), Some(seq))
+                    })
                     .collect();
                 self.announced.push(key.clone());
                 Announced::Events(ordinals)
@@ -376,20 +402,26 @@ impl<'w> Step<'w> {
 
     /// Appends an event to the timeline and returns its ordinal. Its `seq` is set when the
     /// step finishes.
-    fn push_event(&mut self, ty: &'static str, subject: Subject, write_seq: Option<u64>) -> u64 {
+    fn push_event(
+        &mut self,
+        scope: &AccountId,
+        ty: &'static str,
+        subject: Subject,
+        write_seq: Option<u64>,
+    ) -> u64 {
         let ordinal = self.world.events.len() as u64 + 1;
-        let stream = format!("{}/ids/event", self.scope.as_str());
+        let stream = format!("{}/ids/event", scope.as_str());
         let id = new_id(self.world.rng(&stream), "evt_", 24);
         let thin = has_thin_twin(ty);
         let thin_id = thin.then(|| {
-            let stream = format!("{}/ids/thin_event", self.scope.as_str());
+            let stream = format!("{}/ids/thin_event", scope.as_str());
             new_id(self.world.rng(&stream), "evt_test_", 46)
         });
         self.world.events.push(EventRecord {
             ordinal,
             id,
             ty,
-            scope: self.scope.clone(),
+            scope: scope.clone(),
             created: self.world.now,
             subject,
             write_seq,

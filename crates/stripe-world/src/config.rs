@@ -14,12 +14,40 @@ pub struct WorldConfig {
     pub start: SimTime,
     /// Whether silent writes stay silent (spec 8.2); off, each does what its `when_off` says.
     pub silent_changes: bool,
-    pub platform_account: AccountId,
+    /// The platform and its connected accounts (spec 5.2).
+    pub accounts: AccountsConfig,
     pub nested_list_page_size: usize,
     /// The generator's rates (spec 8.5).
     pub rates: Rates,
     /// Activity generated before `start` (spec 8.5).
     pub history: Option<HistoryConfig>,
+}
+
+/// The platform's account and its connected accounts (spec 5.2, 12.3).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountsConfig {
+    /// The platform's own account ID.
+    pub platform_account: AccountId,
+    /// Accounts connected at the clock's first time, in order, before any other activity.
+    pub initial: u32,
+    /// How often an account connects, per simulated hour; drawn in the platform's scope.
+    pub connect_rate: f64,
+    /// How often a connected account disconnects, per simulated hour; the account is drawn
+    /// among the connected ones.
+    pub disconnect_rate: f64,
+}
+
+impl Default for AccountsConfig {
+    fn default() -> AccountsConfig {
+        AccountsConfig {
+            platform_account: AccountId::parse("acct_1PlatformMock000")
+                .expect("a valid account ID"),
+            initial: 0,
+            connect_rate: 0.0,
+            disconnect_rate: 0.0,
+        }
+    }
 }
 
 /// How often the generator draws each flow, per simulated hour (spec 12.3). A rate of 0
@@ -163,6 +191,21 @@ mod tests {
         let history: HistoryConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(history, HistoryConfig::default());
         assert_eq!(history.scale, 1.0);
+    }
+
+    #[test]
+    fn accounts_default_and_load() {
+        let a: AccountsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(a, AccountsConfig::default());
+        assert_eq!(a.platform_account.as_str(), "acct_1PlatformMock000");
+        let a: AccountsConfig =
+            serde_json::from_str(r#"{"platform_account": "acct_1234567890abcdef", "initial": 2}"#)
+                .unwrap();
+        assert_eq!(a.platform_account.as_str(), "acct_1234567890abcdef");
+        assert_eq!(a.initial, 2);
+        assert!(
+            serde_json::from_str::<AccountsConfig>(r#"{"platform_account": "acct_x"}"#).is_err()
+        );
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! for 45 simulated days, past the first renewals, so that renewals, collections, retries,
 //! the end of dunning, ends at the period end and expiries all run; and one driven by hand
 //! through the endings the generator reaches only by chance (a customer deleted, or a
-//! subscription ending, while a renewal is a draft). Together they take a step of every
-//! declared flow.
+//! subscription ending, while a renewal is a draft), and through an account's connect and
+//! disconnect. The generated world has one connected account, connected at the start, which
+//! runs every lane of its own generator. Together they take a step of every declared flow.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -17,8 +18,8 @@ use ductkit_stripe_world::testing::{
     CheckoutSession, CsStatus, Invoice, InvoiceItem, PaymentMethod, draft_invoice, state, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, Flow, Interval, ObjectKey, ObjectType, Rates, Recurring,
-    SimTime, Subject, World, WorldConfig, flow_decls,
+    AccountId, AccountsConfig, Announced, ChangeKind, Flow, Interval, ObjectKey, ObjectType, Rates,
+    Recurring, SimTime, Subject, World, WorldConfig, flow_decls,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -62,15 +63,22 @@ fn config(silent_changes: bool, rates: Rates) -> WorldConfig {
         seed: 7,
         start: START,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates,
         history: None,
     }
 }
 
+/// The generated world: the platform and one connected account, connected at the start,
+/// each with its own generator at every rate.
 fn busy_world(silent_changes: bool, days: u32) -> World {
-    let mut w = World::new(config(silent_changes, every_rate()));
+    let mut c = config(silent_changes, every_rate());
+    c.accounts.initial = 1;
+    let mut w = World::new(c);
     w.advance_to(START.plus(days * DAY)).unwrap();
     w
 }
@@ -178,26 +186,47 @@ fn ending_world() -> World {
     // The dunned subscription's collection is declined an hour later; its one retry, at the
     // next renewal, ends dunning.
     w.advance_to(START.plus(60 * DAY)).unwrap();
+    // An account connects, gets a customer, and disconnects.
+    let acct = w.connect_account();
+    w.run(
+        &acct,
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("Connected".into()),
+        },
+    )
+    .expect("the flow runs");
+    w.disconnect_account(&acct)
+        .expect("the account disconnects");
     w
 }
 
 /// Every truth entry of `w` is named by an event of its object or of its declared parent,
-/// in its own step and at or after it; none is silent.
+/// in its own step and at or after it; an account (a scope object) by the
+/// `account.application.*` event of its own scope in its step. None is silent.
 fn assert_every_entry_named(w: &World) {
     // Per subject, the steps (as `(before_seq, seq]` ranges) whose events name it.
     let mut named: BTreeMap<&ObjectKey, Vec<(u64, u64)>> = BTreeMap::new();
+    // Per connected account, the steps of its application events.
+    let mut applications: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
     for e in w.events() {
-        if let Subject::Object(key) = &e.subject {
-            named.entry(key).or_default().push((e.before_seq, e.seq));
+        match &e.subject {
+            Subject::Object(key) => named.entry(key).or_default().push((e.before_seq, e.seq)),
+            Subject::Application => applications
+                .entry(e.scope.as_str())
+                .or_default()
+                .push((e.before_seq, e.seq)),
+            Subject::UpcomingInvoice { .. } => {}
         }
     }
-    let covers = |key: &ObjectKey, seq: u64| {
-        named.get(key).is_some_and(|steps| {
+    let in_step = |steps: Option<&Vec<(u64, u64)>>, seq: u64| {
+        steps.is_some_and(|steps| {
             steps
                 .iter()
                 .any(|&(before, last)| before < seq && seq <= last)
         })
     };
+    let covers = |key: &ObjectKey, seq: u64| in_step(named.get(key), seq);
     let mut unnamed = Vec::new();
     for entry in w.entries(0..w.truth_len()) {
         assert_ne!(
@@ -207,8 +236,12 @@ fn assert_every_entry_named(w: &World) {
             entry.key
         );
         let parent = w.parent_of(&entry.key);
-        let ok =
-            covers(&entry.key, entry.seq) || parent.as_ref().is_some_and(|p| covers(p, entry.seq));
+        let ok = if entry.key.ty == ObjectType::Account {
+            assert_eq!(entry.announced, Announced::ScopeEvent, "{:?}", entry.key);
+            in_step(applications.get(entry.key.id.as_str()), entry.seq)
+        } else {
+            covers(&entry.key, entry.seq) || parent.as_ref().is_some_and(|p| covers(p, entry.seq))
+        };
         if !ok {
             unnamed.push(format!(
                 "seq {} {:?} {} {:?} by {} step {}",
@@ -270,6 +303,41 @@ fn silent_switch_off_names_every_truth_entry() {
             generated.contains(&wanted),
             "the generator never took {wanted:?}"
         );
+    }
+    // The connected account ran every lane of its own generator.
+    let acct = busy.scopes()[1].0.clone();
+    let its_flows: BTreeSet<&str> = busy
+        .steps()
+        .iter()
+        .filter(|s| s.scope == acct)
+        .map(|s| s.flow)
+        .collect();
+    for lane in [
+        "create_customer",
+        "update_customer",
+        "delete_customer",
+        "create_product",
+        "update_product",
+        "archive_product",
+        "delete_product",
+        "create_price",
+        "update_price",
+        "archive_price",
+        "start_subscription",
+        "cancel_subscription",
+        "update_subscription",
+        "one_off_invoice",
+        "update_invoice",
+        "create_invoice_item",
+        "delete_invoice_item",
+        "one_off_payment",
+        "refund",
+        "detach_payment_method",
+        "checkout",
+        "renew_subscription",
+        "collect_invoice",
+    ] {
+        assert!(its_flows.contains(lane), "{acct:?} never ran {lane}");
     }
     let moved = busy
         .entries(0..busy.truth_len())

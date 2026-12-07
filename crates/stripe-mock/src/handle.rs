@@ -24,8 +24,14 @@ use crate::events::EventInfo;
 use crate::truth::{self, SubscribeFilter, Subscribers, SubscriptionItem, TruthEntry, TruthState};
 use crate::{ClockMode, Config, MockError};
 
-/// The platform's account ID until the `accounts` section arrives (spec 12.3 default).
-const PLATFORM_ACCOUNT: &str = "acct_1PlatformMock000";
+/// One account of the mock, as `MockStripe::accounts` lists it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AccountInfo {
+    pub id: AccountId,
+    /// The platform is always connected; a disconnected account stays listed.
+    pub connected: bool,
+    pub is_platform: bool,
+}
 
 /// What the handle and the server share.
 pub(crate) struct Shared {
@@ -97,12 +103,11 @@ impl Drop for SimGuard<'_> {
 impl Shared {
     /// The world of a valid `config`, at its start, with the config's destinations.
     pub(crate) fn new(config: &Config) -> Shared {
-        let platform = AccountId::parse(PLATFORM_ACCOUNT).expect("a valid account ID");
         let world = World::new(WorldConfig {
             seed: config.seed,
             start: config.clock.start,
             silent_changes: config.silent_changes,
-            platform_account: platform,
+            accounts: config.accounts.clone(),
             nested_list_page_size: config.payloads.nested_list_page_size,
             rates: config.rates.clone(),
             history: Some(config.history.clone()),
@@ -246,6 +251,42 @@ impl MockStripe {
     /// The platform's account ID.
     pub fn platform(&self) -> AccountId {
         self.shared.lock().world.platform().clone()
+    }
+
+    /// Connects a new account now: its account object is written in the platform's scope,
+    /// `account.application.authorized` is emitted in its own, and its generator runs at the
+    /// config's rates from now. Its ID is new, never a disconnected account's.
+    pub fn connect_account(&self) -> AccountId {
+        let id = self.shared.lock().world.connect_account();
+        self.shared.wake.notify_one();
+        id
+    }
+
+    /// Disconnects the connected account `id` now: `account.application.deauthorized` is
+    /// emitted in its scope, its generator and queued tasks are dropped, and its scope
+    /// answers `account_invalid` from now on. Its objects stay in the truth, and its events
+    /// already emitted are still delivered. The platform, an unknown account and one already
+    /// disconnected are refused before anything is written.
+    pub fn disconnect_account(&self, id: &AccountId) -> Result<(), MockError> {
+        self.shared.lock().world.disconnect_account(id)?;
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Every account: the platform first, then every account that ever connected, in
+    /// connection order.
+    pub fn accounts(&self) -> Vec<AccountInfo> {
+        let sim = self.shared.lock();
+        let platform = sim.world.platform().clone();
+        sim.world
+            .scopes()
+            .into_iter()
+            .map(|(id, connected)| AccountInfo {
+                is_platform: id == platform,
+                id,
+                connected,
+            })
+            .collect()
     }
 
     /// Runs `flow` in `scope` now.

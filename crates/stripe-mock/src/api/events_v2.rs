@@ -1,11 +1,11 @@
 //! `GET /v2/core/events` and `GET /v2/core/events/{id}` (spec 9.4).
 //!
-//! - Every request runs in the platform's scope for now; `Stripe-Context` selects a connected
-//!   account once Connect arrives (Task 21).
+//! - The request's scope is the platform's, or the connected account `Stripe-Context` names
+//!   (`Stripe-Account` is ignored on `/v2/`, G.1).
 //! - Served at every version (T.7); the items' shape follows the request's version (see
 //!   `events.rs`), list and retrieve alike. The same events are listed at every version.
 //!   Bodies are validated against `v2.core.event` at the newest version that has it.
-//! - Listed: the platform's events with a thin twin, newest first by `created` in
+//! - Listed: the scope's events with a thin twin, newest first by `created` in
 //!   milliseconds, ties by timeline ordinal, later first (E.6).
 //! - Filters: `types` (exact names, repeated, at most 20), `object_id`,
 //!   `created[gt|gte|lt|lte]` (RFC 3339), `limit` (1 to 100, default 10).
@@ -24,7 +24,7 @@ use axum::Json;
 use axum::response::{IntoResponse, Response};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::newest_with;
-use ductkit_stripe_world::{EventRecord, SimTime, World};
+use ductkit_stripe_world::{AccountId, EventRecord, SimTime, World};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -291,11 +291,11 @@ fn order_key(rec: &EventRecord) -> (i64, u64) {
     (rec.created.0, rec.ordinal)
 }
 
-/// The thin events listed now: the platform's events with a twin. Listing, cursors and
+/// The thin events listed now: the scope's events with a twin. Listing, cursors and
 /// retrieve all read through this.
-fn listed(world: &World) -> impl Iterator<Item = &EventRecord> {
+fn listed<'w>(world: &'w World, scope: &AccountId) -> impl Iterator<Item = &'w EventRecord> {
     let now = world.now();
-    let scope = world.platform().clone();
+    let scope = scope.clone();
     world
         .events()
         .iter()
@@ -303,7 +303,12 @@ fn listed(world: &World) -> impl Iterator<Item = &EventRecord> {
 }
 
 /// `GET /v2/core/events`.
-pub(crate) fn list(shared: &Shared, version: ApiVersion, query: Option<&str>) -> Response {
+pub(crate) fn list(
+    shared: &Shared,
+    version: ApiVersion,
+    scope: &AccountId,
+    query: Option<&str>,
+) -> Response {
     let q = match Query::parse(&decode(query)) {
         Ok(q) => q,
         Err(e) => return e.into_response(),
@@ -311,11 +316,11 @@ pub(crate) fn list(shared: &Shared, version: ApiVersion, query: Option<&str>) ->
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        let mut events: Vec<&EventRecord> = listed(world).filter(|r| q.matches(r)).collect();
+        let mut events: Vec<&EventRecord> = listed(world, scope).filter(|r| q.matches(r)).collect();
         events.sort_by_key(|r| Reverse(order_key(r)));
         let cursor = match &q.cursor {
             None => Ok(None),
-            Some(PageCursor { dir, id }) => listed(world)
+            Some(PageCursor { dir, id }) => listed(world, scope)
                 .find(|r| r.thin_id.as_deref() == Some(id.as_str()))
                 .map(|c| Some((*dir, order_key(c))))
                 .ok_or_else(ApiError::invalid_page_token),
@@ -339,6 +344,7 @@ pub(crate) fn list(shared: &Shared, version: ApiVersion, query: Option<&str>) ->
 pub(crate) fn retrieve(
     shared: &Shared,
     version: ApiVersion,
+    scope: &AccountId,
     id: &str,
     query: Option<&str>,
 ) -> Response {
@@ -348,7 +354,7 @@ pub(crate) fn retrieve(
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        listed(world)
+        listed(world, scope)
             .find(|r| r.thin_id.as_deref() == Some(id))
             .map(|r| render_thin(world, r, true, false, version))
             .ok_or_else(|| ApiError::v2_not_found(format!("No such event: '{id}'")))

@@ -1,16 +1,19 @@
 //! Every event type a flow declares, produced by running every flow, then read through both
 //! event APIs at every version and received at a snapshot destination per version and a
 //! thin destination. The types come from the flows' declarations, so a flow added later
-//! fails this test until its scenario is added here.
+//! fails this test until its scenario is added here. A connected account runs the
+//! scenarios' flows too, and its events are read under its scope and delivered to the
+//! destinations that take connected accounts' events.
 
 mod common;
 
 use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::time::Duration;
 
 use common::{Receiver, get_with, json, mock, page_all};
 use ductkit_stripe_mock::{
-    ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
+    AccountId, ApiVersion, Config, DestinationConfig, Flow, InvoiceOutcome, MockStripe, ObjectType,
     PayloadFormat, Rates, SimTime, thin_event_types,
 };
 use ductkit_stripe_world::{
@@ -31,9 +34,33 @@ fn declared_types() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// Runs `flow` in the platform scope; the ID of the object of type `ty` it created.
-fn created(m: &MockStripe, flow: Flow, ty: ObjectType) -> String {
-    let run = m.run(&m.platform(), flow).expect("the flow runs");
+/// The mock, and the scope the scenarios run their flows in.
+struct Scoped<'a> {
+    m: &'a MockStripe,
+    scope: AccountId,
+}
+
+impl Deref for Scoped<'_> {
+    type Target = MockStripe;
+    fn deref(&self) -> &MockStripe {
+        self.m
+    }
+}
+
+impl Scoped<'_> {
+    /// The header selecting the scope; none for the platform.
+    fn headers(&self) -> Vec<(&'static str, &str)> {
+        if self.scope == self.m.platform() {
+            Vec::new()
+        } else {
+            vec![("Stripe-Account", self.scope.as_str())]
+        }
+    }
+}
+
+/// Runs `flow` in `m`'s scope; the ID of the object of type `ty` it created.
+fn created(m: &Scoped, flow: Flow, ty: ObjectType) -> String {
+    let run = m.run(&m.scope, flow).expect("the flow runs");
     run.created
         .iter()
         .find(|k| k.ty == ty)
@@ -42,12 +69,12 @@ fn created(m: &MockStripe, flow: Flow, ty: ObjectType) -> String {
         .clone()
 }
 
-fn run(m: &MockStripe, flow: Flow) {
-    m.run(&m.platform(), flow).expect("the flow runs");
+fn run(m: &Scoped, flow: Flow) {
+    m.m.run(&m.scope, flow).expect("the flow runs");
 }
 
 /// Runs every flow at least once, with silent changes off so that a card is attached.
-fn every_flow(m: &MockStripe) {
+fn every_flow(m: &Scoped) {
     let customer = || Flow::CreateCustomer {
         email: None,
         name: Some("Jo".into()),
@@ -100,7 +127,7 @@ fn every_flow(m: &MockStripe) {
         currency: "usd".into(),
         fail: Some(fail),
     };
-    let run_paid = m.run(&m.platform(), pay(false)).unwrap();
+    let run_paid = m.m.run(&m.scope, pay(false)).unwrap();
     let id_of = |ty| {
         run_paid
             .created
@@ -129,7 +156,7 @@ fn every_flow(m: &MockStripe) {
 /// here, `webhooks_delivered_at` is announced by `invoice.updated`; with them on, the
 /// invoice flows emit a subset of these types (the fill-in and joining are silent), so this
 /// one position covers both.
-fn invoices(m: &MockStripe) {
+fn invoices(m: &Scoped) {
     let cus = created(
         m,
         Flow::CreateCustomer {
@@ -198,13 +225,10 @@ fn invoices(m: &MockStripe) {
 }
 
 /// The end of the subscription's current period, from acacia's `current_period_end`.
-async fn period_end(m: &MockStripe, sub: &str) -> SimTime {
-    let r = get_with(
-        m,
-        &format!("/v1/subscriptions/{sub}"),
-        &[("Stripe-Version", ApiVersion::Acacia.as_str())],
-    )
-    .await;
+async fn period_end(m: &Scoped<'_>, sub: &str) -> SimTime {
+    let mut headers = m.headers();
+    headers.push(("Stripe-Version", ApiVersion::Acacia.as_str()));
+    let r = get_with(m, &format!("/v1/subscriptions/{sub}"), &headers).await;
     SimTime(json(r).await["current_period_end"].as_i64().unwrap() * 1000)
 }
 
@@ -230,7 +254,7 @@ fn declined(m: &MockStripe, all: bool) {
 /// - a third's collection and both retries are declined: the end of dunning.
 ///
 /// `invoice.upcoming` comes with each renewal.
-async fn subscriptions(m: &MockStripe) {
+async fn subscriptions(m: &Scoped<'_>) {
     let customer = |name: &str| {
         created(
             m,
@@ -337,7 +361,7 @@ async fn subscriptions(m: &MockStripe) {
 /// changes on; either way the sessions end with the same events, so with them off, as here,
 /// every type is covered (`checkout_reaches_every_outcome_with_silent_changes_on` runs the
 /// other position).
-async fn checkout(m: &MockStripe) {
+async fn checkout(m: &Scoped<'_>) {
     let customer = |name: &str| {
         created(
             m,
@@ -391,6 +415,23 @@ async fn checkout(m: &MockStripe) {
     m.step(DAY + HOUR).await.unwrap();
 }
 
+/// Every item of the list at `path` in the scope selected by `headers`.
+async fn page_all_in(m: &MockStripe, path: &str, headers: &[(&str, &str)]) -> Vec<Value> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut url = format!("{path}?limit=100");
+    loop {
+        let r = get_with(m, &url, headers).await;
+        assert_eq!(r.status(), 200, "GET {url}");
+        let page = json(r).await;
+        all.extend(page["data"].as_array().unwrap().iter().cloned());
+        if page["has_more"] != true {
+            return all;
+        }
+        let last = all.last().unwrap()["id"].as_str().unwrap();
+        url = format!("{path}?limit=100&starting_after={last}");
+    }
+}
+
 /// The steps `m` took: (flow, step, outcome).
 fn reached(m: &MockStripe) -> BTreeSet<(&'static str, u32, &'static str)> {
     m.steps_taken()
@@ -404,7 +445,11 @@ fn reached(m: &MockStripe) -> BTreeSet<(&'static str, u32, &'static str)> {
 #[tokio::test]
 async fn checkout_reaches_every_outcome_with_silent_changes_on() {
     let m = mock(Config::new(7, ApiVersion::Endive)).await;
-    checkout(&m).await;
+    let platform = Scoped {
+        m: &m,
+        scope: m.platform(),
+    };
+    checkout(&platform).await;
     m.step(Duration::from_secs(10)).await.unwrap();
     let reached = reached(&m);
     for d in flow_decls() {
@@ -448,7 +493,7 @@ async fn every_declared_event_type_is_served_and_delivered() {
         enabled_events: vec!["*".into()],
         secret: "whsec_test_one".into(),
         api_version: Some(v),
-        connect: false,
+        connect: true,
         events_from: Vec::new(),
     };
     for v in ApiVersion::ALL {
@@ -460,13 +505,29 @@ async fn every_declared_event_type_is_served_and_delivered() {
         payload: PayloadFormat::Thin,
         enabled_events: thin_event_types(),
         api_version: None,
+        connect: false,
+        events_from: vec!["@self".into(), "@accounts".into()],
         ..snapshot(ApiVersion::Endive)
     })
     .unwrap();
 
-    every_flow(&m);
-    subscriptions(&m).await;
-    checkout(&m).await;
+    // A connected account runs the flows of `every_flow` (and its connect emits
+    // `account.application.authorized` in its scope); another connects and disconnects.
+    let acct = m.connect_account();
+    let connected = Scoped {
+        m: &m,
+        scope: acct.clone(),
+    };
+    every_flow(&connected);
+    let gone = m.connect_account();
+    m.disconnect_account(&gone).unwrap();
+    let platform = Scoped {
+        m: &m,
+        scope: m.platform(),
+    };
+    every_flow(&platform);
+    subscriptions(&platform).await;
+    checkout(&platform).await;
     // The fill-ins run, and every event is delivered.
     m.step(Duration::from_secs(10)).await.unwrap();
 
@@ -514,13 +575,36 @@ async fn every_declared_event_type_is_served_and_delivered() {
                 v.as_str()
             );
         }
+        // Read in a scope the type was emitted in that is still open: the platform's if
+        // any, else the connected account's. The disconnected account's scope answers 403,
+        // so its `account.application.deauthorized` is checked by its delivery alone.
+        let scopes: BTreeSet<&AccountId> = timeline
+            .iter()
+            .filter(|e| e.ty == *ty)
+            .map(|e| &e.scope)
+            .collect();
+        let reader = if scopes.contains(&m.platform()) {
+            &platform
+        } else if scopes.contains(&acct) {
+            &connected
+        } else {
+            assert_eq!(scopes, BTreeSet::from([&gone]), "{ty}");
+            assert_eq!(*ty, "account.application.deauthorized");
+            let r = get_with(&m, "/v1/events", &[("Stripe-Account", gone.as_str())]).await;
+            assert_eq!(r.status(), 403);
+            assert!(
+                got.iter()
+                    .filter(|r| r.path.starts_with("/20"))
+                    .map(|r| r.json())
+                    .any(|b| b["type"] == *ty && b["account"] == gone.as_str()),
+                "{ty} not delivered"
+            );
+            continue;
+        };
         for v in ApiVersion::ALL {
-            let r = get_with(
-                &m,
-                &format!("/v1/events?type={ty}"),
-                &[("Stripe-Version", v.as_str())],
-            )
-            .await;
+            let mut headers = reader.headers();
+            headers.push(("Stripe-Version", v.as_str()));
+            let r = get_with(&m, &format!("/v1/events?type={ty}"), &headers).await;
             assert_eq!(r.status(), 200, "{ty} at {}", v.as_str());
             let page = json(r).await;
             let data = page["data"].as_array().unwrap();
@@ -549,12 +633,24 @@ async fn every_declared_event_type_is_served_and_delivered() {
         }
         if has_twin {
             let thin = format!("v1.{ty}");
-            let listed = page_all(&m, &format!("/v2/core/events?types={thin}")).await;
+            let context: Vec<(&str, &str)> = reader
+                .headers()
+                .into_iter()
+                .map(|(_, id)| ("Stripe-Context", id))
+                .collect();
+            let r = get_with(
+                &m,
+                &format!("/v2/core/events?types={thin}&limit=100"),
+                &context,
+            )
+            .await;
+            assert_eq!(r.status(), 200);
+            let listed = json(r).await["data"].as_array().unwrap().clone();
             assert!(!listed.is_empty(), "{thin} not listed");
             assert!(listed.iter().all(|e| e["type"] == thin.as_str()));
             for e in &listed {
                 let id = e["id"].as_str().unwrap();
-                let r = get_with(&m, &format!("/v2/core/events/{id}"), &[]).await;
+                let r = get_with(&m, &format!("/v2/core/events/{id}"), &context).await;
                 assert_eq!(r.status(), 200, "{id}");
             }
             assert!(
@@ -562,6 +658,49 @@ async fn every_declared_event_type_is_served_and_delivered() {
                     .filter(|r| r.path == "/thin")
                     .any(|r| r.json()["type"] == thin.as_str()),
                 "{thin} not delivered"
+            );
+        }
+    }
+    // The connected account's events: listed under its scope on both APIs, and delivered
+    // with its ID, every type it emitted.
+    let acct_types: BTreeSet<&str> = timeline
+        .iter()
+        .filter(|e| e.scope == acct)
+        .map(|e| e.ty.as_str())
+        .collect();
+    assert!(acct_types.len() > 10, "{acct_types:?}");
+    let listed: BTreeSet<String> = page_all_in(&m, "/v1/events", &connected.headers())
+        .await
+        .iter()
+        .map(|e| {
+            assert_eq!(e["account"], acct.as_str());
+            e["type"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let delivered: BTreeSet<String> = got
+        .iter()
+        .filter(|r| r.path == "/2026-11-18.endive")
+        .map(|r| r.json())
+        .filter(|b| b["account"] == acct.as_str())
+        .map(|b| b["type"].as_str().unwrap().to_string())
+        .collect();
+    let thin_delivered: BTreeSet<String> = got
+        .iter()
+        .filter(|r| r.path == "/thin")
+        .map(|r| r.json())
+        .filter(|b| b["context"] == acct.as_str())
+        .map(|b| b["type"].as_str().unwrap().to_string())
+        .collect();
+    for ty in &acct_types {
+        assert!(
+            listed.contains(*ty),
+            "{ty} not listed in the account's scope"
+        );
+        assert!(delivered.contains(*ty), "{ty} of the account not delivered");
+        if twins.contains(&format!("v1.{ty}")) {
+            assert!(
+                thin_delivered.contains(&format!("v1.{ty}")),
+                "v1.{ty} of the account not delivered"
             );
         }
     }

@@ -1,4 +1,9 @@
-//! The type registry checked against the vendored OpenAPI specs (spec 13.3).
+//! The type registry checked against the vendored OpenAPI specs (spec 13.3). Every test
+//! runs over every registered type, with no exemption. For the account (a scope object of
+//! the platform's scope): its retrieve and list paths are in every spec; it has no filters,
+//! lookups, expansions or events, so those tests pass vacuously for it; its list takes
+//! `created` and its schema has `created`, both checked; it has a retrieve path, so thin
+//! URLs could resolve to it, though it has no thin events.
 
 mod common;
 
@@ -208,12 +213,14 @@ fn has_created_follows_the_schema() {
     }
 }
 
-/// Spec 9.4: for one event of every thin type a busy run produces, `GET related_object.url`
-/// with the event's context answers 200 (the object or its deleted stub), or 404 only when
-/// the truth says the object is deleted.
+/// Spec 9.4: for one event of every thin type a busy run produces, in the platform and in
+/// each of two connected accounts, `GET related_object.url` with the event's context
+/// answers 200 (the object or its deleted stub), or 404 only when the truth says the object
+/// is deleted. The context is the path form `<platform>/<account>` for an account's event.
 #[tokio::test]
 async fn every_thin_related_object_url_resolves() {
     let mut c = Config::new(11, ApiVersion::Endive);
+    c.accounts.initial = 2;
     let r = &mut c.rates;
     r.create_customer = 20.0;
     r.update_customer = 10.0;
@@ -227,51 +234,61 @@ async fn every_thin_related_object_url_resolves() {
     r.archive_price = 2.0;
     let m = mock(c).await;
     m.step(Duration::from_secs(4 * 3600)).await.unwrap();
+    let accounts = m.accounts();
+    assert_eq!(accounts.len(), 3);
+    let platform = m.platform();
 
-    // One event of each type: the newest, as the list gives them newest first.
-    let mut by_type: BTreeMap<String, Value> = BTreeMap::new();
-    let mut url = "/v2/core/events?limit=100".to_string();
-    loop {
-        let page = json(get_with(&m, &url, &[]).await).await;
-        for ev in page["data"].as_array().expect("data") {
-            by_type
-                .entry(ev["type"].as_str().unwrap().to_string())
-                .or_insert_with(|| ev.clone());
-        }
-        match page["next_page_url"].as_str() {
-            Some(next) => url = next.to_string(),
-            None => break,
-        }
-    }
-    assert!(!by_type.is_empty());
-    for t in [
-        "v1.customer.created",
-        "v1.customer.updated",
-        "v1.customer.deleted",
-    ] {
-        assert!(by_type.contains_key(t), "no {t}: {:?}", by_type.keys());
-    }
-    for (ty, ev) in &by_type {
-        let related = &ev["related_object"];
-        let url = related["url"].as_str().unwrap();
-        let context = ev["context"].as_str().unwrap();
-        let resp = get_with(&m, url, &[("Stripe-Context", context)]).await;
-        let status = resp.status();
-        let body = json(resp).await;
-        let d = REGISTRY
-            .iter()
-            .find(|d| d.object == related["type"])
-            .unwrap_or_else(|| panic!("{ty}: no registered type {}", related["type"]));
-        let key = ObjectKey {
-            scope: m.platform(),
-            ty: d.ty,
-            id: related["id"].as_str().unwrap().to_string(),
+    for account in &accounts {
+        let context = if account.is_platform {
+            platform.as_str().to_string()
+        } else {
+            format!("{}/{}", platform.as_str(), account.id.as_str())
         };
-        let deleted = m.object(ApiVersion::Endive, &key) == Some(TruthState::Deleted);
-        match status.as_u16() {
-            200 => assert_eq!(body["id"], related["id"], "{ty}: {url}"),
-            404 => assert!(deleted, "{ty}: {url} is 404, but the object is not deleted"),
-            other => panic!("{ty}: GET {url} answered {other}: {body}"),
+        let headers = [("Stripe-Context", context.as_str())];
+        // One event of each type: the newest, as the list gives them newest first.
+        let mut by_type: BTreeMap<String, Value> = BTreeMap::new();
+        let mut url = "/v2/core/events?limit=100".to_string();
+        loop {
+            let page = json(get_with(&m, &url, &headers).await).await;
+            for ev in page["data"].as_array().expect("data") {
+                assert_eq!(ev["context"], context.as_str());
+                by_type
+                    .entry(ev["type"].as_str().unwrap().to_string())
+                    .or_insert_with(|| ev.clone());
+            }
+            match page["next_page_url"].as_str() {
+                Some(next) => url = next.to_string(),
+                None => break,
+            }
+        }
+        for t in [
+            "v1.customer.created",
+            "v1.customer.updated",
+            "v1.customer.deleted",
+        ] {
+            assert!(by_type.contains_key(t), "no {t}: {:?}", by_type.keys());
+        }
+        for (ty, ev) in &by_type {
+            let related = &ev["related_object"];
+            let url = related["url"].as_str().unwrap();
+            let resp = get_with(&m, url, &headers).await;
+            let status = resp.status();
+            let body = json(resp).await;
+            let d = REGISTRY
+                .iter()
+                .find(|d| d.object == related["type"])
+                .unwrap_or_else(|| panic!("{ty}: no registered type {}", related["type"]));
+            let key = ObjectKey {
+                scope: account.id.clone(),
+                ty: d.ty,
+                id: related["id"].as_str().unwrap().to_string(),
+            };
+            let deleted = m.object(ApiVersion::Endive, &key) == Some(TruthState::Deleted);
+            match status.as_u16() {
+                200 => assert_eq!(body["id"], related["id"], "{ty}: {url}"),
+                404 => assert!(deleted, "{ty}: {url} is 404, but the object is not deleted"),
+                other => panic!("{ty}: GET {url} answered {other}: {body}"),
+            }
         }
     }
     assert_eq!(m.validation_failures(), Vec::<String>::new());

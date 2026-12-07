@@ -7,15 +7,18 @@
 //!   before the emitting step (a subject the step created: before the emitting write),
 //!   diffed one level deep against `data.object` (D.3).
 //! - `request`: the step's request ID for a request-caused event, both `null` for a
-//!   time-caused one (D.5). `context`: the platform's account ID, and no `account` (T.4),
-//!   at the versions whose event schema has `context`.
+//!   time-caused one (D.5). `context`, at the versions whose event schema has it: the
+//!   platform's account ID for the platform's events, with no `account` (T.4); for a
+//!   connected account's, `{platform}/{account}`, with `account` its ID (D.6).
+//! - `account.application.*`: `data.object` is the platform's application (A.35).
 //!
 //! Thin events (spec 9.4): the twin of each snapshot event whose type has one
 //! (`EventRecord::thin`), built from `generated::v2` with no object data:
 //!
 //! - `id`: the record's `thin_id` (`evt_test_`, 55 characters, E.8); `type`: `v1.` and the
 //!   snapshot type (D.7); `created`: the snapshot's time in RFC 3339 with milliseconds (D.8);
-//! - `context`: the platform's account ID for the platform's events (D.9);
+//! - `context`: as the snapshot event's (D.6, D.9); in a delivered notification, the bare
+//!   ID of the event's account (F.1);
 //! - `related_object {id, type, url}`: the subject, its descriptor's `object` and its
 //!   retrieve path (D.8);
 //! - `reason`: for a request-caused event, `{request: {id, idempotency_key: ""}, type:
@@ -38,7 +41,7 @@ use ductkit_stripe_schema::generated::v2::{
 use ductkit_stripe_schema::spec::{event_types, schema_fields};
 use ductkit_stripe_world::{
     AccountId, EventRecord, ExpandTree, Found, ObjectKey, ObjectType, Origin, REGISTRY, SimTime,
-    Subject, World, descriptor, has_thin_twin, render, render_upcoming,
+    Subject, World, descriptor, has_thin_twin, render, render_application, render_upcoming,
 };
 use serde_json::{Map, Value, json};
 
@@ -135,11 +138,6 @@ pub(crate) fn render_snapshot(
     version: ApiVersion,
     pending_webhooks: u64,
 ) -> Value {
-    assert_eq!(
-        &rec.scope,
-        world.platform(),
-        "connected accounts' events are rendered once Connect arrives"
-    );
     // The subject's key, if it is an object, and the rendered `data.object`.
     let (key, object) = match &rec.subject {
         Subject::Object(key) => {
@@ -160,9 +158,8 @@ pub(crate) fn render_snapshot(
             });
             (None, object)
         }
-        Subject::Application => unimplemented!(
-            "account.application.* events are rendered from Task 21 (application events)"
-        ),
+        // The platform's application, the same at every version (A.35).
+        Subject::Application => (None, render_application(version)),
     };
     let mut data = Map::new();
     if let Some(key) = key
@@ -198,10 +195,24 @@ pub(crate) fn render_snapshot(
         "request": request,
         "type": rec.ty,
     });
+    // A connected account's event names it (D.6); the platform's has no `account` (T.4).
+    if rec.scope != *world.platform() {
+        event["account"] = json!(rec.scope.as_str());
+    }
     if has_context(version) {
-        event["context"] = json!(rec.scope.as_str());
+        event["context"] = json!(context_path(world, &rec.scope));
     }
     event
+}
+
+/// An event's `context` as the API lists it: the platform's ID for the platform's events
+/// (T.4, D.9), `{platform}/{account}` for a connected account's (D.6).
+fn context_path(world: &World, scope: &AccountId) -> String {
+    if scope == world.platform() {
+        scope.as_str().to_string()
+    } else {
+        format!("{}/{}", world.platform().as_str(), scope.as_str())
+    }
 }
 
 /// Whether the version's event schema has `context` (`2025-02-24.acacia` has not).
@@ -358,16 +369,15 @@ pub(crate) fn render_thin(
     Value::Object(out)
 }
 
-/// A thin event's `context`: the platform's account ID for the platform's events (D.9), in
-/// a delivery too. A connected account's, `{platform}/{account}` or in a delivery the bare
-/// account ID (D.6, F.1), arrives with Connect.
-fn thin_context(world: &World, scope: &AccountId, _delivery: bool) -> String {
-    assert_eq!(
-        scope,
-        world.platform(),
-        "connected accounts' events are rendered once Connect arrives"
-    );
-    scope.as_str().to_string()
+/// A thin event's `context`: as the snapshot event's when listed (the platform's ID, or
+/// `{platform}/{account}` for a connected account's, D.6); in a delivery the bare ID of the
+/// event's account, the platform's included (F.1, D.9).
+fn thin_context(world: &World, scope: &AccountId, delivery: bool) -> String {
+    if delivery {
+        scope.as_str().to_string()
+    } else {
+        context_path(world, scope)
+    }
 }
 
 /// Every thin event type: `v1.` and each snapshot type a registered type declares that has a

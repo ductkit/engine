@@ -168,6 +168,21 @@ impl TaskQueue {
             .collect()
     }
 
+    /// Drops every queued task of the scope of rank `scope`; the run each continued, one
+    /// entry per task.
+    pub(crate) fn drop_scope(&mut self, scope: usize) -> Vec<u64> {
+        let mut dropped = Vec::new();
+        for heap in [&mut self.fill_in, &mut self.scheduled] {
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(heap)
+                .into_vec()
+                .into_iter()
+                .partition(|Reverse(t)| t.slot.scope == scope);
+            *heap = BinaryHeap::from(kept);
+            dropped.extend(gone.into_iter().map(|Reverse(t)| t.continues.run));
+        }
+        dropped
+    }
+
     fn heap(&mut self, class: TaskClass) -> &mut BinaryHeap<Reverse<Task>> {
         match class {
             TaskClass::FillIn => &mut self.fill_in,
@@ -344,7 +359,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{Rates, WorldConfig};
+    use crate::config::{AccountsConfig, Rates, WorldConfig};
     use crate::truth::{Cause, Origin};
 
     fn world() -> World {
@@ -352,7 +367,10 @@ mod tests {
             seed: 7,
             start: SimTime(1_767_225_600_000),
             silent_changes: true,
-            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            accounts: AccountsConfig {
+                platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+                ..AccountsConfig::default()
+            },
             nested_list_page_size: 10,
             rates: Rates::default(),
             history: None,

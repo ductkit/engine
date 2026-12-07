@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_world::testing::{Announce, Customer, Evidence, WhenOff, state, with_step};
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, ExpandTree, Found, ObjectType, REGISTRY, Rates, SimTime,
-    Subject, World, WorldConfig, descriptor, render,
+    AccountId, AccountsConfig, Announced, ChangeKind, ExpandTree, Found, ObjectType, REGISTRY,
+    Rates, SimTime, Subject, World, WorldConfig, descriptor, render,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -14,7 +14,10 @@ fn world(silent_changes: bool) -> World {
         seed: 7,
         start: START,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates: Rates::default(),
         history: None,
@@ -316,10 +319,31 @@ fn registry_has_no_duplicate_prefixes_or_objects() {
     assert_eq!((c.object, c.prefix), ("customer", "cus_"));
 }
 
+/// Every object type is registered: the account, the last, arrived with Connect.
 #[test]
-#[should_panic(expected = "not registered")]
-fn descriptor_of_an_unregistered_type_panics() {
-    descriptor(ObjectType::Account);
+fn every_object_type_is_registered() {
+    use ObjectType::*;
+    let all = [
+        Customer,
+        Product,
+        Price,
+        Subscription,
+        SubscriptionItem,
+        Invoice,
+        InvoiceLineItem,
+        InvoiceItem,
+        PaymentIntent,
+        Charge,
+        Refund,
+        PaymentMethod,
+        InvoicePayment,
+        CheckoutSession,
+        Account,
+    ];
+    for ty in all {
+        assert_eq!(descriptor(ty).ty, ty);
+    }
+    assert_eq!(ductkit_stripe_world::REGISTRY.len(), all.len());
 }
 
 /// An object written twice in one step: each event points before the step, where

@@ -50,15 +50,17 @@ fn unknown_key_is_an_error() {
         "clock.nope"
     );
     // Sections whose behaviour does not exist yet are unknown too.
-    for section in ["accounts", "events"] {
-        assert_eq!(
-            error_key(Config::from_toml_str(&format!("{v}[{section}]\n"))),
-            section
-        );
-    }
+    assert_eq!(
+        error_key(Config::from_toml_str(&format!("{v}[events]\n"))),
+        "events"
+    );
     assert_eq!(
         error_key(Config::from_toml_str(&format!("{v}[api]\nlatency = 1\n"))),
         "api.latency"
+    );
+    assert_eq!(
+        error_key(Config::from_toml_str(&format!("{v}[accounts]\nnope = 1\n"))),
+        "accounts.nope"
     );
     assert_eq!(error_key(Config::from_toml_str("this is not toml")), "");
 }
@@ -109,6 +111,12 @@ nested_list_page_size = 3
 
 [api]
 keys = ["sk_test_a", "sk_test_b"]
+
+[accounts]
+platform_account = "acct_1Platform0000001"
+initial = 2
+connect_rate = 0.5
+disconnect_rate = 0.25
 "#,
     )
     .unwrap();
@@ -131,6 +139,13 @@ keys = ["sk_test_a", "sk_test_b"]
     );
     assert_eq!(c.payloads.nested_list_page_size, 3);
     assert_eq!(c.api.keys, ["sk_test_a", "sk_test_b"]);
+    assert_eq!(
+        c.accounts.platform_account.as_str(),
+        "acct_1Platform0000001"
+    );
+    assert_eq!(c.accounts.initial, 2);
+    assert_eq!(c.accounts.connect_rate, 0.5);
+    assert_eq!(c.accounts.disconnect_rate, 0.25);
 }
 
 #[test]

@@ -8,8 +8,8 @@ use ductkit_stripe_world::testing::{
     Charge, ChargeStatus, PaymentIntent, PaymentMethod, PiStatus, Refund, state,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, Entry, ExpandTree, Flow, FlowError, Found, ObjectKey, ObjectType, Origin,
-    Rates, RngStreams, SimTime, World, WorldConfig, render,
+    AccountId, AccountsConfig, Announced, Entry, ExpandTree, Flow, FlowError, Found, ObjectKey,
+    ObjectType, Origin, Rates, RngStreams, SimTime, World, WorldConfig, render,
 };
 use serde_json::Value;
 
@@ -21,7 +21,10 @@ fn config(silent_changes: bool) -> WorldConfig {
         seed: 7,
         start: START,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates: Rates::default(),
         history: None,

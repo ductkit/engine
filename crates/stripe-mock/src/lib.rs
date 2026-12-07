@@ -21,12 +21,12 @@ pub use config::{
 pub use delivery::{AttemptOutcome, DeliveryRecord, verify_signature};
 pub use ductkit_stripe_schema::ApiVersion;
 pub use ductkit_stripe_world::{
-    AccountId, Cause, ChangeKind, CheckoutMode, Claim, ClockError, Distribution, Flow, FlowError,
-    FlowRun, HistoryConfig, InvoiceOutcome, ObjectKey, ObjectType, Origin, Rates, SimTime,
-    StepRecord, Tag,
+    AccountId, AccountsConfig, Cause, ChangeKind, CheckoutMode, Claim, ClockError, Distribution,
+    Flow, FlowError, FlowRun, HistoryConfig, Interval, InvoiceOutcome, ObjectKey, ObjectType,
+    Origin, Rates, Recurring, SimTime, StepRecord, Tag,
 };
 pub use events::{EventInfo, thin_event_types};
-pub use handle::MockStripe;
+pub use handle::{AccountInfo, MockStripe};
 pub use truth::{SubscribeFilter, SubscriptionItem, TruthEntry, TruthState};
 
 /// Errors of the mock's Rust API.

@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use ductkit_stripe_world::testing::{
-    Charge, CheckoutSession, Customer, Invoice, InvoiceItem, InvoiceLineItem, PaymentIntent,
-    PaymentMethod, Price, Product, SubStatus, Subscription, SubscriptionItem, state,
+    Account, Charge, CheckoutSession, Customer, Invoice, InvoiceItem, InvoiceLineItem,
+    InvoicePayment, PaymentIntent, PaymentMethod, Price, Product, Refund, SubStatus, Subscription,
+    SubscriptionItem, state,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType, Rates, SimTime,
-    World, WorldConfig,
+    AccountId, AccountsConfig, Announced, ChangeKind, Entry, HistoryConfig, ObjectKey, ObjectType,
+    Rates, SimTime, World, WorldConfig,
 };
 
 const START: SimTime = SimTime(1_767_225_600_000);
@@ -19,7 +20,10 @@ fn config(seed: u64, rates: Rates) -> WorldConfig {
         seed,
         start: START,
         silent_changes: true,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates,
         history: None,
@@ -1319,4 +1323,116 @@ fn same_config_and_seed_give_the_same_world_with_every_rate() {
         assert_eq!(a.events(), b.events());
         assert_eq!(a.steps(), b.steps());
     }
+}
+
+/// Every rate on, for the runs with connected accounts.
+fn every_rate() -> Rates {
+    Rates {
+        create_customer: 1.0,
+        update_customer: 0.3,
+        delete_customer: 0.2,
+        create_product: 0.5,
+        update_product: 0.3,
+        archive_product: 0.05,
+        delete_product: 0.1,
+        create_price: 0.5,
+        update_price: 0.3,
+        archive_price: 0.05,
+        start_subscription: 1.0,
+        cancel_subscription: 0.2,
+        update_subscription: 0.3,
+        one_off_invoice: 0.3,
+        update_invoice: 0.5,
+        create_invoice_item: 0.3,
+        delete_invoice_item: 0.3,
+        one_off_payment: 0.4,
+        refund: 0.5,
+        detach_payment_method: 0.2,
+        checkout: 0.5,
+        payment_failure_probability: 0.3,
+        retry_schedule: vec![DAY, 2 * DAY],
+    }
+}
+
+/// `config` with `initial` accounts connected at the start and the connect and disconnect
+/// rates.
+fn with_accounts(
+    seed: u64,
+    rates: Rates,
+    initial: u32,
+    connect: f64,
+    disconnect: f64,
+) -> WorldConfig {
+    let mut c = config(seed, rates);
+    c.accounts.initial = initial;
+    c.accounts.connect_rate = connect;
+    c.accounts.disconnect_rate = disconnect;
+    c
+}
+
+/// The entry's state, formatted, whatever its type.
+fn any_state(e: &Entry) -> String {
+    None.or_else(|| state::<Customer>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Product>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Price>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Subscription>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<SubscriptionItem>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Invoice>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<InvoiceLineItem>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<InvoiceItem>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<PaymentIntent>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Charge>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Refund>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<PaymentMethod>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<InvoicePayment>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<CheckoutSession>(e).map(|x| format!("{x:?}")))
+        .or_else(|| state::<Account>(e).map(|x| format!("{x:?}")))
+        .unwrap_or_else(|| panic!("an unexpected {:?}", e.key.ty))
+}
+
+/// Every write of the platform's own objects (its accounts' objects aside), `seq` and the
+/// cause's run number aside: when, which, which version, what change, the state.
+fn platform_writes(w: &World) -> Vec<(SimTime, ObjectKey, u64, ChangeKind, String)> {
+    w.entries(0..w.truth_len())
+        .iter()
+        .filter(|e| e.key.scope == *w.platform() && e.key.ty != ObjectType::Account)
+        .map(|e| (e.at, e.key.clone(), e.version, e.kind, any_state(e)))
+        .collect()
+}
+
+/// Three accounts at the start, more connecting and some disconnecting, every rate on: one
+/// seed gives one world, accounts included.
+#[test]
+fn same_seed_same_truth_with_three_accounts() {
+    let c = || with_accounts(7, every_rate(), 3, 0.05, 0.02);
+    let a = advanced(c(), 5 * DAY);
+    let b = advanced(c(), 5 * DAY);
+    assert!(a.scopes().len() > 4, "{:?}", a.scopes());
+    assert!(a.scopes().iter().any(|(_, connected)| !connected));
+    for (scope, _) in a.scopes() {
+        assert!(a.keys().any(|k| k.scope == scope), "{scope:?} has nothing");
+    }
+    assert_eq!(a.scopes(), b.scopes());
+    assert_eq!(signature(&a), signature(&b));
+    assert_eq!(a.events(), b.events());
+    assert_eq!(a.steps(), b.steps());
+    let c = advanced(with_accounts(8, every_rate(), 3, 0.05, 0.02), 5 * DAY);
+    assert_ne!(a.scopes(), c.scopes());
+}
+
+/// Connected accounts, at the start or by rate, and disconnects change nothing the
+/// platform's own lanes write: each account draws from streams of its own, and the connect
+/// and disconnect lanes from theirs.
+#[test]
+fn connected_accounts_leave_the_platform_lanes_unchanged() {
+    let alone = advanced(config(7, every_rate()), 5 * DAY);
+    let with = advanced(with_accounts(7, every_rate(), 2, 0.05, 0.02), 5 * DAY);
+    assert!(with.scopes().len() > 3);
+    assert!(
+        with.keys()
+            .any(|k| k.scope != *with.platform() && k.ty == ObjectType::Subscription)
+    );
+    let writes = platform_writes(&alone);
+    assert!(writes.len() > 200, "{} platform writes", writes.len());
+    assert_eq!(platform_writes(&with), writes);
 }

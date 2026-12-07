@@ -13,9 +13,9 @@ use ductkit_stripe_world::testing::{
     pending_flows, state, streams,
 };
 use ductkit_stripe_world::{
-    AccountId, Announced, ChangeKind, CheckoutMode, Entry, ExpandTree, Flow, FlowError, FlowRun,
-    Found, Interval, ObjectKey, ObjectType, Origin, Presence, Rates, Recurring, SimTime, TaskClass,
-    World, WorldConfig, field_presence, render,
+    AccountId, AccountsConfig, Announced, ChangeKind, CheckoutMode, Entry, ExpandTree, Flow,
+    FlowError, FlowRun, Found, Interval, ObjectKey, ObjectType, Origin, Presence, Rates, Recurring,
+    SimTime, TaskClass, World, WorldConfig, field_presence, render,
 };
 use serde_json::Value;
 
@@ -30,7 +30,10 @@ fn world_with(silent_changes: bool, rates: Rates) -> World {
         seed: 7,
         start: START,
         silent_changes,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates,
         history: None,

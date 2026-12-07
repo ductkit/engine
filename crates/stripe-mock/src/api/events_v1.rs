@@ -10,7 +10,8 @@
 //!   none (every webhook delivered, vacuously so with no destination), `false` the others:
 //!   "still pending or have failed all delivery attempts to a webhook endpoint", as the
 //!   spec's parameter description says.
-//! - Only the platform's events, listed ones only (E.5), of a type the rendered version's
+//! - Only the request scope's events (`Stripe-Account` or `Stripe-Context`; the platform's by
+//!   default), listed ones only (E.5), of a type the rendered version's
 //!   event enum has and about an object type that version has; a cursor or ID naming no
 //!   such event is 404 `resource_missing`, "No such notification" (E.3, T.6).
 //! - Malformed patterns are 400 (assumed): an empty `type` or `types[]` value, a `*`
@@ -20,7 +21,7 @@ use std::cmp::Reverse;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use ductkit_stripe_world::{EventRecord, World};
+use ductkit_stripe_world::{AccountId, EventRecord, World};
 use serde_json::{Value, json};
 
 use crate::api::error::ApiError;
@@ -171,12 +172,16 @@ fn order_key(rec: &EventRecord) -> (i64, u64) {
     (rec.created.unix_seconds(), rec.ordinal)
 }
 
-/// The events served at the config's version: the platform's, listed now, that the version
+/// The events served at the config's version: the scope's, listed now, that the version
 /// can show (`served_at`). Listing, cursors and retrieve all read through this.
-fn listed<'w>(world: &'w World, shared: &Shared) -> impl Iterator<Item = &'w EventRecord> {
+fn listed<'w>(
+    world: &'w World,
+    shared: &Shared,
+    scope: &AccountId,
+) -> impl Iterator<Item = &'w EventRecord> {
     let now = world.now();
     let version = shared.api_version;
-    let scope = world.platform().clone();
+    let scope = scope.clone();
     world
         .events()
         .iter()
@@ -184,7 +189,7 @@ fn listed<'w>(world: &'w World, shared: &Shared) -> impl Iterator<Item = &'w Eve
 }
 
 /// `GET /v1/events`.
-pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
+pub(crate) fn list(shared: &Shared, scope: &AccountId, query: Option<&str>) -> Response {
     let params = match refuse_expand(decode(query)).and_then(|rest| EventsParams::parse(&rest)) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
@@ -196,14 +201,14 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
             None => Ok(None),
             Some(c) => {
                 let (param, id) = c.param_and_id();
-                listed(world, shared)
+                listed(world, shared, scope)
                     .find(|r| r.id == id)
                     .map(|r| Some((c, order_key(r))))
                     .ok_or_else(|| ApiError::resource_missing("notification", id, param))
             }
         };
         bound.map(|bound| {
-            let mut events: Vec<&EventRecord> = listed(world, shared)
+            let mut events: Vec<&EventRecord> = listed(world, shared, scope)
                 .filter(|r| params.matches(r, delivery))
                 .collect();
             events.sort_by_key(|r| Reverse(order_key(r)));
@@ -222,7 +227,12 @@ pub(crate) fn list(shared: &Shared, query: Option<&str>) -> Response {
 }
 
 /// `GET /v1/events/{id}`.
-pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Response {
+pub(crate) fn retrieve(
+    shared: &Shared,
+    scope: &AccountId,
+    id: &str,
+    query: Option<&str>,
+) -> Response {
     match refuse_expand(decode(query)) {
         Ok(rest) => {
             if let Some((key, _)) = rest.first() {
@@ -234,7 +244,7 @@ pub(crate) fn retrieve(shared: &Shared, id: &str, query: Option<&str>) -> Respon
     let body = {
         let sim = shared.lock();
         let world = &sim.world;
-        listed(world, shared)
+        listed(world, shared, scope)
             .find(|r| r.id == id)
             .map(|r| {
                 let pending = sim.delivery.pending_webhooks(r.ordinal);

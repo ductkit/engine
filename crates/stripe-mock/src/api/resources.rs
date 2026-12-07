@@ -37,7 +37,7 @@ pub(crate) fn retrieve(
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let world = &sim.world;
-        let view = world.view(world.platform().clone(), served.version, world.truth_len());
+        let view = world.view(served.scope.clone(), served.version, world.truth_len());
         let missing = || ApiError::resource_missing(d.object, id, "id");
         match view.find(d.ty, id) {
             Some(Found::Live(obj)) => Ok(render(&view, &obj, &tree)),
@@ -73,7 +73,7 @@ pub(crate) fn list(
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let world = &sim.world;
-        let view = world.view(world.platform().clone(), served.version, world.truth_len());
+        let view = world.view(served.scope.clone(), served.version, world.truth_len());
         page(world, &view, d, &params).map(|(objs, has_more)| {
             let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
             json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
@@ -110,7 +110,7 @@ pub(crate) fn sublist(
     let body: Result<Value, ApiError> = {
         let sim = shared.lock();
         let world = &sim.world;
-        let view = world.view(world.platform().clone(), served.version, world.truth_len());
+        let view = world.view(served.scope.clone(), served.version, world.truth_len());
         let scope = ParentScope {
             ty: sub.parent,
             id: parent_id,

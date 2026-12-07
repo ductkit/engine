@@ -2,6 +2,7 @@
 //! for one thing that happens in Stripe, run in one scope as one or more steps, with a
 //! declaration of each step's events in the order Stripe lists them.
 
+mod accounts;
 mod catalog;
 mod checkout;
 mod customers;
@@ -148,6 +149,8 @@ pub fn flow_decls() -> Vec<&'static FlowDecl> {
         &checkout::CHECKOUT,
         &checkout::COMPLETE_CHECKOUT,
         &checkout::EXPIRE_CHECKOUT,
+        &accounts::CONNECT_ACCOUNT,
+        &accounts::DISCONNECT_ACCOUNT,
     ]
 }
 
@@ -318,6 +321,14 @@ pub enum Flow {
     ExpireCheckout {
         session: Box<CheckoutSession>,
     },
+    /// A new account connects to the platform (`World::connect_account`). Runs in the
+    /// platform's scope only.
+    ConnectAccount,
+    /// A connected account disconnects (`World::disconnect_account`). Runs in the
+    /// platform's scope only.
+    DisconnectAccount {
+        id: AccountId,
+    },
 }
 
 impl Flow {
@@ -377,6 +388,8 @@ impl Flow {
             Flow::Checkout { .. } => &checkout::CHECKOUT,
             Flow::CompleteCheckout { .. } => &checkout::COMPLETE_CHECKOUT,
             Flow::ExpireCheckout { .. } => &checkout::EXPIRE_CHECKOUT,
+            Flow::ConnectAccount => &accounts::CONNECT_ACCOUNT,
+            Flow::DisconnectAccount { .. } => &accounts::DISCONNECT_ACCOUNT,
         }
     }
 }
@@ -408,6 +421,8 @@ pub enum FlowError {
     Continuation(&'static str),
     /// The scope is not an account of the world.
     UnknownScope(AccountId),
+    /// The scope is an account that disconnected: nothing runs in it any more.
+    Disconnected(AccountId),
 }
 
 impl fmt::Display for FlowError {
@@ -426,6 +441,9 @@ impl fmt::Display for FlowError {
             }
             FlowError::UnknownScope(scope) => {
                 write!(f, "{} is not an account of the world", scope.as_str())
+            }
+            FlowError::Disconnected(scope) => {
+                write!(f, "{} is disconnected", scope.as_str())
             }
         }
     }
@@ -464,9 +482,18 @@ impl World {
         flow: Flow,
         continues: Option<Continues>,
     ) -> Result<FlowRun, FlowError> {
-        // Until Connect accounts exist, the platform is the world's only account.
-        if *scope != self.config.platform_account {
-            return Err(FlowError::UnknownScope(scope.clone()));
+        let rank = self
+            .scopes
+            .iter()
+            .position(|s| s == scope)
+            .ok_or_else(|| FlowError::UnknownScope(scope.clone()))?;
+        if !self.connected[rank] {
+            return Err(FlowError::Disconnected(scope.clone()));
+        }
+        if rank != 0 && matches!(flow, Flow::ConnectAccount | Flow::DisconnectAccount { .. }) {
+            return Err(FlowError::Refused(
+                "only the platform connects and disconnects accounts",
+            ));
         }
         let decl = flow.decl();
         let (cause_flow, run, first_step, origin) = match continues {
@@ -559,6 +586,8 @@ impl World {
             } => checkout::checkout(&mut cx, &customer, mode, completes),
             Flow::CompleteCheckout { session } => checkout::complete_checkout(&mut cx, *session),
             Flow::ExpireCheckout { session } => checkout::expire_checkout(&mut cx, *session),
+            Flow::ConnectAccount => accounts::connect(&mut cx).map(|_| ()),
+            Flow::DisconnectAccount { id } => accounts::disconnect(&mut cx, &id),
         };
         let steps = cx.taken;
         if let Err(e) = result {
@@ -879,7 +908,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::config::{Rates, WorldConfig};
+    use crate::config::{AccountsConfig, Rates, WorldConfig};
     use crate::types::customer::Customer;
     use crate::write::Announce;
 
@@ -914,7 +943,10 @@ mod tests {
             seed: 7,
             start: SimTime(1_767_225_600_000),
             silent_changes: true,
-            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            accounts: AccountsConfig {
+                platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+                ..AccountsConfig::default()
+            },
             nested_list_page_size: 10,
             rates: Rates::default(),
             history: None,

@@ -11,7 +11,7 @@ use crate::world::World;
 /// The world for one scope, one API version and one truth `seq`.
 #[derive(Clone)]
 pub struct View<'w> {
-    world: &'w World,
+    pub(crate) world: &'w World,
     pub scope: AccountId,
     pub version: ApiVersion,
     /// The last truth `seq` the view sees.

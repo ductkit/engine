@@ -12,8 +12,8 @@ use ductkit_stripe_world::testing::{
     PiStatus, Refund, RefundStatus, WhenOff, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, ExpandError, ExpandTree, Flow, Found, Obj, ObjectType, Presence, REGISTRY, Rates,
-    SimTime, View, World, WorldConfig, descriptor, field_presence, render,
+    AccountId, AccountsConfig, ExpandError, ExpandTree, Flow, Found, Obj, ObjectType, Presence,
+    REGISTRY, Rates, SimTime, View, World, WorldConfig, descriptor, field_presence, render,
 };
 use serde_json::Value;
 
@@ -38,7 +38,10 @@ fn world() -> World {
         seed: 7,
         start: START,
         silent_changes: true,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: 10,
         rates: Rates::default(),
         history: None,

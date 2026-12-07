@@ -12,9 +12,9 @@ use ductkit_stripe_world::testing::{
     SubStatus, Subscription, SubscriptionItem, with_step,
 };
 use ductkit_stripe_world::{
-    AccountId, CustomerChange, ExpandError, ExpandTree, Flow, Found, Interval, Obj, ObjectKey,
-    ObjectType, Presence, Rates, Recurring, SimTime, View, World, WorldConfig, descriptor,
-    field_presence, render,
+    AccountId, AccountsConfig, CustomerChange, ExpandError, ExpandTree, Flow, Found, Interval, Obj,
+    ObjectKey, ObjectType, Presence, Rates, Recurring, SimTime, View, World, WorldConfig,
+    descriptor, field_presence, render,
 };
 use serde_json::{Value, json};
 
@@ -32,7 +32,10 @@ fn world(page_size: usize) -> World {
         seed: 7,
         start: START,
         silent_changes: true,
-        platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+        accounts: AccountsConfig {
+            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            ..AccountsConfig::default()
+        },
         nested_list_page_size: page_size,
         rates: Rates::default(),
         history: None,

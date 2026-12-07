@@ -7,7 +7,9 @@ use std::time::Duration;
 use chrono::DateTime;
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::spec::event_types;
-use ductkit_stripe_world::{Distribution, HistoryConfig, Rates, SimTime, parse_duration};
+use ductkit_stripe_world::{
+    AccountsConfig, Distribution, HistoryConfig, Rates, SimTime, parse_duration,
+};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::Segment;
 
@@ -37,6 +39,10 @@ pub struct Config {
     /// The generator's rates (spec 8.5).
     #[serde(default)]
     pub rates: Rates,
+    /// The platform's account ID and its connected accounts (spec 5.2): how many connect
+    /// at the clock's first time, and how often accounts connect and disconnect.
+    #[serde(default)]
+    pub accounts: AccountsConfig,
     #[serde(default)]
     pub payloads: PayloadsConfig,
     #[serde(default)]
@@ -314,6 +320,7 @@ impl Config {
             clock: ClockConfig::default(),
             history: HistoryConfig::default(),
             rates: Rates::default(),
+            accounts: AccountsConfig::default(),
             payloads: PayloadsConfig::default(),
             api: ApiConfig::default(),
             webhooks: WebhooksConfig::default(),
@@ -400,6 +407,17 @@ impl Config {
             if !rate.is_finite() || rate < 0.0 {
                 return invalid(
                     &format!("rates.{name}"),
+                    format!("must be a finite rate >= 0, got {rate}"),
+                );
+            }
+        }
+        for (name, rate) in [
+            ("connect_rate", self.accounts.connect_rate),
+            ("disconnect_rate", self.accounts.disconnect_rate),
+        ] {
+            if !rate.is_finite() || rate < 0.0 {
+                return invalid(
+                    &format!("accounts.{name}"),
                     format!("must be a finite rate >= 0, got {rate}"),
                 );
             }

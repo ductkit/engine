@@ -4,10 +4,11 @@ use ductkit_stripe_schema::ApiVersion;
 
 use crate::id::AccountId;
 use crate::types::{
-    self, charge::Charge, checkout_session::CheckoutSession, customer::Customer, invoice::Invoice,
-    invoice_item::InvoiceItem, invoice_line_item::InvoiceLineItem, invoice_payment::InvoicePayment,
-    payment_intent::PaymentIntent, payment_method::PaymentMethod, price::Price, product::Product,
-    refund::Refund, subscription::Subscription, subscription_item::SubscriptionItem,
+    self, account::Account, charge::Charge, checkout_session::CheckoutSession, customer::Customer,
+    invoice::Invoice, invoice_item::InvoiceItem, invoice_line_item::InvoiceLineItem,
+    invoice_payment::InvoicePayment, payment_intent::PaymentIntent, payment_method::PaymentMethod,
+    price::Price, product::Product, refund::Refund, subscription::Subscription,
+    subscription_item::SubscriptionItem,
 };
 use crate::view::View;
 
@@ -60,6 +61,7 @@ pub enum Object {
     PaymentMethod(PaymentMethod),
     InvoicePayment(InvoicePayment),
     CheckoutSession(CheckoutSession),
+    Account(Account),
 }
 
 /// An internal model struct of one type.
@@ -211,6 +213,7 @@ pub static REGISTRY: &[&TypeDescriptor] = &[
     &types::payment_method::DESCRIPTOR,
     &types::invoice_payment::DESCRIPTOR,
     &types::checkout_session::DESCRIPTOR,
+    &types::account::DESCRIPTOR,
 ];
 
 /// The descriptor of `ty`. Panics if the type is not registered yet.

@@ -33,6 +33,18 @@ impl AccountId {
     }
 }
 
+/// In config files, the ID string; a malformed one is refused.
+impl<'de> serde::Deserialize<'de> for AccountId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<AccountId, D::Error> {
+        let s = String::deserialize(d)?;
+        AccountId::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`{s}` is no account ID: expected acct_ and 16 letters or digits"
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

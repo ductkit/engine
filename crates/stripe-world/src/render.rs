@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use crate::registry::{DeleteStyle, Embedded, ExpandPath, Object, ObjectType, descriptor};
 use crate::types::{
-    charge, checkout_session, customer, invoice, invoice_item, invoice_line_item, invoice_payment,
-    payment_intent, payment_method, price, product, refund, subscription, subscription_item,
+    account, charge, checkout_session, customer, invoice, invoice_item, invoice_line_item,
+    invoice_payment, payment_intent, payment_method, price, product, refund, subscription,
+    subscription_item,
 };
 use crate::view::{Found, Obj, View};
 
@@ -121,7 +122,30 @@ pub fn render(view: &View, obj: &Obj, expand: &ExpandTree) -> Value {
         Object::PaymentMethod(p) => payment_method::render::render(view, p, expand),
         Object::InvoicePayment(p) => invoice_payment::render::render(view, p, expand),
         Object::CheckoutSession(s) => checkout_session::render::render(view, s, expand),
+        Object::Account(a) => account::render::render(view, a, expand),
     }
+}
+
+/// The platform's own account as `GET /v1/account` serves it to the platform: a fixed
+/// Standard account with the platform's ID, created at the clock's start. Not an object of
+/// the truth: the platform is no account of its own scope.
+pub fn render_platform_account(view: &View) -> Value {
+    let world = view.world;
+    let platform = crate::types::account::Account {
+        id: world.platform().as_str().to_owned(),
+        created: world.config.start,
+        email: Some("platform@example.com".to_owned()),
+        country: "US".to_owned(),
+        business_name: Some("Mock platform".to_owned()),
+    };
+    account::render::render_at(view.version, &platform)
+}
+
+/// The platform's Connect application, the `data.object` of `account.application.*`
+/// events: `{id: "ca_MockPlatformApplication", object: "application", name: "Mock
+/// platform"}` at every version.
+pub fn render_application(_version: ApiVersion) -> Value {
+    account::render::application()
 }
 
 /// The payload of `invoice.upcoming` for the subscription: a preview of its next invoice, as
@@ -183,7 +207,8 @@ pub fn render_deleted(view: &View, obj: &Obj) -> Option<Value> {
         | Object::Refund(_)
         | Object::PaymentMethod(_)
         | Object::InvoicePayment(_)
-        | Object::CheckoutSession(_) => {
+        | Object::CheckoutSession(_)
+        | Object::Account(_) => {
             unreachable!("only customers delete to a stub")
         }
     })
@@ -336,7 +361,7 @@ pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'stati
         ObjectType::PaymentMethod => payment_method::fields::field_presence(version),
         ObjectType::InvoicePayment => invoice_payment::fields::field_presence(version),
         ObjectType::CheckoutSession => checkout_session::fields::field_presence(version),
-        _ => panic!("object type {ty:?} has no renderer yet"),
+        ObjectType::Account => account::fields::field_presence(version),
     }
 }
 

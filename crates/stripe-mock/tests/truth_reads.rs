@@ -158,12 +158,20 @@ fn updates(s: &mut (impl Stream<Item = SubscriptionItem> + Unpin)) -> Vec<TruthE
         .collect()
 }
 
-/// Every item of the list at `path` at `v`, following `starting_after` while `has_more`.
-async fn page_all_at(m: &MockStripe, path: &str, v: ApiVersion) -> Vec<Value> {
+/// Every item of the list at `path` at `v` in the scope `headers` select, following
+/// `starting_after` while `has_more`.
+async fn page_all_in(
+    m: &MockStripe,
+    path: &str,
+    v: ApiVersion,
+    headers: &[(&str, &str)],
+) -> Vec<Value> {
     let mut all: Vec<Value> = Vec::new();
     let mut url = path.to_string();
+    let mut headers = headers.to_vec();
+    headers.push(("Stripe-Version", v.as_str()));
     loop {
-        let r = get_with(m, &url, &[("Stripe-Version", v.as_str())]).await;
+        let r = get_with(m, &url, &headers).await;
         assert_eq!(r.status(), 200, "GET {url} at {}", v.as_str());
         let page = json(r).await;
         all.extend(page["data"].as_array().unwrap().iter().cloned());
@@ -179,10 +187,21 @@ async fn page_all_at(m: &MockStripe, path: &str, v: ApiVersion) -> Vec<Value> {
 /// sub-list. A deleted one is absent from its invoice's sub-list, or the sub-list is 404 if
 /// the invoice is deleted too, as the invoice's own state says. Invoice payments exist from
 /// dahlia: acacia's state has none.
+///
+/// For every scope: two accounts connected at the start run the same rates, read with
+/// `Stripe-Account`; a third connects, runs a while and disconnects, after which every read
+/// in its scope is `account_invalid`. The accounts themselves are the platform's objects:
+/// a live one is its `/v1/accounts/{id}`, a disconnected one `account_invalid` there.
 #[tokio::test]
 async fn state_equals_the_api_for_every_object() {
-    let m = mock(busy_config()).await;
-    m.step(Duration::from_secs(6 * 3600)).await.unwrap();
+    let mut c = busy_config();
+    c.accounts.initial = 2;
+    let m = mock(c).await;
+    m.step(Duration::from_secs(2 * 3600)).await.unwrap();
+    let gone = m.connect_account();
+    m.step(Duration::from_secs(3600)).await.unwrap();
+    m.disconnect_account(&gone).unwrap();
+    let mut scopes_seen = BTreeSet::new();
     // Each line's invoice, from its live states.
     let invoice_of: BTreeMap<String, String> = whole_log(&m, ApiVersion::Endive)
         .into_iter()
@@ -200,9 +219,42 @@ async fn state_equals_the_api_for_every_object() {
         assert!(!state.is_empty());
         let mut sub_lists: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for (key, s) in &state {
-            assert_eq!(key.scope, m.platform());
+            scopes_seen.insert(key.scope.clone());
             types.insert(key.ty);
             assert_eq!(m.object(v, key).as_ref(), Some(s), "object({key:?})");
+            let scope: Vec<(&str, &str)> = if key.scope == m.platform() {
+                Vec::new()
+            } else {
+                vec![("Stripe-Account", key.scope.as_str())]
+            };
+            let mut headers = scope.clone();
+            headers.push(("Stripe-Version", v.as_str()));
+            if key.scope == gone {
+                // The disconnected account's objects stay in the truth, unreadable.
+                let path = format!("/v1/customers/{}", key.id);
+                let r = get_with(&m, &path, &headers).await;
+                assert_eq!(r.status(), 403, "{key:?}");
+                assert_eq!(json(r).await["error"]["code"], "account_invalid");
+                continue;
+            }
+            if key.ty == ObjectType::Account {
+                let path = format!("/v1/accounts/{}", key.id);
+                let r = get_with(&m, &path, &headers).await;
+                let status = r.status();
+                let body = json(r).await;
+                match s {
+                    TruthState::Live(x) => {
+                        assert_eq!(status, 200, "{body}");
+                        assert_eq!(&body, x);
+                    }
+                    TruthState::Deleted => {
+                        deleted += 1;
+                        assert_eq!(status, 403, "{body}");
+                        assert_eq!(body["error"]["code"], "account_invalid");
+                    }
+                }
+                continue;
+            }
             if v == ApiVersion::Acacia {
                 assert_ne!(key.ty, ObjectType::InvoicePayment, "{key:?} at acacia");
             }
@@ -212,7 +264,7 @@ async fn state_equals_the_api_for_every_object() {
                 match s {
                     TruthState::Live(x) => {
                         if !sub_lists.contains_key(invoice) {
-                            let lines = page_all_at(&m, &path, v).await;
+                            let lines = page_all_in(&m, &path, v, &scope).await;
                             sub_lists.insert(invoice.clone(), lines);
                         }
                         let listed = sub_lists[invoice]
@@ -230,14 +282,14 @@ async fn state_equals_the_api_for_every_object() {
                             id: invoice.clone(),
                             ..key.clone()
                         };
-                        let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
+                        let r = get_with(&m, &path, &headers).await;
                         match &state[&invoice_key] {
                             TruthState::Deleted => {
                                 assert_eq!(r.status(), 404, "{path} of a deleted invoice");
                             }
                             TruthState::Live(_) => {
                                 assert_eq!(r.status(), 200, "{path}");
-                                let listed = page_all_at(&m, &path, v).await;
+                                let listed = page_all_in(&m, &path, v, &scope).await;
                                 assert!(
                                     listed.iter().all(|l| l["id"] != key.id.as_str()),
                                     "deleted {key:?} still listed in {path}"
@@ -252,7 +304,7 @@ async fn state_equals_the_api_for_every_object() {
                 .retrieve
                 .expect("every type but line items has a retrieve")
                 .replace("{id}", &key.id);
-            let r = get_with(&m, &path, &[("Stripe-Version", v.as_str())]).await;
+            let r = get_with(&m, &path, &headers).await;
             let status = r.status();
             let body = json(r).await;
             match s {
@@ -291,8 +343,10 @@ async fn state_equals_the_api_for_every_object() {
             ObjectType::InvoiceLineItem,
             ObjectType::InvoicePayment,
             ObjectType::CheckoutSession,
+            ObjectType::Account,
         ])
     );
+    assert_eq!(scopes_seen.len(), 4, "{scopes_seen:?}");
     assert!(deleted > 0, "the run deleted nothing");
     assert!(lines_compared > 0);
     let missing = key(&m, ObjectType::Customer, "cus_nothing");

@@ -2,6 +2,13 @@
 //! at the flow's hourly rate, drawn from the stream `"{scope}/generate/{flow}"` alone, so
 //! changing one rate leaves every other flow's draws as they were.
 //!
+//! Each connected account has lanes of its own, at the same rates, drawn from streams
+//! prefixed by its ID, from the instant it connects until it disconnects. The platform has
+//! two more lanes, after its flow lanes: accounts connect at `accounts.connect_rate` and
+//! disconnect at `accounts.disconnect_rate`, drawn from `"{platform}/generate/connect_account"`
+//! and `"{platform}/generate/disconnect_account"`. Since every stream is a scope's own,
+//! accounts never change what the platform's lanes draw.
+//!
 //! What stays the same is the draws, not every object: object IDs come from per-type
 //! streams that every flow shares, so a lane's objects get other IDs when another lane
 //! creates objects of the same type; and a lane that picks among existing objects (a
@@ -11,7 +18,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::time::Duration;
 
-use crate::config::Rates;
+use crate::config::{AccountsConfig, Rates};
 use crate::flows::MAX_AMOUNT;
 use crate::flows::{CustomerChange, Flow, FlowError, FlowRun};
 use crate::id::AccountId;
@@ -159,12 +166,18 @@ static GENERATED: &[Generated] = &[
     },
 ];
 
+/// The platform's account lanes, after its `GENERATED` lanes: their names.
+const ACCOUNT_LANES: [&str; 2] = ["connect_account", "disconnect_account"];
+
 /// The generator's state: the configured rates, the current multiplier (history's `scale`,
 /// otherwise 1), and per scope and flow the rate in force and the pending draw.
 pub(crate) struct Generator {
     rates: Rates,
+    /// The connect and disconnect rates, per simulated hour.
+    account_rates: [f64; 2],
     scale: f64,
-    /// `lanes[scope][flow]`, scopes in `World::scopes` order, flows in `GENERATED` order.
+    /// `lanes[scope][flow]`, scopes in `World::scopes` order, flows in `GENERATED` order;
+    /// the platform's then the `ACCOUNT_LANES`.
     lanes: Vec<Vec<Lane>>,
     /// The pending draws; exactly the lanes whose `due` is set.
     pending: BinaryHeap<Reverse<Slot>>,
@@ -184,11 +197,21 @@ struct Lane {
 
 impl Generator {
     /// A generator with every lane at rate 0; `World::retune` applies `rates`.
-    pub(crate) fn new(rates: Rates, scopes: &[AccountId]) -> Generator {
+    /// `scopes` holds the platform alone; accounts join by `add_scope`.
+    pub(crate) fn new(rates: Rates, accounts: &AccountsConfig, scopes: &[AccountId]) -> Generator {
+        let mut lanes: Vec<Vec<Lane>> = scopes.iter().map(Generator::lanes).collect();
+        let platform = scopes[0].as_str();
+        lanes[0].extend(ACCOUNT_LANES.iter().map(|name| Lane {
+            rate: 0.0,
+            stream: format!("{platform}/generate/{name}"),
+            due: None,
+            serial: 0,
+        }));
         Generator {
             rates,
+            account_rates: [accounts.connect_rate, accounts.disconnect_rate],
             scale: 1.0,
-            lanes: scopes.iter().map(Generator::lanes).collect(),
+            lanes,
             pending: BinaryHeap::new(),
             pagination_serials: vec![0; scopes.len()],
         }
@@ -204,6 +227,20 @@ impl Generator {
                 serial: 0,
             })
             .collect()
+    }
+
+    /// Lanes for a newly connected scope, last in tie order, all at rate 0.
+    pub(crate) fn add_scope(&mut self, scope: &AccountId) {
+        self.lanes.push(Generator::lanes(scope));
+        self.pagination_serials.push(0);
+    }
+
+    /// The configured rate of lane `flow` (an index into the scope's lanes).
+    fn rate_of(&self, flow: usize) -> f64 {
+        match GENERATED.get(flow) {
+            Some(g) => (g.rate)(&self.rates),
+            None => self.account_rates[flow - GENERATED.len()],
+        }
     }
 
     pub(crate) fn head(&self) -> Option<Slot> {
@@ -243,6 +280,9 @@ impl World {
             return None;
         }
         let rank = self.scopes.iter().position(|s| s == scope)?;
+        if !self.connected[rank] {
+            return None;
+        }
         let name = format!("{}/pagination_write", scope.as_str());
         let mut pick = Pick {
             rng: stream(&mut self.rngs, self.config.seed, &name),
@@ -280,8 +320,11 @@ impl World {
     /// pending draw and, while activity is on, draws its next arrival from now.
     pub(crate) fn retune(&mut self) {
         for scope in 0..self.generator.lanes.len() {
-            for (flow, g) in GENERATED.iter().enumerate() {
-                let rate = (g.rate)(&self.generator.rates) * self.generator.scale;
+            if !self.connected[scope] {
+                continue;
+            }
+            for flow in 0..self.generator.lanes[scope].len() {
+                let rate = self.generator.rate_of(flow) * self.generator.scale;
                 let lane = &mut self.generator.lanes[scope][flow];
                 if lane.rate == rate {
                     continue;
@@ -302,7 +345,10 @@ impl World {
     /// Draws the next arrival of every lane without one.
     pub(crate) fn arm_generator(&mut self) {
         for scope in 0..self.generator.lanes.len() {
-            for flow in 0..GENERATED.len() {
+            if !self.connected[scope] {
+                continue;
+            }
+            for flow in 0..self.generator.lanes[scope].len() {
                 if self.generator.lanes[scope][flow].due.is_none() {
                     self.arm(scope, flow);
                 }
@@ -315,6 +361,16 @@ impl World {
         self.generator.pending.clear();
         for lane in self.generator.lanes.iter_mut().flatten() {
             lane.due = None;
+        }
+    }
+
+    /// Drops the scope's pending draws and sets its lanes to rate 0, for good: a
+    /// disconnected scope draws nothing more.
+    pub(crate) fn disarm_scope(&mut self, scope: usize) {
+        self.generator.pending.retain(|Reverse(s)| s.scope != scope);
+        for lane in &mut self.generator.lanes[scope] {
+            lane.due = None;
+            lane.rate = 0.0;
         }
     }
 
@@ -344,6 +400,11 @@ impl World {
         let Reverse(slot) = self.generator.pending.pop().expect("a draw is due");
         let (scope_rank, flow) = (slot.scope, slot.n as usize);
         self.generator.lanes[scope_rank][flow].due = None;
+        if flow >= GENERATED.len() {
+            self.run_account_draw(flow - GENERATED.len());
+            self.arm(scope_rank, flow);
+            return;
+        }
         let scope = self.scopes[scope_rank].clone();
         let g = &GENERATED[flow];
         let lane = &mut self.generator.lanes[scope_rank][flow];
@@ -366,6 +427,36 @@ impl World {
             }
         }
         self.arm(scope_rank, flow);
+    }
+}
+
+impl World {
+    /// The platform's account lane `i` of `ACCOUNT_LANES` draws: a connect, or a disconnect
+    /// of a connected account picked from the lane's stream (none while there is none).
+    fn run_account_draw(&mut self, i: usize) {
+        match ACCOUNT_LANES[i] {
+            "connect_account" => {
+                self.connect_account();
+            }
+            _ => {
+                let connected: Vec<AccountId> = self
+                    .scopes()
+                    .into_iter()
+                    .skip(1)
+                    .filter(|(_, c)| *c)
+                    .map(|(a, _)| a)
+                    .collect();
+                if connected.is_empty() {
+                    return;
+                }
+                let stream_name = self.generator.lanes[0][GENERATED.len() + i].stream.clone();
+                let id = stream(&mut self.rngs, self.config.seed, &stream_name)
+                    .pick(&connected)
+                    .clone();
+                self.disconnect_account(&id)
+                    .expect("a connected account can disconnect");
+            }
+        }
     }
 }
 

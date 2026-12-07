@@ -1245,7 +1245,7 @@ pub(crate) fn webhooks_delivered(run: &mut Run, invoice: &str) -> Result<(), Flo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Rates, WorldConfig};
+    use crate::config::{AccountsConfig, Rates, WorldConfig};
     use crate::id::AccountId;
     use crate::truth::Cause;
     use crate::world::World;
@@ -1255,7 +1255,10 @@ mod tests {
             seed: 7,
             start: SimTime(1_767_225_600_000),
             silent_changes: true,
-            platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+            accounts: AccountsConfig {
+                platform_account: AccountId::parse("acct_1234567890abcdef").unwrap(),
+                ..AccountsConfig::default()
+            },
             nested_list_page_size: 10,
             rates: Rates::default(),
             history: None,
