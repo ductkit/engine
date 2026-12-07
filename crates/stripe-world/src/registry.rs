@@ -172,6 +172,10 @@ pub struct Embedded {
     /// As `SubList::by`: `None` for the type's children, or the child's list filter that
     /// names this object (a charge's refunds by `charge`).
     pub by: Option<&'static str>,
+    /// `true`: cut to the first `nested_list_page_size` children, with `has_more` (an
+    /// invoice's `lines`, calibration T.17); `false`: every child, `has_more` false (a
+    /// subscription's `items`, calibration T.16).
+    pub paged: bool,
 }
 
 pub struct ExpandPath {

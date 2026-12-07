@@ -405,7 +405,7 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 **Objects**
 
 - A deleted customer retrieves as `{id, object, deleted: true}`; any other deleted object is 404 `resource_missing`, a product included (T.2).
-- Embedded lists (`subscription.items`, `invoice.lines`) are cut to `nested_list_page_size`, with `has_more` and the sub-list `url`. Invoice lines list newest first; subscription items in creation order.
+- Embedded lists (`subscription.items`, `invoice.lines`) carry `has_more`, `total_count` and the sub-list `url`. `invoice.lines` is cut to `nested_list_page_size` (T.17). `subscription.items` is not cut: it embeds every item, with `has_more: false` (T.16 saw 11 and 12 items at endive; more items and the other versions are *assumed*). Invoice lines list newest first; subscription items in creation order.
 - Includable lists (`charge.refunds`, `invoice.payments`) are absent unless `expand[]` names them.
 - `expand[]` takes the paths the type declares, and after `data.` on lists. A deleted target expands to its stub where the schema allows one, else stays an ID. Depth is limited to four levels, as on Stripe.
 
@@ -525,7 +525,7 @@ The Rust handle is the only control surface. Its operations are defined as one e
 
 **Truth reads.** Every truth read takes an API version and returns rendered objects. The internal structs never leave the world crate. **[C]**
 
-- An object is rendered exactly as an unexpanded read would serve it at that version, embedded lists cut to `nested_list_page_size` included. A type with no retrieve endpoint (invoice lines) is rendered as its sub-list serves it.
+- An object is rendered exactly as an unexpanded read would serve it at that version, embedded lists as section 9.2 gives them (`invoice.lines` cut to `nested_list_page_size`) included. A type with no retrieve endpoint (invoice lines) is rendered as its sub-list serves it.
 - `truth_log(version, range)` returns the entries of section 8.1 with `state` rendered.
 - `state(version)` returns, per (scope, type, id), the latest object or a deleted marker. This is what a verifier compares against.
 - `subscribe(version, filter)` streams the current state of every object, a `synced` marker, then every change; a slow subscriber is told it lagged and must resubscribe. Messages carry the rendered state and the per-object version; a consumer may skip versions and must never regress. This is the surface the engine design's verifier uses. A message is its own object's rendering at that entry: an object that embeds another (a subscription or subscription item embedding its price; at acacia also `plan` and invoice lines) gets no entry when only the embedded object changes; nor does a draft invoice when its customer's email or name changes, since a draft renders them from its customer (T.11, section 8.6). So a verifier that accumulates `subscribe` messages holds stale bodies and must compare against `state(version)`.
@@ -545,7 +545,7 @@ A Rust struct, validated as a whole at `start`; TOML loading is kept through ser
 | `accounts` | `platform_account` (`acct_1PlatformMock000`), `initial` (0), `connect_rate` (0), `disconnect_rate` (0) |
 | `history` | `duration` (0), `scale` (1.0) |
 | `rates` | one hourly rate per flow the generator can draw (all 0); `payment_failure_probability` (0.1); `retry_schedule` (`["3d"]`) |
-| `payloads` | `nested_list_page_size` (10) |
+| `payloads` | `nested_list_page_size` (10; it cuts `invoice.lines` and the includable lists, not `subscription.items`) |
 | `api` | `keys` (`["sk_test_mock"]`); faults: `latency` (none), `rate_limit { requests_per_second, burst }` (none), `errors { p500, p503, timeout, reset }` (all 0), `timeout_hold` (2 s real), `stale_read { probability, max_lag }` (0), `pagination_writes { probability }` (0) |
 | `events` | `visibility_lag` (none), `late_tail { probability, min, max }` (none), `same_second_shuffle` (false), `retention` (30 d) |
 | `webhooks` | `delivery_delay` (`Fixed`, 0 ms), `response_timeout` (30 s), `connect_timeout` (10 s), `retry_schedule` (1, 5, 30, 120, 300, 600 min), `max_retry_duration` (3 d), `signature_tolerance` (300 s); faults: `duplicate_probability` (0), `reorder_window` (0), `disable_after { failures, within }` (none), `clock_skew { probability, max }` (probability 0, max 0; `max` at most 1 d, and above `signature_tolerance` when `probability` is above 0), `invalid_signature_probability` (0) |

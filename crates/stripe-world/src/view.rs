@@ -135,7 +135,7 @@ impl<'w> View<'w> {
         objs
     }
 
-    /// The page size of embedded and nested lists.
+    /// The page size of the embedded lists cut at a page (spec 9.2).
     pub fn page_size(&self) -> usize {
         self.world.config.nested_list_page_size
     }

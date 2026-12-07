@@ -229,7 +229,8 @@ impl Default for ClockConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PayloadsConfig {
-    /// The page size of embedded and nested lists.
+    /// The page size of embedded and nested lists that are cut at a page (`invoice.lines`,
+    /// `charge.refunds`, `invoice.payments`); `subscription.items` is never cut.
     pub nested_list_page_size: usize,
 }
 

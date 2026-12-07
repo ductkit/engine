@@ -36,10 +36,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
     embedded: &[Embedded {
         field: "items",
         child: ObjectType::SubscriptionItem,
-        // Assumed (spec 9.2); H.11 checked only invoice lines.
+        // Creation order: T.16 saw an added item last; the order of the earlier items was
+        // not read, so the rest is assumed (spec 9.2).
         order: Order::CreationAsc,
         includable: false,
         by: None,
+        // Every item, not cut at the page: calibration T.16 (12 items, endive); more items
+        // and the other versions assumed.
+        paged: false,
     }],
     expand: &[
         ExpandPath {

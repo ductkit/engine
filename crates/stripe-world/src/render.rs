@@ -278,10 +278,11 @@ pub(crate) fn link_opt(
     id.map(|id| link(view, expand, field, ty, id))
 }
 
-/// The embedded list `field` of the `parent` object `parent_id` (spec 9.2): the first page
-/// of its live children in the list's order, each rendered by `child`, with `has_more`, the
-/// URL of the list that serves them all, and their `total_count` (calibration H.10; the
-/// validator's reviewed allowance covers the count).
+/// The embedded list `field` of the `parent` object `parent_id` (spec 9.2): its live
+/// children in the list's order, each rendered by `child`, cut to the first page if the list
+/// is `paged`, with `has_more`, the URL of the list that serves them all, and their
+/// `total_count` (calibration H.10, T.16, T.17; the validator's reviewed allowance covers the
+/// count).
 pub(crate) fn embedded_list<T>(
     view: &View,
     parent: ObjectType,
@@ -297,13 +298,14 @@ pub(crate) fn embedded_list<T>(
         .unwrap_or_else(|| panic!("{} embeds no list {field}", d.object));
     let children = view.members_in(parent, parent_id, e.child, e.by, e.order);
     let total = children.len();
+    let shown = if e.paged { view.page_size() } else { total };
     List {
         data: children
             .iter()
-            .take(view.page_size())
+            .take(shown)
             .map(|o| child(o.state()))
             .collect(),
-        has_more: total > view.page_size(),
+        has_more: total > shown,
         url: d.embedded_url(e, parent_id),
         total_count: Some(total as u64),
     }

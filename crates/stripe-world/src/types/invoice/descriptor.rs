@@ -39,6 +39,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             order: Order::NewestFirst,
             includable: false,
             by: None,
+            // Cut at the page, in a retrieve and in event payloads (calibration T.17).
+            paged: true,
         },
         Embedded {
             field: "payments",
@@ -49,6 +51,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             // From dahlia, absent unless expanded (calibration H.12).
             includable: true,
             by: None,
+            // Assumed: cut at the page, as the lines (T.17); not observed past a page.
+            paged: true,
         },
     ],
     expand: &[

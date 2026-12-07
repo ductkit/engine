@@ -215,8 +215,29 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "subscription.items holds the first 10 items with has_more, the url of their list and total_count",
-            Tag::Assumed("H.10 recorded invoice.lines only"),
+            "subscription.items is not cut at the page: with 11 or 12 items at 2026-11-18.endive, a retrieve and customer.subscription.created embed every item with has_more false and total_count the number of items, and customer.subscription.updated's items.data holds every item, an added item last",
+            Tag::Calibrated("T.16"),
+        ),
+        claim(
+            "rest.list",
+            "subscription.items embeds every item at any count and at every version, in creation order, with the url of their list",
+            Tag::Assumed(
+                "T.16 tried 11 and 12 items at endive only, and read only that an added item is last",
+            ),
+        ),
+        claim(
+            "events.snapshot",
+            "no flow adds an item to a live subscription, so the mock never sends the customer.subscription.updated whose previous_attributes is the one key items",
+            Tag::Assumed(
+                "known deviation: T.16 saw Stripe send it when an item was added; the mock's flows set a subscription's items when it starts",
+            ),
+        ),
+        claim(
+            "events.snapshot",
+            "a changed embedded list in previous_attributes holds only the list's keys that differ (data with the earlier items, and total_count when the count changed), as any object diffed one level deep",
+            Tag::Assumed(
+                "T.16 recorded that previous_attributes.items.data held the earlier items, not which other keys of items it held",
+            ),
         ),
         claim(
             "rest.list",

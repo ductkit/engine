@@ -39,6 +39,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         // Absent unless expanded (calibration H.12).
         includable: true,
         by: Some("charge"),
+        // Assumed: cut at the page, as an invoice's lines (T.17); not observed past a page.
+        paged: true,
     }],
     expand: &[
         ExpandPath {

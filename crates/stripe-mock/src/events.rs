@@ -463,6 +463,28 @@ mod tests {
         assert_eq!(previous_attributes(&old, &old), json!({}));
     }
 
+    /// A changed embedded list is an object like any other: its `previous_attributes` hold
+    /// the list's differing keys only, the earlier `data` and, when the count changed, the
+    /// earlier `total_count` (calibration T.16 recorded the earlier `data` only).
+    #[test]
+    fn previous_attributes_of_an_embedded_list_hold_its_differing_keys() {
+        let list = |ids: &[&str]| {
+            json!({
+                "object": "list",
+                "data": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+                "has_more": false,
+                "total_count": ids.len(),
+                "url": "/v1/subscription_items?subscription=sub_1",
+            })
+        };
+        let old = json!({"id": "sub_1", "items": list(&["si_1", "si_2"])});
+        let new = json!({"id": "sub_1", "items": list(&["si_1", "si_2", "si_3"])});
+        assert_eq!(
+            previous_attributes(&old, &new),
+            json!({"items": {"data": [{"id": "si_1"}, {"id": "si_2"}], "total_count": 2}})
+        );
+    }
+
     #[test]
     fn a_subject_type_newer_than_the_version_is_not_served() {
         let key = ObjectKey {

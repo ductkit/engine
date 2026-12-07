@@ -710,30 +710,32 @@ fn check(body: &Value, name: &str, p: Presence, what: &str) {
 }
 
 #[test]
-fn embedded_items_are_the_first_page_of_children() {
+fn embedded_items_are_every_child_past_the_page() {
     let mut w = world(2);
     let c = catalog(&mut w);
     let items: Vec<SubscriptionItem> = (1..=5)
         .map(|n| item(&format!("si_{n}"), "sub_1", &c.monthly, (0, 30)))
         .collect();
     create_subscription(&mut w, subscription("sub_1", &c.customer), items);
+    let every = ["si_1", "si_2", "si_3", "si_4", "si_5"];
     for v in ApiVersion::ALL {
         let view = view(&w, v);
         let sub = render_live(&view, ObjectType::Subscription, "sub_1");
         let embedded = &sub["items"];
         assert_eq!(embedded["object"], "list");
-        assert_eq!(ids(embedded), ["si_1", "si_2"], "creation order");
-        assert_eq!(embedded["has_more"], true);
+        // Not cut at the page (calibration T.16).
+        assert_eq!(ids(embedded), every, "creation order");
+        assert_eq!(embedded["has_more"], false);
         assert_eq!(embedded["total_count"], 5);
         assert_eq!(embedded["url"], "/v1/subscription_items?subscription=sub_1");
-        let alone: Vec<Value> = ["si_1", "si_2"]
+        let alone: Vec<Value> = every
             .iter()
             .map(|id| render_live(&view, ObjectType::SubscriptionItem, id))
             .collect();
         assert_eq!(embedded["data"], json!(alone), "at {}", v.as_str());
         assert_eq!(validate_schema(v, "subscription", &sub), Ok(()));
     }
-    // A short list: no more, all of them.
+    // Deleted items leave the list.
     with_step(&mut w, |s| {
         for n in 3..=5 {
             s.delete(

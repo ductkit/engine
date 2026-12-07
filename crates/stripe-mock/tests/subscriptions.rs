@@ -242,6 +242,87 @@ async fn embedded_items_and_periods_follow_the_items_at_every_version() {
     assert_eq!(m.validation_failures(), Vec::<String>::new());
 }
 
+/// `subscription.items` embeds every item, past `nested_list_page_size`, at every version:
+/// in a retrieve, in `customer.subscription.created` and in the renewal's
+/// `customer.subscription.updated`, whose `previous_attributes.items.data` holds the earlier
+/// items (calibration T.16).
+#[tokio::test]
+async fn embedded_items_are_not_cut_at_the_page_size() {
+    for v in ApiVersion::ALL {
+        let mut c = Config::new(7, v);
+        c.payloads.nested_list_page_size = 2;
+        let m = mock(c).await;
+        let cus = customer(&m);
+        let prices: Vec<String> = (1..=3).map(|n| monthly(&m, 100 * n)).collect();
+        let items: Vec<(&str, u32)> = prices.iter().map(|p| (p.as_str(), 1)).collect();
+        let sub = start(&m, &cus, &items, false);
+        let listed = page_all(&m, &format!("/v1/subscription_items?subscription={sub}")).await;
+        assert_eq!(listed.len(), 3);
+        let check = |embedded: &Value, what: &str| {
+            assert_eq!(
+                embedded["data"].as_array().unwrap(),
+                &listed,
+                "{what} at {}",
+                v.as_str()
+            );
+            assert_eq!(embedded["has_more"], false, "{what} at {}", v.as_str());
+            assert_eq!(embedded["total_count"], 3, "{what} at {}", v.as_str());
+        };
+        let body = json(get(&m, &format!("/v1/subscriptions/{sub}")).await).await;
+        check(&body["items"], "the retrieve");
+        let created = json(get(&m, "/v1/events?type=customer.subscription.created").await).await;
+        check(
+            &created["data"][0]["data"]["object"]["items"],
+            "customer.subscription.created",
+        );
+        // The renewal's update shows every item; from dahlia, where the period is on each
+        // item, the earlier items are in `previous_attributes`.
+        let end = SimTime(body["billing_cycle_anchor"].as_i64().unwrap() * 1000);
+        let before = listed.clone();
+        m.advance_to(end.plus(Duration::from_secs(32 * 24 * 3600)))
+            .await
+            .unwrap();
+        let listed = page_all(&m, &format!("/v1/subscription_items?subscription={sub}")).await;
+        let updated = page_all(&m, "/v1/events?type=customer.subscription.updated").await;
+        let renewal = updated
+            .iter()
+            .find(|e| {
+                e["data"]["previous_attributes"]
+                    .as_object()
+                    .is_some_and(|p| p.contains_key("latest_invoice"))
+            })
+            .expect("a renewal's update");
+        let items = &renewal["data"]["object"]["items"];
+        assert_eq!(
+            items["data"].as_array().unwrap().len(),
+            3,
+            "at {}",
+            v.as_str()
+        );
+        assert_eq!(items["has_more"], false);
+        assert_eq!(items["total_count"], 3);
+        assert_eq!(
+            items["data"].as_array().unwrap(),
+            &listed,
+            "at {}",
+            v.as_str()
+        );
+        let previous = &renewal["data"]["previous_attributes"];
+        if v == ApiVersion::Acacia {
+            assert!(previous.get("items").is_none(), "{previous}");
+        } else {
+            assert_ne!(before, listed, "the items' period moved");
+            assert_eq!(
+                previous["items"]["data"].as_array().unwrap(),
+                &before,
+                "at {}",
+                v.as_str()
+            );
+        }
+        assert_eq!(m.validation_failures(), Vec::<String>::new());
+    }
+}
+
 #[tokio::test]
 async fn subscription_links_expand() {
     let m = mock(Config::new(7, ApiVersion::Endive)).await;
