@@ -100,6 +100,51 @@ async fn the_relay_of_a_config_file_welcomes_an_agent_over_tcp() {
     serve.abort();
 }
 
+#[tokio::test]
+async fn the_relay_uses_new_certificate_files_without_a_restart() {
+    let dir = temp_dir();
+    let old_ca = write_certificates(&dir);
+    let token = Token::generate();
+    let text = config_text(&dir, "127.0.0.1:0", &token).replacen(
+        "key_path",
+        "cert_check_interval_secs = 1\nkey_path",
+        1,
+    );
+    let config = RelayConfig::from_toml(&text).unwrap();
+    let (server, listener) = bind(&config).await.unwrap();
+    let port = listener.local_addr().port();
+    let serve = tokio::spawn(async move { server.serve(listener).await });
+    let transport = |ca: &str| {
+        let mut config = TcpTransportConfig::new("localhost", port);
+        config.root_certificate_pem = Some(ca.as_bytes().to_vec());
+        TcpTransport::new(config).unwrap()
+    };
+    assert!(
+        timeout(STEP, transport(&old_ca).connect())
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // A renewal writes a certificate from a new CA.
+    let new_ca = write_certificates(&dir);
+    let new_transport = transport(&new_ca);
+    timeout(STEP, async {
+        while new_transport.connect().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the relay uses the new certificate");
+    assert!(
+        timeout(STEP, transport(&old_ca).connect())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    serve.abort();
+}
+
 #[test]
 fn a_missing_config_file_is_an_error_that_names_the_path() {
     let path = temp_dir().join("missing.toml");

@@ -18,6 +18,11 @@ pub struct RelayConfig {
     pub cert_path: PathBuf,
     /// The path of the TLS private key (PEM).
     pub key_path: PathBuf,
+    /// The time between two checks of the certificate files, in seconds. When the
+    /// files change, the relay uses the new certificate for new connections.
+    /// The default is 300 (5 minutes).
+    #[serde(default = "default_cert_check_interval_secs")]
+    pub cert_check_interval_secs: u64,
     /// The token records.
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
@@ -54,12 +59,22 @@ pub enum ConfigError {
     /// Two records have the same token ID.
     #[error("the token {0:?} occurs more than one time")]
     DuplicateToken(String),
+    /// The time between two checks of the certificate files is zero.
+    #[error("cert_check_interval_secs must be 1 or more")]
+    ZeroCertCheckInterval,
+}
+
+fn default_cert_check_interval_secs() -> u64 {
+    300
 }
 
 impl RelayConfig {
     /// Reads the config from the text of a TOML file and checks the token records.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let config: RelayConfig = toml::from_str(text)?;
+        if config.cert_check_interval_secs == 0 {
+            return Err(ConfigError::ZeroCertCheckInterval);
+        }
         config.static_tokens()?;
         Ok(config)
     }

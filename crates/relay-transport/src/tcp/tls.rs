@@ -5,9 +5,11 @@ use std::io;
 use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 use super::ALPN;
+use super::certificate::ServerCertificate;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -50,18 +52,23 @@ pub(crate) fn client_config(root_certificate_pem: Option<&[u8]>) -> io::Result<C
     Ok(config)
 }
 
-/// Makes the server config from a certificate chain and a private key, in PEM.
-pub(crate) fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> io::Result<ServerConfig> {
+/// Reads a certificate chain and its private key in PEM, and checks that they match.
+pub(crate) fn certified_key(chain_pem: &[u8], key_pem: &[u8]) -> io::Result<CertifiedKey> {
     let chain = certificates(chain_pem, "certificate chain")?;
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut &key_pem[..])
         .map_err(|error| invalid(format!("the private key is not valid PEM: {error}")))?
         .ok_or_else(|| invalid("the private key PEM holds no private key"))?;
+    CertifiedKey::from_der(chain, key, &provider())
+        .map_err(|error| invalid(format!("a bad certificate or key: {error}")))
+}
+
+/// Makes the server config. Each handshake uses the current value of `certificate`.
+pub(crate) fn server_config(certificate: ServerCertificate) -> io::Result<ServerConfig> {
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| invalid(error.to_string()))?
         .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|error| invalid(format!("a bad certificate or key: {error}")))?;
+        .with_cert_resolver(Arc::new(certificate.resolver()));
     config.alpn_protocols = vec![ALPN.to_vec()];
     Ok(config)
 }

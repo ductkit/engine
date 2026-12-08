@@ -16,6 +16,6 @@ mod tcp;
 
 #[cfg(feature = "tcp")]
 pub use tcp::{
-    ALPN, MuxStream, TcpConnection, TcpListener, TcpListenerConfig, TcpTransport,
-    TcpTransportConfig,
+    ALPN, MuxStream, ServerCertificate, TcpConnection, TcpListener, TcpListenerConfig,
+    TcpTransport, TcpTransportConfig,
 };

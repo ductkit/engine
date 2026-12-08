@@ -1,5 +1,6 @@
 //! The TCP transport: TLS 1.3 over TCP, with HTTP/2 streams (design section 5.1).
 
+mod certificate;
 mod mux;
 mod proxy;
 mod socket;
@@ -21,6 +22,7 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub use certificate::ServerCertificate;
 use mux::KeepAlive;
 pub use mux::TcpConnection;
 pub use stream::MuxStream;
@@ -171,6 +173,9 @@ pub struct TcpListenerConfig {
     pub certificate_chain_pem: Vec<u8>,
     /// The private key of the relay certificate in PEM.
     pub private_key_pem: Vec<u8>,
+    /// The certificate of [`with_certificate`](Self::with_certificate). If it is set, the
+    /// listener uses it, and not the two PEM fields.
+    certificate: Option<ServerCertificate>,
     keep_alive: KeepAlive,
 }
 
@@ -190,7 +195,17 @@ impl TcpListenerConfig {
             bind,
             certificate_chain_pem,
             private_key_pem,
+            certificate: None,
             keep_alive: KeepAlive::default(),
+        }
+    }
+
+    /// Makes a config with a certificate that can change while the listener runs.
+    /// Keep a clone of `certificate`, and call [`ServerCertificate::replace`] on it.
+    pub fn with_certificate(bind: SocketAddr, certificate: ServerCertificate) -> Self {
+        TcpListenerConfig {
+            certificate: Some(certificate),
+            ..Self::new(bind, Vec::new(), Vec::new())
         }
     }
 
@@ -243,7 +258,13 @@ impl fmt::Debug for TcpListener {
 impl TcpListener {
     /// Listens on the address of the config. It fails if the certificate or the key is not valid.
     pub async fn bind(config: TcpListenerConfig) -> io::Result<Self> {
-        let tls = tls::server_config(&config.certificate_chain_pem, &config.private_key_pem)?;
+        let certificate = match config.certificate {
+            Some(certificate) => certificate,
+            None => {
+                ServerCertificate::from_pem(&config.certificate_chain_pem, &config.private_key_pem)?
+            }
+        };
+        let tls = tls::server_config(certificate)?;
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let socket = tokio::net::TcpListener::bind(config.bind).await?;
         let local_addr = socket.local_addr()?;

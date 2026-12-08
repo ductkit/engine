@@ -121,3 +121,31 @@ fn a_bad_listen_address_is_an_error() {
         ConfigError::Toml(_)
     ));
 }
+
+#[test]
+fn the_certificate_check_interval_is_five_minutes_by_default() {
+    let token = Token::generate();
+    let config = RelayConfig::from_toml(&config_text(&token)).unwrap();
+    assert_eq!(config.cert_check_interval_secs, 300);
+}
+
+#[test]
+fn the_config_can_set_the_certificate_check_interval() {
+    let token = Token::generate();
+    let text =
+        config_text(&token).replacen("key_path", "cert_check_interval_secs = 60\nkey_path", 1);
+    let config = RelayConfig::from_toml(&text).unwrap();
+    assert_eq!(config.cert_check_interval_secs, 60);
+}
+
+#[test]
+fn a_certificate_check_interval_of_zero_is_an_error() {
+    let token = Token::generate();
+    let text =
+        config_text(&token).replacen("key_path", "cert_check_interval_secs = 0\nkey_path", 1);
+    let error = RelayConfig::from_toml(&text).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::ZeroCertCheckInterval),
+        "{error}"
+    );
+}

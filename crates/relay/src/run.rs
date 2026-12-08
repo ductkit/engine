@@ -3,8 +3,9 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use ductkit_relay_transport::{TcpListener, TcpListenerConfig};
+use ductkit_relay_transport::{ServerCertificate, TcpListener, TcpListenerConfig};
 
 use crate::config::RelayConfig;
 use crate::server::RelayServer;
@@ -32,18 +33,27 @@ pub fn load_config(path: &Path) -> io::Result<RelayConfig> {
 ///
 /// It fails if a token record, the certificate, the private key or the listen address is not correct.
 /// Give the listener to `RelayServer::serve`.
+///
+/// It also starts a task that checks the certificate files at each
+/// `cert_check_interval_secs`. When they change, new connections get the new certificate.
+/// The task ends after the listener and its connections are dropped.
 pub async fn bind(config: &RelayConfig) -> io::Result<(RelayServer, TcpListener)> {
     let tokens = config
         .static_tokens()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let listener_config =
-        TcpListenerConfig::from_files(config.listen, &config.cert_path, &config.key_path)?;
+    let certificate = ServerCertificate::from_files(&config.cert_path, &config.key_path)?;
+    let listener_config = TcpListenerConfig::with_certificate(config.listen, certificate.clone());
     let listener = TcpListener::bind(listener_config).await.map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("cannot listen on {}: {error}", config.listen),
         )
     })?;
+    tokio::spawn(certificate.watch_files(
+        config.cert_path.clone(),
+        config.key_path.clone(),
+        Duration::from_secs(config.cert_check_interval_secs),
+    ));
     tracing::info!(
         address = %listener.local_addr(),
         tokens = config.tokens.len(),

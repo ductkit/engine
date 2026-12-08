@@ -220,6 +220,7 @@ The in-memory transport and the TCP transport come first. The WebSocket and QUIC
 - **Trust.** The dialing side checks the relay certificate against the public web roots and the host name. A config option gives a different root certificate, for a relay with a private certificate.
 - **TLS name.** An optional config value gives the name that the relay certificate must have. The dialing side sends this name in the handshake (SNI) and checks the certificate against it, but connects to the host. So the engine can connect to one relay instance by its IP address (section 6.8).
 - **The relay side.** The listener gets its certificate and its private key from its config.
+- **A new certificate.** The certificate of a running listener can change. The host keeps a `ServerCertificate` and calls `replace` with the new PEM, for example after a renewal. Each new handshake uses the new certificate, and the open connections continue. A certificate that is not valid, or a key that does not match, gives an error, and the old certificate stays. `watch_files` reads two PEM files at an interval and replaces the certificate when they change.
 - **Streams.** The transport carries the streams in HTTP/2, with the `h2` crate. The dialing side is the HTTP/2 client, and the listener is the HTTP/2 server. Each stream is one request and its response.
 - **Streams that the listener opens.** In HTTP/2, only the client opens streams. So the dialing side keeps a small number of spare requests that the listener does not answer yet. The listener opens a stream when it answers a spare request. Then the dialing side makes a new spare. The listener limits the number of spare requests that it holds.
 - **Stream limit.** Each side can have at most 224 open streams that it opened. An `open` above the limit fails, and the connection continues. A stream that one side has closed can stay open at the other side until its application drops it. So just after a stream closes, the other side can refuse a new stream. Then the first read of the new stream fails.
@@ -690,7 +691,7 @@ impl<T: Transport> Agent<T> {
 
 `ductkit-relay` needs a way for `LocalRelay` to read the list of a project and to open a stream to an agent. These two functions are public in `ductkit-relay`, and only `ductkit-relay-client` uses them.
 
-The relay binary reads a TOML file with the listen address, the paths of the certificate and the private key, and a list of token records for `StaticTokens`.
+The relay binary reads a TOML file with the listen address, the paths of the certificate and the private key, and a list of token records for `StaticTokens`. It checks the two certificate files every `cert_check_interval_secs` (default 300), and uses new files without a restart.
 
 **Tests**
 
@@ -698,7 +699,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 2. **Secure channel tests**: a wrong key, a wrong agent ID, a relay that changes one byte. Each one must fail.
 3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel.
 4. **`RelayExt` tests**: a full agent, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent.
-5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, and a proxy that refuses.
+5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
 6. **Tests for more than one instance**, with the in-memory transport: two relays with one token store, agents on each relay, a `MultiRelayClient` that lists all agents and opens a stream to each one, an instance that stops, and an address that goes away.
 7. **End-to-end test**: the engine, the local relay, two agents and Postgres in one process, with the in-memory transport.
 
