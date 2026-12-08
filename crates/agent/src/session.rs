@@ -222,21 +222,48 @@ async fn serve_session(
     // The stream is a session now (section 8.4).
     drop(pending);
 
-    match timeout_at(deadline, login(shared, &mut engine, &database, &params)).await {
-        Err(_) => {
+    // The engine can close the stream during the login, for example when a different agent
+    // gave it a session first. The login reads only from Postgres, so a second future
+    // watches the engine side. When it ends, the drop of the login closes the connection
+    // to Postgres, and the session is free again.
+    let (mut engine_read, mut engine_write) = tokio::io::split(engine);
+    let mut early = BytesMut::new();
+    let result = tokio::select! {
+        result = timeout_at(deadline, login(shared, &mut engine_write, &database, &params)) => {
+            Some(result)
+        }
+        () = engine_closed(&mut engine_read, &mut early) => None,
+    };
+    match result {
+        None => {
+            tracing::info!(%database, result = "closed by the engine", "a login stops");
+        }
+        Some(Err(_)) => {
             tracing::info!(%database, result = "timed out", "the login does not finish in 30 seconds");
         }
-        Ok(Err(failure)) => {
+        Some(Ok(Err(failure))) => {
             tracing::info!(%database, result = %failure, "a login fails");
         }
-        Ok(Ok((server, cancel_key))) => {
+        Some(Ok(Ok((server, cancel_key)))) => {
             tracing::info!(%database, result = "ok", "a session starts");
-            copy_both_ways(engine, server).await;
+            let engine = engine_read.unsplit(engine_write);
+            copy_both_ways(engine, server, &early).await;
             drop(cancel_key);
             tracing::info!(%database, "a session ends");
         }
     }
     drop(session);
+}
+
+/// Returns when the engine closes its stream, or when the stream fails.
+///
+/// The engine sends nothing during the login. If it does, the bytes go to `early` for the
+/// Postgres server, and the watch stops: this future then never returns.
+async fn engine_closed<R: AsyncRead + Unpin>(engine: &mut R, early: &mut BytesMut) {
+    match engine.read_buf(early).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
+    }
 }
 
 /// Why a login failed. The agent already told the engine.
@@ -262,9 +289,9 @@ enum LoginFailure {
 /// Does steps 4 to 8 of the login. Returns the Postgres connection and the cancel key of the session.
 ///
 /// On a failure, it sends an `ErrorResponse` to the engine and closes the stream.
-async fn login(
+async fn login<W: AsyncWrite + Unpin>(
     shared: &Arc<Shared>,
-    engine: &mut SecureStream,
+    engine: &mut W,
     database: &str,
     params: &[(String, String)],
 ) -> Result<(Box<dyn Duplex>, CancelKeyEntry), LoginFailure> {
@@ -298,9 +325,9 @@ async fn login(
 }
 
 /// Does the work of [`login`], with no error message to the engine.
-async fn try_login(
+async fn try_login<W: AsyncWrite + Unpin>(
     shared: &Arc<Shared>,
-    engine: &mut SecureStream,
+    engine: &mut W,
     database: &str,
     params: &[(String, String)],
 ) -> Result<(Box<dyn Duplex>, CancelKeyEntry), LoginFailure> {
@@ -500,7 +527,7 @@ async fn write_flush<S: AsyncWrite + Unpin + ?Sized>(
 }
 
 /// Sends a FATAL `ErrorResponse` to the engine and closes the stream. It ignores write errors.
-async fn send_error(engine: &mut SecureStream, code: &str, message: &str) {
+async fn send_error<W: AsyncWrite + Unpin>(engine: &mut W, code: &str, message: &str) {
     let mut fields = Vec::new();
     for (kind, value) in [
         (b'S', "FATAL"),
@@ -610,11 +637,15 @@ async fn cancel(shared: &Arc<Shared>, key: &[u8]) {
 }
 
 /// Copies bytes in both directions without inspecting them. When either side closes, it closes the other side.
-async fn copy_both_ways(engine: SecureStream, server: Box<dyn Duplex>) {
+///
+/// `early` holds the bytes that the engine sent during the login. They go to the server first.
+async fn copy_both_ways(engine: SecureStream, server: Box<dyn Duplex>, early: &[u8]) {
     let (mut engine_read, mut engine_write) = tokio::io::split(engine);
     let (mut server_read, mut server_write) = tokio::io::split(server);
     let to_server = async {
-        pump(&mut engine_read, &mut server_write).await;
+        if server_write.write_all(early).await.is_ok() {
+            pump(&mut engine_read, &mut server_write).await;
+        }
         server_write.shutdown().await.ok();
     };
     let to_engine = async {

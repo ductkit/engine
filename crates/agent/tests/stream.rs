@@ -485,3 +485,118 @@ async fn a_failed_login_releases_its_session() {
         );
     }
 }
+
+/// The engine can close a stream during the login, for example when a different agent
+/// gave the session first (section 9 of the design). The agent must not wait for the end
+/// of the login to see this.
+#[tokio::test]
+async fn a_stream_that_the_engine_closes_during_the_login_releases_its_session() {
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::mpsc;
+
+    // A server that accepts each connection and never answers. It tells when a connection
+    // opens and when the agent closes it.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (opened, mut opens) = mpsc::unbounded_channel();
+    let (closed, mut closes) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = server.accept().await {
+            opened.send(()).ok();
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+                closed.send(()).ok();
+            });
+        }
+    });
+    let token = Token::generate();
+    let (transport, mut listener) = memory::pair();
+    let mut config = config(&token, "127.0.0.1", port);
+    config.rules.max_sessions = 1;
+    let _agent = start_agent(config, transport);
+    let relay = accept_agent(&mut listener, &token).await;
+    let startup = startup_message(&[("user", "u"), ("database", "app")]);
+
+    // The login is in progress: the agent has a connection to the server.
+    let mut stream = relay.open_secure().await;
+    send(&mut stream, &startup).await;
+    timeout(Duration::from_secs(5), opens.recv())
+        .await
+        .expect("the agent connects to the server");
+
+    // The engine closes the stream. The agent closes its connection to the server at once,
+    // not after the 30 seconds of the login.
+    drop(stream);
+    timeout(Duration::from_secs(5), closes.recv())
+        .await
+        .expect("the agent closes its connection to the server");
+
+    // The only session of the agent is free again: a new login reaches the server.
+    let mut stream = relay.open_secure().await;
+    send(&mut stream, &startup).await;
+    timeout(Duration::from_secs(5), opens.recv())
+        .await
+        .expect("the agent starts a new login");
+}
+
+/// The agent watches the engine side during the login. Bytes that the engine sends in
+/// that time must still reach the server, after the login.
+#[tokio::test]
+async fn bytes_that_the_engine_sends_during_the_login_reach_the_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A query that is longer than one read of the agent, to check the order of the bytes.
+    let text = format!("SELECT '{}'", "0123456789".repeat(100));
+    let mut query = vec![b'Q'];
+    query.extend_from_slice(&((text.len() + 5) as u32).to_be_bytes());
+    query.extend_from_slice(text.as_bytes());
+    query.push(0);
+    let expected = query.clone();
+    // A server that reads the `StartupMessage`, waits, logs in, then reads one query.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (received, mut queries) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let len = socket.read_u32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        socket.read_exact(&mut body).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // `AuthenticationOk` and `ReadyForQuery`.
+        socket
+            .write_all(b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")
+            .await
+            .unwrap();
+        let mut got = vec![0u8; query.len()];
+        socket.read_exact(&mut got).await.unwrap();
+        received.send(got).ok();
+        // Keep the connection open until the test ends.
+        let _ = socket.read_u8().await;
+    });
+    let token = Token::generate();
+    let (transport, mut listener) = memory::pair();
+    let _agent = start_agent(config(&token, "127.0.0.1", port), transport);
+    let relay = accept_agent(&mut listener, &token).await;
+
+    // The engine sends the query at once, before the login ends.
+    let mut stream = relay.open_secure().await;
+    send(
+        &mut stream,
+        &startup_message(&[("user", "u"), ("database", "app")]),
+    )
+    .await;
+    send(&mut stream, &expected).await;
+
+    let got = timeout(Duration::from_secs(5), queries.recv())
+        .await
+        .expect("the server gets the query")
+        .unwrap();
+    assert_eq!(got, expected);
+    // The login reached the engine also.
+    let (kind, _) = timeout(Duration::from_secs(5), read_message(&mut stream))
+        .await
+        .expect("the engine gets the answer of the login");
+    assert_eq!(kind, b'R');
+}
