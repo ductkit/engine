@@ -1,17 +1,22 @@
 //! The relay host trait and the code that connects to Postgres through it (sections 4 and 9
 //! of `docs/2026-12-07-relay-design.md`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, SecureStream, SessionStats};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use rand::seq::SliceRandom;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_postgres::NoTls;
 use tokio_postgres::config::{ChannelBinding, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::NoTlsStream;
+
+use crate::{PoolConfig, RelayPool};
 
 /// An error from a [`Relay`].
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +90,35 @@ pub trait RelayExt: Relay {
         agent: &AgentId,
         token: tokio_postgres::CancelToken,
     ) -> Result<(), ConnectError>;
+
+    /// Makes a pool of Postgres sessions through this relay.
+    ///
+    /// `config` holds the Postgres config, the observer and the settings of the pool. The
+    /// pool calls [`RelayExt::connect`] for each new session. It opens a new session when
+    /// an agent or the relay stops, and when the Postgres config changes.
+    ///
+    /// Call this function one time, at the start of the engine. Call it in a Tokio
+    /// runtime, because the pool spawns its tasks there.
+    fn make_pool(self: Arc<Self>, config: PoolConfig) -> RelayPool;
+}
+
+/// A sized `Relay` around a relay that can be a `dyn Relay`. The pool keeps it as an
+/// `Arc<dyn Relay>`.
+struct Shared<R: ?Sized>(Arc<R>);
+
+#[async_trait]
+impl<R: Relay + ?Sized> Relay for Shared<R> {
+    async fn agents(&self) -> watch::Receiver<Vec<AgentId>> {
+        self.0.agents().await
+    }
+
+    async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError> {
+        self.0.open(agent).await
+    }
+
+    fn channel_key(&self) -> ChannelKey {
+        self.0.channel_key()
+    }
 }
 
 #[async_trait]
@@ -108,9 +142,42 @@ impl<R: Relay + ?Sized> RelayExt for R {
         let mut channel_failures = 0usize;
         let mut last_error: Option<ConnectError> = None;
         let total = agents.len();
-        for agent in agents {
-            let attempt = timeout(AGENT_TIME_LIMIT, try_agent(self, &config, &key, &agent));
-            match attempt.await {
+
+        // The agents start one after the other. The next agent starts when an agent
+        // fails, or when no agent started in the last `AGENT_START_INTERVAL`. So an agent
+        // that does not answer costs that interval, not its time limit. The first session
+        // wins, and the drop of the other attempts closes their streams.
+        let (config, key) = (&config, &key);
+        let attempt = |agent: AgentId| async move {
+            let result = timeout(AGENT_TIME_LIMIT, try_agent(self, config, key, &agent)).await;
+            (agent, result)
+        };
+        let mut waiting = agents.into_iter();
+        let mut running = FuturesUnordered::new();
+        let mut next_start = Instant::now();
+        loop {
+            if running.is_empty() {
+                match waiting.next() {
+                    Some(agent) => {
+                        running.push(attempt(agent));
+                        next_start = Instant::now() + AGENT_START_INTERVAL;
+                    }
+                    None => break,
+                }
+            }
+            let (agent, result) = tokio::select! {
+                biased;
+                Some(finished) = running.next() => finished,
+                _ = sleep_until(next_start), if waiting.len() > 0 => {
+                    if let Some(agent) = waiting.next() {
+                        tracing::debug!(%agent, "an agent is slow: the next agent starts");
+                        running.push(attempt(agent));
+                        next_start = Instant::now() + AGENT_START_INTERVAL;
+                    }
+                    continue;
+                }
+            };
+            match result {
                 Ok(Ok(session)) => return Ok(session),
                 Ok(Err(Attempt::Fatal(error))) => return Err(ConnectError::Postgres(error)),
                 Ok(Err(Attempt::Full(error))) => {
@@ -134,6 +201,11 @@ impl<R: Relay + ?Sized> RelayExt for R {
                     tracing::debug!(%agent, "the agent did not answer in time");
                     last_error = Some(timed_out().into());
                 }
+            }
+            // This agent failed, so the next agent starts at once.
+            if let Some(agent) = waiting.next() {
+                running.push(attempt(agent));
+                next_start = Instant::now() + AGENT_START_INTERVAL;
             }
         }
         if let Some(error) = last_full.or(last_unreachable) {
@@ -174,10 +246,18 @@ impl<R: Relay + ?Sized> RelayExt for R {
             Err(_) => Err(timed_out().into()),
         }
     }
+
+    fn make_pool(self: Arc<Self>, config: PoolConfig) -> RelayPool {
+        RelayPool::new(Arc::new(Shared(self)), config)
+    }
 }
 
+/// `connect` starts the next agent when no agent started in this time, and no agent gave a
+/// session.
+const AGENT_START_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The time limit for one agent: to open the stream, do the handshake and log in.
-const AGENT_TIME_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const AGENT_TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// The user name that the engine sends when the config has none. The agent ignores it.
 const DEFAULT_USER: &str = "ductkit";

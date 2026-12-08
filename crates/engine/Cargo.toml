@@ -7,6 +7,8 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+deadpool.workspace = true
+futures-util.workspace = true
 ductkit-relay-proto.workspace = true
 rand.workspace = true
 thiserror.workspace = true

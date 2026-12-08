@@ -401,27 +401,6 @@ async fn a_full_agent_is_not_hidden_by_an_agent_that_fails_in_a_different_way() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_agent_that_does_not_answer_is_skipped_after_10_seconds() {
-    let relay = FakeRelay::new(key(1));
-    let (_, silent_log) = relay.add_agent(key(1), Behaviour::Silent);
-    let (good, _) = relay.add_agent(key(1), serve(1));
-
-    for _ in 0..TRIES {
-        let start = tokio::time::Instant::now();
-        let session = within(relay.connect(&pg_config())).await.unwrap();
-        assert_eq!(session.agent, good);
-        let elapsed = start.elapsed();
-        // The silent agent costs exactly 10 seconds when connect tries it first.
-        assert!(
-            elapsed < Duration::from_secs(1)
-                || (Duration::from_secs(10)..Duration::from_secs(11)).contains(&elapsed),
-            "{elapsed:?}"
-        );
-    }
-    assert!(silent_log.opens() > 0);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_silent_agent_alone_times_out_after_10_seconds() {
     let relay = FakeRelay::new(key(1));
     relay.add_agent(key(1), Behaviour::Silent);
@@ -600,4 +579,148 @@ async fn the_login_uses_a_fixed_user_when_the_config_has_none() {
     assert_eq!(startups[0]["user"], "ductkit");
     assert_eq!(startups[0]["database"], "app");
     assert_eq!(startups[1]["user"], "sync_user");
+}
+
+/// `connect` starts the next agent when an agent gives no answer in 500 ms. So an agent
+/// that does not answer costs 500 ms at most, not its 10 seconds.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_does_not_answer_delays_connect_by_500_ms_at_most() {
+    for behaviour in [Behaviour::Silent, Behaviour::NoHandshake] {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(1), behaviour);
+        let (good, _) = relay.add_agent(key(1), serve(1));
+        let mut delays = Vec::new();
+        for _ in 0..TRIES {
+            let start = tokio::time::Instant::now();
+            let session = within(relay.connect(&pg_config()))
+                .await
+                .expect("a session");
+            assert_eq!(session.agent, good);
+            delays.push(start.elapsed());
+        }
+        // The order of the agents is random: the good agent is first, or it starts after 500 ms.
+        assert!(delays.contains(&Duration::ZERO), "{delays:?}");
+        assert!(delays.contains(&Duration::from_millis(500)), "{delays:?}");
+        assert!(
+            delays
+                .iter()
+                .all(|delay| *delay == Duration::ZERO || *delay == Duration::from_millis(500)),
+            "{delays:?}"
+        );
+    }
+}
+
+/// An agent that fails makes `connect` start the next agent at once.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_fails_does_not_delay_connect() {
+    for (agent_key, behaviour) in [
+        (1, Behaviour::Stopped),
+        (1, Behaviour::Close),
+        (2, serve(2)),
+        (1, Behaviour::Refuse("53300")),
+    ] {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(agent_key), behaviour);
+        relay.add_agent(key(1), serve(1));
+        for _ in 0..TRIES {
+            let start = tokio::time::Instant::now();
+            within(relay.connect(&pg_config()))
+                .await
+                .expect("a session");
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+}
+
+/// An agent that answers fast is the only agent that `connect` uses.
+#[tokio::test(start_paused = true)]
+async fn connect_does_not_start_a_second_agent_when_the_first_is_fast() {
+    let relay = FakeRelay::new(key(1));
+    let (_, first) = relay.add_agent(key(1), serve(1));
+    let (_, second) = relay.add_agent(key(1), serve(2));
+    for tries in 1..=TRIES {
+        within(relay.connect(&pg_config()))
+            .await
+            .expect("a session");
+        assert_eq!(first.opens() + second.opens(), tries);
+    }
+}
+
+/// Each agent has its own 10 seconds, and the agents start 500 ms apart.
+#[tokio::test(start_paused = true)]
+async fn agents_that_do_not_answer_fail_connect_after_their_time_limits() {
+    let relay = FakeRelay::new(key(1));
+    let logs: Vec<_> = (0..3)
+        .map(|_| relay.add_agent(key(1), Behaviour::Silent).1)
+        .collect();
+    let start = tokio::time::Instant::now();
+    let error = expect_err(within(relay.connect(&pg_config())).await);
+    assert!(
+        matches!(&error, ConnectError::Relay(RelayError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+        "{error:?}"
+    );
+    // The third agent starts after 1 second, and has 10 seconds.
+    assert_eq!(start.elapsed(), Duration::from_secs(11));
+    assert!(logs.iter().all(|log| log.opens() == 1));
+}
+
+/// Two attempts are in progress, and the first one gives a session. `connect` returns that
+/// session, and closes the stream of the other attempt.
+#[tokio::test(start_paused = true)]
+async fn the_first_session_wins_and_connect_closes_the_other_attempt() {
+    let relay = FakeRelay::new(key(1));
+    let slow = Duration::from_millis(700);
+    let agents = [
+        relay.add_agent(key(1), Behaviour::Slow(slow)),
+        relay.add_agent(key(1), Behaviour::Slow(slow)),
+    ];
+
+    let start = tokio::time::Instant::now();
+    let session = within(relay.connect(&pg_config()))
+        .await
+        .expect("a session");
+    // The second agent starts after 500 ms. The first agent answers after 700 ms and wins.
+    assert_eq!(start.elapsed(), slow);
+    let (winner, loser) = match &agents {
+        [(id, winner), (_, loser)] if *id == session.agent => (winner, loser),
+        [(_, loser), (_, winner)] => (winner, loser),
+    };
+    assert_eq!((winner.opens(), loser.opens()), (1, 1));
+
+    // The session works. The other agent sees that its stream closed.
+    let RelaySession {
+        client, connection, ..
+    } = session;
+    tokio::spawn(connection);
+    within(client.simple_query("SELECT 1")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((winner.ended(), loser.ended()), (0, 1));
+    assert_eq!(loser.queries(), Vec::<String>::new());
+}
+
+/// The 500 ms start again when an agent fails and the next agent starts.
+#[tokio::test(start_paused = true)]
+async fn the_next_agent_starts_500_ms_after_the_last_start() {
+    let fails = Duration::from_millis(300);
+    let mut delays = Vec::new();
+    for _ in 0..TRIES {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(1), Behaviour::SlowClose(fails));
+        relay.add_agent(key(1), Behaviour::SlowClose(fails));
+        let (good, _) = relay.add_agent(key(1), serve(1));
+        let start = tokio::time::Instant::now();
+        let session = within(relay.connect(&pg_config()))
+            .await
+            .expect("a session");
+        assert_eq!(session.agent, good);
+        delays.push(start.elapsed());
+    }
+    // The good agent is first, or it starts when one or two agents failed. It never
+    // starts 500 ms after the first agent, because the second agent started after that.
+    let permitted = [Duration::ZERO, fails, fails * 2];
+    assert!(
+        delays.iter().all(|delay| permitted.contains(delay)),
+        "{delays:?}"
+    );
+    assert!(delays.contains(&(fails * 2)), "{delays:?}");
 }

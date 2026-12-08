@@ -22,7 +22,13 @@ pub struct Pg {
 
 /// Starts a `postgres:18` container. Dropping the container removes it.
 pub async fn start_postgres() -> (ContainerAsync<GenericImage>, Pg) {
-    let container = GenericImage::new("postgres", "18")
+    start_postgres_version("18").await
+}
+
+/// Starts a `postgres` container of one version, for example "14". Dropping the container
+/// removes it.
+pub async fn start_postgres_version(version: &str) -> (ContainerAsync<GenericImage>, Pg) {
+    let container = GenericImage::new("postgres", version)
         .with_exposed_port(5432.tcp())
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",

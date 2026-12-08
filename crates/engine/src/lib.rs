@@ -12,7 +12,9 @@
 //! [`Engine::start`].
 //!
 //! Each `Relay` gets [`RelayExt`] automatically. `RelayExt::connect` picks an agent, encrypts
-//! the stream with the secure channel, and logs in to Postgres. The design is in
+//! the stream with the secure channel, and logs in to Postgres. `RelayExt::make_pool` makes a
+//! [`RelayPool`] of these sessions. The pool opens a new session when an agent or the relay
+//! stops, and when the Postgres config changes. The design is in
 //! `docs/2026-12-07-relay-design.md`.
 //!
 //! The traits use [`async_trait`](macro@async_trait), so each implementation must also have the
@@ -22,12 +24,14 @@
 mod config;
 mod engine;
 mod observer;
+mod pool;
 mod relay;
 mod secrets;
 
 pub use config::{Config, ConfigProvider};
 pub use engine::Engine;
 pub use observer::{Event, Observer};
+pub use pool::{PoolConfig, PoolError, PoolStatus, PooledSession, RelayPool};
 pub use relay::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
 pub use secrets::{SecretStore, Secrets};
 

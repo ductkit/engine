@@ -9,7 +9,8 @@ use std::time::Duration;
 use common::pg::*;
 use common::*;
 use ductkit_engine::{
-    Config, ConfigProvider, Engine, Event, Observer, SecretStore, Secrets, async_trait, watch,
+    Config, ConfigProvider, Engine, Event, Observer, PoolConfig, RelayExt, SecretStore, Secrets,
+    async_trait, watch,
 };
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
@@ -78,17 +79,23 @@ async fn run(pg: Pg) {
     let secrets = Secrets {
         stripe_secret_key: "sk_test_123".to_owned(),
     };
-    let engine = Engine::new(
+    let _engine = Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
         Arc::new(StaticSecrets(watch::Sender::new(secrets))),
         Arc::new(recorder.clone()),
-        relay,
+        relay.clone(),
     );
 
-    let (client, agent) = engine
-        .connect_database(&engine_config("end-to-end"))
+    // The pool has one session, so each `get` gives the same session.
+    let pg_config = watch::Sender::new(engine_config("end-to-end"));
+    let mut pool_config = PoolConfig::new(pg_config.subscribe(), Arc::new(recorder.clone()));
+    pool_config.max_size = 1;
+    let pool = relay.clone().make_pool(pool_config);
+    let client = pool
+        .get()
         .await
         .expect("the engine connects to Postgres through the relay");
+    let agent = client.agent().clone();
     assert!(agents.contains(&agent));
     client
         .batch_execute(
@@ -112,12 +119,111 @@ async fn run(pg: Pg) {
         }]
     );
 
-    // Dropping the client ends the connection of the session.
+    // The session goes back to the pool. The pool resets it, so the temporary table and
+    // the setting of this consumer are gone for the next consumer of the same session.
+    client
+        .batch_execute(
+            "CREATE TEMPORARY TABLE scratch (id int4);
+             SET statement_timeout = '7s';
+             CREATE TYPE mood AS ENUM ('ok');
+             CREATE TYPE shade AS ENUM ('dark');",
+        )
+        .await
+        .unwrap();
+    // This query makes the client prepare the statements of its type cache.
+    let rows = client.query("SELECT 'ok'::mood", &[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    drop(client);
+    let client = pool.get().await.expect("the pool gives the session again");
+    assert_eq!(*client.agent(), agent);
+    let error = client
+        .batch_execute("SELECT * FROM scratch")
+        .await
+        .expect_err("the temporary table is gone");
+    assert_eq!(sqlstate(&error), "42P01");
+    let timeout_setting: String = client
+        .query_one("SHOW statement_timeout", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(timeout_setting, "0");
+    // The reset keeps the prepared statements, so the type cache of the client works.
+    let rows = client
+        .query("SELECT 'dark'::shade", &[])
+        .await
+        .expect("the client reads a new type after the reset");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(recorder.events().len(), 1, "the pool opened one session");
+
+    // A cancel stops a query that runs on a pooled session. The cancel goes to the agent
+    // of the session.
+    let cancel_token = client.cancel_token();
+    let query = tokio::spawn(async move {
+        let result = client.query("SELECT pg_sleep(30)", &[]).await;
+        (client, result)
+    });
+    let direct = admin(pg).await.unwrap();
+    let running = async {
+        loop {
+            let row = direct
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = 'end-to-end' AND state = 'active'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            if row.get::<_, i64>(0) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the query starts");
+    relay
+        .cancel(&agent, cancel_token)
+        .await
+        .expect("the cancel succeeds");
+    let (client, result) = timeout(Duration::from_secs(10), query)
+        .await
+        .expect("the cancel stops the query")
+        .unwrap();
+    assert_eq!(
+        sqlstate(&result.expect_err("the query is cancelled")),
+        "57014"
+    );
+    // The session still works after the cancel, and the pool gives it again.
+    let one: i32 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+    assert_eq!(one, 1);
+    drop(client);
+    let client = pool.get().await.expect("the pool gives the session again");
+    assert_eq!(*client.agent(), agent);
+    assert_eq!(recorder.events().len(), 1, "the pool opened one session");
+
+    // The reset removes a statement that a consumer made with the SQL command `PREPARE`.
+    client
+        .batch_execute("PREPARE answer AS SELECT 42")
+        .await
+        .unwrap();
+    drop(client);
+    let client = pool.get().await.expect("the pool gives the session again");
+    client
+        .batch_execute("PREPARE answer AS SELECT 43")
+        .await
+        .expect("the statement of the last consumer is gone");
+    assert_eq!(recorder.events().len(), 1, "the pool opened one session");
+
+    // A consumer leaves a transaction open. The pool closes that session, and Postgres
+    // rolls the transaction back. The next consumer gets a new session.
+    client
+        .batch_execute("BEGIN; INSERT INTO end_to_end VALUES (3, 'three');")
+        .await
+        .unwrap();
     drop(client);
     recorder.wait_for(2).await;
-    let events = recorder.events();
-    assert_eq!(events.len(), 2, "{events:?}");
-    match &events[1] {
+    match &recorder.events()[1] {
         Event::RelaySessionClosed {
             agent: closed,
             bytes_sent,
@@ -130,6 +236,31 @@ async fn run(pg: Pg) {
         }
         other => panic!("expected RelaySessionClosed, got {other:?}"),
     }
+    let client = pool.get().await.expect("the pool opens a new session");
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM end_to_end", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 2);
+    let second_agent = client.agent().clone();
+    assert_eq!(
+        recorder.events()[2],
+        Event::RelaySessionOpened {
+            agent: second_agent.clone()
+        }
+    );
+
+    // The close of the pool and the drop of the session end the connection.
+    pool.close();
+    drop(client);
+    recorder.wait_for(4).await;
+    let events = recorder.events();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        matches!(&events[3], Event::RelaySessionClosed { agent, .. } if *agent == second_agent),
+        "{events:?}"
+    );
 
     // The table is in the database: a direct connection reads it.
     let admin = admin(pg).await.unwrap();
@@ -141,9 +272,8 @@ async fn run(pg: Pg) {
     assert_eq!(count, 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_engine_uses_postgres_through_the_local_relay_and_two_agents() {
-    let (container, pg) = start_postgres().await;
+async fn run_on_version(version: &str) {
+    let (container, pg) = start_postgres_version(version).await;
     let result = tokio::spawn(timeout(Duration::from_secs(120), run(pg))).await;
     container.rm().await.ok();
     match result {
@@ -151,4 +281,14 @@ async fn the_engine_uses_postgres_through_the_local_relay_and_two_agents() {
         Ok(Err(_)) => panic!("the test does not finish in 120 seconds"),
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_engine_uses_postgres_14_through_the_local_relay_and_two_agents() {
+    run_on_version("14").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_engine_uses_postgres_18_through_the_local_relay_and_two_agents() {
+    run_on_version("18").await;
 }
