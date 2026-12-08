@@ -1,8 +1,9 @@
-//! The TCP transport: TLS 1.3 over TCP, with yamux streams (design section 5.1).
+//! The TCP transport: TLS 1.3 over TCP, with HTTP/2 streams (design section 5.1).
 
-mod frames;
 mod mux;
 mod proxy;
+mod socket;
+mod stream;
 mod tls;
 
 use std::fmt;
@@ -20,16 +21,17 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use mux::{KeepAlive, Side};
-pub use mux::{MuxStream, TcpConnection};
+use mux::KeepAlive;
+pub use mux::TcpConnection;
+pub use stream::MuxStream;
 
 /// The ALPN protocol of the relay.
 pub const ALPN: &[u8] = b"ductkit-relay/1";
 
-/// The time limit of `TcpTransport::connect`: the TCP connection, the proxy and the TLS handshake.
+/// The time limit of `TcpTransport::connect`: the TCP connection, the proxy, the TLS handshake and the HTTP/2 handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The time limit of the TLS handshake of one accepted connection.
+/// The time limit of the TLS handshake and the HTTP/2 preface of one accepted connection.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait after a failed TCP accept, for example when the process has no free file handles.
@@ -138,7 +140,7 @@ impl TcpTransport {
             .await?;
         tls::check_alpn(stream.get_ref().1.alpn_protocol())?;
         tracing::debug!(host = %self.host, port = self.port, "connected to the relay");
-        Ok(mux::start(stream, Side::Dialer, self.keep_alive))
+        mux::start_dialer(stream, self.keep_alive).await
     }
 }
 
@@ -314,23 +316,23 @@ async fn handshake(
     sender: mpsc::Sender<TcpConnection>,
     keep_alive: KeepAlive,
 ) {
-    let result = async {
+    let result = timeout(HANDSHAKE_TIMEOUT, async {
         tcp.set_nodelay(true)?;
-        let stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake timed out")
-            })??;
+        let stream = acceptor.accept(tcp).await?;
         tls::check_alpn(stream.get_ref().1.alpn_protocol())?;
-        Ok::<_, io::Error>(stream)
-    }
-    .await;
+        mux::start_listener(stream, keep_alive).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the TLS handshake or the HTTP/2 preface timed out",
+        ))
+    });
     match result {
-        Ok(stream) => {
+        Ok(connection) => {
             tracing::debug!(%peer, "accepted a connection");
-            let _ = sender
-                .send(mux::start(stream, Side::Listener, keep_alive))
-                .await;
+            let _ = sender.send(connection).await;
         }
         Err(error) => tracing::debug!(%peer, %error, "refused a connection"),
     }

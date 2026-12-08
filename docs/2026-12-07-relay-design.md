@@ -208,8 +208,8 @@ Each transport must do these things:
 | Transport  | Connection                    | Streams         | Notes                                                    |
 |------------|-------------------------------|-----------------|----------------------------------------------------------|
 | In-memory  | A channel in one process      | `tokio::io::duplex` | For tests, and for an agent in the engine process.   |
-| TCP        | TLS 1.3 over TCP              | yamux           | The default. Port 443.                                   |
-| WebSocket  | `wss://`                      | yamux           | For customers whose proxy permits only HTTP.             |
+| TCP        | TLS 1.3 over TCP              | HTTP/2 (`h2`)   | The default. Port 443.                                   |
+| WebSocket  | `wss://`                      | HTTP/2 (`h2`)   | For customers whose proxy permits only HTTP.             |
 | QUIC       | QUIC (`quinn`)                | QUIC streams    | The best throughput. Many firewalls block UDP.           |
 
 The in-memory transport and the TCP transport come first. The WebSocket and QUIC transports can come later, and they need no change to the agent or the relay.
@@ -219,8 +219,12 @@ The in-memory transport and the TCP transport come first. The WebSocket and QUIC
 - **TLS.** The transport uses `rustls` with TLS 1.3 only. The ALPN protocol is `ductkit-relay/1`.
 - **Trust.** The dialing side checks the relay certificate against the public web roots and the host name. A config option gives a different root certificate, for a relay with a private certificate.
 - **The relay side.** The listener gets its certificate and its private key from its config.
-- **yamux window.** The receive window of each stream is 4 MiB. The benchmark of section 11 can change this value.
-- **Keep-alive.** Each side sends a keep-alive message every 15 seconds. If no answer comes in 30 seconds, it closes the connection.
+- **Streams.** The transport carries the streams in HTTP/2, with the `h2` crate. The dialing side is the HTTP/2 client, and the listener is the HTTP/2 server. Each stream is one request and its response.
+- **Streams that the listener opens.** In HTTP/2, only the client opens streams. So the dialing side keeps a small number of spare requests that the listener does not answer yet. The listener opens a stream when it answers a spare request. Then the dialing side makes a new spare. The listener limits the number of spare requests that it holds.
+- **Stream limit.** Each side can have at most 224 open streams that it opened. An `open` above the limit fails, and the connection continues. A stream that one side has closed can stay open at the other side until its application drops it. So just after a stream closes, the other side can refuse a new stream. Then the first read of the new stream fails.
+- **End of a stream.** A stream that the peer ends (`END_STREAM`) gives the end of the data. A reset stream (`RST_STREAM`) or a failed connection gives an error after the bytes that arrived. A stream that a side drops before its end is reset.
+- **Windows.** The receive window of each stream is 1 MiB. The receive window of the connection is 224 MiB, which is the full window of each stream that one side can open. So streams whose reader is slow do not stop the other streams, if one side opened all of them. The window is for the streams of both directions, so slow streams of both sides together can fill it. On each connection of the relay, only one side opens the streams of the sessions. A side opens the window again only when the application reads the bytes, so these windows limit the memory that a peer can use. The benchmark of section 11 can change these values.
+- **Keep-alive.** Each side sends an HTTP/2 `PING` every 15 seconds. If no answer comes in 30 seconds, it closes the connection.
 - **No client certificate.** The token authenticates the agent (section 6.1).
 - **HTTP proxy.** The dialing side can connect through an HTTP proxy. **[D]** The proxy address is an option of the transport. If the option is set, the transport connects to the proxy and sends `CONNECT <relay host>:<port>`. After a `200` answer, it does the TLS handshake with the relay through the proxy. Each other answer is a failed connection.
 - **The proxy address.** The agent binary reads it from the environment variable `HTTPS_PROXY`, and gives it to the transport. The agent library does not read the environment. **[C]**
@@ -597,7 +601,7 @@ The design keeps the cost for each byte low:
 
 Two things limit throughput on the TCP and WebSocket transports:
 
-1. **The yamux window.** The default window is small for bulk data. The transport sets a larger window. **[C]**
+1. **The HTTP/2 window.** The default window of HTTP/2 is small for bulk data. The transport sets a larger window (section 5.1). **[C]**
 2. **One TCP connection.** All streams of a connection share it, so one lost packet delays all of them. To reduce this, set `connections` in the agent config. The agent then keeps that number of connections. Each connection has its own agent ID, and the engine spreads sessions across them at random. This needs no change to the relay. **[C]**
 
 QUIC has neither limit.
@@ -747,7 +751,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 10. The agent keeps no state on disk.
 11. The agent config, its time limits, and its limit of 32 streams before login.
 12. The engine picks the agent at random, and tries the next agent on `53300`.
-13. A larger yamux window, and the `connections` setting for throughput.
+13. A larger HTTP/2 window, and the `connections` setting for throughput.
 14. Relay events go to the engine's `Observer`.
 15. Five new crates. The `Relay` trait is in `ductkit-engine`. `ductkit-relay` does not depend on `ductkit-engine`.
 16. The engine must be able to run each unit of sync work again.
@@ -757,9 +761,10 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 20. A heartbeat for each instance cleans the rows of an instance that stopped.
 21. The agent asks Postgres for protocol 3.0, also on Postgres 18. The cancel map keeps keys of any length.
 22. `Engine::new` gets the relay as its fourth argument. `RelaySession` has the byte counts of the session.
-23. The TCP transport: `rustls`, the public web roots, a yamux window of 4 MiB, and the keep-alive times (section 5.1).
+23. The TCP transport: `rustls`, the public web roots, the windows of 1 MiB and 224 MiB, and the keep-alive times (section 5.1).
 24. The exact frames, and the format of the agent ID (section 6.7).
 25. The exact values of the token, the keys and the secure channel (sections 7.1 and 7.2).
 26. To stop the agent, the caller drops the future of `start`. The limits of the agent are for the process.
 27. The public API of each crate (section 13).
 28. The agent binary reads `HTTPS_PROXY`, and the library does not. No proxy password in the first version.
+29. The TCP transport uses HTTP/2 (`h2`), not yamux. yamux 0.14 does not report the end of a stream, has no fixed window for each stream, and has no keep-alive. HTTP/2 has all three.

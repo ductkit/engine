@@ -1,56 +1,112 @@
-//! The yamux layer of the TCP transport: the driver task, the connection
-//! handle, the stream type and the keep-alive.
+//! The HTTP/2 layer of the TCP transport: the driver tasks, the connection handle and the keep-alive.
+//!
+//! The dialing side is the HTTP/2 client, and the listening side is the HTTP/2 server.
+//!
+//! - A stream that the dialing side opens is a `POST /s` request. The listening side
+//!   accepts it and answers `200`. Neither message ends the stream.
+//! - Only a client can open an HTTP/2 stream. So the dialing side keeps a few spare
+//!   `POST /r` requests open, which the listening side does not answer yet. To open a
+//!   stream, the listening side answers one spare with `200`. The dialing side then
+//!   accepts that stream, and sends a new spare.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use ductkit_relay_proto::Connection;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
-use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
+use h2::client::{ResponseFuture, SendRequest};
+use h2::server::SendResponse;
+use h2::{Ping, PingPong, Reason, RecvStream, SendStream};
+use http::{Method, Request, Response, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::{Instant, Sleep, sleep, timeout, timeout_at};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::frames::{Fins, FrameWatch, StreamEnd, lock};
+use super::socket::SharedIo;
+use super::stream::{Linger, MuxStream, Settled, StreamContext, closed, to_io};
 
-/// The receive window that each stream can get, on average, in bytes (design section 5.1).
-const STREAM_WINDOW: usize = 4 * 1024 * 1024;
+/// The receive window of each stream, in bytes (design section 5.1).
+const STREAM_WINDOW: u32 = 1024 * 1024;
 
-/// The maximum number of streams on one connection. This is the yamux default.
-const MAX_STREAMS: usize = 512;
+/// The receive window of each connection, in bytes: room for the full window of each
+/// stream that one side can open. So streams whose reader is slow do not stop the others,
+/// if one side opened all of them. The window is for the streams of both directions, so
+/// slow streams of both sides together can fill it.
+const CONNECTION_WINDOW: u32 = MAX_OPEN_STREAMS as u32 * STREAM_WINDOW;
 
-/// The maximum number of open streams in each direction, without the keep-alive stream.
-///
-/// yamux closes the whole connection when its count of streams reaches `MAX_STREAMS`.
-/// The count holds the streams of both directions and the keep-alive stream. It also
-/// holds, for a short time, the streams that are dropped but not yet removed.
-/// So each direction gets a limit well below half of `MAX_STREAMS`.
-/// This limit is also below the yamux limit of 256 outbound streams without an ACK.
+/// The maximum number of open streams in each direction.
 const MAX_OPEN_STREAMS: usize = 224;
+
+/// The number of spare requests that the dialing side keeps open.
+/// The listening side holds at most this number, and refuses more.
+const SPARES: usize = 4;
+
+/// The HTTP/2 stream limit that the listening side announces: the streams of
+/// both directions and the spares.
+const MAX_CONCURRENT_STREAMS: u32 = (2 * MAX_OPEN_STREAMS + SPARES) as u32;
+
+/// The maximum size of the header list of one request or response.
+const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
+
+/// The maximum number of bytes that `h2` buffers for one stream before it sends them.
+const MAX_SEND_BUFFER_SIZE: usize = 256 * 1024;
+
+/// The maximum number of streams that this side reset and still remembers.
+/// `h2` remembers them so that it can ignore the frames that are on the way.
+/// A frame for a stream that `h2` no longer remembers counts toward
+/// [`MAX_LOCAL_ERROR_RESET_STREAMS`].
+const MAX_RESET_STREAMS: usize = 8192;
+
+/// The time that `h2` remembers a reset stream, after the keep-alive limit.
+/// See [`reset_stream_duration`].
+const RESET_STREAM_MARGIN: Duration = Duration::from_secs(5);
+
+/// The maximum number of streams that the other side reset before this side took them from `h2`.
+/// `h2` reads all frames that are there before it gives the requests, so one read can hold
+/// many of them. An honest dialing side resets no stream before it has the answer.
+/// See [`super::stream::Linger`].
+const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = MAX_CONCURRENT_STREAMS as usize;
+
+/// The maximum number of resets that the errors of the other side cause, in the life of a connection.
+const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 
 /// The time limit to close a connection cleanly after its handle is dropped.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The yamux ID of the keep-alive stream. The dialing side opens it first.
-const KEEP_ALIVE_STREAM_ID: u32 = 1;
+/// The path of a stream that the dialing side opens.
+const STREAM_PATH: &str = "/s";
 
-/// A keep-alive request.
-const PING: u8 = 1;
-/// The answer to a keep-alive request.
-const PONG: u8 = 2;
+/// The path of a spare request: a stream that the listening side can open.
+const SPARE_PATH: &str = "/r";
+
+/// Returns the time that `h2` remembers a stream that this side reset.
+///
+/// The frames of the other side for that stream can wait in a network that stalls.
+/// The keep-alive does not end the connection during a stall that is shorter than the
+/// keep-alive interval plus its time limit. If `h2` has forgotten the stream when its frames
+/// arrive, each frame counts as an error of the other side, and many errors close the connection.
+/// So `h2` remembers the stream for longer than such a stall.
+fn reset_stream_duration(keep_alive: KeepAlive) -> Duration {
+    keep_alive
+        .interval
+        .saturating_add(keep_alive.timeout)
+        .saturating_add(RESET_STREAM_MARGIN)
+}
 
 /// The keep-alive times of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeepAlive {
-    /// The time between two keep-alive requests.
+    /// The time between two `PING` frames.
     pub interval: Duration,
-    /// The time that a request can wait for its answer.
+    /// The time that a `PING` can wait for its `PONG`.
     pub timeout: Duration,
 }
 
@@ -63,178 +119,138 @@ impl Default for KeepAlive {
     }
 }
 
-/// The side of the connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
-    /// The side that dials. It opens the keep-alive stream.
-    Dialer,
-    /// The side that listens. It accepts the keep-alive stream.
-    Listener,
-}
-
-type OpenReply = oneshot::Sender<io::Result<yamux::Stream>>;
-
-/// An inbound stream and its place in the limit of inbound streams.
-type Inbound = (yamux::Stream, OwnedSemaphorePermit);
-
-/// One TCP transport connection. It carries many streams with yamux.
+/// One TCP transport connection. It carries many streams with HTTP/2.
 ///
 /// Drop it to close the connection. The driver task then sends the frames that
 /// the streams already wrote, and closes the connection cleanly. It has at most
-/// 5 s for this. After that, each stream of the connection stops.
+/// 5 s for this. After the drop, each stream of the connection gives the bytes
+/// that it has already received, and then fails.
 pub struct TcpConnection {
-    opens: mpsc::UnboundedSender<OpenReply>,
+    role: Role,
     outbound_limit: Arc<Semaphore>,
-    inbound: Mutex<mpsc::UnboundedReceiver<Inbound>>,
+    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Inbound>>,
+    /// The number of inbound streams that wait for `accept`.
+    queued: Arc<AtomicUsize>,
+    context: StreamContext,
+    /// Cancelled when the handle is dropped or the driver has stopped.
+    ended: CancellationToken,
+    /// Cancelled when the driver has stopped and the socket is closed.
     done: CancellationToken,
-    fins: Fins,
     _dropped: DropGuard,
 }
 
-impl TcpConnection {
-    /// Returns the number of entries in the FIN table of the connection. Only tests use this.
-    #[doc(hidden)]
-    pub fn stream_table_len(&self) -> usize {
-        lock(&self.fins).len()
-    }
+/// The part of the handle that depends on the side.
+enum Role {
+    Dialer {
+        requests: tokio::sync::Mutex<SendRequest<Bytes>>,
+    },
+    Listener {
+        spares: Arc<SparePool>,
+    },
+}
 
+/// An inbound stream that waits for `accept`.
+enum Inbound {
+    /// A stream that the listening side opened. It is ready.
+    Ready(MuxStream),
+    /// A request of the dialing side. The driver has answered it. The write side is
+    /// `None` if the dialing side reset the stream before the answer.
+    Request(RecvStream, Option<SendStream<Bytes>>, OwnedSemaphorePermit),
+}
+
+/// The spare requests that the listening side holds.
+struct SparePool {
+    spares: Mutex<VecDeque<(RecvStream, SendResponse<Bytes>)>>,
+    added: Notify,
+}
+
+impl SparePool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(RecvStream, SendResponse<Bytes>)>> {
+        self.spares.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl TcpConnection {
     /// Returns a future that ends when the driver task has stopped and the socket is closed.
     /// Only tests use this.
     #[doc(hidden)]
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
         self.done.clone().cancelled_owned()
     }
+
+    /// Returns the number of requests of the other side that this side holds and has not
+    /// answered: the spares, and the streams that wait for `accept`. Only tests use this.
+    #[doc(hidden)]
+    pub fn held_requests(&self) -> usize {
+        let spares = match &self.role {
+            Role::Dialer { .. } => 0,
+            Role::Listener { spares } => spares.lock().len(),
+        };
+        spares + self.queued.load(Ordering::SeqCst)
+    }
+
+    fn outbound_permit(&self) -> io::Result<OwnedSemaphorePermit> {
+        self.outbound_limit.clone().try_acquire_owned().map_err(|_| {
+            io::Error::other(format!(
+                "the connection already has {MAX_OPEN_STREAMS} open streams that this side opened"
+            ))
+        })
+    }
+
+    /// Sends a `POST /s` request. The stream is ready before the answer comes.
+    async fn open_request(
+        &self,
+        requests: &tokio::sync::Mutex<SendRequest<Bytes>>,
+        permit: OwnedSemaphorePermit,
+    ) -> io::Result<MuxStream> {
+        let mut requests = requests.lock().await;
+        poll_fn(|cx| requests.poll_ready(cx)).await.map_err(to_io)?;
+        let (response, send) = requests
+            .send_request(request(STREAM_PATH), false)
+            .map_err(to_io)?;
+        // Make the stream now. If this future is dropped during the wait below, the stream
+        // goes to the driver and waits for its answer, like each dropped stream.
+        let stream = MuxStream::opened(send, response, &self.context, permit);
+        // At the HTTP/2 stream limit, `h2` keeps the new stream in a local queue. While it is
+        // there, a later `poll_ready` replaces the waker of a write on the stream. So wait until
+        // `h2` has sent the request. This wait is local: it does not wait for the answer.
+        poll_fn(|cx| requests.poll_ready(cx)).await.map_err(to_io)?;
+        Ok(stream)
+    }
+
+    /// Answers a spare request, and so opens a stream. Waits until a spare is there.
+    async fn claim_spare(
+        &self,
+        spares: &SparePool,
+        permit: OwnedSemaphorePermit,
+    ) -> io::Result<MuxStream> {
+        // `open` stops this wait when the connection ends.
+        loop {
+            let mut added = pin!(spares.added.notified());
+            added.as_mut().enable();
+            let spare = spares.lock().pop_front();
+            match spare {
+                Some((body, mut respond)) => match respond.send_response(ok(), false) {
+                    Ok(send) => {
+                        return Ok(MuxStream::from_parts(
+                            Some(send),
+                            body,
+                            &self.context,
+                            permit,
+                        ));
+                    }
+                    // The dialing side reset this spare. Take the next one.
+                    Err(error) => tracing::debug!(%error, "a spare request is gone"),
+                },
+                None => added.await,
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for TcpConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpConnection").finish_non_exhaustive()
-    }
-}
-
-/// One stream of a [`TcpConnection`].
-///
-/// The stream holds its place in the stream limit of the connection. Drop it to free the place.
-pub struct MuxStream {
-    inner: Compat<yamux::Stream>,
-    /// The place of the stream in the limit. Dropping it frees the place.
-    _permit: OwnedSemaphorePermit,
-    /// Ends when the driver task has stopped. yamux does not always wake a stream
-    /// that waits when its connection closes, so the stream watches this too.
-    done: Pin<Box<WaitForCancellationFutureOwned>>,
-    /// The yamux ID of the stream.
-    id: u32,
-    /// The FIN table of the connection.
-    fins: Fins,
-}
-
-impl Drop for MuxStream {
-    fn drop(&mut self) {
-        lock(&self.fins).remove(&self.id);
-    }
-}
-
-impl std::fmt::Debug for MuxStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MuxStream")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MuxStream {
-    fn new(
-        stream: yamux::Stream,
-        permit: OwnedSemaphorePermit,
-        done: &CancellationToken,
-        fins: &Fins,
-    ) -> Self {
-        let id = stream.id().val();
-        // An inbound stream is in the table since its SYN. An outbound stream enters it
-        // here: yamux sends its SYN only with its first frame, after this, so no FIN
-        // for it can arrive before.
-        lock(fins).entry(id).or_insert(StreamEnd::Open);
-        MuxStream {
-            id,
-            inner: stream.compat(),
-            _permit: permit,
-            done: Box::pin(done.clone().cancelled_owned()),
-            fins: fins.clone(),
-        }
-    }
-
-    /// Returns true if the other side has shut down its side of the stream.
-    fn fin_received(&self) -> bool {
-        lock(&self.fins).get(&self.id) == Some(&StreamEnd::Fin)
-    }
-
-    /// Returns an error if the driver task has stopped.
-    fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
-        self.done.as_mut().poll(cx).map(|()| closed())
-    }
-}
-
-impl AsyncRead for MuxStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Bytes that arrived before the end can still be read.
-        let before = buf.filled().len();
-        let result = match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(result) => result,
-            Poll::Pending => {
-                let Poll::Ready(error) = self.poll_done(cx) else {
-                    return Poll::Pending;
-                };
-                // The driver has stopped, so the state of the yamux stream is final now.
-                // The driver can apply the last bytes and a FIN after the first poll
-                // above, so ask the stream again before the error.
-                match Pin::new(&mut self.inner).poll_read(cx, buf) {
-                    Poll::Ready(result) => result,
-                    Poll::Pending => return Poll::Ready(Err(error)),
-                }
-            }
-        };
-        result?;
-        let end = buf.filled().len() == before && buf.remaining() > 0;
-        if end && !self.fin_received() {
-            // yamux gives a clean end for a stream that was reset, or whose
-            // connection ended. Only a FIN from the other side is a clean end.
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "the stream was cut before the other side shut it down",
-            )));
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for MuxStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(error) = self.poll_done(cx) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(error) = self.poll_done(cx) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(error) = self.poll_done(cx) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -246,427 +262,605 @@ impl Connection for TcpConnection {
     ///
     /// A connection has at most 224 open streams that it opened, and at most 224 that the
     /// other side opened. An `open` above the limit fails at once with an error. The
-    /// connection and its other streams continue to work. A stream that is dropped frees its place.
+    /// connection and its other streams continue to work. A stream that is dropped frees its place,
+    /// at once or a short time later (see [`MuxStream`]).
     ///
-    /// yamux makes `open` wait while 256 opened streams have no ACK from the other side.
-    /// The other side sends the ACK with its first frame on the stream. The limit of 224 is
-    /// below 256, so `open` does not wait for this reason. If yamux changes, a wait of this
-    /// kind is backpressure, not a deadlock: it ends when the other side answers a stream.
+    /// On the listening side, `open` waits until the dialing side has a spare request ready.
     async fn open(&self) -> io::Result<MuxStream> {
-        let permit = self.outbound_limit.clone().try_acquire_owned().map_err(|_| {
-            io::Error::other(format!(
-                "the connection already has {MAX_OPEN_STREAMS} open streams that this side opened"
-            ))
-        })?;
-        let (reply, answer) = oneshot::channel();
-        self.opens.send(reply).map_err(|_| closed())?;
-        let stream = answer.await.map_err(|_| closed())??;
-        Ok(MuxStream::new(stream, permit, &self.done, &self.fins))
+        if self.ended.is_cancelled() {
+            return Err(closed());
+        }
+        let permit = self.outbound_permit()?;
+        let open = async {
+            match &self.role {
+                Role::Dialer { requests } => self.open_request(requests, permit).await,
+                Role::Listener { spares } => self.claim_spare(spares, permit).await,
+            }
+        };
+        tokio::select! {
+            _ = self.ended.cancelled() => Err(closed()),
+            result = open => result,
+        }
     }
 
     async fn accept(&self) -> io::Result<MuxStream> {
-        let (stream, permit) = self.inbound.lock().await.recv().await.ok_or_else(closed)?;
-        Ok(MuxStream::new(stream, permit, &self.done, &self.fins))
+        let inbound = self.inbound.lock().await.recv().await.ok_or_else(closed)?;
+        self.queued.fetch_sub(1, Ordering::SeqCst);
+        match inbound {
+            Inbound::Ready(stream) => Ok(stream),
+            // If the dialing side reset the stream, the stream has no write side.
+            // Its reads still give the bytes that came, and then an error.
+            Inbound::Request(body, send, permit) => {
+                Ok(MuxStream::from_parts(send, body, &self.context, permit))
+            }
+        }
     }
 }
 
-/// The error for a connection that is closed.
-fn closed() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionReset, "the connection is closed")
+/// Makes a request with no body end.
+fn request(path: &str) -> Request<()> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://relay{path}"))
+        .body(())
+        .expect("the request is valid")
 }
 
-/// Starts yamux on an encrypted byte stream. Spawns the driver task and the keep-alive task.
-pub(crate) fn start<S>(io: S, side: Side, keep_alive: KeepAlive) -> TcpConnection
+/// Makes a `200` response.
+fn ok() -> Response<()> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(())
+        .expect("the response is valid")
+}
+
+/// The tokens of one connection.
+#[derive(Clone)]
+struct Tokens {
+    /// Ends the connection at once, for example when the keep-alive fails.
+    stop: CancellationToken,
+    /// The handle is dropped: close the connection cleanly.
+    dropped: CancellationToken,
+    /// The handle is dropped or the driver has stopped.
+    ended: CancellationToken,
+    /// The driver has stopped and the socket is closed.
+    done: CancellationToken,
+}
+
+impl Tokens {
+    fn new() -> Self {
+        Tokens {
+            stop: CancellationToken::new(),
+            dropped: CancellationToken::new(),
+            ended: CancellationToken::new(),
+            done: CancellationToken::new(),
+        }
+    }
+}
+
+/// Starts the HTTP/2 client on an encrypted byte stream. Spawns the driver task and the keep-alive task.
+pub(crate) async fn start_dialer<S>(io: S, keep_alive: KeepAlive) -> io::Result<TcpConnection>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let mut config = yamux::Config::default();
-    config.set_max_num_streams(MAX_STREAMS);
-    config.set_max_connection_receive_window(Some(MAX_STREAMS * STREAM_WINDOW));
-    let mode = match side {
-        Side::Dialer => yamux::Mode::Client,
-        Side::Listener => yamux::Mode::Server,
-    };
-    let fins = Fins::default();
-    let connection = yamux::Connection::new(
-        DrainOnClose::new(io, fins.clone(), side).compat(),
-        config,
-        mode,
-    );
-
-    // `stop` ends the connection at once, for example when the keep-alive fails.
-    // `dropped` closes it cleanly: the handle is dropped. `done` tells that the driver has stopped.
-    let stop = CancellationToken::new();
-    let dropped = CancellationToken::new();
-    let done = CancellationToken::new();
-    let (opens, opens_rx) = mpsc::unbounded_channel();
+    let shared = SharedIo::new(io, false);
+    let (requests, mut connection) = h2::client::Builder::new()
+        .enable_push(false)
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE)
+        .max_send_buffer_size(MAX_SEND_BUFFER_SIZE)
+        .max_concurrent_reset_streams(MAX_RESET_STREAMS)
+        .reset_stream_duration(reset_stream_duration(keep_alive))
+        .max_pending_accept_reset_streams(MAX_PENDING_ACCEPT_RESET_STREAMS)
+        .max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESET_STREAMS))
+        .handshake::<_, Bytes>(shared.clone())
+        .await
+        .map_err(to_io)?;
+    let ping_pong = connection
+        .ping_pong()
+        .expect("the first call gives the ping handle");
+    let tokens = Tokens::new();
     let (inbound_tx, inbound) = mpsc::unbounded_channel();
-    let (keep_alive_tx, keep_alive_rx) = oneshot::channel::<io::Result<yamux::Stream>>();
-
-    let mut pending = VecDeque::new();
-    let mut keep_alive_inbound = None;
-    match side {
-        // The first stream of the dialer gets the ID 1. It is the keep-alive stream.
-        Side::Dialer => pending.push_back(keep_alive_tx),
-        Side::Listener => keep_alive_inbound = Some(keep_alive_tx),
-    }
-
-    let driver = Driver {
+    let (linger, lingering) = mpsc::unbounded_channel();
+    let context = StreamContext {
+        ended: tokens.ended.clone(),
+        linger,
+    };
+    let queued = Arc::new(AtomicUsize::new(0));
+    let driver = ClientDriver {
         connection,
-        opens: opens_rx,
-        pending,
+        requests: requests.clone(),
+        spares: VecDeque::new(),
         inbound: inbound_tx,
         inbound_limit: Arc::new(Semaphore::new(MAX_OPEN_STREAMS)),
-        keep_alive_inbound,
-        stop: Box::pin(stop.clone().cancelled_owned()),
-        dropped: Box::pin(dropped.clone().cancelled_owned()),
-        closing: None,
-        fins: fins.clone(),
+        queued: queued.clone(),
+        context: context.clone(),
     };
-    let driver_stop = stop.clone();
-    let driver_done = done.clone();
-    tokio::spawn(async move {
-        // The driver, its yamux connection and its socket are dropped at the end of `await`.
-        driver.await;
-        // The keep-alive task stops too.
-        driver_stop.cancel();
-        driver_done.cancel();
-    });
-    tokio::spawn(run_keep_alive(
-        keep_alive_rx,
-        keep_alive,
-        stop.clone(),
-        dropped.clone(),
-    ));
-
-    TcpConnection {
-        opens,
+    spawn_driver(driver, shared, lingering, tokens.clone());
+    tokio::spawn(run_keep_alive(ping_pong, keep_alive, tokens.clone()));
+    Ok(TcpConnection {
+        role: Role::Dialer {
+            requests: tokio::sync::Mutex::new(requests),
+        },
         outbound_limit: Arc::new(Semaphore::new(MAX_OPEN_STREAMS)),
-        inbound: Mutex::new(inbound),
-        done,
-        fins,
-        _dropped: dropped.drop_guard(),
-    }
+        inbound: tokio::sync::Mutex::new(inbound),
+        queued,
+        context,
+        ended: tokens.ended,
+        done: tokens.done,
+        _dropped: tokens.dropped.drop_guard(),
+    })
 }
 
-/// A socket whose shutdown waits for the other side to close.
-///
-/// A socket that is dropped while it has unread bytes sends a TCP reset. The reset can
-/// make the other side lose bytes that it has received but not yet read. So, after the
-/// write side is shut down, this type reads and discards bytes until the other side
-/// closes. The driver limits the time of this wait.
-///
-/// It also gives each byte that yamux reads to a [`FrameWatch`].
-struct DrainOnClose<S> {
-    inner: S,
-    write_closed: bool,
-    watch: FrameWatch,
-}
-
-impl<S> DrainOnClose<S> {
-    fn new(inner: S, fins: Fins, side: Side) -> Self {
-        DrainOnClose {
-            inner,
-            write_closed: false,
-            watch: FrameWatch::new(fins, side == Side::Listener),
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for DrainOnClose<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let this = &mut *self;
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
-        // An error here fails the connection, as yamux also does on such frames.
-        this.watch.feed(&buf.filled()[before..])?;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for DrainOnClose<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.write_closed {
-            ready!(Pin::new(&mut self.inner).poll_shutdown(cx))?;
-            self.write_closed = true;
-        }
-        let mut scratch = [0u8; 8192];
-        loop {
-            let mut buf = ReadBuf::new(&mut scratch);
-            match ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf)) {
-                Ok(()) if buf.filled().is_empty() => return Poll::Ready(Ok(())),
-                Ok(()) => continue,
-                // A reset or a TLS error from the other side also ends the wait.
-                Err(_) => return Poll::Ready(Ok(())),
-            }
-        }
-    }
-}
-
-/// Polls the yamux connection. It ends at once when the connection closes, fails or is stopped.
-/// When the handle is dropped, it first closes the yamux connection cleanly, with a time limit.
-/// The yamux connection and its socket are dropped with it.
-struct Driver<S> {
-    connection: yamux::Connection<Compat<DrainOnClose<S>>>,
-    opens: mpsc::UnboundedReceiver<OpenReply>,
-    pending: VecDeque<OpenReply>,
-    inbound: mpsc::UnboundedSender<Inbound>,
-    inbound_limit: Arc<Semaphore>,
-    keep_alive_inbound: Option<OpenReply>,
-    stop: Pin<Box<WaitForCancellationFutureOwned>>,
-    dropped: Pin<Box<WaitForCancellationFutureOwned>>,
-    /// The time limit of the clean close. It is set when the handle is dropped.
-    closing: Option<Pin<Box<Sleep>>>,
-    fins: Fins,
-}
-
-impl<S> Future for Driver<S>
+/// Starts the HTTP/2 server on an encrypted byte stream. Waits for the preface of the client.
+/// Spawns the driver task and the keep-alive task.
+pub(crate) async fn start_listener<S>(io: S, keep_alive: KeepAlive) -> io::Result<TcpConnection>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    type Output = ();
+    let shared = SharedIo::new(io, true);
+    let mut connection = h2::server::Builder::new()
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE)
+        .max_send_buffer_size(MAX_SEND_BUFFER_SIZE)
+        .max_concurrent_reset_streams(MAX_RESET_STREAMS)
+        .reset_stream_duration(reset_stream_duration(keep_alive))
+        .max_pending_accept_reset_streams(MAX_PENDING_ACCEPT_RESET_STREAMS)
+        .max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESET_STREAMS))
+        .handshake::<_, Bytes>(shared.clone())
+        .await
+        .map_err(to_io)?;
+    let ping_pong = connection
+        .ping_pong()
+        .expect("the first call gives the ping handle");
+    let tokens = Tokens::new();
+    let (inbound_tx, inbound) = mpsc::unbounded_channel();
+    let (linger, lingering) = mpsc::unbounded_channel();
+    let context = StreamContext {
+        ended: tokens.ended.clone(),
+        linger,
+    };
+    let queued = Arc::new(AtomicUsize::new(0));
+    let spares = Arc::new(SparePool {
+        spares: Mutex::new(VecDeque::new()),
+        added: Notify::new(),
+    });
+    let driver = ServerDriver {
+        connection,
+        io: shared.clone(),
+        spares: spares.clone(),
+        inbound: inbound_tx,
+        inbound_limit: Arc::new(Semaphore::new(MAX_OPEN_STREAMS)),
+        queued: queued.clone(),
+        last_stream_id: 0,
+        closing: false,
+    };
+    spawn_driver(driver, shared, lingering, tokens.clone());
+    tokio::spawn(run_keep_alive(ping_pong, keep_alive, tokens.clone()));
+    Ok(TcpConnection {
+        role: Role::Listener { spares },
+        outbound_limit: Arc::new(Semaphore::new(MAX_OPEN_STREAMS)),
+        inbound: tokio::sync::Mutex::new(inbound),
+        queued,
+        context,
+        ended: tokens.ended,
+        done: tokens.done,
+        _dropped: tokens.dropped.drop_guard(),
+    })
+}
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = &mut *self;
-        if this.stop.as_mut().poll(cx).is_ready() {
-            tracing::debug!("the connection is stopped");
-            return Poll::Ready(());
-        }
+/// The part of a driver that depends on the side.
+trait Drive: Send + 'static {
+    /// Polls the HTTP/2 connection and does the work of the side.
+    /// Returns `Ready` when the connection has ended.
+    fn poll_drive(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 
-        if this.closing.is_none() && this.dropped.as_mut().poll(cx).is_ready() {
-            // The handle is dropped. No one can open or accept a stream now.
-            this.pending.clear();
-            this.closing = Some(Box::pin(sleep(CLOSE_TIMEOUT)));
-        }
-        if let Some(limit) = this.closing.as_mut() {
+    /// Polls the HTTP/2 connection after the handle is dropped. Takes no new streams.
+    /// Returns `Ready` when the connection has ended.
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+
+    /// Returns the ID of the last stream of the other side that this side took.
+    fn last_stream_id(&self) -> u32;
+
+    /// Runs after the connection has ended, before the HTTP/2 connection is dropped.
+    fn finish(&mut self, cx: &mut Context<'_>);
+}
+
+/// How a driver ended.
+enum End {
+    /// The connection ended by itself, or it failed.
+    Ended,
+    /// The handle is dropped, and each frame is sent. Close the socket cleanly.
+    Drained,
+    /// Stop at once.
+    Abrupt,
+}
+
+/// Spawns the driver task. When the connection ends, it drops the HTTP/2 connection and the socket.
+fn spawn_driver<D: Drive, S>(
+    mut driver: D,
+    io: SharedIo<S>,
+    mut lingering: mpsc::UnboundedReceiver<Linger>,
+    tokens: Tokens,
+) where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    tokio::spawn(async move {
+        // Dropped streams that wait for their answer, or until `h2` has written their last frames.
+        // The flag is true when `h2` has written their last frames.
+        let mut waiting: Vec<(Linger, bool)> = Vec::new();
+        let mut stop = pin!(tokens.stop.cancelled());
+        let mut dropped = pin!(tokens.dropped.cancelled());
+        // The time limit of the clean close. It starts when the handle is dropped.
+        let mut deadline: Option<Pin<Box<Sleep>>> = None;
+        let end = poll_fn(|cx| {
+            if stop.as_mut().poll(cx).is_ready() {
+                tracing::debug!("the connection is stopped");
+                return Poll::Ready(End::Abrupt);
+            }
+            if deadline.is_none() && dropped.as_mut().poll(cx).is_ready() {
+                deadline = Some(Box::pin(sleep(CLOSE_TIMEOUT)));
+            }
+            let Some(limit) = deadline.as_mut() else {
+                // Take the streams that were dropped before this poll of the connection.
+                while let Poll::Ready(Some(linger)) = lingering.poll_recv(cx) {
+                    let flushed = !linger.needs_flush;
+                    waiting.push((linger, flushed));
+                }
+                // This also registers the wake-up for each answer and read side that is not ready.
+                let settled: Vec<Settled> = waiting
+                    .iter_mut()
+                    .map(|(linger, _)| linger.poll_settled(cx))
+                    .collect();
+                if driver.poll_drive(cx).is_ready() {
+                    return Poll::Ready(End::Ended);
+                }
+                if !io.write_blocked() {
+                    // `h2` has written each frame that it can send now. This includes the
+                    // last frames of the waiting streams.
+                    for (_, flushed) in &mut waiting {
+                        *flushed = true;
+                    }
+                }
+                // Dropping the halves of a stream lets `h2` reset it, if it is not closed.
+                let mut settled = settled.into_iter();
+                waiting.retain(|(_, flushed)| match settled.next() {
+                    Some(Settled::Done) => false,
+                    Some(Settled::NeedsFlush) => !*flushed,
+                    Some(Settled::Unanswered) | None => true,
+                });
+                return Poll::Pending;
+            };
             if limit.as_mut().poll(cx).is_ready() {
                 tracing::debug!("the clean close took too long; the connection stops");
-                return Poll::Ready(());
+                return Poll::Ready(End::Abrupt);
             }
-            // Send the frames that the streams wrote, then a GoAway, then close the socket.
-            return match this.connection.poll_close(cx) {
+            if driver.poll_close(cx).is_ready() {
+                return Poll::Ready(End::Ended);
+            }
+            // `h2` has nothing more that it can write now. Each frame that the streams
+            // gave it before the drop is in the socket, unless the socket is full.
+            if io.write_blocked() {
+                Poll::Pending
+            } else {
+                Poll::Ready(End::Drained)
+            }
+        })
+        .await;
+        poll_fn(|cx| {
+            driver.finish(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let last_stream_id = driver.last_stream_id();
+        // Dropping the HTTP/2 connection ends each stream that is still open.
+        drop(waiting);
+        drop(lingering);
+        drop(driver);
+        tokens.ended.cancel();
+        if let End::Drained = end
+            && let Some(socket) = io.take_socket()
+        {
+            let limit = deadline
+                .as_ref()
+                .map_or_else(Instant::now, |limit| limit.deadline());
+            if timeout_at(limit, close_cleanly(socket, last_stream_id))
+                .await
+                .is_err()
+            {
+                tracing::debug!("the clean close took too long; the connection stops");
+            }
+        }
+        // The socket is dropped here, if it is not dropped yet.
+        drop(io);
+        tokens.stop.cancel();
+        tokens.done.cancel();
+    });
+}
+
+/// Sends `GOAWAY`, shuts the socket down and waits for the other side to close it.
+///
+/// A socket that is dropped while it has unread bytes sends a TCP reset. The reset can
+/// make the other side lose bytes that it has received but not yet read. So this
+/// function reads and discards bytes until the other side closes.
+async fn close_cleanly<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: S,
+    last_stream_id: u32,
+) -> io::Result<()> {
+    let mut goaway = [0u8; 17];
+    // The frame header: length 8, type GOAWAY (7), no flags, stream 0.
+    goaway[2] = 8;
+    goaway[3] = 7;
+    goaway[9..13].copy_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+    // The error code stays 0: NO_ERROR.
+    socket.write_all(&goaway).await?;
+    socket.flush().await?;
+    socket.shutdown().await?;
+    let mut scratch = [0u8; 8192];
+    loop {
+        match socket.read(&mut scratch).await {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+    }
+}
+
+/// A spare request of the dialing side.
+struct Spare {
+    response: ResponseFuture,
+    send: SendStream<Bytes>,
+}
+
+/// The driver of the dialing side.
+struct ClientDriver<S: AsyncRead + AsyncWrite + Unpin> {
+    connection: h2::client::Connection<SharedIo<S>, Bytes>,
+    requests: SendRequest<Bytes>,
+    /// The spare requests, in the order of their requests.
+    spares: VecDeque<Spare>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    inbound_limit: Arc<Semaphore>,
+    queued: Arc<AtomicUsize>,
+    context: StreamContext,
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> ClientDriver<S> {
+    /// Gives each spare that the listening side answered to `accept`.
+    fn poll_claimed(&mut self, cx: &mut Context<'_>) {
+        let mut i = 0;
+        while i < self.spares.len() {
+            match Pin::new(&mut self.spares[i].response).poll(cx) {
+                Poll::Pending => i += 1,
                 Poll::Ready(result) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "the clean close failed");
+                    let Some(Spare { mut send, .. }) = self.spares.remove(i) else {
+                        break;
+                    };
+                    match result {
+                        Ok(response) if response.status() == StatusCode::OK => {
+                            match self.inbound_limit.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    let stream = MuxStream::from_parts(
+                                        Some(send),
+                                        response.into_body(),
+                                        &self.context,
+                                        permit,
+                                    );
+                                    self.queued.fetch_add(1, Ordering::SeqCst);
+                                    let _ = self.inbound.send(Inbound::Ready(stream));
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        "refused an inbound stream: {MAX_OPEN_STREAMS} inbound streams are open"
+                                    );
+                                    send.send_reset(Reason::REFUSED_STREAM);
+                                }
+                            }
+                        }
+                        Ok(response) => {
+                            tracing::debug!(status = %response.status(), "a spare got a wrong answer");
+                            send.send_reset(Reason::PROTOCOL_ERROR);
+                        }
+                        Err(error) => tracing::debug!(%error, "a spare request failed"),
                     }
-                    Poll::Ready(())
                 }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-
-        // Collect the requests to open a stream.
-        loop {
-            match this.opens.poll_recv(cx) {
-                Poll::Ready(Some(reply)) => this.pending.push_back(reply),
-                // The handle is dropped. Its drop guard starts the clean close.
-                Poll::Ready(None) => break,
-                Poll::Pending => break,
             }
         }
+    }
 
-        // Open the streams in the order of the requests.
-        while let Some(reply) = this.pending.front() {
-            if reply.is_closed() {
-                this.pending.pop_front();
-                continue;
-            }
-            match this.connection.poll_new_outbound(cx) {
-                Poll::Ready(Ok(stream)) => {
-                    let reply = this.pending.pop_front().expect("a request is waiting");
-                    let _ = reply.send(Ok(stream));
-                }
+    /// Sends spare requests until there are enough.
+    fn poll_refill(&mut self, cx: &mut Context<'_>) {
+        while self.spares.len() < SPARES {
+            match self.requests.poll_ready(cx) {
+                Poll::Ready(Ok(())) => match self.requests.send_request(request(SPARE_PATH), false)
+                {
+                    Ok((response, send)) => self.spares.push_back(Spare { response, send }),
+                    Err(error) => {
+                        tracing::debug!(%error, "cannot send a spare request");
+                        return;
+                    }
+                },
                 Poll::Ready(Err(error)) => {
-                    tracing::debug!(%error, "cannot open a stream");
-                    for reply in this.pending.drain(..) {
-                        let _ = reply.send(Err(io::Error::other(error.to_string())));
-                    }
-                    return Poll::Ready(());
+                    tracing::debug!(%error, "cannot send a spare request");
+                    return;
                 }
-                Poll::Pending => break,
+                Poll::Pending => return,
             }
         }
+    }
+}
 
-        // Drive the I/O, and give each inbound stream to `accept`.
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Drive for ClientDriver<S> {
+    fn poll_drive(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Spares that `poll_claimed` frees make `h2` write. So poll the connection after them.
+        self.poll_claimed(cx);
+        self.poll_refill(cx);
+        self.poll_close(cx)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match Pin::new(&mut self.connection).poll(cx) {
+            Poll::Ready(Ok(())) => {
+                tracing::debug!("the connection is closed");
+                Poll::Ready(())
+            }
+            Poll::Ready(Err(error)) => {
+                tracing::debug!(%error, "the connection failed");
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn last_stream_id(&self) -> u32 {
+        // The listening side opens no HTTP/2 streams.
+        0
+    }
+
+    fn finish(&mut self, cx: &mut Context<'_>) {
+        // An answer that came before the end is still a stream that the listening side opened.
+        self.poll_claimed(cx);
+    }
+}
+
+/// The driver of the listening side.
+struct ServerDriver<S: AsyncRead + AsyncWrite + Unpin> {
+    connection: h2::server::Connection<SharedIo<S>, Bytes>,
+    io: SharedIo<S>,
+    spares: Arc<SparePool>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    inbound_limit: Arc<Semaphore>,
+    queued: Arc<AtomicUsize>,
+    last_stream_id: u32,
+    /// True after the handle is dropped. New requests are refused.
+    closing: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> ServerDriver<S> {
+    /// Takes each request from `h2`. Returns `Ready` when the connection has ended.
+    fn poll_requests(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            match ready!(this.connection.poll_next_inbound(cx)) {
-                Some(Ok(stream)) => {
-                    if stream.id().val() == KEEP_ALIVE_STREAM_ID
-                        && let Some(reply) = this.keep_alive_inbound.take()
-                    {
-                        // The keep-alive stream is not a stream of the user.
-                        lock(&this.fins).remove(&KEEP_ALIVE_STREAM_ID);
-                        let _ = reply.send(Ok(stream));
-                        continue;
-                    }
-                    match this.inbound_limit.clone().try_acquire_owned() {
-                        Ok(permit) => {
-                            let _ = this.inbound.send((stream, permit));
-                        }
-                        Err(_) => {
-                            // Drop the stream. yamux resets it, and the connection stays open.
-                            lock(&this.fins).remove(&stream.id().val());
-                            tracing::debug!(
-                                "refused an inbound stream: {MAX_OPEN_STREAMS} inbound streams are open"
-                            );
-                        }
-                    }
-                }
-                Some(Err(error)) => {
+            match self.connection.poll_accept(cx) {
+                Poll::Ready(Some(Ok((request, respond)))) => self.route(request, respond),
+                Poll::Ready(Some(Err(error))) => {
                     tracing::debug!(%error, "the connection failed");
                     return Poll::Ready(());
                 }
-                None => {
+                Poll::Ready(None) => {
                     tracing::debug!("the connection is closed");
                     return Poll::Ready(());
                 }
+                Poll::Pending => {
+                    // `h2` gives no more requests after its shutdown. Each request is taken
+                    // now, so the shutdown can go on.
+                    if self.io.allow_held_shutdown() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    fn route(&mut self, request: Request<RecvStream>, mut respond: SendResponse<Bytes>) {
+        self.last_stream_id = self.last_stream_id.max(respond.stream_id().as_u32());
+        if self.closing {
+            respond.send_reset(Reason::REFUSED_STREAM);
+            return;
+        }
+        let (head, body) = request.into_parts();
+        if head.method != Method::POST {
+            respond.send_reset(Reason::REFUSED_STREAM);
+            return;
+        }
+        match head.uri.path() {
+            STREAM_PATH => match self.inbound_limit.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    // Answer at once, so that the dialing side knows that the stream arrived.
+                    let send = match respond.send_response(ok(), false) {
+                        Ok(send) => Some(send),
+                        Err(error) => {
+                            tracing::debug!(%error, "cannot answer an inbound stream");
+                            None
+                        }
+                    };
+                    self.queued.fetch_add(1, Ordering::SeqCst);
+                    let _ = self.inbound.send(Inbound::Request(body, send, permit));
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "refused an inbound stream: {MAX_OPEN_STREAMS} inbound streams are open"
+                    );
+                    respond.send_reset(Reason::REFUSED_STREAM);
+                }
+            },
+            SPARE_PATH => {
+                let mut spares = self.spares.lock();
+                if spares.len() < SPARES {
+                    spares.push_back((body, respond));
+                    drop(spares);
+                    self.spares.added.notify_waiters();
+                } else {
+                    tracing::debug!("refused a spare request: {SPARES} spares are open");
+                    respond.send_reset(Reason::REFUSED_STREAM);
+                }
+            }
+            path => {
+                tracing::debug!(path, "refused a request with an unknown path");
+                respond.send_reset(Reason::REFUSED_STREAM);
             }
         }
     }
 }
 
-/// Sends a keep-alive request at each interval, and answers each request of the
-/// other side. If an answer does not come in time, it stops the connection.
-async fn run_keep_alive(
-    stream: oneshot::Receiver<io::Result<yamux::Stream>>,
-    keep_alive: KeepAlive,
-    stop: CancellationToken,
-    dropped: CancellationToken,
-) {
-    // The loop holds the keep-alive stream. When the handle is dropped, the loop stops
-    // its work but keeps the stream until the driver stops. A dropped stream makes
-    // yamux send a reset. The other side can see the reset before the last frames of
-    // the other streams, and then it can close the connection before it reads them.
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Drive for ServerDriver<S> {
+    fn poll_drive(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_requests(cx)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.closing = true;
+        self.poll_requests(cx)
+    }
+
+    fn last_stream_id(&self) -> u32 {
+        self.last_stream_id
+    }
+
+    fn finish(&mut self, _cx: &mut Context<'_>) {
+        // The spares die with the connection. A waiting `open` sees the end.
+        self.spares.lock().clear();
+    }
+}
+
+/// Sends a `PING` at each interval. If its `PONG` does not come in time, it stops the connection.
+/// `h2` answers the pings of the other side by itself.
+async fn run_keep_alive(mut ping_pong: PingPong, keep_alive: KeepAlive, tokens: Tokens) {
     let result = tokio::select! {
-        _ = stop.cancelled() => return,
-        result = keep_alive_loop(stream, keep_alive, &dropped) => result,
+        _ = tokens.ended.cancelled() => return,
+        result = keep_alive_loop(&mut ping_pong, keep_alive) => result,
     };
-    if dropped.is_cancelled() {
-        // The handle is dropped. The driver closes the connection cleanly, and `stop` must not end that close.
+    if tokens.ended.is_cancelled() {
         return;
     }
-    if let Err(error) = result {
-        tracing::warn!(%error, "the keep-alive failed; the connection closes");
-    }
-    stop.cancel();
+    tracing::warn!(error = %result, "the keep-alive failed; the connection closes");
+    tokens.stop.cancel();
 }
 
-async fn keep_alive_loop(
-    stream: oneshot::Receiver<io::Result<yamux::Stream>>,
-    keep_alive: KeepAlive,
-    dropped: &CancellationToken,
-) -> io::Result<()> {
-    // The other side must open its keep-alive stream in time, too.
-    let stream = match timeout(keep_alive.timeout, stream).await {
-        Ok(Ok(stream)) => stream?,
-        Ok(Err(_)) => return Err(closed()),
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the keep-alive stream did not arrive",
-            ));
-        }
-    };
-    let (mut reader, mut writer) = tokio::io::split(stream.compat());
-    let result = exchange(&mut reader, &mut writer, keep_alive, dropped).await;
-    if dropped.is_cancelled() {
-        // After the drop, an error comes from the clean close. Hold the stream.
-        // The driver stops this task when it ends.
-        std::future::pending::<()>().await;
-    }
-    result
-}
-
-/// Sends and answers the keep-alive requests on the keep-alive stream.
-async fn exchange<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    keep_alive: KeepAlive,
-    dropped: &CancellationToken,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut ticks = tokio::time::interval(keep_alive.interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The time of the oldest request that has no answer.
-    let mut waiting_since: Option<Instant> = None;
-    let mut buf = [0u8; 64];
+/// Returns the error that ends the keep-alive.
+async fn keep_alive_loop(ping_pong: &mut PingPong, keep_alive: KeepAlive) -> io::Error {
     loop {
-        let mut answers = 0usize;
-        tokio::select! {
-            _ = dropped.cancelled() => {
-                // Hold the stream. The driver stops this task when it ends.
-                std::future::pending::<()>().await;
-            }
-            _ = ticks.tick() => {
-                waiting_since.get_or_insert_with(Instant::now);
-                send(writer, &[PING], keep_alive).await?;
-            }
-            _ = sleep_until(waiting_since.unwrap_or_else(Instant::now) + keep_alive.timeout),
-                if waiting_since.is_some() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "no answer to the keep-alive request",
-                ));
-            }
-            read = reader.read(&mut buf) => {
-                let n = read?;
-                if n == 0 {
-                    return Err(closed());
-                }
-                for &byte in &buf[..n] {
-                    match byte {
-                        PING => answers += 1,
-                        PONG => waiting_since = None,
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "an unknown keep-alive byte",
-                            ));
-                        }
-                    }
-                }
-            }
+        sleep(keep_alive.interval).await;
+        if let Err(error) = ping_pong.send_ping(Ping::opaque()) {
+            return to_io(error);
         }
-        if answers > 0 {
-            send(writer, &vec![PONG; answers], keep_alive).await?;
+        match timeout(keep_alive.timeout, poll_fn(|cx| ping_pong.poll_pong(cx))).await {
+            Ok(Ok(_pong)) => {}
+            Ok(Err(error)) => return to_io(error),
+            Err(_) => {
+                return io::Error::new(io::ErrorKind::TimedOut, "no answer to the keep-alive ping");
+            }
         }
     }
-}
-
-/// Writes keep-alive bytes. A write that waits longer than the time limit fails.
-async fn send<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: &[u8],
-    keep_alive: KeepAlive,
-) -> io::Result<()> {
-    timeout(keep_alive.timeout, async {
-        writer.write_all(bytes).await?;
-        writer.flush().await
-    })
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the keep-alive write waits too long",
-        )
-    })?
 }

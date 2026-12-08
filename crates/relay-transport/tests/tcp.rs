@@ -7,9 +7,10 @@ mod suite;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ductkit_relay_proto::{Connection, Listener as _, Transport};
+use ductkit_relay_proto::{Connection, Transport};
 use ductkit_relay_transport::{
     ALPN, MuxStream, TcpConnection, TcpListener, TcpListenerConfig, TcpTransport,
     TcpTransportConfig,
@@ -411,6 +412,14 @@ async fn through_forwarder(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_very_long_keep_alive_is_allowed() {
+    // For example, a test that turns the keep-alive off.
+    let (dialer, accepted, _stop, _listener) =
+        through_forwarder(Duration::MAX, Duration::MAX).await;
+    round_trip(&accepted, &dialer, b"back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dead_peer_is_found_with_a_short_keep_alive() {
     let limit = Duration::from_secs(1);
     let (dialer, accepted, stop, _listener) =
@@ -488,7 +497,7 @@ async fn an_open_above_the_limit_fails_alone() {
     assert_eq!(opened.len(), 224, "the limit is 224 streams");
 
     // The connection and the old streams still work.
-    within("an old stream", async {
+    let answered = within("an old stream", async {
         let mut peer = accepted.accept().await.expect("accept");
         let i = peer.read_u32().await.unwrap() as usize;
         opened[i].write_all(b"more").await.unwrap();
@@ -501,17 +510,32 @@ async fn an_open_above_the_limit_fails_alone() {
         let mut ok = [0u8; 2];
         opened[i].read_exact(&mut ok).await.unwrap();
         assert_eq!(&ok, b"ok");
+        i
     })
     .await;
     round_trip(&accepted, &dialer, b"the other direction").await;
 
-    // When a stream closes, a new open works again.
-    opened.pop();
+    // When a stream that has its answer closes, a new open works again at once.
+    // (A stream that is dropped before its answer keeps its place until the answer comes.)
+    opened.swap_remove(answered);
     let mut again = within("open again", dialer.open())
         .await
         .expect("an open works after a stream closes");
     again.write_all(b"again").await.unwrap();
     again.flush().await.unwrap();
+}
+
+/// Opens a stream. While the limit is full, tries again until a place is free.
+async fn open_when_free(connection: &TcpConnection) -> MuxStream {
+    loop {
+        match connection.open().await {
+            Ok(stream) => return stream,
+            Err(error) => {
+                assert!(error.to_string().contains("224 open streams"), "{error}");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -524,9 +548,11 @@ async fn inbound_streams_above_the_limit_do_not_close_the_connection() {
         for _ in 0..3 {
             let mut round = Vec::new();
             for _ in 0..200 {
-                let mut stream = dialer.open().await.expect("open");
-                stream.write_all(b"x").await.unwrap();
-                stream.flush().await.unwrap();
+                // A stream of an earlier round keeps its place until its answer comes.
+                let mut stream = open_when_free(&dialer).await;
+                // The listener side can refuse the stream before the write. Then the write fails.
+                let _ = stream.write_all(b"x").await;
+                let _ = stream.flush().await;
                 round.push(stream);
             }
             drop(round);
@@ -548,8 +574,9 @@ async fn inbound_streams_above_the_limit_do_not_close_the_connection() {
     );
     // One more stream from the dialer: the listener side refuses it, because it holds 224.
     let mut extra = within("open", dialer.open()).await.expect("open");
-    extra.write_all(b"extra").await.unwrap();
-    extra.flush().await.unwrap();
+    // The refusal can come before the write. Then the write fails.
+    let _ = extra.write_all(b"extra").await;
+    let _ = extra.flush().await;
     // This round trip comes after the extra stream on the wire.
     round_trip(&accepted, &dialer, b"after the extra stream").await;
     assert!(
@@ -855,99 +882,7 @@ async fn open_streams_fail_with_an_error_when_the_keep_alive_fails() {
     assert!(b_error.is_some(), "the listener side gets an error");
 }
 
-// ---------------------------------------------------------------- raw yamux frames
-
-/// Encodes a yamux frame header: version 0, type, flags, stream ID and length.
-fn yamux_header(kind: u8, flags: u16, id: u32, length: u32) -> [u8; 12] {
-    let mut h = [0u8; 12];
-    h[1] = kind;
-    h[2..4].copy_from_slice(&flags.to_be_bytes());
-    h[4..8].copy_from_slice(&id.to_be_bytes());
-    h[8..12].copy_from_slice(&length.to_be_bytes());
-    h
-}
-
-const DATA: u8 = 0;
-const WINDOW_UPDATE: u8 = 1;
-const PING: u8 = 2;
-const SYN: u16 = 1;
-const ACK: u16 = 2;
-const FIN: u16 = 4;
-const RST: u16 = 8;
-
-/// Connects a raw TLS client to `listener`. Returns the client and the accepted connection.
-async fn raw_peer(
-    ca: &TestCa,
-    listener: &mut TcpListener,
-) -> (tokio_rustls::client::TlsStream<TcpStream>, TcpConnection) {
-    let tcp = TcpStream::connect(listener.local_addr()).await.unwrap();
-    let name = rustls::pki_types::ServerName::try_from(RELAY_HOST).unwrap();
-    let tls = within("handshake", raw_client(ca, ALPN).connect(name, tcp))
-        .await
-        .unwrap();
-    let accepted = within("accept", listener.accept()).await.unwrap();
-    (tls, accepted)
-}
-
-/// Sends a yamux ping and waits for its answer. After the answer, the other side
-/// has read each frame that was sent before the ping.
-async fn ping_sync(tls: &mut tokio_rustls::client::TlsStream<TcpStream>, opaque: u32) {
-    tls.write_all(&yamux_header(PING, SYN, 0, opaque))
-        .await
-        .unwrap();
-    tls.flush().await.unwrap();
-    within("the ping answer", async {
-        loop {
-            let mut h = [0u8; 12];
-            tls.read_exact(&mut h).await.unwrap();
-            let length = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
-            if h[1] == DATA {
-                let mut body = vec![0u8; length as usize];
-                tls.read_exact(&mut body).await.unwrap();
-            }
-            let flags = u16::from_be_bytes([h[2], h[3]]);
-            if h[1] == PING && flags & ACK != 0 && length == opaque {
-                return;
-            }
-        }
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn frames_that_open_no_stream_do_not_grow_the_stream_table() {
-    let ca = TestCa::new();
-    let mut listener = listener_for(&ca).await;
-    let (mut tls, accepted) = raw_peer(&ca, &mut listener).await;
-    // Client stream IDs are odd. None of these frames makes a yamux stream.
-    let mut bytes = Vec::new();
-    for i in 0..20_000u32 {
-        let id = 2 * i + 101;
-        bytes.extend_from_slice(&yamux_header(DATA, SYN | RST, id, 0));
-        bytes.extend_from_slice(&yamux_header(WINDOW_UPDATE, SYN | RST, id, 0));
-        bytes.extend_from_slice(&yamux_header(PING, SYN, id, 0));
-    }
-    tls.write_all(&bytes).await.unwrap();
-    ping_sync(&mut tls, 7).await;
-    assert_eq!(accepted.stream_table_len(), 0, "no frame made an entry");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reset_with_a_fin_is_an_error_and_not_a_clean_end() {
-    let ca = TestCa::new();
-    let mut listener = listener_for(&ca).await;
-    let (mut tls, accepted) = raw_peer(&ca, &mut listener).await;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&yamux_header(DATA, SYN, 3, 1));
-    bytes.push(b'x');
-    bytes.extend_from_slice(&yamux_header(DATA, RST | FIN, 3, 0));
-    tls.write_all(&bytes).await.unwrap();
-    ping_sync(&mut tls, 8).await;
-    let mut stream = within("accept", accepted.accept()).await.expect("accept");
-    let (got, error) = within("read", read_until_error(&mut stream)).await;
-    assert_eq!(got, b"x");
-    assert!(error.is_some(), "a reset stream ends with an error");
-}
+// ---------------------------------------------------------------- a local drop and a cut connection
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_drop_of_the_connection_fails_a_held_stream() {
@@ -1090,4 +1025,369 @@ async fn a_fin_then_a_cut_tcp_connection_is_a_clean_end() {
     let (got, error) = within("read", read_until_error(&mut open_peer)).await;
     assert_eq!(got, b"open");
     assert!(error.is_some(), "a stream without a FIN fails");
+}
+
+// ---------------------------------------------------------------- streams that the listener opens
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listener_opens_many_streams_one_after_another() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    // More streams than the dialer keeps ready, one at a time.
+    for i in 0..20 {
+        round_trip(
+            &accepted,
+            &dialer,
+            format!("listener stream {i}").as_bytes(),
+        )
+        .await;
+    }
+    // More streams than the dialer keeps ready, all held at the same time.
+    let mut held = Vec::new();
+    for i in 0..20u32 {
+        let mut opened = within("open", accepted.open()).await.expect("open");
+        opened.write_all(&i.to_be_bytes()).await.unwrap();
+        opened.flush().await.unwrap();
+        let peer = within("accept", dialer.accept()).await.expect("accept");
+        held.push((opened, peer));
+    }
+    within("data in both directions", async {
+        for (i, (opened, peer)) in held.iter_mut().enumerate() {
+            assert_eq!(peer.read_u32().await.unwrap(), i as u32);
+            peer.write_all(&(i as u32 * 2).to_be_bytes()).await.unwrap();
+            peer.flush().await.unwrap();
+            assert_eq!(opened.read_u32().await.unwrap(), i as u32 * 2);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listener_opens_many_streams_at_the_same_time() {
+    const COUNT: u32 = 60;
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    let accepted = Arc::new(accepted);
+    let mut opens = Vec::new();
+    for i in 0..COUNT {
+        let accepted = accepted.clone();
+        opens.push(tokio::spawn(async move {
+            let mut stream = accepted.open().await.expect("open");
+            stream.write_all(&i.to_be_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), i + 1000);
+        }));
+    }
+    within("accept each stream", async {
+        let mut seen = std::collections::HashSet::new();
+        let mut echoes = Vec::new();
+        for _ in 0..COUNT {
+            let mut peer = dialer.accept().await.expect("accept");
+            echoes.push(tokio::spawn(async move {
+                let i = peer.read_u32().await.unwrap();
+                peer.write_all(&(i + 1000).to_be_bytes()).await.unwrap();
+                peer.flush().await.unwrap();
+                (i, peer)
+            }));
+        }
+        let mut peers = Vec::new();
+        for echo in echoes {
+            let (i, peer) = echo.await.unwrap();
+            assert!(seen.insert(i), "stream {i} arrives two times");
+            peers.push(peer);
+        }
+        for open in opens {
+            open.await.unwrap();
+        }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------- flow control
+
+/// The size of one write in the flow control tests.
+const CHUNK: usize = 16 * 1024;
+/// The receive window of one stream (design section 5.1).
+const STREAM_WINDOW: usize = 1024 * 1024;
+/// The receive window of one connection.
+const CONNECTION_WINDOW: usize = 224 * STREAM_WINDOW;
+
+/// Writes chunks on `stream` until a write fails. Adds the size of each finished write to `written`.
+fn spawn_writer(mut stream: MuxStream, written: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let chunk = vec![5u8; CHUNK];
+        while stream.write_all(&chunk).await.is_ok() {
+            written.fetch_add(CHUNK, Ordering::SeqCst);
+        }
+    })
+}
+
+/// Waits until the writers make no progress for 500 ms. Returns the bytes of each writer.
+async fn wait_until_still(counters: &[Arc<AtomicUsize>]) -> Vec<usize> {
+    within("the writers stop", async {
+        let mut last = Vec::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now: Vec<usize> = counters.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_bytes_of_one_stream_stop_at_the_stream_window() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    for (opener, acceptor) in [(&dialer, &accepted), (&accepted, &dialer)] {
+        let stream = within("open", opener.open()).await.expect("open");
+        let written = Arc::new(AtomicUsize::new(0));
+        let writer = spawn_writer(stream, written.clone());
+        // The peer holds the stream, but does not read it.
+        let mut peer = within("accept", acceptor.accept()).await.expect("accept");
+        let total = wait_until_still(std::slice::from_ref(&written)).await[0];
+        assert!(
+            (STREAM_WINDOW - CHUNK..=STREAM_WINDOW).contains(&total),
+            "the writer stops at the stream window, after {total} bytes"
+        );
+        // Bytes that the peer reads open the window again.
+        const READ: usize = 768 * 1024;
+        let mut got = vec![0u8; READ];
+        within("read", peer.read_exact(&mut got)).await.unwrap();
+        let after = wait_until_still(std::slice::from_ref(&written)).await[0];
+        assert!(after > total, "the writer goes on after the peer reads");
+        assert!(
+            after - READ <= STREAM_WINDOW,
+            "the unread bytes stay in the window: {} bytes",
+            after - READ
+        );
+        writer.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_bytes_of_one_connection_stop_at_the_connection_window() {
+    // The streams of one direction cannot fill the connection window, so the dialer
+    // writes on the streams of both directions: 300 streams of 1 MiB.
+    const OPENED: usize = 150;
+    const STREAMS: usize = 2 * OPENED;
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    let mut counters = Vec::new();
+    let mut writers = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..OPENED {
+        // A stream that the dialer opens.
+        let stream = within("open", dialer.open()).await.expect("open");
+        let written = Arc::new(AtomicUsize::new(0));
+        writers.push(spawn_writer(stream, written.clone()));
+        counters.push(written);
+        // The listener side holds each stream, but does not read it.
+        peers.push(within("accept", accepted.accept()).await.expect("accept"));
+        // A stream that the listener side opens.
+        peers.push(within("open", accepted.open()).await.expect("open"));
+        let stream = within("accept", dialer.accept()).await.expect("accept");
+        let written = Arc::new(AtomicUsize::new(0));
+        writers.push(spawn_writer(stream, written.clone()));
+        counters.push(written);
+    }
+    let each = wait_until_still(&counters).await;
+    let total: usize = each.iter().sum();
+    assert!(
+        (CONNECTION_WINDOW - STREAMS * CHUNK..=CONNECTION_WINDOW).contains(&total),
+        "the writers stop at the connection window, after {total} bytes"
+    );
+    for bytes in each {
+        assert!(bytes <= STREAM_WINDOW, "one stream took {bytes} bytes");
+    }
+    for writer in writers {
+        writer.abort();
+    }
+}
+
+/// `opener` opens 223 streams and writes on each without stop. `acceptor` holds them, but
+/// does not read them. Then a new stream that `opener` opens still makes a round trip.
+async fn slow_streams_do_not_stop_a_new_stream(opener: &TcpConnection, acceptor: &TcpConnection) {
+    // Each stream that one side can open, except one, is full and not read.
+    const SLOW: usize = 223;
+    let mut counters = Vec::new();
+    let mut writers = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..SLOW {
+        let stream = within("open", opener.open()).await.expect("open");
+        let written = Arc::new(AtomicUsize::new(0));
+        writers.push(spawn_writer(stream, written.clone()));
+        counters.push(written);
+        peers.push(within("accept", acceptor.accept()).await.expect("accept"));
+    }
+    let each = wait_until_still(&counters).await;
+    for bytes in each {
+        assert!(
+            bytes >= STREAM_WINDOW - CHUNK,
+            "each slow stream fills its window, but one took only {bytes} bytes"
+        );
+    }
+    // A new session still moves bytes in both directions.
+    round_trip(opener, acceptor, b"a new session").await;
+    for writer in writers {
+        writer.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_whose_reader_is_slow_do_not_stop_a_new_stream() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    // The listener side receives.
+    slow_streams_do_not_stop_a_new_stream(&dialer, &accepted).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_whose_reader_is_slow_do_not_stop_a_new_stream_to_the_dialer() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    // The dialer receives.
+    slow_streams_do_not_stop_a_new_stream(&accepted, &dialer).await;
+}
+
+// ---------------------------------------------------------------- a dropped stream
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_stream_without_a_shutdown_is_an_error_at_the_peer() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    for (opener, acceptor) in [(&dialer, &accepted), (&accepted, &dialer)] {
+        let mut stream = within("open", opener.open()).await.expect("open");
+        stream.write_all(b"abc").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut peer = within("accept", acceptor.accept()).await.expect("accept");
+        let mut got = [0u8; 3];
+        within("read", peer.read_exact(&mut got)).await.unwrap();
+        // Bytes that the peer receives but does not read before the reset.
+        stream.write_all(b"unread").await.unwrap();
+        stream.flush().await.unwrap();
+        round_trip(opener, acceptor, b"sync").await;
+        // No shutdown: the stream is cut.
+        drop(stream);
+        // This round trip comes after the reset, so the peer has the reset.
+        round_trip(opener, acceptor, b"after the reset").await;
+        let (rest, error) = within("read", read_until_error(&mut peer)).await;
+        assert_eq!(rest, b"unread", "the buffered bytes come first");
+        assert!(
+            error.is_some(),
+            "a cut stream ends with an error, not a clean end"
+        );
+        within("a write fails", async {
+            while peer.write_all(&[0u8; 1024]).await.is_ok() {}
+        })
+        .await;
+        // The connection still works.
+        round_trip(opener, acceptor, b"after the cut").await;
+    }
+}
+
+// ---------------------------------------------------------------- a local drop
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_drop_gives_the_unread_bytes_and_then_an_error() {
+    for dialer_drops in [true, false] {
+        let (transport, mut listener) = tcp_pair().await;
+        let (dialer, accepted) = connect(&transport, &mut listener).await;
+        let (dropper, peer) = if dialer_drops {
+            (dialer, accepted)
+        } else {
+            (accepted, dialer)
+        };
+        let mut held = within("open", dropper.open()).await.expect("open");
+        held.write_all(b"x").await.unwrap();
+        held.flush().await.unwrap();
+        let mut far = within("accept", peer.accept()).await.expect("accept");
+        far.write_all(b"unread bytes").await.unwrap();
+        far.flush().await.unwrap();
+        // The round trip comes after the bytes, so the dropping side has them.
+        round_trip(&peer, &dropper, b"sync").await;
+        drop(dropper);
+        let (got, error) = within("read", read_until_error(&mut held)).await;
+        assert_eq!(got, b"unread bytes", "the buffered bytes come first");
+        assert!(error.is_some(), "then the read fails, with no clean end");
+        drop(far);
+    }
+}
+
+// ---------------------------------------------------------------- limits of the other direction
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_open_above_the_limit_fails_alone() {
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    let mut opened = Vec::new();
+    let mut held = Vec::new();
+    within("open until the limit", async {
+        for _ in 0..224 {
+            opened.push(accepted.open().await.expect("open"));
+            held.push(dialer.accept().await.expect("accept"));
+        }
+    })
+    .await;
+    assert_eq!(opened.len(), 224);
+    assert!(
+        within("open", accepted.open()).await.is_err(),
+        "an open above the limit fails"
+    );
+    // The connection and the old streams still work.
+    round_trip(&dialer, &accepted, b"the other direction").await;
+    opened[0].write_all(b"old").await.unwrap();
+    opened[0].flush().await.unwrap();
+    let mut old = [0u8; 3];
+    within("read", held[0].read_exact(&mut old)).await.unwrap();
+    assert_eq!(&old, b"old");
+
+    // The listener side drops one stream, but the dialer still holds its side.
+    // A new open then works on the listener side, and the dialer refuses the 225th inbound stream.
+    opened.pop();
+    let mut refused = within("open again", accepted.open())
+        .await
+        .expect("an open works after a stream closes");
+    let _ = refused.write_all(b"refused").await;
+    let (_, error) = within("read", read_until_error(&mut refused)).await;
+    assert!(error.is_some(), "the dialer refuses a 225th inbound stream");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), dialer.accept())
+            .await
+            .is_err(),
+        "the dialer does not take a 225th inbound stream"
+    );
+    // When both sides drop a stream, the listener side can open to the dialer again.
+    drop(refused);
+    held.pop();
+    round_trip(&accepted, &dialer, b"after the drain").await;
+}
+
+// ---------------------------------------------------------------- a shut down stream dropped alone
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_before_a_shutdown_and_a_drop_of_the_stream_arrive() {
+    // The write must finish before the peer reads, so the bytes fill one stream window.
+    const TOTAL: usize = STREAM_WINDOW;
+    let (transport, mut listener) = tcp_pair().await;
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    for (opener, acceptor) in [(&dialer, &accepted), (&accepted, &dialer)] {
+        for i in 0..10u8 {
+            let data: Vec<u8> = (0..TOTAL).map(|j| (j % 251) as u8 ^ i).collect();
+            let mut stream = within("open", opener.open()).await.expect("open");
+            within("write", stream.write_all(&data)).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+            // Only the stream is dropped. Many of its bytes still wait in the transport.
+            drop(stream);
+            let mut peer = within("accept", acceptor.accept()).await.expect("accept");
+            let (got, error) = within("read", read_until_error(&mut peer)).await;
+            assert!(error.is_none(), "a clean end: {error:?}");
+            assert_eq!(got.len(), TOTAL);
+            assert!(got == data, "the bytes arrive unchanged");
+        }
+    }
 }
