@@ -297,6 +297,47 @@ async fn max_sessions_is_shared_by_all_connections(pg: Pg) {
     second.query_one("SELECT 1::int4", &[]).await.unwrap();
 }
 
+/// The limit of 32 counts only streams that are not sessions yet (section 8.4).
+/// The server permits 100 connections, and the other cases use fewer than 30.
+async fn more_than_32_sessions_can_be_logged_in_at_the_same_time(pg: Pg) {
+    const SESSIONS: usize = 34;
+    let token = Token::generate();
+    let mut config = agent_config(&token, pg, "scram_user", "scram_pw");
+    config.rules.max_sessions = SESSIONS;
+    let (_agent, relay, _listener) = start(config).await;
+    let mut sessions = Vec::new();
+    for _ in 0..SESSIONS {
+        let client = relay.connect_pg(&engine_config("app")).await.unwrap();
+        client.query_one("SELECT 1::int4", &[]).await.unwrap();
+        sessions.push(client);
+    }
+    // One more is above `max_sessions`.
+    let error = relay.connect_pg(&engine_config("app")).await.unwrap_err();
+    assert_eq!(sqlstate(&error), "53300");
+}
+
+/// A full agent still checks the database and replication first (section 8.3, steps 1 to 3).
+async fn a_full_agent_still_refuses_a_bad_database_and_replication_first(pg: Pg) {
+    let token = Token::generate();
+    let mut config = agent_config(&token, pg, "scram_user", "scram_pw");
+    config.rules.max_sessions = 1;
+    let (_agent, relay, _listener) = start(config).await;
+    let session = relay.connect_pg(&engine_config("app")).await.unwrap();
+    for (params, code) in [
+        (vec![("user", "u"), ("database", "secret")], "3D000"),
+        (
+            vec![("user", "u"), ("database", "app"), ("replication", "true")],
+            "0A000",
+        ),
+        (vec![("user", "u"), ("database", "app")], "53300"),
+    ] {
+        let mut stream = relay.open_secure().await;
+        send(&mut stream, &startup_message(&params)).await;
+        assert_eq!(read_error_code(&mut stream).await, code);
+    }
+    session.query_one("SELECT 1::int4", &[]).await.unwrap();
+}
+
 async fn a_cancel_ends_a_running_query_with_57014(pg: Pg) {
     let token = Token::generate();
     let (_agent, relay, _listener) =
@@ -437,6 +478,14 @@ async fn run_all(version: &str) {
         ("a_cancel_ends_a_running_query_with_57014", |pg| {
             Box::pin(a_cancel_ends_a_running_query_with_57014(pg))
         }),
+        (
+            "more_than_32_sessions_can_be_logged_in_at_the_same_time",
+            |pg| Box::pin(more_than_32_sessions_can_be_logged_in_at_the_same_time(pg)),
+        ),
+        (
+            "a_full_agent_still_refuses_a_bad_database_and_replication_first",
+            |pg| Box::pin(a_full_agent_still_refuses_a_bad_database_and_replication_first(pg)),
+        ),
     ];
     let handles: Vec<_> = cases
         .into_iter()

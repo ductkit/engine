@@ -116,10 +116,36 @@ impl TomlError {
             Some((line, column))
         });
         TomlError {
-            message: error.message().trim_end().to_string(),
+            message: without_value(error.message().trim_end()),
             place,
         }
     }
+}
+
+/// Removes the value from a `serde` message about a value of the wrong type or a value
+/// that is not permitted. An operator can write a secret into the wrong field, so the
+/// error must not show the value. It keeps the kind of the value and what was expected:
+/// `invalid type: string "x", expected u16` becomes `invalid type: string, expected u16`.
+fn without_value(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: ", "unknown variant "] {
+        let Some(rest) = message.strip_prefix(prefix) else {
+            continue;
+        };
+        // The value can hold ", expected" too, so split at the last one.
+        let (found, expected) = match rest.rfind(", expected") {
+            Some(i) => rest.split_at(i),
+            None => (rest, ""),
+        };
+        // The kind is the text before the value, for example `string` or `integer`.
+        let kind = found.split(['"', '`']).next().unwrap_or_default().trim();
+        let prefix = prefix.trim_end_matches([':', ' ']);
+        return if kind.is_empty() {
+            format!("{prefix}{expected}")
+        } else {
+            format!("{prefix}: {kind}{expected}")
+        };
+    }
+    message.to_string()
 }
 
 impl fmt::Display for TomlError {

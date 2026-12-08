@@ -289,3 +289,43 @@ fn a_toml_error_does_not_show_the_line_of_the_file() {
         assert!(texts.contains("column"), "{texts}");
     }
 }
+
+#[test]
+fn a_value_of_the_wrong_type_is_not_in_the_error() {
+    let token = Token::generate().to_string();
+    let vars = [
+        ("DUCTKIT_AGENT_TOKEN", token.as_str()),
+        ("DUCTKIT_PG_PASSWORD", "pw"),
+    ];
+    let secrets = env(&vars);
+    // An operator writes a secret into a field of a different type.
+    for (from, to, secret) in [
+        ("port = 6543", "port = \"hunter2-secret\"", "hunter2-secret"),
+        (
+            "password_env = \"DUCTKIT_PG_PASSWORD\"",
+            "password_env = 918273645",
+            "918273645",
+        ),
+        ("connections = 3", "connections = 99.125", "99.125"),
+        // The value holds the text that follows the value in the message.
+        (
+            "port = 6543",
+            "port = \"pw, expected hunter4-secret\"",
+            "hunter4-secret",
+        ),
+        (
+            "sslmode = \"verify-full\"",
+            "sslmode = \"hunter3-secret\"",
+            "hunter3-secret",
+        ),
+    ] {
+        let text = FULL.replacen(from, to, 1);
+        let error = AgentConfig::from_toml(&text, &secrets).unwrap_err();
+        assert!(matches!(error, ConfigError::Toml(_)), "{error:?}");
+        let texts = texts(&error);
+        assert!(!texts.contains(secret), "{texts}");
+        // The error still tells the place and what is wrong.
+        assert!(texts.contains("line"), "{texts}");
+        assert!(texts.contains("expected"), "{texts}");
+    }
+}

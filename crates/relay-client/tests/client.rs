@@ -591,3 +591,73 @@ async fn the_sessions_of_a_dropped_client_end() {
     assert_ends(&mut agent_end).await;
     assert_ends(&mut engine_end).await;
 }
+
+/// Two relay instances with one token store, and one client for each instance, as a
+/// host's own `Relay` keeps them (section 6.8).
+#[tokio::test(start_paused = true)]
+async fn each_client_of_two_instances_lists_and_opens_only_the_agents_of_its_instance() {
+    let token = Token::generate();
+    let tokens = Tokens::with("p", &token);
+    let first = RelayServer::new(tokens.clone());
+    let second = RelayServer::new(tokens);
+    let (to_first, serving_first) = serve(&first);
+    let (to_second, _serving_second) = serve(&second);
+    let a = RawAgent::connect(&to_first, &token).await;
+    let c = RawAgent::connect(&to_second, &token).await;
+    let client_first = client(to_first, &token);
+    let client_second = client(to_second, &token);
+    wait_agents(&client_first, &[&a.id]).await;
+    wait_agents(&client_second, &[&c.id]).await;
+    open_and_round_trip(&client_first, &a).await;
+    open_and_round_trip(&client_second, &c).await;
+    // An agent of the other instance is not connected through this client.
+    let result = timeout(WAIT, client_first.open(&c.id)).await.unwrap();
+    assert!(matches!(result, Err(RelayError::NotConnected(id)) if id == c.id));
+
+    // The first instance stops. Its client lists no agents, and the other client continues.
+    drop(serving_first);
+    wait_agents(&client_first, &[]).await;
+    let result = timeout(WAIT, client_first.open(&a.id)).await.unwrap();
+    assert!(matches!(result, Err(RelayError::NotConnected(_))));
+    open_and_round_trip(&client_second, &c).await;
+}
+
+/// The task of the client can update the list on another thread at the time of the drop.
+/// The list of a dropped client must stay empty also then. The race is short, so the
+/// test drops many clients while their relay sends lists without a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_list_of_a_client_dropped_during_an_update_stays_empty() {
+    const ROUNDS: usize = 300;
+    let token = Token::generate();
+    let agent = AgentId::generate();
+    let mut stale = 0;
+    for _ in 0..ROUNDS {
+        let (transport, mut listener) = memory::pair();
+        let client = client(transport, &token);
+        let (_conn, mut control) = welcome_engine(&mut listener, &token).await;
+        let agents = vec![agent.clone()];
+        let sender = tokio::spawn(async move {
+            loop {
+                let frame = Frame::Agents {
+                    agents: agents.clone(),
+                };
+                if frame::write_frame(&mut control, &frame.encode())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let mut list = client.agents().await;
+        wait_list(&mut list, |list| !list.is_empty()).await;
+        drop(client);
+        // A late update comes at once, if it comes.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if !list.borrow().is_empty() {
+            stale += 1;
+        }
+        sender.abort();
+    }
+    assert_eq!(stale, 0, "{stale} of {ROUNDS} dropped clients kept a list");
+}
