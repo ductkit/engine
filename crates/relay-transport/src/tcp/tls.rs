@@ -1,0 +1,79 @@
+//! The TLS configuration of the TCP transport: TLS 1.3 only, with the ALPN
+//! protocol of the relay.
+
+use std::io;
+use std::sync::Arc;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+
+use super::ALPN;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Reads each certificate in a PEM text.
+fn certificates(pem: &[u8], what: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    let certificates = rustls_pemfile::certs(&mut &pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| invalid(format!("the {what} is not valid PEM: {error}")))?;
+    if certificates.is_empty() {
+        return Err(invalid(format!("the {what} holds no certificate")));
+    }
+    Ok(certificates)
+}
+
+/// Makes the client config. With no root certificate, it trusts the public web roots.
+pub(crate) fn client_config(root_certificate_pem: Option<&[u8]>) -> io::Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    match root_certificate_pem {
+        Some(pem) => {
+            for certificate in certificates(pem, "root certificate")? {
+                roots
+                    .add(certificate)
+                    .map_err(|error| invalid(format!("a bad root certificate: {error}")))?;
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| invalid(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(config)
+}
+
+/// Makes the server config from a certificate chain and a private key, in PEM.
+pub(crate) fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> io::Result<ServerConfig> {
+    let chain = certificates(chain_pem, "certificate chain")?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|error| invalid(format!("the private key is not valid PEM: {error}")))?
+        .ok_or_else(|| invalid("the private key PEM holds no private key"))?;
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| invalid(error.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|error| invalid(format!("a bad certificate or key: {error}")))?;
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(config)
+}
+
+/// Fails unless the handshake agreed on the ALPN protocol of the relay.
+pub(crate) fn check_alpn(protocol: Option<&[u8]>) -> io::Result<()> {
+    if protocol == Some(ALPN) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the other side does not speak the ALPN protocol ductkit-relay/1",
+        ))
+    }
+}

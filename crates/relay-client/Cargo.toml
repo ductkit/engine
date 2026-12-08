@@ -1,0 +1,25 @@
+[package]
+name = "ductkit-relay-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ductkit-engine.workspace = true
+ductkit-relay.workspace = true
+ductkit-relay-proto.workspace = true
+getrandom.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+ductkit-agent.workspace = true
+ductkit-relay-transport.workspace = true
+futures.workspace = true
+rcgen.workspace = true
+testcontainers.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time", "macros", "test-util"] }
+tokio-postgres.workspace = true

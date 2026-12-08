@@ -6,9 +6,22 @@ Guidance for Claude Code when working in this repository.
 
 `ductkit/engine` — a Rust (edition 2024) Cargo workspace. All crates live under `crates/` and are picked up automatically by the `crates/*` member glob.
 
-The workspace has five crates. The first is the sync engine. The other four are the Stripe mock, which is being rebuilt (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4).
+The workspace has ten crates: the sync engine, the five relay crates (design: `docs/2026-12-07-relay-design.md`), and the four crates of the Stripe mock, which is being rebuilt (design: `docs/2026-12-06-stripe-mock-v2-design.md`, section 4).
 
-- `crates/engine` (package `ductkit-engine`) — the sync engine. It is scaffolding only. It has three traits that the host implements: `ConfigProvider` and `SecretStore` give `watch` channels of the current `Config` and `Secrets`, and `Observer` receives each `Event` (for logging, the audit trail and billing). `Engine::new` takes the three implementations, and `Engine::start` runs until its `CancellationToken` is cancelled.
+- `crates/engine` (package `ductkit-engine`) — the sync engine. It is scaffolding only. It has four traits that the host implements: `ConfigProvider` and `SecretStore` give `watch` channels of the current `Config` and `Secrets`, `Observer` receives each `Event` (for logging, the audit trail and billing), and `Relay` gives the agents that reach the customer's Postgres. `RelayExt` (automatic for each `Relay`) does the secure channel and the Postgres login; `Engine::connect_database` calls it and sends the relay events. `Engine::new` takes the four implementations, and `Engine::start` runs until its `CancellationToken` is cancelled.
+
+The relay crates:
+
+- `crates/relay-proto` (package `ductkit-relay-proto`) — `AgentId`, the transport traits (`Connection`, `Transport`, `Listener`), the in-memory transport (`memory`), the frames, the token and its keys, and the secure channel (`SecureStream`, Noise `NNpsk0`).
+- `crates/relay-transport` (package `ductkit-relay-transport`) — the TCP transport (TLS 1.3, yamux, keep-alive on a hidden stream, HTTP proxy), behind the default feature `tcp`. WebSocket and QUIC are not written yet.
+- `crates/relay` (package `ductkit-relay`) — the relay server (`RelayServer`, `TokenStore`, `AgentEvents`, `StaticTokens`) and the thin binary `ductkit-relay <config.toml>`. It does not depend on `ductkit-engine`.
+- `crates/relay-client` (package `ductkit-relay-client`) — the `Relay` implementations: `LocalRelay`, `RelayClient`, `MultiRelayClient`. Its tests hold the end-to-end test and the benchmark (`tests/benchmark.rs`, ignored by default).
+- `crates/agent` (package `ductkit-agent`) — the agent (`Agent::new(config, transport)`, `start`), its config, the Postgres login, the rules and cancel, and the thin binary `ductkit-agent <config.toml>`.
+
+The Postgres tests of the agent and the relay client need Docker (`testcontainers`, images `postgres:14` and `postgres:18`).
+
+The Stripe mock crates:
+
 - `crates/stripe-schema` (package `ductkit-stripe-schema`) — the Stripe API versions, their vendored OpenAPI specs (`openapi/`), and the Rust types generated from them (`src/generated/`, shapes shared between versions).
 - `crates/stripe-codegen` (package `ductkit-stripe-codegen`) — generates `stripe-schema`'s `src/generated/` from the specs.
 - `crates/stripe-world` (package `ductkit-stripe-world`) — the simulated Stripe world: the truth log of every object's states, the internal types with their per-version renderers, the type registry, the flows (each a declared sequence of steps and events), scheduled tasks, the random generator and its history, world time, named random streams and IDs, and the behaviour claims behind the assumption report.
@@ -24,7 +37,7 @@ Packages are prefixed `ductkit-` (a bare `core` would clash with Rust's built-in
 
 ## Design docs
 
-Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests. The relay's design (the engine's `Relay` and `RelayExt` traits, the transport traits, the relay, the token and the secure channel, the agent) is `docs/2026-12-07-relay-design.md`; it is a draft.
+Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests. The relay's design (the engine's `Relay` and `RelayExt` traits, the transport traits, the relay, the token and the secure channel, the agent) is `docs/2026-12-07-relay-design.md`; read it before working on a relay crate.
 
 ## Commands
 
@@ -51,6 +64,12 @@ The start-up timing test (30 days of busy history in under 10 s) is ignored by d
 
 ```sh
 cargo test -p ductkit-stripe-mock --release --test perf -- --ignored
+```
+
+The relay benchmark (design section 11: one large `COPY` through the in-memory and TCP transports, compared with a direct connection) is ignored by default, needs Docker, and prints a table:
+
+```sh
+cargo test -p ductkit-relay-client --release --test benchmark -- --ignored --nocapture
 ```
 
 Run `cargo fmt --all` and `cargo clippy` before committing; keep clippy warning-free.

@@ -14,6 +14,29 @@ ductkit-stripe-codegen = { path = "crates/stripe-codegen" }
 ductkit-stripe-world = { path = "crates/stripe-world" }
 ductkit-stripe-mock = { path = "crates/stripe-mock" }
 ductkit-engine = { path = "crates/engine" }
+ductkit-relay-proto = { path = "crates/relay-proto" }
+ductkit-relay-transport = { path = "crates/relay-transport" }
+ductkit-relay = { path = "crates/relay" }
+ductkit-relay-client = { path = "crates/relay-client" }
+ductkit-agent = { path = "crates/agent" }
+bytes = "1.12.2"
+futures = "0.3.34"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+postgres-protocol = "0.6.13"
+rand = "0.10.4"
+rcgen = "0.14.12"
+rustls = "0.23.48"
+rustls-pemfile = "2.2.0"
+snow = "0.10.3"
+subtle = "2.6.1"
+testcontainers = "0.28.0"
+tokio-postgres = "0.7.19"
+tokio-rustls = "0.26.6"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+webpki-roots = "1.0.12"
+yamux = "0.14.1"
 async-trait = "0.1.92"
 axum = "0.8.9"
 chrono = { version = "0.4.45", features = ["serde"] }
