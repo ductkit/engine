@@ -4,6 +4,8 @@ Date: 2026-12-07. Status: draft 2, not yet approved. Draft 2 replaces draft 1 fu
 
 The relay lets the engine use a customer's Postgres database. The customer does not give us the database credentials, and does not open a firewall port. The customer runs one or more agents in their own network. Each agent makes an outbound connection to a relay. The engine opens streams through the relay to an agent, and the agent connects each stream to Postgres.
 
+A customer can also trust us with the database credentials. Then the customer runs no agent and no relay. The engine runs a private relay and an agent in its own process, and that agent connects to the database. There is no network between the engine and the agent. This is the direct access mode (section 6.5).
+
 Every decision here is marked as one of:
 
 - **[D]** decided by Violet in the design conversation;
@@ -22,7 +24,7 @@ The relay removes both problems. The agent is the only component that reaches th
 
 ## 2. Requirements
 
-1. The agent does the Postgres authentication. The credentials stay in the customer network. **[D]**
+1. The agent does the Postgres authentication. The credentials stay in the customer network. **[D]** The direct access mode (section 6.5) is the exception: there, the customer gives us the credentials.
 2. More than one agent can be connected to a relay at the same time. **[D]**
 3. The relay is very simple. It shows which agents are connected, and it moves bytes to and from them. **[D]**
 4. The transport can change: in-memory, WebSocket, TCP or QUIC. **[D]**
@@ -320,7 +322,7 @@ pub trait AgentEvents: Send + Sync + 'static {
 
 The trait is optional. A relay without it keeps its agents only in memory.
 
-### 6.5 The two forms of the relay
+### 6.5 The forms of the relay
 
 **Local relay.** The relay runs in the engine process. The host makes it, gives it a `Listener`, and gives the engine a handle. The host makes the handle from one project and the channel key of that project. The handle implements `Relay` directly.
 
@@ -332,6 +334,16 @@ The trait is optional. A relay without it keeps its agents only in memory.
 4. If the connection is lost, the relay client connects again.
 
 The relay client (`RelayClient`) uses one token for its life. It has the methods `agents`, `open` and `channel_key` itself, and it also implements `Relay`. A host that can change the token implements `Relay` itself, and keeps the token in its own store, not in the engine's `Secrets` (section 4). When the token or the settings change, it drops the old client and makes a new one. The old client closes its connection when it is dropped, and its list of agents becomes empty. The sessions that were open through the old client then fail, and the engine runs that work again (section 10). **[C]**
+
+**Direct access.** Some customers trust us with the database credentials, and the engine can reach the database. Then the customer runs no agent and no relay. **[D]** The host turns on the feature `direct-access` of `ductkit-relay-client` and calls `LocalRelay::in_memory(settings)`. It starts a private relay server and one agent in the engine process, on the in-memory transport. The only network connection is the one from the agent to Postgres. The engine code does not change: it uses the same `Relay`, the same `RelayExt`, the same secure channel and the same rules of the agent. **[C]**
+
+- `settings` is a `watch::Receiver<(PostgresConfig, Rules)>`. `PostgresConfig` and `Rules` are the types of `ductkit-agent` (section 8.2), so the host also depends on `ductkit-agent`. The host keeps the credentials in its own store and sends them on the watch channel. The engine's Postgres config still gives only the database name and the optional parameters (decision 41).
+- `in_memory` makes its own token and the project `local`. The host does not see them.
+- The agent has one connection to the relay. The in-memory transport does not cross a network, so more connections are not necessary (section 11).
+- `in_memory` returns when the agent is in the list of agents.
+- Each new value on the watch channel stops the agent and starts a new one with the new value. The new agent has a new agent ID. The sessions of the old agent fail, and the engine runs that work again (section 10). The pool opens new sessions through the new agent.
+- If the host drops the sender of the watch channel, the agent keeps running with the last value.
+- When the host drops the `LocalRelay`, the relay server and the agent stop. Their Postgres connections close.
 
 The relay joins an engine to the agents of the same project. There is no other binding. **[C]**
 
@@ -783,12 +795,12 @@ The relay and the agent write their own logs. The agent logs each session with t
 | `crates/relay-proto`     | `ductkit-relay-proto`      | The transport traits, the in-memory transport, the frames, the token, the secure channel. |
 | `crates/relay-transport` | `ductkit-relay-transport`  | The TCP, WebSocket and QUIC transports, each behind a feature.                        |
 | `crates/relay`           | `ductkit-relay`            | The relay: the server, the registry, `TokenStore`, `AgentEvents`. A thin binary for a relay with a config file. |
-| `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle and `RelayClient`.                 |
+| `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle, its direct access mode, and `RelayClient`. |
 | `crates/agent`           | `ductkit-agent`            | The agent: config, the Postgres login, the rules, cancel. A thin binary.              |
 
 `ductkit-engine` gets the `Relay` trait, the `RelayExt` trait (section 9) and the session pool (section 9.1). It depends on `ductkit-relay-proto` for the secure channel, on `tokio-postgres`, on `deadpool` for the pool, and on `futures-util` for the staggered start of `connect`.
 
-`ductkit-relay` does not depend on `ductkit-engine`, so a relay service has no engine code and no Postgres code. For this, `AgentId` and `Duplex` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again. Only `ductkit-relay-client` depends on both `ductkit-relay` and `ductkit-engine`.
+`ductkit-relay` does not depend on `ductkit-engine`, so a relay service has no engine code and no Postgres code. For this, `AgentId` and `Duplex` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again. Only `ductkit-relay-client` depends on both `ductkit-relay` and `ductkit-engine`. For the direct access mode, it also depends on `ductkit-agent`, behind its feature `direct-access`. The feature is off by default. With it, a host also builds the agent and its TLS code for Postgres. **[C]**
 
 A relay service with a database is a host binary. It uses `ductkit-relay` as a library, with its own `TokenStore` and `AgentEvents`. The agent uses the `postgres-protocol` crate for the Postgres messages and for SCRAM.
 
@@ -814,6 +826,9 @@ pub struct StaticTokens { /* … */ }
 pub struct LocalRelay { /* … */ }
 impl LocalRelay {
     pub fn new(server: &RelayServer, project: ProjectId, key: ChannelKey) -> Self;
+    /// The direct access mode: a private relay server and one agent in this process.
+    /// It needs the feature `direct-access`.
+    pub async fn in_memory(settings: watch::Receiver<(PostgresConfig, Rules)>) -> Self;
 }
 /// A client of one relay service instance, for one token. It also implements `Relay`.
 pub struct RelayClient<T: Transport> { /* … */ }
@@ -861,6 +876,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 10. **Pool stress test** (`pool_stress.rs`), on four threads with fake agents: 12 consumers on a pool of 4 sessions, while a task changes the config, closes streams, removes and adds agents and replaces the agent list. No `get` and no query hangs, the size stays at `max_size` or less, each `get` and each query works after the faults, the warm sessions open again with no consumer, and each opened event has its closed event. During the faults a query can fail, but no `get` fails.
 11. **Pool test over TCP** (`pool_tcp.rs` in `ductkit-relay-client`): a pool on `RelayClient` with a real relay server on the TCP transport, a real agent and Postgres. The relay server stops and a new one starts on the same address. The session in use fails, and the next `get` gives a session that works. After a second restart with no consumer, the pool has its warm session again.
 12. **Pool test with nonsense credentials** (`pool_credentials.rs` in `ductkit-relay-client`): the Postgres config of the pool has a host that does not exist, a wrong port, a user that Postgres does not have and a wrong password. Through a real agent and Postgres, the pool gives a session that reads a table, and the session has the user of the agent. A config with only a database name works also. A database that is not in the rules of the agent gives `3D000`.
+13. **Direct access tests** (`in_memory.rs` in `ductkit-relay-client`): `in_memory` returns with one agent in the list. A new value on the watch channel gives a new agent, and the new rules apply to the next login. After the host drops the sender, with and without a new value first, the agent keeps running with the last value. The drop of the relay stops the agent task. With a real Postgres: a session works with the user of the settings, a new password closes the open session and gives `28P01` to the next login, a pool from `make_pool` gives a session with the new user after new credentials, and the drop of the relay closes the Postgres connections.
 
 ## 14. Open questions
 
@@ -911,6 +927,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 40. The reset of call 36 is accepted in place of a literal `DISCARD ALL`.
 41. The engine gets its Postgres settings later. It needs only the database name and optional parameters, because the agent has the host, the user and the password.
 42. The agent stops a login when the engine closes the stream.
+43. The direct access mode: when a customer gives us the database credentials, the customer runs no agent and no relay, and there is no network between the engine and the agent (section 6.5).
 
 **Calls made while writing [C]**
 
@@ -954,3 +971,4 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 38. `get` waits for an agent for `agent_wait` (default 10 seconds) when no agent is connected. The waits of one call have that time together.
 39. The defaults of the pool: `max_size` 8, `warm` 0. The task for the warm sessions tries again after 250 ms, up to 30 seconds.
 40. `connect_attempts` has the default 3, and 100 ms between the attempts. `get` tries again only after an error that a fault can cause, not after an answer with an SQLSTATE. `get` sees the time limit of an agent by the time of the attempt: 10 seconds or more.
+41. The direct access mode uses `LocalRelay::in_memory`: a private relay server and one agent in the engine process, on the in-memory transport, so the engine code does not change. The settings come on a watch channel. Each new value starts a new agent and fails the open sessions. A closed sender keeps the last value. The drop of the relay stops the server and the agent (section 6.5). The mode is behind the feature `direct-access` of `ductkit-relay-client`, which is off by default, so a host without it does not build the agent.

@@ -5,8 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# `LocalRelay::in_memory`, the direct access mode (design section 6.5). It adds the agent and
+# its dependencies. This crate's tests turn it on through a dev-dependency on the crate.
+direct-access = ["dep:ductkit-agent"]
+
 [dependencies]
 async-trait.workspace = true
+ductkit-agent = { workspace = true, optional = true }
 ductkit-engine.workspace = true
 ductkit-relay.workspace = true
 ductkit-relay-proto.workspace = true
@@ -17,6 +23,7 @@ tracing.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 ductkit-agent.workspace = true
+ductkit-relay-client = { workspace = true, features = ["direct-access"] }
 ductkit-relay-transport.workspace = true
 futures.workspace = true
 rcgen.workspace = true

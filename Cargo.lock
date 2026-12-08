@@ -804,6 +804,7 @@ dependencies = [
  "ductkit-agent",
  "ductkit-engine",
  "ductkit-relay",
+ "ductkit-relay-client",
  "ductkit-relay-proto",
  "ductkit-relay-transport",
  "futures",
