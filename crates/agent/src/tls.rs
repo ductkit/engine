@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ductkit_relay_proto::Duplex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -12,6 +13,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::{PostgresConfig, SslMode};
@@ -88,8 +90,30 @@ fn root_store(config: &PostgresConfig) -> Result<RootCertStore, String> {
     Ok(roots)
 }
 
+/// The time limit to connect to Postgres: the TCP connection, the `SSLRequest` and the TLS
+/// handshake. It is less than the 10 seconds that the engine gives each agent. So the
+/// engine gets the error of the agent, and not a timeout of its own.
+const CONNECT_TIME: Duration = Duration::from_secs(5);
+
 /// Opens a connection to Postgres with the configured `sslmode`.
+///
+/// It fails with the kind `TimedOut` if Postgres does not answer in 5 seconds.
 pub(crate) async fn connect(
+    config: &PostgresConfig,
+    tls: &TlsConfigs,
+) -> io::Result<Box<dyn Duplex>> {
+    timeout(CONNECT_TIME, connect_with_no_limit(config, tls))
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Postgres does not answer in 5 seconds",
+            ))
+        })
+}
+
+/// Does the work of [`connect`], with no time limit.
+async fn connect_with_no_limit(
     config: &PostgresConfig,
     tls: &TlsConfigs,
 ) -> io::Result<Box<dyn Duplex>> {

@@ -303,6 +303,30 @@ async fn only_wrong_keys_give_a_channel_error() {
     }
 }
 
+/// The engine cannot tell a wrong key from an agent that closes the stream for a different
+/// reason. So the message names each possible cause.
+#[tokio::test]
+async fn the_channel_error_names_each_cause_of_a_closed_stream() {
+    let relay = FakeRelay::new(key(1));
+    relay.add_agent(key(2), serve(1));
+
+    let error = expect_err(within(relay.connect(&pg_config())).await);
+    let ConnectError::Channel(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.starts_with(
+            "the stream closed during the handshake: \
+             a wrong key, or an agent that stops or is busy"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("(the handshake failed for 1 of 1 agents)"),
+        "{message}"
+    );
+}
+
 /// A wrong key is a fault of the config. A stopped, silent or closing agent must not hide it.
 #[tokio::test(start_paused = true)]
 async fn a_wrong_key_is_not_hidden_by_an_agent_that_fails_in_a_different_way() {
@@ -495,6 +519,25 @@ async fn a_cancel_stops_after_10_seconds() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_cancel_to_an_agent_with_a_different_key_names_each_cause() {
+    let relay = FakeRelay::new(key(1));
+    relay.add_agent(key(1), serve(1));
+    let session = within(relay.connect(&pg_config())).await.unwrap();
+    let token = session.client.cancel_token();
+    let (other_key, _) = relay.add_agent(key(2), serve(2));
+
+    let error = within(relay.cancel(&other_key, token)).await.unwrap_err();
+    let ConnectError::Channel(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        message,
+        "the stream closed during the handshake: \
+         a wrong key, or an agent that stops or is busy"
+    );
 }
 
 #[tokio::test]

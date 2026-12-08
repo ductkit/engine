@@ -267,6 +267,41 @@ async fn an_unreachable_postgres_gets_08001() {
     assert_eq!(sqlstate(&error), "08001");
 }
 
+/// The engine gives each agent 10 seconds. So the agent must answer before that time.
+#[tokio::test]
+async fn a_postgres_that_does_not_answer_gets_08001_after_5_seconds() {
+    // A server that accepts the connection, then never answers the `SSLRequest`.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = server.accept().await {
+            sockets.push(socket);
+        }
+    });
+    let token = Token::generate();
+    let (transport, mut listener) = memory::pair();
+    let mut config = config(&token, "127.0.0.1", port);
+    config.postgres.sslmode = SslMode::Require;
+    let _agent = start_agent(config, transport);
+    let relay = accept_agent(&mut listener, &token).await;
+
+    let start = std::time::Instant::now();
+    let error = timeout(
+        Duration::from_secs(20),
+        relay.connect_pg(&engine_config("app")),
+    )
+    .await
+    .expect("the agent answers in time")
+    .unwrap_err();
+    let waited = start.elapsed();
+    assert_eq!(sqlstate(&error), "08001");
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(9)).contains(&waited),
+        "the agent answered after {waited:?}"
+    );
+}
+
 /// The engine tries the next agent on this code (section 9 of the design).
 #[tokio::test]
 async fn a_postgres_connection_that_fails_during_the_login_gets_08006() {

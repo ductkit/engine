@@ -46,8 +46,9 @@ pub enum ConnectError {
     ///
     /// From `connect`: the handshake failed for at least one agent, and no agent with the
     /// right key was full or could not reach Postgres. A wrong `channel_key` is the usual
-    /// cause. The message tells the number of failed handshakes and the last other error,
-    /// if there is one.
+    /// cause, but an agent that stops or is busy closes the stream in the same way, and
+    /// the message says so. The message also tells the number of failed handshakes and
+    /// the last other error, if there is one.
     /// From `cancel`: the handshake with the agent of the session failed.
     #[error("the secure channel failed: {0}")]
     Channel(String),
@@ -126,7 +127,7 @@ impl<R: Relay + ?Sized> RelayExt for R {
                 }
                 Ok(Err(Attempt::Channel(error))) => {
                     tracing::debug!(%agent, %error, "the secure channel to the agent failed");
-                    last_channel_error = Some(error.to_string());
+                    last_channel_error = Some(channel_error_text(&error));
                     channel_failures += 1;
                 }
                 Err(_) => {
@@ -164,7 +165,7 @@ impl<R: Relay + ?Sized> RelayExt for R {
             let stream = self.open(agent).await?;
             let stream = SecureStream::connect(stream, &key, agent)
                 .await
-                .map_err(|error| ConnectError::Channel(error.to_string()))?;
+                .map_err(|error| ConnectError::Channel(channel_error_text(&error)))?;
             token.cancel_query_raw(stream, NoTls).await?;
             Ok(())
         };
@@ -222,6 +223,25 @@ async fn try_agent<R: Relay + ?Sized>(
         Err(error) if is_unreachable(&error) => Err(Attempt::Unreachable(error)),
         Err(error) if another_agent_can_help(&error) => Err(Attempt::Next(error.into())),
         Err(error) => Err(Attempt::Fatal(error)),
+    }
+}
+
+/// Returns the text for a handshake that failed.
+///
+/// An agent with a different key cannot answer the handshake, so it closes the stream.
+/// The stream closes in the same way when the agent stops, when the agent has too many
+/// streams that are not yet sessions, and when the connection to the relay fails. The
+/// engine cannot tell these causes apart, so the text names them.
+fn channel_error_text(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::UnexpectedEof
+        | ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted => "the stream closed during the handshake: \
+             a wrong key, or an agent that stops or is busy"
+            .to_string(),
+        _ => error.to_string(),
     }
 }
 
