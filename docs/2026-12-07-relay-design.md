@@ -120,7 +120,9 @@ pub struct RelaySession {
 pub enum ConnectError {
     #[error("no agent is connected")]
     NoAgents,
-    /// The handshake of the secure channel failed for each agent.
+    /// The handshake of the secure channel failed. From `connect`: for at least one agent,
+    /// and no agent with the right key was full (section 9). From `cancel`: with the agent
+    /// of the session.
     #[error("the secure channel failed: {0}")]
     Channel(String),
     #[error(transparent)]
@@ -428,7 +430,7 @@ HKDF-SHA256 makes three keys from the secret. Each key has its own `info` string
 
 To revoke access, remove the token record from the relay. The relay then also closes the relay client connections of that token.
 
-To rotate, make a new token for the project, and give it to the agents and to the host. During the rotation, the project has agents with the old key and agents with the new key. The handshake fails for an agent with the other key, and `connect` tries the next agent (section 9). **[C]**
+To rotate, make a new token for the project, and give it to the agents and to the host. During the rotation, the project has agents with the old key and agents with the new key. The handshake fails for an agent with the other key, and `connect` tries the next agent (section 9). If the agents with the engine's key are down at that time, for example while they restart, `connect` returns `ConnectError::Channel`, although the key of the engine is correct. So its message also tells the number of failed handshakes and the last other error. **[C]**
 
 ### 7.2 The secure channel **[C]**
 
@@ -548,7 +550,7 @@ The agent supports Postgres 14 to Postgres 18. **[D]**
 2. For each agent ID in the list: call `open`, do the handshake, and run `tokio_postgres::Config::connect_raw` with `NoTls`.
 3. Go to the next agent ID if `open` fails, if the handshake fails, if the stream closes before the login finishes, or if the login fails with SQLSTATE `53300`. Also go to the next agent ID if step 2 does not finish in 10 seconds for one agent. **[D]**
 4. Return each other Postgres error to the caller. A different agent gives the same error, because the agents are identical.
-5. If the list is empty, return `ConnectError::NoAgents`. If no agent accepts, return the last error.
+5. If the list is empty, return `ConnectError::NoAgents`. If no agent accepts, return the first of these: the `53300` error of a full agent, then `ConnectError::Channel` if a handshake failed, then the last error. A full agent has the right key, so its error is the true answer. A failed handshake usually means a wrong key, and a timeout or a stopped agent must not hide it.
 
 `cancel` opens a stream to the agent of the session, does the handshake, and sends the `CancelRequest`. It has the same limit of 10 seconds.
 
@@ -574,7 +576,7 @@ The engine picks the agent. The relay does not. So the relay needs no status fro
 | The agent cannot reach Postgres | The agent sends the error to the engine as an `ErrorResponse`.                                  |
 | An agent is at its limit        | The login fails with `53300`, and `connect` tries the next agent.                               |
 | All agents are at their limit   | `connect` returns the `53300` error.                                                            |
-| A wrong `channel_key`           | The handshake fails for each agent. `connect` returns `ConnectError::Channel`.                  |
+| A wrong `channel_key`           | The handshake fails. If no agent with the right key is full, `connect` returns `ConnectError::Channel`. |
 | No agent is connected           | `connect` returns `ConnectError::NoAgents` at once.                                             |
 
 A session cannot move to a different agent. If a session fails during a transaction, Postgres rolls the transaction back. So the engine must be able to run each unit of sync work again. **[C]**
@@ -687,7 +689,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 1. **Relay tests**, with the in-memory transport: the list of agents, `open`, a bad token, a frame with an unknown `type` that the agent and the relay client ignore, an agent that disconnects, a removed token, two projects that cannot see each other, two tokens of one project.
 2. **Secure channel tests**: a wrong key, a wrong agent ID, a relay that changes one byte. Each one must fail.
 3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel.
-4. **`RelayExt` tests**: a full agent, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent.
+4. **`RelayExt` tests**: a full agent, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent. Also the order of the errors when no agent accepts: a wrong key or a full agent together with an agent that stops, is silent or closes the stream, and the count and the other error in the message of the channel error.
 5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
 6. **Tests of the relay client**, with the in-memory transport: the client uses the keys of its token, its methods work without the `Relay` trait, a bad token, a lost connection, the drop of the client (also during an update of the list), and two instances with one token store and one client for each instance.
 7. **End-to-end test**: the engine, the local relay, two agents and Postgres in one process, with the in-memory transport.
@@ -762,3 +764,4 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 30. `RelayClient` takes the whole token, and uses it for its life. The host implements `Relay`, changes the token by a new client, and does the routing across instances. There is no `MultiRelayClient`.
 31. The TCP transport has an optional TLS name, so the engine can dial a relay instance by its IP address and check the certificate against the relay name.
 32. The certificate of a running listener can change (`ServerCertificate`). The relay binary checks its certificate files every `cert_check_interval_secs` (default 300).
+33. When no agent accepts, `connect` returns the `53300` error first, then `ConnectError::Channel`, then the last error. A timeout or a stopped agent does not hide a wrong key. The channel error tells the number of failed handshakes and the last other error, so a rotation with the right agents down is visible too.

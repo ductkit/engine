@@ -42,7 +42,12 @@ pub enum ConnectError {
     /// No agent is connected.
     #[error("no agent is connected")]
     NoAgents,
-    /// The handshake of the secure channel failed for each agent.
+    /// The handshake of the secure channel failed.
+    ///
+    /// From `connect`: the handshake failed for at least one agent, and no agent with the
+    /// right key was full. A wrong `channel_key` is the usual cause. The message tells the
+    /// number of failed handshakes and the last other error, if there is one.
+    /// From `cancel`: the handshake with the agent of the session failed.
     #[error("the secure channel failed: {0}")]
     Channel(String),
     /// The relay failed.
@@ -91,14 +96,23 @@ impl<R: Relay + ?Sized> RelayExt for R {
         agents.shuffle(&mut rand::rng());
         let config = login_config(config);
 
-        // The last error that is not a handshake failure, and the last handshake failure.
-        let mut last_error: Option<ConnectError> = None;
+        // The last error of each kind. The error of `connect` is the first that is set of:
+        // a full agent (the agents with the right key are full), a failed handshake (a
+        // wrong key is a fault of the config), and any other error.
+        let mut last_full: Option<ConnectError> = None;
         let mut last_channel_error: Option<String> = None;
+        let mut channel_failures = 0usize;
+        let mut last_error: Option<ConnectError> = None;
+        let total = agents.len();
         for agent in agents {
             let attempt = timeout(AGENT_TIME_LIMIT, try_agent(self, &config, &key, &agent));
             match attempt.await {
                 Ok(Ok(session)) => return Ok(session),
                 Ok(Err(Attempt::Fatal(error))) => return Err(ConnectError::Postgres(error)),
+                Ok(Err(Attempt::Full(error))) => {
+                    tracing::debug!(%agent, "the agent is full");
+                    last_full = Some(ConnectError::Postgres(error));
+                }
                 Ok(Err(Attempt::Next(error))) => {
                     tracing::debug!(%agent, %error, "the agent did not accept the session");
                     last_error = Some(error);
@@ -106,6 +120,7 @@ impl<R: Relay + ?Sized> RelayExt for R {
                 Ok(Err(Attempt::Channel(error))) => {
                     tracing::debug!(%agent, %error, "the secure channel to the agent failed");
                     last_channel_error = Some(error.to_string());
+                    channel_failures += 1;
                 }
                 Err(_) => {
                     tracing::debug!(%agent, "the agent did not answer in time");
@@ -113,10 +128,20 @@ impl<R: Relay + ?Sized> RelayExt for R {
                 }
             }
         }
-        Err(match (last_error, last_channel_error) {
-            (Some(error), _) => error,
-            (None, Some(error)) => ConnectError::Channel(error),
-            (None, None) => unreachable!("the list of agents is not empty"),
+        Err(match (last_full, last_channel_error, last_error) {
+            (Some(error), _, _) => error,
+            // During a rotation, the agents with the right key can be down. So the
+            // message also tells the count and the other error.
+            (None, Some(error), other) => ConnectError::Channel(match other {
+                Some(other) => format!(
+                    "{error} (the handshake failed for {channel_failures} of {total} agents; the last other error: {other})"
+                ),
+                None => format!(
+                    "{error} (the handshake failed for {channel_failures} of {total} agents)"
+                ),
+            }),
+            (None, None, Some(error)) => error,
+            (None, None, None) => unreachable!("the list of agents is not empty"),
         })
     }
 
@@ -151,6 +176,8 @@ const DEFAULT_USER: &str = "ductkit";
 enum Attempt {
     /// A different agent can give a session.
     Next(ConnectError),
+    /// The agent is full (SQLSTATE `53300`). A different agent can give a session.
+    Full(tokio_postgres::Error),
     /// The handshake of the secure channel failed.
     Channel(std::io::Error),
     /// A different agent gives the same error.
@@ -179,15 +206,23 @@ async fn try_agent<R: Relay + ?Sized>(
             agent: agent.clone(),
             stats,
         }),
+        Err(error) if is_full(&error) => Err(Attempt::Full(error)),
         Err(error) if another_agent_can_help(&error) => Err(Attempt::Next(error.into())),
         Err(error) => Err(Attempt::Fatal(error)),
     }
 }
 
-/// Returns true if the login failed because the agent is full, or because the stream failed.
+/// Returns true if the login failed because the agent is full.
+fn is_full(error: &tokio_postgres::Error) -> bool {
+    error
+        .as_db_error()
+        .is_some_and(|db_error| *db_error.code() == SqlState::TOO_MANY_CONNECTIONS)
+}
+
+/// Returns true if the login failed because the stream failed.
 fn another_agent_can_help(error: &tokio_postgres::Error) -> bool {
-    if let Some(db_error) = error.as_db_error() {
-        return *db_error.code() == SqlState::TOO_MANY_CONNECTIONS;
+    if error.as_db_error().is_some() {
+        return false;
     }
     error.is_closed()
         || std::error::Error::source(error).is_some_and(|source| source.is::<std::io::Error>())

@@ -230,6 +230,79 @@ async fn only_wrong_keys_give_a_channel_error() {
     }
 }
 
+/// A wrong key is a fault of the config. A stopped, silent or closing agent must not hide it.
+#[tokio::test(start_paused = true)]
+async fn a_wrong_key_is_not_hidden_by_an_agent_that_fails_in_a_different_way() {
+    for other in [Behaviour::Stopped, Behaviour::Silent, Behaviour::Close] {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(2), serve(1));
+        relay.add_agent(key(1), other);
+        for _ in 0..TRIES {
+            let error = expect_err(within(relay.connect(&pg_config())).await);
+            assert!(matches!(error, ConnectError::Channel(_)), "{error:?}");
+        }
+    }
+}
+
+/// During a rotation, the agents with the engine's key can be down. Then the channel error
+/// also tells the other error, so the operator sees that the key can be correct.
+/// One case: the key byte and the behaviour of each agent, a part of the message, and its end.
+type Case = (Vec<(u8, Behaviour)>, &'static str, Option<&'static str>);
+
+#[tokio::test(start_paused = true)]
+async fn the_channel_error_also_tells_the_other_error_and_the_count() {
+    // A wrong key and a stopped agent; a wrong key and a silent agent; only wrong keys.
+    let cases: [Case; 3] = [
+        (
+            vec![(2, serve(1)), (1, Behaviour::Stopped)],
+            "the handshake failed for 1 of 2 agents; the last other error: agent ",
+            Some("is not connected)"),
+        ),
+        (
+            vec![(2, serve(1)), (1, Behaviour::Silent)],
+            "the handshake failed for 1 of 2 agents; the last other error: ",
+            Some("10 seconds)"),
+        ),
+        (
+            vec![(2, serve(1)), (3, serve(2))],
+            "the handshake failed for 2 of 2 agents)",
+            None,
+        ),
+    ];
+    for (agents, part, end) in cases {
+        let relay = FakeRelay::new(key(1));
+        for (agent_key, behaviour) in agents {
+            relay.add_agent(key(agent_key), behaviour);
+        }
+        for _ in 0..TRIES {
+            let error = expect_err(within(relay.connect(&pg_config())).await);
+            let ConnectError::Channel(message) = &error else {
+                panic!("{error:?}");
+            };
+            assert!(message.contains(part), "{message}");
+            assert!(!message.contains("  "), "two spaces: {message}");
+            match end {
+                Some(end) => assert!(message.ends_with(end), "{message}"),
+                None => assert!(!message.contains("other error"), "{message}"),
+            }
+        }
+    }
+}
+
+/// An agent with the right key is full, so `53300` is the true answer.
+#[tokio::test(start_paused = true)]
+async fn a_full_agent_is_not_hidden_by_an_agent_that_fails_in_a_different_way() {
+    for other in [Behaviour::Stopped, Behaviour::Silent, Behaviour::Close] {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(1), Behaviour::Refuse("53300"));
+        relay.add_agent(key(1), other);
+        for _ in 0..TRIES {
+            let error = expect_err(within(relay.connect(&pg_config())).await);
+            assert_eq!(sqlstate(&error), Some(SqlState::TOO_MANY_CONNECTIONS));
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_does_not_answer_is_skipped_after_10_seconds() {
     let relay = FakeRelay::new(key(1));
