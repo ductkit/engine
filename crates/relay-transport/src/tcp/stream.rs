@@ -28,7 +28,8 @@ pub(crate) enum Recv {
 /// What each stream of one connection shares.
 #[derive(Clone)]
 pub(crate) struct StreamContext {
-    /// Cancelled when the connection handle is dropped or the connection has ended.
+    /// Cancelled when the driver of the connection has stopped: after the connection
+    /// handle is dropped, or when the connection has ended.
     pub ended: CancellationToken,
     /// Takes the halves of a dropped stream that must not be reset yet. See [`Linger`].
     pub linger: mpsc::UnboundedSender<Linger>,

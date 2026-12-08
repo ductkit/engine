@@ -760,3 +760,5 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 28. The agent binary reads `HTTPS_PROXY`, and the library does not. No proxy password in the first version.
 29. The TCP transport uses HTTP/2 (`h2`), not yamux. yamux 0.14 does not report the end of a stream, has no fixed window for each stream, and has no keep-alive. HTTP/2 has all three.
 30. `RelayClient` takes the whole token, and uses it for its life. The host implements `Relay`, changes the token by a new client, and does the routing across instances. There is no `MultiRelayClient`.
+31. The TCP transport has an optional TLS name, so the engine can dial a relay instance by its IP address and check the certificate against the relay name.
+32. The certificate of a running listener can change (`ServerCertificate`). The relay binary checks its certificate files every `cert_check_interval_secs` (default 300).

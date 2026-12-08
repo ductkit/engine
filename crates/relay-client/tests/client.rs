@@ -570,3 +570,24 @@ async fn dropping_the_client_empties_its_list() {
         "the list of a dropped client is empty"
     );
 }
+
+#[tokio::test]
+async fn the_sessions_of_a_dropped_client_end() {
+    let token = Token::generate();
+    let server = RelayServer::new(Tokens::with("p", &token));
+    let (transport, _serving) = serve(&server);
+    let agent = RawAgent::connect(&transport, &token).await;
+    let relay = client(transport, &token);
+    wait_agents(&relay, &[&agent.id]).await;
+    let mut engine_end = timeout(WAIT, relay.open(&agent.id))
+        .await
+        .expect("open finishes in time")
+        .expect("the relay opens the stream");
+    let mut agent_end = agent.accept().await;
+    round_trip(&mut engine_end, &mut agent_end).await;
+
+    // A host swaps the client for a new one. The session of the old client ends.
+    drop(relay);
+    assert_ends(&mut agent_end).await;
+    assert_ends(&mut engine_end).await;
+}

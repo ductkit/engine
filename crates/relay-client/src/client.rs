@@ -1,6 +1,7 @@
 //! The relay client for one instance of a relay service (sections 6.5 and 6.7).
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +46,8 @@ struct Shared<T: Transport> {
     agents: watch::Sender<Vec<AgentId>>,
     /// The connection after a welcome, until it is lost.
     connection: Mutex<Option<Current<T::Connection>>>,
+    /// True after the client is dropped. Then the list stays empty.
+    closed: AtomicBool,
 }
 
 /// The current connection, and the signal that tells its task to close it.
@@ -74,6 +77,27 @@ impl<T: Transport> Shared<T> {
         *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = connection;
     }
 
+    /// Sets the list, unless the client is dropped.
+    ///
+    /// The check is in the closure, which runs under the lock of the list. So a list
+    /// from the task cannot replace the empty list of `close`, also when the task runs
+    /// on a different thread at the time of the drop.
+    fn set_agents(&self, agents: Vec<AgentId>) {
+        self.agents.send_if_modified(|list| {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            *list = agents;
+            true
+        });
+    }
+
+    /// Empties the list for good. The client calls this when it is dropped.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.disconnected();
+    }
+
     /// Forgets the connection and empties the list.
     fn disconnected(&self) {
         self.set_connection(None);
@@ -99,6 +123,7 @@ impl<T: Transport> RelayClient<T> {
         let shared = Arc::new(Shared {
             agents: watch::Sender::new(Vec::new()),
             connection: Mutex::new(None),
+            closed: AtomicBool::new(false),
         });
         let hello = Hello {
             role: Role::Engine,
@@ -146,7 +171,7 @@ impl<T: Transport> Drop for RelayClient<T> {
     fn drop(&mut self) {
         self.task.abort();
         // A receiver of the list that the host keeps sees no agents of this client.
-        self.shared.disconnected();
+        self.shared.close();
     }
 }
 
@@ -286,7 +311,7 @@ async fn run_connection<T: Transport>(
         };
         match Frame::decode(&body) {
             Ok(Frame::Agents { agents }) => {
-                shared.agents.send_replace(agents);
+                shared.set_agents(agents);
             }
             Ok(frame) => {
                 tracing::debug!(?frame, "the client ignores a frame on the control stream")

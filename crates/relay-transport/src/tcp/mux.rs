@@ -132,7 +132,8 @@ pub struct TcpConnection {
     /// The number of inbound streams that wait for `accept`.
     queued: Arc<AtomicUsize>,
     context: StreamContext,
-    /// Cancelled when the handle is dropped or the driver has stopped.
+    /// Cancelled when the driver has stopped. After the handle is dropped, the driver
+    /// stops at once, or after at most 5 s if the socket is full.
     ended: CancellationToken,
     /// Cancelled when the driver has stopped and the socket is closed.
     done: CancellationToken,
