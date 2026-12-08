@@ -248,6 +248,98 @@ async fn a_wrong_host_name_fails() {
     assert!(within("connect", transport.connect()).await.is_err());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_name_checks_the_certificate_of_an_address() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.server_cert("relay.example");
+    let mut listener = TcpListener::bind(TcpListenerConfig::new(any_port(), chain, key))
+        .await
+        .unwrap();
+    // The dialer connects to the IP address, and checks the certificate against the TLS name.
+    let mut config = config_for(&ca, listener.local_addr().port());
+    config.tls_name = Some("relay.example".to_string());
+    let transport = TcpTransport::new(config).unwrap();
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    round_trip(&dialer, &accepted, b"through the tls name").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_tls_name_fails() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.server_cert("relay.example");
+    let listener = TcpListener::bind(TcpListenerConfig::new(any_port(), chain, key))
+        .await
+        .unwrap();
+    let mut config = config_for(&ca, listener.local_addr().port());
+    config.tls_name = Some("other.example".to_string());
+    let transport = TcpTransport::new(config).unwrap();
+    assert!(within("connect", transport.connect()).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dialer_sends_the_tls_name_in_the_handshake() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.server_cert("relay.example");
+    let chain: Vec<_> = rustls_pemfile::certs(&mut chain.as_slice())
+        .map(Result::unwrap)
+        .collect();
+    let key = rustls_pemfile::private_key(&mut key.as_slice())
+        .unwrap()
+        .unwrap();
+    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let raw = RawListener::bind(any_port()).await.unwrap();
+    let mut config = config_for(&ca, raw.local_addr().unwrap().port());
+    config.tls_name = Some("relay.example".to_string());
+    let transport = TcpTransport::new(config).unwrap();
+    // The dialer fails after the handshake, because this server does not speak HTTP/2.
+    let dial = tokio::spawn(async move {
+        let _ = transport.connect().await;
+    });
+    let (socket, _) = within("accept", raw.accept()).await.unwrap();
+    let tls = within("handshake", acceptor.accept(socket)).await.unwrap();
+    assert_eq!(tls.get_ref().1.server_name(), Some("relay.example"));
+    drop(tls);
+    dial.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_gets_the_host_and_not_the_tls_name() {
+    let ca = TestCa::new();
+    let (chain, key) = ca.server_cert("relay.example");
+    let mut listener = TcpListener::bind(TcpListenerConfig::new(any_port(), chain, key))
+        .await
+        .unwrap();
+    let port = listener.local_addr().port();
+    let (proxy, mut requests) = start_proxy("HTTP/1.1 200 Connection established\r\n\r\n").await;
+    let mut config = config_for(&ca, port);
+    config.proxy = Some(proxy.to_string());
+    config.tls_name = Some("relay.example".to_string());
+    let transport = TcpTransport::new(config).unwrap();
+    let (dialer, accepted) = connect(&transport, &mut listener).await;
+    round_trip(&dialer, &accepted, b"through the proxy").await;
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        format!("CONNECT {RELAY_HOST}:{port} HTTP/1.1")
+    );
+}
+
+#[test]
+fn a_tls_name_that_is_not_valid_is_an_error() {
+    let mut config = TcpTransportConfig::new(RELAY_HOST, 443);
+    config.tls_name = Some("not a name".to_string());
+    let error = TcpTransport::new(config).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
 /// Makes a plain rustls client that trusts `ca` and offers `alpn`.
 fn raw_client(ca: &TestCa, alpn: &[u8]) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();

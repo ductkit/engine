@@ -218,6 +218,7 @@ The in-memory transport and the TCP transport come first. The WebSocket and QUIC
 
 - **TLS.** The transport uses `rustls` with TLS 1.3 only. The ALPN protocol is `ductkit-relay/1`.
 - **Trust.** The dialing side checks the relay certificate against the public web roots and the host name. A config option gives a different root certificate, for a relay with a private certificate.
+- **TLS name.** An optional config value gives the name that the relay certificate must have. The dialing side sends this name in the handshake (SNI) and checks the certificate against it, but connects to the host. So the engine can connect to one relay instance by its IP address (section 6.8).
 - **The relay side.** The listener gets its certificate and its private key from its config.
 - **Streams.** The transport carries the streams in HTTP/2, with the `h2` crate. The dialing side is the HTTP/2 client, and the listener is the HTTP/2 server. Each stream is one request and its response.
 - **Streams that the listener opens.** In HTTP/2, only the client opens streams. So the dialing side keeps a small number of spare requests that the listener does not answer yet. The listener opens a stream when it answers a spare request. Then the dialing side makes a new spare. The listener limits the number of spare requests that it holds.

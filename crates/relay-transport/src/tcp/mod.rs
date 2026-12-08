@@ -43,7 +43,8 @@ const ACCEPT_QUEUE: usize = 64;
 /// The config of the dialing side: the agent and the relay client.
 #[derive(Clone, Debug)]
 pub struct TcpTransportConfig {
-    /// The host name of the relay. The transport also checks the relay certificate against it.
+    /// The host name or the IP address of the relay. If `tls_name` is `None`, the transport
+    /// also checks the relay certificate against it.
     pub host: String,
     /// The TCP port of the relay, usually 443.
     pub port: u16,
@@ -53,6 +54,10 @@ pub struct TcpTransportConfig {
     /// The address of an HTTP proxy: `host:port` or `http://host:port`.
     /// If this is set, the transport connects through the proxy with `CONNECT`.
     pub proxy: Option<String>,
+    /// The name that the relay certificate must have, if it is not `host`. The transport
+    /// sends this name in the TLS handshake (SNI), and connects to `host`. Use it to
+    /// connect to one relay instance by its IP address.
+    pub tls_name: Option<String>,
     keep_alive: KeepAlive,
 }
 
@@ -64,6 +69,7 @@ impl TcpTransportConfig {
             port,
             root_certificate_pem: None,
             proxy: None,
+            tls_name: None,
             keep_alive: KeepAlive::default(),
         }
     }
@@ -97,16 +103,14 @@ impl fmt::Debug for TcpTransport {
 }
 
 impl TcpTransport {
-    /// Makes a transport. It fails if the host name, the root certificate or the proxy address is not valid.
+    /// Makes a transport. It fails if the TLS name, the root certificate or the proxy address is not valid.
     pub fn new(config: TcpTransportConfig) -> io::Result<Self> {
         let tls = tls::client_config(config.root_certificate_pem.as_deref())?;
-        let server_name = ServerName::try_from(config.host.clone()).map_err(|error| {
+        let name = config.tls_name.as_ref().unwrap_or(&config.host);
+        let server_name = ServerName::try_from(name.clone()).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "the relay host name {:?} is not valid: {error}",
-                    config.host
-                ),
+                format!("the relay TLS name {name:?} is not valid: {error}"),
             )
         })?;
         let proxy = config
