@@ -15,7 +15,7 @@ The relay crates:
 - `crates/relay-proto` (package `ductkit-relay-proto`) — `AgentId`, the transport traits (`Connection`, `Transport`, `Listener`), the in-memory transport (`memory`), the frames, the token and its keys, and the secure channel (`SecureStream`, Noise `NNpsk0`).
 - `crates/relay-transport` (package `ductkit-relay-transport`) — the TCP transport (TLS 1.3, HTTP/2 with `h2`, `PING` keep-alive, HTTP proxy), behind the default feature `tcp`. WebSocket and QUIC are not written yet.
 - `crates/relay` (package `ductkit-relay`) — the relay server (`RelayServer`, `TokenStore`, `AgentEvents`, `StaticTokens`) and the thin binary `ductkit-relay <config.toml>`. It does not depend on `ductkit-engine`.
-- `crates/relay-client` (package `ductkit-relay-client`) — the `Relay` implementations: `LocalRelay`, `RelayClient`, `MultiRelayClient`. Its tests hold the end-to-end test and the benchmark (`tests/benchmark.rs`, ignored by default).
+- `crates/relay-client` (package `ductkit-relay-client`) — the `Relay` implementations: `LocalRelay`, and `RelayClient` (one instance and one token; the host wraps it in its own `Relay` to change the token or to route across instances). Its tests hold the end-to-end test and the benchmark (`tests/benchmark.rs`, ignored by default).
 - `crates/agent` (package `ductkit-agent`) — the agent (`Agent::new(config, transport)`, `start`), its config, the Postgres login, the rules and cancel, and the thin binary `ductkit-agent <config.toml>`.
 
 The Postgres tests of the agent and the relay client need Docker (`testcontainers`, images `postgres:14` and `postgres:18`).

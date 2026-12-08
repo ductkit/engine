@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use ductkit_engine::{AgentId, Relay, RelayError};
+use ductkit_engine::{AgentId, RelayError};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::RelayClient;
 use ductkit_relay_proto::frame::{self, Frame, Hello, Role};
@@ -17,12 +17,7 @@ use tokio::time::{Instant, timeout};
 
 /// Makes a client for `token` on `transport`.
 fn client<T: Transport>(transport: T, token: &Token) -> RelayClient<T> {
-    RelayClient::new(
-        transport,
-        token.id().to_string(),
-        token.engine_auth_key(),
-        token.channel_key(),
-    )
+    RelayClient::new(transport, token)
 }
 
 /// Accepts the next connection on a raw test relay, reads the hello, and checks it.
@@ -514,4 +509,64 @@ async fn an_open_answer_with_an_unknown_type_fails_only_that_stream() {
     round_trip(&mut engine_end, &mut relay_end).await;
     let again = timeout(Duration::from_secs(120), listener.accept()).await;
     assert!(again.is_err(), "the client connected again");
+}
+
+#[tokio::test]
+async fn the_client_uses_the_keys_of_its_token() {
+    let (transport, mut listener) = memory::pair();
+    let token = Token::generate();
+    let relay = client(transport, &token);
+    // The hello has the token ID and the engine auth key of the token.
+    let (_conn, _control) = accept_engine(&mut listener, &token).await;
+    assert_eq!(
+        RelayClient::channel_key(&relay).as_bytes(),
+        token.channel_key().as_bytes()
+    );
+}
+
+/// The methods of the client work without the `Relay` trait, so a host can wrap the
+/// client in its own `Relay`.
+mod without_the_relay_trait {
+    use super::common::*;
+    use ductkit_relay::RelayServer;
+    use ductkit_relay_client::RelayClient;
+    use ductkit_relay_proto::Token;
+
+    #[tokio::test]
+    async fn the_client_lists_the_agents_and_opens_a_stream() {
+        let token = Token::generate();
+        let server = RelayServer::new(Tokens::with("p", &token));
+        let (transport, _serving) = serve(&server);
+        let agent = RawAgent::connect(&transport, &token).await;
+        let relay = RelayClient::new(transport, &token);
+        let mut agents = relay.agents().await;
+        wait_list(&mut agents, |list| list == [agent.id.clone()]).await;
+        let key = relay.channel_key();
+        assert_eq!(key.as_bytes(), token.channel_key().as_bytes());
+        relay.open(&agent.id).await.expect("the open works");
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_client_empties_its_list() {
+    let token = Token::generate();
+    let (transport, mut listener) = memory::pair();
+    let client = client(transport.clone(), &token);
+    let (_conn, mut control) = welcome_engine(&mut listener, &token).await;
+    let x = AgentId::generate();
+    send_frame(
+        &mut control,
+        &Frame::Agents {
+            agents: vec![x.clone()],
+        },
+    )
+    .await;
+    // A host keeps a receiver of the list, and then swaps the client for a new one.
+    let mut list = client.agents().await;
+    wait_list(&mut list, |agents| agents == [x.clone()]).await;
+    drop(client);
+    assert!(
+        list.borrow().is_empty(),
+        "the list of a dropped client is empty"
+    );
 }

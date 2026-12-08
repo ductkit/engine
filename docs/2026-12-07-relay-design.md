@@ -319,6 +319,8 @@ The trait is optional. A relay without it keeps its agents only in memory.
 3. For `open`, the relay client opens a stream and sends `{ "v": 1, "type": "open", "agent_id": "agt_…" }`. The relay answers `ok` or `not_connected`. After `ok`, the stream carries only bytes.
 4. If the connection is lost, the relay client connects again.
 
+The relay client (`RelayClient`) uses one token for its life. It has the methods `agents`, `open` and `channel_key` itself, and it also implements `Relay`. A host that can change the token implements `Relay` itself, and keeps the token in its own store, not in the engine's `Secrets` (section 4). When the token or the settings change, it drops the old client and makes a new one. The old client closes its connection when it is dropped, and its list of agents becomes empty. The sessions that were open through the old client then fail, and the engine runs that work again (section 10). **[C]**
+
 The relay joins an engine to the agents of the same project. There is no other binding. **[C]**
 
 ### 6.6 Stopping
@@ -376,29 +378,14 @@ A relay service can have more than one instance. **[D]** Each instance is the re
 
 **The engine side [C]**
 
-The engine side does the routing. `MultiRelayClient` implements `Relay` across the instances:
+The engine side does the routing, in the host. `ductkit-relay-client` gives only `RelayClient`, one client for one instance and one token. The host implements `Relay` itself, and keeps one `RelayClient` for each instance:
 
-```rust
-pub struct MultiRelayClient<T: Transport> { /* one RelayClient for each instance */ }
+- The host reads the instance addresses of its project from the database.
+- It makes one `RelayClient` for each address. The transport of each client dials the address, and checks the certificate against the relay name (the TLS name of section 5.1).
+- Its `agents` gives the lists of all the clients as one list.
+- Its `open` goes to the client whose list has the agent.
 
-impl<T: Transport> MultiRelayClient<T> {
-    pub fn new(
-        /// The addresses of the instances that have agents of the project.
-        instances: watch::Receiver<Vec<SocketAddr>>,
-        /// Makes a transport for one instance.
-        dial: impl Fn(SocketAddr) -> T + Send + Sync + 'static,
-        auth_key: EngineAuthKey,
-        key: ChannelKey,
-    ) -> Self;
-}
-```
-
-- The host reads the instance addresses of its project from the database, and sends them on the `watch` channel.
-- `MultiRelayClient` keeps one `RelayClient` for each address.
-- `agents` gives the lists of all the `RelayClient`s as one list.
-- `open` goes to the `RelayClient` whose list has the agent.
-
-So `MultiRelayClient` uses the database only to find the instances. The list of agents comes from the instances, and it is always current.
+So the host uses the database only to find the instances. The list of agents comes from the instances, and it is always current.
 
 **Consequences**
 
@@ -427,7 +414,7 @@ HKDF-SHA256 makes three keys from the secret. Each key has its own `info` string
 - The relay sees the two auth keys. It cannot make the `channel_key` from them.
 - The agent has the full token, and makes its keys from it.
 - The host puts the `channel_key` in its relay object, and `Relay::channel_key` returns it (section 4).
-- Whoever has the token can read the traffic. **[D]** The host or the control plane shows the token to the customer one time. After that, it keeps only the token record and the `channel_key`.
+- Whoever has the token can read the traffic. **[D]** The host or the control plane shows the token to the customer one time. After that, it keeps only the token record and the `channel_key`. An engine that uses a relay service is an exception: `RelayClient` needs the engine auth key, so that host keeps the token.
 
 **The exact values [C]**
 
@@ -631,7 +618,7 @@ The relay and the agent write their own logs. The agent logs each session with t
 | `crates/relay-proto`     | `ductkit-relay-proto`      | The transport traits, the in-memory transport, the frames, the token, the secure channel. |
 | `crates/relay-transport` | `ductkit-relay-transport`  | The TCP, WebSocket and QUIC transports, each behind a feature.                        |
 | `crates/relay`           | `ductkit-relay`            | The relay: the server, the registry, `TokenStore`, `AgentEvents`. A thin binary for a relay with a config file. |
-| `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle, `RelayClient`, `MultiRelayClient`. |
+| `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle and `RelayClient`.                 |
 | `crates/agent`           | `ductkit-agent`            | The agent: config, the Postgres login, the rules, cancel. A thin binary.              |
 
 `ductkit-engine` gets the `Relay` trait and the `RelayExt` trait (section 9). It depends on `ductkit-relay-proto` for the secure channel, and on `tokio-postgres`.
@@ -663,12 +650,14 @@ pub struct LocalRelay { /* … */ }
 impl LocalRelay {
     pub fn new(server: &RelayServer, project: ProjectId, key: ChannelKey) -> Self;
 }
-/// A `Relay` for one relay service instance.
+/// A client of one relay service instance, for one token. It also implements `Relay`.
 pub struct RelayClient<T: Transport> { /* … */ }
 impl<T: Transport> RelayClient<T> {
-    pub fn new(transport: T, token_id: String, auth_key: EngineAuthKey, key: ChannelKey) -> Self;
+    pub fn new(transport: T, token: &Token) -> Self;
+    pub async fn agents(&self) -> watch::Receiver<Vec<AgentId>>;
+    pub async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError>;
+    pub fn channel_key(&self) -> ChannelKey;
 }
-// `MultiRelayClient`: section 6.8. Its `new` also gets the `token_id`.
 
 // ductkit-relay-proto
 pub struct Token { /* … */ }
@@ -700,7 +689,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel.
 4. **`RelayExt` tests**: a full agent, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent.
 5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
-6. **Tests for more than one instance**, with the in-memory transport: two relays with one token store, agents on each relay, a `MultiRelayClient` that lists all agents and opens a stream to each one, an instance that stops, and an address that goes away.
+6. **Tests of the relay client**, with the in-memory transport: the client uses the keys of its token, its methods work without the `Relay` trait, a bad token, a lost connection, and the drop of the client.
 7. **End-to-end test**: the engine, the local relay, two agents and Postgres in one process, with the in-memory transport.
 
 ## 14. Open questions
@@ -759,7 +748,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 16. The engine must be able to run each unit of sync work again.
 17. The relay calls `lookup` again every 30 seconds to find a removed token.
 18. The `AgentEvents` trait.
-19. Instances do not connect to each other. The engine side does the routing, with `MultiRelayClient`.
+19. Instances do not connect to each other. The engine side does the routing, in the host's own `Relay`, with one `RelayClient` for each instance.
 20. A heartbeat for each instance cleans the rows of an instance that stopped.
 21. The agent asks Postgres for protocol 3.0, also on Postgres 18. The cancel map keeps keys of any length.
 22. `Engine::new` gets the relay as its fourth argument. `RelaySession` has the byte counts of the session.
@@ -770,3 +759,4 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 27. The public API of each crate (section 13).
 28. The agent binary reads `HTTPS_PROXY`, and the library does not. No proxy password in the first version.
 29. The TCP transport uses HTTP/2 (`h2`), not yamux. yamux 0.14 does not report the end of a stream, has no fixed window for each stream, and has no keep-alive. HTTP/2 has all three.
+30. `RelayClient` takes the whole token, and uses it for its life. The host implements `Relay`, changes the token by a new client, and does the routing across instances. There is no `MultiRelayClient`.

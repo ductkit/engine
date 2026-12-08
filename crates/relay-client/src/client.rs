@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ductkit_engine::{AgentId, ChannelKey, Duplex, Relay, RelayError};
 use ductkit_relay_proto::frame::{Frame, Hello, Role, read_frame, write_frame};
-use ductkit_relay_proto::{Connection, EngineAuthKey, Transport};
+use ductkit_relay_proto::{Connection, Token, Transport};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -21,12 +21,18 @@ const WELCOME_TIME: Duration = Duration::from_secs(30);
 /// The longest time that `open` waits for a stream and the answer of the relay.
 const OPEN_TIME: Duration = Duration::from_secs(10);
 
-/// A `Relay` for one relay service instance.
+/// A client of one relay service instance, for one token.
 ///
 /// A background task keeps one connection to the relay. It reads the list of the
 /// agents of the project from the control stream. When the connection is lost or the
 /// relay refuses the client, the list becomes empty, and the task connects again with
 /// backoff. Dropping the client stops the task and closes its connection.
+///
+/// The token does not change during the life of the client. To use a new token or
+/// new settings, drop the client and make a new one. A host can keep the client in
+/// its own `Relay` implementation and call [`agents`](Self::agents),
+/// [`open`](Self::open) and [`channel_key`](Self::channel_key). The client also
+/// implements `Relay` itself.
 pub struct RelayClient<T: Transport> {
     shared: Arc<Shared<T>>,
     task: JoinHandle<()>,
@@ -81,47 +87,43 @@ impl<T: Transport> Shared<T> {
 
 impl<T: Transport> RelayClient<T> {
     /// Makes the client and starts its task. The task connects with `transport`, and
-    /// authenticates with the token ID and the engine auth key of the token.
+    /// authenticates with the token ID and the engine auth key of `token`.
     ///
-    /// The engine uses `key` for the secure channel to the agents.
+    /// The engine uses the channel key of `token` for the secure channel to the agents.
+    /// The client keeps no other part of the token.
     ///
     /// # Panics
     ///
     /// This spawns a task, so call it in a tokio runtime.
-    pub fn new(transport: T, token_id: String, auth_key: EngineAuthKey, key: ChannelKey) -> Self {
+    pub fn new(transport: T, token: &Token) -> Self {
         let shared = Arc::new(Shared {
             agents: watch::Sender::new(Vec::new()),
             connection: Mutex::new(None),
         });
         let hello = Hello {
             role: Role::Engine,
-            token_id,
-            auth_key: auth_key.to_hex(),
+            token_id: token.id().to_string(),
+            auth_key: token.engine_auth_key().to_hex(),
         };
         let task = tokio::spawn(keep_connection(transport, hello, shared.clone()));
-        RelayClient { shared, task, key }
+        RelayClient {
+            shared,
+            task,
+            key: token.channel_key(),
+        }
     }
 
-    /// Returns a receiver of the list of agents, with no `async`.
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Vec<AgentId>> {
+    /// Returns a receiver of the list of the agents that the relay lists now.
+    /// The list is empty while the client has no connection.
+    pub async fn agents(&self) -> watch::Receiver<Vec<AgentId>> {
         self.shared.agents.subscribe()
     }
-}
 
-impl<T: Transport> Drop for RelayClient<T> {
-    fn drop(&mut self) {
-        self.task.abort();
-        self.shared.set_connection(None);
-    }
-}
-
-#[async_trait]
-impl<T: Transport> Relay for RelayClient<T> {
-    async fn agents(&self) -> watch::Receiver<Vec<AgentId>> {
-        self.subscribe()
-    }
-
-    async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError> {
+    /// Opens a stream to `agent` through the relay.
+    ///
+    /// It fails with `RelayError::NotConnected` if the client has no connection, or if
+    /// the relay refuses the stream. It fails if the relay does not answer in 10 seconds.
+    pub async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError> {
         let Some(current) = self.shared.connection() else {
             return Err(RelayError::NotConnected(agent.clone()));
         };
@@ -134,8 +136,32 @@ impl<T: Transport> Relay for RelayClient<T> {
         }
     }
 
-    fn channel_key(&self) -> ChannelKey {
+    /// Returns the channel key of the token, for the secure channel to the agents.
+    pub fn channel_key(&self) -> ChannelKey {
         self.key.clone()
+    }
+}
+
+impl<T: Transport> Drop for RelayClient<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+        // A receiver of the list that the host keeps sees no agents of this client.
+        self.shared.disconnected();
+    }
+}
+
+#[async_trait]
+impl<T: Transport> Relay for RelayClient<T> {
+    async fn agents(&self) -> watch::Receiver<Vec<AgentId>> {
+        RelayClient::agents(self).await
+    }
+
+    async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError> {
+        RelayClient::open(self, agent).await
+    }
+
+    fn channel_key(&self) -> ChannelKey {
+        RelayClient::channel_key(self)
     }
 }
 

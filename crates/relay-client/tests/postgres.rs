@@ -46,12 +46,7 @@ impl World {
         let (transport, serving) = serve(&server);
         let relay: Arc<dyn Relay> = match kind {
             Kind::Local => Arc::new(LocalRelay::new(&server, project("p"), token.channel_key())),
-            Kind::Client => Arc::new(RelayClient::new(
-                transport.clone(),
-                token.id().to_string(),
-                token.engine_auth_key(),
-                token.channel_key(),
-            )),
+            Kind::Client => Arc::new(RelayClient::new(transport.clone(), &token)),
         };
         World {
             pg,

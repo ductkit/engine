@@ -192,12 +192,7 @@ async fn tcp(pg: Pg) -> Measured {
         TcpTransport::new(config).unwrap()
     };
     let _agent = start_agent(agent_config(&token, pg, 10), dial());
-    let relay = Arc::new(RelayClient::new(
-        dial(),
-        token.id().to_string(),
-        token.engine_auth_key(),
-        token.channel_key(),
-    ));
+    let relay = Arc::new(RelayClient::new(dial(), &token));
     wait_one_agent(&*relay).await;
     let client = relay_session(&*relay).await;
     let measured = measure("tcp", &client).await;
