@@ -141,7 +141,7 @@ pub enum RefuseReason {
     BadToken,
     /// The hello has a version that the relay does not support.
     BadVersion,
-    /// The relay cannot record the agent now.
+    /// The relay cannot check the token or record the agent now. The peer can connect again later.
     Unavailable,
     /// The agent of an `open` frame is not connected.
     NotConnected,

@@ -315,7 +315,15 @@ impl Inner {
             Err(HelloError::BadVersion) => return Err(Some(RefuseReason::BadVersion)),
             Err(HelloError::Malformed(_)) => return Err(None),
         };
-        let Some(record) = self.tokens.lookup(&hello.token_id).await else {
+        let record = match self.tokens.lookup(&hello.token_id).await {
+            Ok(record) => record,
+            // The store cannot answer now, so the relay does not know if the token is good.
+            Err(error) => {
+                warn!(%error, "refused a connection, because the token store failed");
+                return Err(Some(RefuseReason::Unavailable));
+            }
+        };
+        let Some(record) = record else {
             // The peer is not authenticated yet, so log its token ID only if it has the
             // format of a token ID (16 lowercase hexadecimal characters).
             if is_token_id(&hello.token_id) {
@@ -537,6 +545,7 @@ impl Inner {
 }
 
 /// Calls `lookup` for the token every 30 seconds, and cancels `revoked` when the token is gone.
+/// A `lookup` that fails changes nothing.
 ///
 /// The check ends when `revoked` is cancelled or the relay is dropped.
 async fn check_token(inner: std::sync::Weak<Inner>, token_id: String, revoked: CancellationToken) {
@@ -550,10 +559,16 @@ async fn check_token(inner: std::sync::Weak<Inner>, token_id: String, revoked: C
         };
         let tokens = strong.tokens.clone();
         drop(strong);
-        if tokens.lookup(&token_id).await.is_none() {
-            info!(%token_id, "a token is removed; the relay closes its connections");
-            revoked.cancel();
-            return;
+        match tokens.lookup(&token_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                info!(%token_id, "a token is removed; the relay closes its connections");
+                revoked.cancel();
+                return;
+            }
+            // The store cannot answer now. This does not say that the token is removed, so
+            // the connections stay. The next check asks again.
+            Err(error) => warn!(%error, %token_id, "the token store failed in a token check"),
         }
     }
 }

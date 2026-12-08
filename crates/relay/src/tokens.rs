@@ -27,7 +27,11 @@ pub struct TokenRecord {
 #[async_trait]
 pub trait TokenStore: Send + Sync + 'static {
     /// Returns the record of the token, or `None` if the token is unknown or removed.
-    async fn lookup(&self, token_id: &str) -> Option<TokenRecord>;
+    ///
+    /// Return an error if the store cannot answer now, for example when its database is
+    /// down. Then the relay refuses a new connection with `unavailable`, and keeps the
+    /// connections that are open.
+    async fn lookup(&self, token_id: &str) -> io::Result<Option<TokenRecord>>;
 }
 
 /// The relay calls this trait each time an agent connects or disconnects.
@@ -58,7 +62,7 @@ impl StaticTokens {
 
 #[async_trait]
 impl TokenStore for StaticTokens {
-    async fn lookup(&self, token_id: &str) -> Option<TokenRecord> {
-        self.records.get(token_id).cloned()
+    async fn lookup(&self, token_id: &str) -> io::Result<Option<TokenRecord>> {
+        Ok(self.records.get(token_id).cloned())
     }
 }

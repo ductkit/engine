@@ -190,6 +190,79 @@ async fn another_postgres_error_goes_to_the_caller_at_once() {
     assert_eq!(opens, 1, "connect tried more than one agent");
 }
 
+/// The codes that an agent sends when it cannot connect to Postgres, or when its
+/// connection to Postgres fails during the login.
+const UNREACHABLE: [&str; 2] = ["08001", "08006"];
+
+/// A different agent can have a good network path to Postgres.
+#[tokio::test]
+async fn an_agent_that_cannot_reach_postgres_makes_connect_try_the_next_agent() {
+    for code in UNREACHABLE {
+        let relay = FakeRelay::new(key(1));
+        let (_, unreachable_log) = relay.add_agent(key(1), Behaviour::Refuse(code));
+        let (good, _) = relay.add_agent(key(1), serve(1));
+
+        for _ in 0..TRIES {
+            let session = within(relay.connect(&pg_config())).await.unwrap();
+            assert_eq!(session.agent, good);
+            assert_eq!(within(select_one_spawned(session)).await, "1");
+        }
+        // The random order put the agent with no path to Postgres first at least one time.
+        assert!(unreachable_log.opens() > 0, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn all_agents_that_cannot_reach_postgres_give_the_postgres_error() {
+    for code in UNREACHABLE {
+        let relay = FakeRelay::new(key(1));
+        let (_, log_a) = relay.add_agent(key(1), Behaviour::Refuse(code));
+        let (_, log_b) = relay.add_agent(key(1), Behaviour::Refuse(code));
+
+        let error = expect_err(within(relay.connect(&pg_config())).await);
+        assert_eq!(sqlstate(&error), Some(SqlState::from_code(code)));
+        assert_eq!((log_a.opens(), log_b.opens()), (1, 1));
+    }
+}
+
+/// An agent with the right key answered that it cannot reach Postgres. So that error is
+/// the true answer: a wrong key, or an agent that stops, is silent or closes the stream,
+/// must not hide it.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_postgres_is_not_hidden_by_an_agent_that_fails_in_a_different_way() {
+    for code in UNREACHABLE {
+        let others = [
+            (2, serve(1)),
+            (1, Behaviour::Stopped),
+            (1, Behaviour::Silent),
+            (1, Behaviour::Close),
+        ];
+        for (other_key, other) in others {
+            let relay = FakeRelay::new(key(1));
+            relay.add_agent(key(1), Behaviour::Refuse(code));
+            relay.add_agent(key(other_key), other);
+            for _ in 0..TRIES {
+                let error = expect_err(within(relay.connect(&pg_config())).await);
+                assert_eq!(sqlstate(&error), Some(SqlState::from_code(code)));
+            }
+        }
+    }
+}
+
+/// A full agent comes before an agent that cannot reach Postgres, as before each other error.
+#[tokio::test]
+async fn a_full_agent_comes_before_an_unreachable_postgres() {
+    for code in UNREACHABLE {
+        let relay = FakeRelay::new(key(1));
+        relay.add_agent(key(1), Behaviour::Refuse("53300"));
+        relay.add_agent(key(1), Behaviour::Refuse(code));
+        for _ in 0..TRIES {
+            let error = expect_err(within(relay.connect(&pg_config())).await);
+            assert_eq!(sqlstate(&error), Some(SqlState::TOO_MANY_CONNECTIONS));
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_agents_gives_no_agents_at_once() {
     let relay = FakeRelay::new(key(1));

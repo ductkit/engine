@@ -63,8 +63,8 @@ impl Tokens {
 
 #[async_trait]
 impl TokenStore for Tokens {
-    async fn lookup(&self, token_id: &str) -> Option<TokenRecord> {
-        self.records.lock().unwrap().get(token_id).cloned()
+    async fn lookup(&self, token_id: &str) -> std::io::Result<Option<TokenRecord>> {
+        Ok(self.records.lock().unwrap().get(token_id).cloned())
     }
 }
 

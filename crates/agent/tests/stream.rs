@@ -267,6 +267,33 @@ async fn an_unreachable_postgres_gets_08001() {
     assert_eq!(sqlstate(&error), "08001");
 }
 
+/// The engine tries the next agent on this code (section 9 of the design).
+#[tokio::test]
+async fn a_postgres_connection_that_fails_during_the_login_gets_08006() {
+    use tokio::io::AsyncReadExt;
+
+    // A server that reads the `StartupMessage`, then closes the connection.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = server.accept().await else {
+                return;
+            };
+            let len = socket.read_u32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            socket.read_exact(&mut body).await.unwrap();
+        }
+    });
+    let token = Token::generate();
+    let (transport, mut listener) = memory::pair();
+    let _agent = start_agent(config(&token, "127.0.0.1", port), transport);
+    let relay = accept_agent(&mut listener, &token).await;
+
+    let error = relay.connect_pg(&engine_config("app")).await.unwrap_err();
+    assert_eq!(sqlstate(&error), "08006");
+}
+
 #[tokio::test]
 async fn sslmode_prefer_uses_plain_text_when_the_server_answers_n() {
     let port = fake_postgres(None).await;

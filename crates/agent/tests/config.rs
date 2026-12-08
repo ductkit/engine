@@ -72,15 +72,36 @@ token_env = "T"
 host = "db"
 user = "u"
 password_env = "P"
+sslmode = "disable"
 [rules]
 databases = ["app"]
 "#;
     let config = AgentConfig::from_toml(text, env(&[("T", &token), ("P", "pw")])).unwrap();
     assert_eq!(config.connections, 1);
     assert_eq!(config.postgres.port, 5432);
-    assert_eq!(config.postgres.sslmode, SslMode::Prefer);
     assert_eq!(config.postgres.sslrootcert, None);
     assert_eq!(config.rules.max_sessions, 10);
+}
+
+/// The operator must choose the TLS mode. So a connection with no TLS is never a default.
+#[test]
+fn refuses_a_config_with_no_sslmode() {
+    let token = Token::generate().to_string();
+    let text = r#"
+token_env = "T"
+[postgres]
+host = "db"
+user = "u"
+password_env = "P"
+[rules]
+databases = ["app"]
+"#;
+    let error = AgentConfig::from_toml(text, env(&[("T", &token), ("P", "pw")])).unwrap_err();
+    assert!(matches!(error, ConfigError::Toml(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("missing field `sslmode`"),
+        "{error}"
+    );
 }
 
 #[test]

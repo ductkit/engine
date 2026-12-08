@@ -53,13 +53,14 @@ impl fmt::Debug for PostgresConfig {
 }
 
 /// The TLS mode for the connection to Postgres.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+///
+/// The config file has no default for it: the operator must choose the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SslMode {
     /// No TLS.
     Disable,
     /// TLS if the server supports it, with no certificate check. Else plain text.
-    #[default]
     Prefer,
     /// TLS with no certificate check.
     Require,
@@ -241,7 +242,7 @@ struct FilePostgres {
     port: u16,
     user: String,
     password_env: String,
-    #[serde(default)]
+    /// No default: the operator must choose, so that no TLS is a conscious choice.
     sslmode: SslMode,
     #[serde(default)]
     sslrootcert: Option<PathBuf>,

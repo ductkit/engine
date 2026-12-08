@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,10 +36,12 @@ fn project(name: &str) -> ProjectId {
     ProjectId(name.into())
 }
 
-/// A token store whose records a test can remove.
+/// A token store whose records a test can remove, and that a test can make fail.
 #[derive(Default)]
 struct MutableTokens {
     records: Mutex<HashMap<String, TokenRecord>>,
+    /// While this is true, each `lookup` fails.
+    down: AtomicBool,
 }
 
 impl MutableTokens {
@@ -53,12 +55,19 @@ impl MutableTokens {
     fn remove(&self, token: &Token) {
         self.records.lock().unwrap().remove(token.id());
     }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl TokenStore for MutableTokens {
-    async fn lookup(&self, token_id: &str) -> Option<TokenRecord> {
-        self.records.lock().unwrap().get(token_id).cloned()
+    async fn lookup(&self, token_id: &str) -> io::Result<Option<TokenRecord>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the database is down"));
+        }
+        Ok(self.records.lock().unwrap().get(token_id).cloned())
     }
 }
 
@@ -930,6 +939,73 @@ async fn a_token_that_stays_keeps_its_connections() {
     let mut local_end = server.open(&project("p"), &agent.id).await.unwrap();
     let mut agent_end = agent.accept().await;
     round_trip(&mut *local_end, &mut agent_end).await;
+}
+
+#[tokio::test]
+async fn a_token_store_that_fails_refuses_a_new_connection_with_unavailable() {
+    let token = Token::generate();
+    let tokens = Arc::new(MutableTokens::default());
+    tokens.add("p", &token);
+    let server = RelayServer::new(tokens.clone());
+    let transport = start(&server);
+
+    tokens.set_down(true);
+    assert_refused(&transport, &agent_hello(&token), RefuseReason::Unavailable).await;
+    assert_refused(&transport, &engine_hello(&token), RefuseReason::Unavailable).await;
+    // The answer is the same for a token that the store does not have.
+    let unknown = Token::generate();
+    assert_refused(
+        &transport,
+        &agent_hello(&unknown),
+        RefuseReason::Unavailable,
+    )
+    .await;
+    assert!(server.agents(&project("p")).borrow().is_empty());
+
+    // When the store answers again, the relay accepts the token.
+    tokens.set_down(false);
+    let agent = TestAgent::connect(&transport, &token).await;
+    wait_list(&mut server.agents(&project("p")), |l| {
+        l == [agent.id.clone()]
+    })
+    .await;
+}
+
+/// A store that fails says nothing about the token. So the relay keeps the connections.
+#[tokio::test(start_paused = true)]
+async fn a_token_store_that_fails_keeps_the_open_connections() {
+    let token = Token::generate();
+    let tokens = Arc::new(MutableTokens::default());
+    tokens.add("p", &token);
+    let server = RelayServer::new(tokens.clone());
+    let transport = start(&server);
+    let agent = TestAgent::connect(&transport, &token).await;
+    let mut engine = TestEngine::connect(&transport, &token).await;
+    engine.wait_for_agents(&[&agent.id]).await;
+    let (mut engine_end, answer) = engine.open(&agent.id).await;
+    assert_eq!(answer, Some(Frame::Ok));
+    let mut agent_end = agent.accept().await;
+
+    // The store fails for three checks of the token.
+    tokens.set_down(true);
+    tokio::time::sleep(Duration::from_secs(95)).await;
+    assert_eq!(
+        *server.agents(&project("p")).borrow(),
+        vec![agent.id.clone()]
+    );
+    round_trip(&mut engine_end, &mut agent_end).await;
+    let (mut second_engine_end, answer) = engine.open(&agent.id).await;
+    assert_eq!(answer, Some(Frame::Ok));
+    let mut second_agent_end = agent.accept().await;
+    round_trip(&mut second_engine_end, &mut second_agent_end).await;
+
+    // The check still runs: after the store answers again, a removed token closes its connections.
+    tokens.set_down(false);
+    tokens.remove(&token);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_ends(&mut engine_end).await;
+    assert_ends(&mut agent_end).await;
+    wait_list(&mut server.agents(&project("p")), |l| l.is_empty()).await;
 }
 
 // ---------------------------------------------------------------------------

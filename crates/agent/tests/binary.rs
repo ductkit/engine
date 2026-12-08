@@ -41,6 +41,7 @@ token_env = "DUCTKIT_AGENT_TOKEN"
 host = "db.internal"
 user = "ductkit_sync"
 password_env = "DUCTKIT_PG_PASSWORD"
+sslmode = "disable"
 
 [rules]
 databases = ["app"]

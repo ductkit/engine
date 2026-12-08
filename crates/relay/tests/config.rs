@@ -46,7 +46,7 @@ async fn the_static_tokens_hold_the_records_of_the_config() {
     let token = Token::generate();
     let config = RelayConfig::from_toml(&config_text(&token)).unwrap();
     let store = config.static_tokens().unwrap();
-    let record = store.lookup(token.id()).await.unwrap();
+    let record = store.lookup(token.id()).await.unwrap().unwrap();
     assert_eq!(
         record,
         TokenRecord {
@@ -55,7 +55,7 @@ async fn the_static_tokens_hold_the_records_of_the_config() {
             engine_auth_hash: token.engine_auth_key().hash(),
         }
     );
-    assert!(store.lookup("0000000000000000").await.is_none());
+    assert!(store.lookup("0000000000000000").await.unwrap().is_none());
 }
 
 #[test]
