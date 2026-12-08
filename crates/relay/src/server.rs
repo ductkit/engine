@@ -24,6 +24,9 @@ const TOKEN_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// The time limit for one frame that the relay writes, and for the close of one stream.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time limit to open one stream on the connection of an agent. The engine gives
+/// each agent the same time (section 9).
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The size of the in-memory pipe that [`RelayServer::open`] returns.
 const PIPE_BUFFER: usize = 256 * 1024;
 /// The size of the read buffer of each direction of a byte copy.
@@ -76,6 +79,23 @@ struct AgentHandle {
     conn: Arc<dyn OpenStream>,
     /// The relay cancels this token when the agent connection ends.
     closed: CancellationToken,
+}
+
+impl AgentHandle {
+    /// Opens a stream on the connection of the agent, with a time limit.
+    ///
+    /// A transport can wait for the agent before it gives the stream. Without the limit,
+    /// an agent that does not answer keeps the stream of the engine open with no end.
+    async fn open_stream(&self) -> io::Result<Box<dyn Duplex>> {
+        timeout(OPEN_TIMEOUT, self.conn.open_stream())
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the agent gives no stream in 10 seconds",
+                ))
+            })
+    }
 }
 
 /// One token with connections.
@@ -154,7 +174,8 @@ impl RelayServer {
 
     /// Opens a new stream to an agent of `project`, and returns the engine end of it.
     ///
-    /// An agent of a different project is not connected for this call.
+    /// An agent of a different project is not connected for this call. If the agent gives
+    /// no stream in 10 seconds, the error is an I/O error of the kind `TimedOut`.
     pub async fn open(
         &self,
         project: &ProjectId,
@@ -164,7 +185,7 @@ impl RelayServer {
             .inner
             .find_agent(project, agent)
             .ok_or(OpenError::NotConnected)?;
-        let agent_end = handle.conn.open_stream().await?;
+        let agent_end = handle.open_stream().await?;
         let (engine_end, relay_end) = tokio::io::duplex(PIPE_BUFFER);
         tokio::spawn(copy_both(
             Box::new(relay_end),
@@ -495,7 +516,7 @@ impl Inner {
             Err(_) => return,
         };
         let opened = match self.find_agent(project, &agent_id) {
-            Some(handle) => match handle.conn.open_stream().await {
+            Some(handle) => match handle.open_stream().await {
                 Ok(agent_end) => Some((agent_end, handle.closed)),
                 Err(error) => {
                     debug!(%error, agent = %agent_id, "could not open a stream to an agent");

@@ -265,6 +265,8 @@ For `open(agent_id)`, the relay opens a new stream on the connection of that age
 
 If the agent ID is not in the list, the relay returns `RelayError::NotConnected`.
 
+The relay gives the connection of the agent 10 seconds to open the stream. After that time, the relay answers a relay client with `not_connected` and closes its stream, and `RelayServer::open` returns an I/O error. So an agent that gives no stream does not keep the streams of the engine open. **[C]**
+
 ### 6.3 Tokens and projects
 
 A relay can serve many projects. Each token belongs to one project, and the relay learns the project from the token. **[D]** The relay gets its token records from a small trait. **[C]**
@@ -765,3 +767,4 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 31. The TCP transport has an optional TLS name, so the engine can dial a relay instance by its IP address and check the certificate against the relay name.
 32. The certificate of a running listener can change (`ServerCertificate`). The relay binary checks its certificate files every `cert_check_interval_secs` (default 300).
 33. When no agent accepts, `connect` returns the `53300` error first, then `ConnectError::Channel`, then the last error. A timeout or a stopped agent does not hide a wrong key. The channel error tells the number of failed handshakes and the last other error, so a rotation with the right agents down is visible too.
+34. The relay gives an agent connection 10 seconds to open a stream (section 6.2).

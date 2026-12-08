@@ -1178,3 +1178,101 @@ async fn a_token_that_is_added_again_works_while_its_old_connections_close() {
         "the end of the old connection closed the new agent"
     );
 }
+
+/// A connection whose `open` never returns, like a TCP transport connection whose
+/// dialing side sends no spare request.
+struct StalledConnection(MemoryConnection);
+
+#[async_trait]
+impl Connection for StalledConnection {
+    type Stream = DuplexStream;
+
+    async fn open(&self) -> io::Result<DuplexStream> {
+        std::future::pending().await
+    }
+
+    async fn accept(&self) -> io::Result<DuplexStream> {
+        self.0.accept().await
+    }
+}
+
+/// A listener that gives only stalled connections.
+struct StalledListener(MemoryListener);
+
+#[async_trait]
+impl Listener for StalledListener {
+    type Connection = StalledConnection;
+
+    async fn accept(&mut self) -> io::Result<StalledConnection> {
+        self.0.accept().await.map(StalledConnection)
+    }
+}
+
+/// Starts a relay whose connections cannot open a stream. Returns it with one connected agent.
+async fn start_stalled(token: &Token) -> (RelayServer, MemoryTransport, TestAgent) {
+    let store = StaticTokens::new([(token.id().to_string(), record("p", token))]);
+    let server = RelayServer::new(Arc::new(store));
+    let (transport, inner) = memory::pair();
+    let serving = server.clone();
+    tokio::spawn(async move { serving.serve(StalledListener(inner)).await });
+    let agent = TestAgent::connect(&transport, token).await;
+    wait_list(&mut server.agents(&project("p")), |l| l.len() == 1).await;
+    (server, transport, agent)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_relay_refuses_an_open_frame_when_the_agent_gives_no_stream_in_10_seconds() {
+    let token = Token::generate();
+    let (_server, transport, agent) = start_stalled(&token).await;
+    let engine = TestEngine::connect(&transport, &token).await;
+
+    let mut stream = engine.conn.open().await.unwrap();
+    let open = Frame::Open {
+        agent_id: agent.id.clone(),
+    };
+    send_frame(&mut stream, &open).await;
+    let start = Instant::now();
+    let body = timeout(Duration::from_secs(60), frame::read_frame(&mut stream))
+        .await
+        .expect("the relay answers the open frame")
+        .unwrap();
+    let waited = start.elapsed();
+
+    assert_eq!(
+        Frame::decode(&body).unwrap(),
+        Frame::Refused {
+            reason: RefuseReason::NotConnected
+        }
+    );
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(11)).contains(&waited),
+        "the relay answered after {waited:?}"
+    );
+    // The relay closes the stream, so the stream frees its place on the connection.
+    assert_ends(&mut stream).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_server_open_fails_when_the_agent_gives_no_stream_in_10_seconds() {
+    let token = Token::generate();
+    let (server, _transport, agent) = start_stalled(&token).await;
+
+    let start = Instant::now();
+    let result = timeout(
+        Duration::from_secs(60),
+        server.open(&project("p"), &agent.id),
+    )
+    .await
+    .expect("open returns");
+    let waited = start.elapsed();
+
+    match result {
+        Err(OpenError::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+        Err(other) => panic!("expected a timeout, got {other:?}"),
+        Ok(_) => panic!("expected a timeout, got a stream"),
+    }
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(11)).contains(&waited),
+        "open returned after {waited:?}"
+    );
+}
