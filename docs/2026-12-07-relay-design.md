@@ -225,6 +225,7 @@ The in-memory transport and the TCP transport come first. The WebSocket and QUIC
 ### 5.1 The TCP transport **[C]**
 
 - **TLS.** The transport uses `rustls` with TLS 1.3 only. The ALPN protocol is `ductkit-relay/1`.
+- **Key exchange.** The transport uses the hybrid post-quantum group `X25519MLKEM768` (section 7.3).
 - **Trust.** The dialing side checks the relay certificate against the public web roots and the host name. A config option gives a different root certificate, for a relay with a private certificate.
 - **TLS name.** An optional config value gives the name that the relay certificate must have. The dialing side sends this name in the handshake (SNI) and checks the certificate against it, but connects to the host. So the engine can connect to one relay instance by its IP address (section 6.8).
 - **The relay side.** The listener gets its certificate and its private key from its config.
@@ -460,7 +461,7 @@ Inside each stream, the engine and the agent use the Noise protocol `Noise_NNpsk
 
 - The pre-shared key is the `channel_key`. Only a part that has the key can finish the handshake, so each side authenticates the other side.
 - The prologue is `ductkit-relay/1` and the agent ID. If the relay connects the stream to a different agent, the handshake fails.
-- Each handshake uses new ephemeral keys. A key that leaks later does not decrypt old sessions.
+- Each handshake uses new ephemeral keys. A key that leaks later does not decrypt old sessions. This is true against a classical attacker only (section 7.3).
 - After the handshake, each record is a 2-byte length and at most 65535 bytes of ciphertext.
 
 **The exact values [C]**
@@ -478,6 +479,83 @@ The secure channel code is in `ductkit-relay-proto`. The engine and the agent us
 **What an attacker with control of the relay can do.** The attacker can stop or slow the traffic, and can see how many bytes go to each agent. The attacker cannot read or change the traffic, and cannot open a session to Postgres.
 
 **The limit of the shared key.** All agents of a token have the same key. So the engine cannot tell one agent of the token from another by cryptography. This is correct for the model, because the agents are identical.
+
+### 7.3 Post-quantum security **[C]**
+
+A quantum computer can break X25519, ECDSA and RSA. None exists yet. But an attacker can record traffic now and decrypt it later ("harvest now, decrypt later"). So the key exchange must change first. The signatures can wait, because an attacker must break them during a live connection.
+
+The standard for a post-quantum key exchange is ML-KEM (NIST FIPS 203, from Kyber). TLS uses it in the hybrid group `X25519MLKEM768`: the connection is safe if X25519 or ML-KEM-768 holds.
+
+**The state of each layer**
+
+| Layer                                  | Key exchange                    | Safe against a recording now?                                  |
+|----------------------------------------|---------------------------------|----------------------------------------------------------------|
+| TLS of the TCP transport (section 5.1) | `X25519MLKEM768`                | Yes.                                                           |
+| Secure channel (section 7.2)           | X25519 and the `channel_key`    | Yes, while the token stays secret. No, after the token leaks.  |
+| Agent to Postgres (section 8)          | The agent offers `X25519MLKEM768` | Usually no. The server needs Postgres 18 with `X25519MLKEM768` in its setting `ssl_groups`, and OpenSSL 3.5 or later. Postgres 14 to 17 permit one classical curve. With `sslmode` `disable` or `prefer`, the connection can have no TLS. The customer controls all of this. |
+| Certificates of the relay              | ECDSA or RSA signatures         | Not applicable. A signature protects only a live connection.   |
+
+**TLS.** `rustls` 0.23 with the `aws_lc_rs` provider offers `X25519MLKEM768` first, because it is first in the default list of groups of the provider (`DEFAULT_KX_GROUPS`). The feature `prefer-post-quantum` of `rustls` has no effect now. Both sides of the TCP transport use `rustls`, so they agree on `X25519MLKEM768` with no `HelloRetryRequest`. The test `the_handshake_uses_the_post_quantum_key_exchange` in `crates/relay-transport/src/tcp/tls.rs` checks the group and the kind of handshake. If a change of the provider, of the default list of `rustls`, or of the config removes `X25519MLKEM768` or puts it later, this test fails.
+
+**The secure channel.** `NNpsk0` mixes the 32-byte `channel_key` into every key of the channel. A quantum attacker who breaks X25519 still needs the `channel_key`, and a 256-bit key keeps about 128 bits of security against a quantum computer. But the claim of section 7.2, "a key that leaks later does not decrypt old sessions", is true only against a classical attacker. With a recording, a quantum computer and a leaked token, an attacker can decrypt old sessions. Version 2 of the channel, below, removes this gap.
+
+**Certificates.** Do nothing now. The public certificate authorities do not issue ML-DSA (FIPS 204) certificates yet. When they do and `rustls` supports them, use them. A relay with a private certificate (section 5.1) can change earlier.
+
+**The hashes of the token.** SHA-256 and HKDF-SHA256 need no change. A quantum computer only halves their security, to 128 bits.
+
+#### When to upgrade the secure channel
+
+Do the upgrade **before the first release of the agent to customers**. Agents run in customer networks and are hard to upgrade (section 6.7). Before the first release, version 2 can replace version 1, with no negotiation and no downgrade path.
+
+If version 1 is already released, do the upgrade when one of these becomes true:
+
+- A customer or a compliance rule asks for post-quantum forward secrecy.
+- The risk of a leaked token grows, for example when tokens are kept in more places.
+- Credible estimates put a quantum computer that breaks X25519 within the life of the data that the relay carries.
+
+Then use the negotiation that follows the steps below.
+
+#### How to upgrade: version 2 of the secure channel
+
+The pattern becomes `Noise_NNpsk0+psk2_25519_ChaChaPoly_BLAKE2s`. `psk0` is the `channel_key`, as before. `psk2` is the shared secret of a new ML-KEM-768 exchange for each handshake. Noise mixes both keys and the X25519 result into its key chain. So the keys of the channel are safe while one of these holds: the `channel_key` is secret, or X25519 holds, or ML-KEM-768 holds. Forward secrecy then needs only X25519 or ML-KEM-768.
+
+1. The engine makes a new ML-KEM-768 key pair for each handshake.
+2. The engine sends Noise message 1 (`psk`, `e`). Its payload is the encapsulation key (1184 bytes). The `psk0` key encrypts and authenticates the payload, so a relay cannot change the encapsulation key.
+3. The agent reads message 1 and encapsulates to the key. This gives a ciphertext (1088 bytes) and a shared secret (32 bytes).
+4. The agent sets the shared secret as `psk2` with `HandshakeState::set_psk(2, …)`.
+5. The agent sends one record: the ciphertext, then Noise message 2 (`e`, `ee`, `psk`) with an empty payload. The ciphertext is not encrypted, because a KEM ciphertext is public, as in TLS.
+6. The engine decapsulates the ciphertext and sets the shared secret as `psk2`. Then it reads message 2. If the relay changed the ciphertext, the shared secret is different and message 2 fails its authentication tag.
+7. Both sides drop the ML-KEM keys and the shared secret, and go to transport mode as in section 7.2.
+
+**The exact values**
+
+- The prologue is `ductkit-relay/2`, then one zero byte, then the ASCII bytes of the agent ID. A side of version 1 and a side of version 2 fail the handshake.
+- Message 1 is a 2-byte big-endian length, then the Noise message (`32 + 1184 + 16` bytes).
+- The record of step 5 is a 2-byte big-endian length, then 1088 bytes of ciphertext, then the Noise message (`32 + 16` bytes).
+- The records after the handshake do not change.
+- ML-KEM-768 comes from `aws-lc-rs` (`aws_lc_rs::kem::ML_KEM_768`). Each binary with the TCP transport builds this crate already, through `rustls`. It has a FIPS-validated ML-KEM.
+- The cost is about 2.3 KB and well under 1 ms of CPU for each stream. A pooled session does one handshake, so this does not change the throughput of section 11.
+
+**Checked in the sources (2026-12-11).** `snow` 0.10.3 parses `NNpsk0+psk2` and runs the test vectors of `Noise_NNpsk0+psk2_25519_ChaChaPoly_BLAKE2s`. Its `Builder` accepts a missing `psk2`, and `HandshakeState::set_psk` sets a key at any time before Noise uses it. `aws-lc-rs` 1.19.0 has `kem::ML_KEM_768` with `DecapsulationKey::generate`, `EncapsulationKey::encapsulate` and `DecapsulationKey::decapsulate`, and the sizes above. `ductkit-relay-proto` must add `aws-lc-rs` as a direct dependency. If a later version of `snow` drops the pattern, stop and ask, because a different construction changes the security properties. Do not derive the keys from the handshake hash and the ML-KEM secret alone: the handshake hash does not contain the X25519 result, so the channel would lose the hybrid property.
+
+**Tests**
+
+- The engine and the agent finish the handshake and move bytes in both directions.
+- A wrong `channel_key`, a wrong agent ID, a changed encapsulation key and a changed ciphertext each fail the handshake.
+- A record of step 5 that is shorter than 1088 bytes fails the handshake, and does not panic.
+- The sizes of message 1 and of the record of step 5 are the exact values above.
+
+#### Negotiation, if version 1 is released
+
+Skip this part if version 2 replaces version 1 before the first release.
+
+1. The hello of a version 2 agent has a new field: `"channels": [1, 2]`. Old relays ignore it (section 6.7).
+2. The relay keeps the field for each agent. The `agents` frame gets a new field, `"channels"`, that maps each agent ID to its list. Old relay clients ignore it.
+3. `Relay::agents` returns agent IDs only, so the engine cannot see the lists. Change the host trait: each entry of the agent list also holds the channel versions of the agent. This is a change of the public API of `ductkit-engine` (section 4).
+4. `connect` uses version 2 with an agent that lists it, and version 1 with each other agent.
+5. A stream to an agent has no frame (section 6.7), so the agent finds the version from the length of message 1. A length of 48 bytes is version 1. A length of 1232 bytes is version 2. The agent closes the stream for each other length.
+6. A relay controls these lists, so a relay can force version 1. Version 1 still needs the `channel_key`, so the only loss is post-quantum forward secrecy. Add a setting to `RelayExt` that refuses version 1. The host turns it on when all agents are upgraded.
+7. After all customers upgrade, remove version 1.
 
 ## 8. The agent
 
@@ -868,7 +946,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 2. **Secure channel tests**: a wrong key, a wrong agent ID, a relay that changes one byte. Each one must fail.
 3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel. Without Docker: a config with no `sslmode`, the `08001` and `08006` errors, and a Postgres that does not answer. Also, with a fake server: a stream that the engine closes during the login (the agent closes its Postgres connection and frees the session), and bytes that the engine sends during the login.
 4. **`RelayExt` tests**: a full agent, an agent that cannot reach Postgres, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent. Also the order of the errors when no agent accepts: a wrong key, a full agent or an agent that cannot reach Postgres together with an agent that stops, is silent or closes the stream, a full agent together with an agent that cannot reach Postgres, and the count and the other error in the message of the channel error. Also the staggered start: an agent that does not answer delays `connect` by 500 ms at most, an agent that fails does not delay it, a fast agent is the only agent that `connect` uses, a slow first agent that wins while `connect` closes the stream of the other attempt, the 500 ms that start again after an agent fails, and agents that do not answer fail `connect` after their time limits.
-5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
+5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, the post-quantum key exchange (section 7.3), and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
 6. **Tests of the relay client**, with the in-memory transport: the client uses the keys of its token, its methods work without the `Relay` trait, a bad token, a lost connection, the drop of the client (also during an update of the list), and two instances with one token store and one client for each instance.
 7. **End-to-end test**, on Postgres 14 and on Postgres 18: a session pool from `make_pool`, the local relay, two agents and Postgres in one process, with the in-memory transport. The engine does not make the pool yet (section 9.1), so the test calls `make_pool`. Also the reset with a real Postgres: a temporary table and a setting that are gone after the session goes back to the pool, a query with a new enum type after the reset, a statement from the SQL command `PREPARE` that is gone, a cancel of a query that runs on a pooled session (`57014`, and the session works again), and a session with an open transaction that the pool closes.
 8. **Pool tests**, with a fake relay and fake agents: a session that works, a pool from an `Arc<dyn Relay>`, the default settings, `max_size = 0`, a returned session that the pool gives again, the statements of the reset, a session whose reset fails, a session whose reset does not finish in 5 seconds, an agent that stops (with an idle session and with a session in use), a new Postgres config (with an idle session, with an idle session that a `get` finds first, and with a session in use), warm sessions (at the start, after an agent stops, after a new config, with a late first agent, with `warm = 0`, with `warm` more than `max_size`, with more than 128 sessions, with a `get` at the same time and no agent, with sessions in use, with sessions that close at once, with a session that closes in use, the longer wait after each refused login and its limit of 30 seconds, an idle session that a consumer gets during a slow connect, no loop when consumers have each free place), the wait for an agent (also with a new agent list, with a new config during the wait, and with the longest `agent_wait`), the `NoAgents` error after the wait, a refused login, a connect that a fault breaks and that `get` tries again (three times by default for a connection that breaks, an agent that stopped and a handshake that fails, the configured number of times, the wait of 100 ms, an agent that does not answer, an attempt that works, a wait for an agent between two attempts, the time of `agent_wait` that starts with the wait, two waits in one call, and no new attempt after a refused login), `max_size`, the events with the byte counts, a `get` that stops during the opened event, `close` (also with a `get` that waits for a session, for an agent or for a connect), and the drop of the pool (also with a second handle).
@@ -881,7 +959,10 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 ## 14. Open questions
 
 1. **Throughput target.** There is no number yet for the benchmark of section 11.
-2. **Drain.** A relay or an agent that stops fails its sessions. A drain protocol can come later. It needs new frames on the control stream, and the rules of section 6.7 make them safe for old agents.## 15. Decision record
+2. **Drain.** A relay or an agent that stops fails its sessions. A drain protocol can come later. It needs new frames on the control stream, and the rules of section 6.7 make them safe for old agents.
+3. **Post-quantum secure channel.** When does version 2 of the secure channel replace version 1 (section 7.3)? The recommendation is: before the first release of the agent.
+
+## 15. Decision record
 
 **Decided by Violet [D]**
 
@@ -972,3 +1053,6 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 39. The defaults of the pool: `max_size` 8, `warm` 0. The task for the warm sessions tries again after 250 ms, up to 30 seconds.
 40. `connect_attempts` has the default 3, and 100 ms between the attempts. `get` tries again only after an error that a fault can cause, not after an answer with an SQLSTATE. `get` sees the time limit of an agent by the time of the attempt: 10 seconds or more.
 41. The direct access mode uses `LocalRelay::in_memory`: a private relay server and one agent in the engine process, on the in-memory transport, so the engine code does not change. The settings come on a watch channel. Each new value starts a new agent and fails the open sessions. A closed sender keeps the last value. The drop of the relay stops the server and the agent (section 6.5). The mode is behind the feature `direct-access` of `ductkit-relay-client`, which is off by default, so a host without it does not build the agent.
+42. The TCP transport uses the hybrid post-quantum key exchange `X25519MLKEM768`, and a test checks it (sections 5.1 and 7.3).
+43. Version 2 of the secure channel: `Noise_NNpsk0+psk2`, with an ML-KEM-768 exchange in the handshake as `psk2`, from `aws-lc-rs`. It replaces version 1 before the first release of the agent, or comes with a negotiation after it (section 7.3).
+44. No post-quantum certificates until the public certificate authorities issue them (section 7.3).
