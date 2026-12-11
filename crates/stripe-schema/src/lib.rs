@@ -4,6 +4,7 @@ pub mod spec;
 pub mod support;
 pub mod validator;
 mod version;
+pub mod walk;
 
 // Emitted by `ductkit-stripe-codegen` and committed; never edit by hand. The generator emits
 // formatted code (prettyplease); rustfmt must not reformat it, or the freshness test fails.

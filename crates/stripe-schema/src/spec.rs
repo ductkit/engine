@@ -50,7 +50,11 @@ impl Spec {
     }
 
     pub(crate) fn schema(&self, name: &str) -> Option<&Value> {
-        self.doc.pointer("/components/schemas")?.get(name)
+        self.schemas()?.get(name)
+    }
+
+    pub(crate) fn schemas(&self) -> Option<&Map<String, Value>> {
+        self.doc.pointer("/components/schemas")?.as_object()
     }
 
     fn paths(&self) -> Option<&Map<String, Value>> {

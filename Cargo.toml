@@ -19,6 +19,7 @@ ductkit-relay-transport = { path = "crates/relay-transport" }
 ductkit-relay = { path = "crates/relay" }
 ductkit-relay-client = { path = "crates/relay-client" }
 ductkit-agent = { path = "crates/agent" }
+ductkit-sync-mapping = { path = "crates/sync-mapping" }
 bytes = "1.12.2"
 futures = "0.3.34"
 getrandom = "0.4.4"

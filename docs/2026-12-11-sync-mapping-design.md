@@ -156,23 +156,27 @@ These rules apply:
 4. A path can end at a reference (an expandable field, for example `customer`). The column gets the ID, also if Stripe sent the expanded object. A path cannot go through a reference (`customer.email`), because the engine does not expand references.
 5. If a field can have different shapes (for example a reference to one of several object types, or an object with different fields for each `type`), the path can continue into the field when at least one shape has the next segment. Then the value can be absent (section 4.4).
 
-### 4.4 Nullability of a source
+### 4.4 Nullability of a source **[D]**
 
-Stage 1 walks the path and gives the source one of two values:
+Stage 1 walks the path and gives the source one of three levels:
 
-- **Always has a value**: each segment is `required` and not `nullable`, and each segment exists in all the shapes at its point.
-- **Can be null**: at least one segment is `nullable`, is not `required`, is a map key, or exists only in some shapes.
+1. **Can be null**: at least one segment is `nullable`, is a map key, or exists only in some shapes.
+2. **Probably has a value**: no segment can be null, but at least one segment is not `required`. The spec does not promise that Stripe sends the field. Stripe sends most of these fields, but it leaves out some of them, for example fields that it sends only when you expand them.
+3. **Always has a value**: each segment is `required` and not `nullable`, and each segment exists in all the shapes at its point.
 
-The finding then names the **first segment** that can be null and the reason. The user then knows why the value can be null.
+Level 2 exists because the specs list few fields as `required` (for example, only 4 of the 31 fields of `customer`). If "not required" meant "can be null", almost no column could be NOT NULL.
 
-| Source                    | Column NOT NULL        | Column accepts null    |
-|---------------------------|------------------------|------------------------|
-| system column, must be NOT NULL | OK               | error M302             |
-| `deleted_at`              | error M302             | OK                     |
-| field, always has a value | OK (user's choice)     | OK (user's choice)     |
-| field, can be null        | error M301             | OK                     |
+A finding names the **first segment** that gives the level, and the reason. The user then knows why the value can be null.
 
-If `nullable` is absent, the check uses the right value from this table, and gives no finding.
+| Source                          | Column NOT NULL        | Column accepts null    |
+|---------------------------------|------------------------|------------------------|
+| system column, must be NOT NULL | OK                     | error M302             |
+| `deleted_at`                    | error M302             | OK                     |
+| field, always has a value       | OK (user's choice)     | OK (user's choice)     |
+| field, probably has a value     | warning M303 (user's choice) | OK (the default) |
+| field, can be null              | error M301             | OK                     |
+
+If `nullable` is absent, the check uses the default from this table (NOT NULL only for "always has a value"), and gives no finding.
 
 ### 4.5 Type rules **[C]**
 
@@ -242,6 +246,7 @@ pub struct Fix {
 }
 
 pub struct Report {
+    pub tables: Vec<String>,        // the tables that the check looked at, for the summary
     pub findings: Vec<Finding>,     // sorted: table, then column order, then errors first
 }
 
@@ -280,6 +285,7 @@ The crate gives both forms. **[D]** The host builds its own view from the struct
 | M202 | warning | The column type can hold the source today, but can fail or lose information later (section 4.5). |
 | M301 | error   | The column is NOT NULL, but the source can be null. The message names the first segment that can be null, and why. |
 | M302 | error   | The nullability of a system column is wrong (section 4.2). |
+| M303 | warning | The column is NOT NULL, but the source only probably has a value (section 4.4, level 2). The message names the first segment that is not required. |
 | M401 | warning | `deleted_at` is mapped, but Stripe never deletes objects of this type. |
 
 **Stage 2: the database and the mapping**
@@ -292,7 +298,8 @@ The crate gives both forms. **[D]** The host builds its own view from the struct
 | D102 | error   | The column type in the database cannot hold the source. The rules are those of section 4.5, applied to the database type. |
 | D103 | warning | The column type in the database is not the type in the mapping, but it can hold the source. The generated DDL no longer agrees with the database. |
 | D104 | warning | The database type can hold the source, but section 4.5 gives a warning for it (as M202). |
-| D105 | error   | The column is NOT NULL in the database, but the source can be null. |
+| D105 | error   | The column is NOT NULL in the database, but the source can be null (section 4.4, level 1). |
+| D107 | warning | The column is NOT NULL in the database, the source only probably has a value (level 2), and the mapping does not choose NOT NULL. |
 | D106 | error   | The mapped column is a generated column or an identity column `GENERATED ALWAYS`. The engine cannot write to it. |
 | D201 | error   | A column that is not mapped is NOT NULL, has no default, and is not generated. Each insert fails. The fixes: add a default, accept null, or map the column. |
 | D301 | error   | No unique index or primary key is on exactly the upsert key. The fix gives `CREATE UNIQUE INDEX`. A partial or expression index does not count, and the message says so. |
@@ -446,7 +453,7 @@ For each table, it gives `CREATE TABLE` with the columns in mapping order, the t
 
 ## 10. Crates and tests
 
-**`crates/stripe-schema`** gets a public API to walk a schema. For an object type and a version, it gives the schema of the object. For each field, it gives the kind (the source kinds of section 4.5, with `format`, `enum` values and `maxLength`), `required`, `nullable`, the reference target of an expandable field, and the shapes of a field with several shapes. It also gives `deleted_schema(v, object)`. It finds the schema of an object type through `x-resourceId`. This extends the present `schema_fields` and `FieldInfo`.
+**`crates/stripe-schema`** gets a public API to walk a schema. For an object type and a version, it gives the schema of the object. For each field, it gives the kind (the source kinds of section 4.5, with `format`, `enum` values and `maxLength`), `required`, `nullable`, the reference target of an expandable field, and the shapes of a field with several shapes. It also gives `deleted_shape(v, object)`. It finds the schema of an object type through `x-resourceId`. This extends the present `schema_fields` and `FieldInfo`.
 
 **`crates/sync-mapping`** (package `ductkit-sync-mapping`) is new. **[D]** Its modules **[C]**:
 
@@ -493,6 +500,7 @@ For each table, it gives `CREATE TABLE` with the columns in mapping order, the t
 | The other type rules (section 4.5). | [C] |
 | `seq` is required, opaque, and at least `bigint`. | [D] |
 | `fetched_at` is not required. | [D] |
+| Three levels of nullability: "not required" gives a warning (M303, D107), not an error. | [D] |
 | `deleted_at` is the time when the engine saw the delete. | [D] |
 | Soft and hard deletes are both supported. If hard deletes are dropped later, `deleted_at` becomes required. | [D] |
 | A Postgres enum column is an error. | [D] |

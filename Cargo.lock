@@ -916,6 +916,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ductkit-sync-mapping"
+version = "0.1.0"
+dependencies = [
+ "ductkit-stripe-schema",
+ "serde",
+ "serde_json",
+ "testcontainers",
+ "tokio",
+ "tokio-postgres",
+ "toml",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
