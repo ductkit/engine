@@ -3,9 +3,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{FakeRelay, Recorder, StaticConfig, StaticSecrets, engine_with_relay, key};
+use common::{FakeRelay, FakeStripe, Recorder, StaticConfig, engine_with_relay, key};
 use ductkit_engine::{
-    CancellationToken, Config, ConfigProvider, Engine, Event, Observer, SecretStore, Secrets, watch,
+    ApiVersion, CancellationToken, Config, ConfigProvider, Engine, Event, Observer, StripeApi,
+    StripeRequest, StripeResponse, watch,
 };
 
 fn engine(recorder: Recorder) -> Engine {
@@ -36,32 +37,69 @@ async fn start_runs_until_cancelled_and_reports_start_and_stop() {
     assert_eq!(recorder.events(), [Event::Started, Event::Stopped]);
 }
 
-#[test]
-fn debug_output_hides_the_stripe_secret_key() {
-    let secrets = Secrets {
-        stripe_secret_key: "sk_test_123".to_owned(),
-    };
-    assert!(!format!("{secrets:?}").contains("sk_test_123"));
-}
-
 #[tokio::test]
 async fn the_traits_can_be_used_as_trait_objects_in_spawned_tasks() {
     let config: Arc<dyn ConfigProvider> =
         Arc::new(StaticConfig(watch::Sender::new(Config::default())));
-    let secrets: Arc<dyn SecretStore> = Arc::new(StaticSecrets(watch::Sender::new(Secrets {
-        stripe_secret_key: "sk_test_123".to_owned(),
-    })));
+    let fake = FakeStripe::new(StripeResponse {
+        status: http::StatusCode::OK,
+        headers: http::HeaderMap::new(),
+        body: bytes::Bytes::from_static(br#"{"id":"cus_1"}"#),
+    });
+    let stripe: Arc<dyn StripeApi> = Arc::new(fake.clone());
     let recorder = Recorder::default();
     let observer: Arc<dyn Observer> = Arc::new(recorder.clone());
 
     tokio::spawn(async move {
         assert_eq!(*config.subscribe().await.borrow(), Config::default());
-        let key = secrets.subscribe().await.borrow().stripe_secret_key.clone();
-        assert_eq!(key, "sk_test_123");
+        let response = stripe
+            .send(StripeRequest::new(
+                http::Method::GET,
+                "/v1/customers/cus_1",
+                ApiVersion::Endive,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status, http::StatusCode::OK);
+        assert_eq!(&response.body[..], br#"{"id":"cus_1"}"#);
         observer.observe(Event::Started).await;
     })
     .await
     .unwrap();
 
     assert_eq!(recorder.events(), [Event::Started]);
+}
+
+#[test]
+fn a_new_request_has_no_account_no_headers_and_no_body() {
+    let request = StripeRequest::new(
+        http::Method::GET,
+        "/v1/events?limit=100",
+        ApiVersion::Dahlia,
+    );
+    assert_eq!(request.method, http::Method::GET);
+    assert_eq!(request.path, "/v1/events?limit=100");
+    assert_eq!(request.version, ApiVersion::Dahlia);
+    assert_eq!(request.account, None);
+    assert!(request.headers.is_empty());
+    assert!(request.body.is_empty());
+}
+
+#[tokio::test]
+async fn the_adapter_receives_the_request_that_the_engine_makes() {
+    let fake = FakeStripe::new(StripeResponse {
+        status: http::StatusCode::OK,
+        headers: http::HeaderMap::new(),
+        body: bytes::Bytes::new(),
+    });
+    let mut request = StripeRequest::new(http::Method::POST, "/v1/customers", ApiVersion::Acacia);
+    request.account = Some("acct_123".to_owned());
+    request
+        .headers
+        .insert("idempotency-key", http::HeaderValue::from_static("key-1"));
+    request.body = bytes::Bytes::from_static(b"name=Ada");
+
+    fake.send(request.clone()).await.unwrap();
+
+    assert_eq!(fake.requests(), [request]);
 }

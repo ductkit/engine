@@ -14,8 +14,8 @@ use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use ductkit_engine::{
     AgentId, CancellationToken, ChannelKey, Config, ConfigProvider, Duplex, Engine, Event,
-    Observer, Relay, RelayError, SecretStore, Secrets, SecureStream, SessionStats, async_trait,
-    watch,
+    Observer, Relay, RelayError, SecureStream, SessionStats, StripeApi, StripeRequest,
+    StripeResponse, StripeTransportError, async_trait, watch,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -497,13 +497,32 @@ impl ConfigProvider for StaticConfig {
     }
 }
 
-/// A `SecretStore` with one value.
-pub struct StaticSecrets(pub watch::Sender<Secrets>);
+/// A `StripeApi` that records each request and answers each one with the same response.
+#[derive(Clone)]
+pub struct FakeStripe {
+    requests: Arc<Mutex<Vec<StripeRequest>>>,
+    response: StripeResponse,
+}
+
+impl FakeStripe {
+    pub fn new(response: StripeResponse) -> Self {
+        FakeStripe {
+            requests: Arc::default(),
+            response,
+        }
+    }
+
+    /// The requests that the fake received, oldest first.
+    pub fn requests(&self) -> Vec<StripeRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
 
 #[async_trait]
-impl SecretStore for StaticSecrets {
-    async fn subscribe(&self) -> watch::Receiver<Secrets> {
-        self.0.subscribe()
+impl StripeApi for FakeStripe {
+    async fn send(&self, request: StripeRequest) -> Result<StripeResponse, StripeTransportError> {
+        self.requests.lock().unwrap().push(request);
+        Ok(self.response.clone())
     }
 }
 
@@ -566,13 +585,15 @@ impl Observer for Recorder {
 
 /// Makes an engine that sends its events to `recorder` and uses `relay`.
 pub fn engine_with_relay(recorder: Recorder, relay: Arc<dyn Relay>) -> Engine {
-    let secrets = Secrets {
-        stripe_secret_key: "sk_test_123".to_owned(),
-    };
+    let stripe = FakeStripe::new(StripeResponse {
+        status: http::StatusCode::OK,
+        headers: http::HeaderMap::new(),
+        body: bytes::Bytes::from_static(b"{}"),
+    });
     Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        Arc::new(StaticSecrets(watch::Sender::new(secrets))),
         Arc::new(recorder),
         relay,
+        Arc::new(stripe),
     )
 }

@@ -85,7 +85,7 @@ There are four layers. Each layer knows nothing about the layer above it.
 
 ## 4. The host trait
 
-The engine gets its relay from the host, in the same way as `ConfigProvider`, `SecretStore` and `Observer`. `Engine::new` gets an `Arc<dyn Relay>` as its fourth argument. **[C]**
+The engine gets its relay from the host, in the same way as `ConfigProvider`, `Observer` and `StripeApi`. `Engine::new` gets an `Arc<dyn Relay>` as its third argument, after the config provider and the observer. **[C]** The engine has no store of secrets: the relay holds its own token or Postgres credentials.
 
 `Relay`, `RelayExt`, `RelayError`, `RelaySession` and `ConnectError` are in `ductkit-engine`. The session pool (`RelayPool`, `PooledSession`, `PoolConfig`, `PoolError`, `PoolStatus`) is there too (section 9.1). `AgentId`, `Duplex`, `ChannelKey`, `SecureStream` and `SessionStats` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again (section 13).
 
@@ -174,7 +174,7 @@ impl<R: Relay + ?Sized> RelayExt for R { /* section 9 */ }
 - The traits have no source ID and no address. **[D]** The host gives the engine a relay that reaches only the agents of the engine's project.
 - An implementation of `Relay` writes three methods: the agent list, the byte stream, and the key. **[D]**
 - `RelayExt` has the encryption and the Postgres connection. The only implementation is the blanket implementation in `ductkit-engine`, so no `Relay` can replace or skip the encryption. **[D]**
-- The host's relay object holds the `ChannelKey`. **[D]** The key is not in `Secrets`. To rotate the key, the object returns the new key from `channel_key`.
+- The host's relay object holds the `ChannelKey`. **[D]** The engine does not store the key. To rotate the key, the object returns the new key from `channel_key`.
 - `RelayExt` works on `Arc<dyn Relay>`, so the engine keeps its relay in the same way as its other host traits. `make_pool` takes the `Arc`, because the pool keeps the relay for its tasks.
 
 ## 5. Transport
@@ -333,7 +333,7 @@ The trait is optional. A relay without it keeps its agents only in memory.
 3. For `open`, the relay client opens a stream and sends `{ "v": 1, "type": "open", "agent_id": "agt_…" }`. The relay answers `ok` or `not_connected`. After `ok`, the stream carries only bytes.
 4. If the connection is lost, the relay client connects again.
 
-The relay client (`RelayClient`) uses one token for its life. It has the methods `agents`, `open` and `channel_key` itself, and it also implements `Relay`. A host that can change the token implements `Relay` itself, and keeps the token in its own store, not in the engine's `Secrets` (section 4). When the token or the settings change, it drops the old client and makes a new one. The old client closes its connection when it is dropped, and its list of agents becomes empty. The sessions that were open through the old client then fail, and the engine runs that work again (section 10). **[C]**
+The relay client (`RelayClient`) uses one token for its life. It has the methods `agents`, `open` and `channel_key` itself, and it also implements `Relay`. A host that can change the token implements `Relay` itself, and keeps the token in its own store (section 4). When the token or the settings change, it drops the old client and makes a new one. The old client closes its connection when it is dropped, and its list of agents becomes empty. The sessions that were open through the old client then fail, and the engine runs that work again (section 10). **[C]**
 
 **Direct access.** Some customers trust us with the database credentials, and the engine can reach the database. Then the customer runs no agent and no relay. **[D]** The host turns on the feature `direct-access` of `ductkit-relay-client` and calls `LocalRelay::in_memory(settings)`. It starts a private relay server and one agent in the engine process, on the in-memory transport. The only network connection is the one from the agent to Postgres. The engine code does not change: it uses the same `Relay`, the same `RelayExt`, the same secure channel and the same rules of the agent. **[C]**
 
@@ -952,7 +952,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 19. Instances do not connect to each other. The engine side does the routing, in the host's own `Relay`, with one `RelayClient` for each instance.
 20. A heartbeat for each instance cleans the rows of an instance that stopped.
 21. The agent asks Postgres for protocol 3.0, also on Postgres 18. The cancel map keeps keys of any length.
-22. `Engine::new` gets the relay as its fourth argument. `RelaySession` has the byte counts of the session.
+22. `Engine::new` gets the relay as its third argument (it was the fourth until the engine's `SecretStore` was replaced by `StripeApi`). `RelaySession` has the byte counts of the session.
 23. The TCP transport: `rustls`, the public web roots, the windows of 1 MiB and 224 MiB, and the keep-alive times (section 5.1).
 24. The exact frames, and the format of the agent ID (section 6.7).
 25. The exact values of the token, the keys and the secure channel (sections 7.1 and 7.2).

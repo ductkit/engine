@@ -3,10 +3,20 @@
 //! The engine gets its inputs from four traits that the host implements:
 //!
 //! - [`ConfigProvider`] gives the current [`Config`] and each change to it.
-//! - [`SecretStore`] gives the current [`Secrets`] and each change to them.
 //! - [`Observer`] receives each [`Event`] for logging, the audit trail and billing.
 //! - [`Relay`] gives the agents that connect the engine to the customer's Postgres database,
 //!   and the key of the secure channel to them.
+//! - [`StripeApi`] sends the engine's requests to the Stripe API. The engine makes each
+//!   [`StripeRequest`]. The adapter holds the API key, and adds it and the version and
+//!   account headers.
+//!
+//! Each `StripeApi` gets [`StripeApiExt`] automatically. `StripeApiExt::request` turns a
+//! response that is not 2xx into an [`ApiError`]: its [`ApiErrorKind`] (for example a rate
+//! limit with its [`RateLimitReason`]), the fields of Stripe's `error` object, and the
+//! retry header `Stripe-Should-Retry`.
+//!
+//! The engine has no store of secrets. Each adapter holds its own secrets: the relay holds
+//! its token or the Postgres credentials, and the Stripe adapter holds the API key.
 //!
 //! The host gives implementations of these traits to [`Engine::new`], then calls
 //! [`Engine::start`].
@@ -26,16 +36,22 @@ mod engine;
 mod observer;
 mod pool;
 mod relay;
-mod secrets;
+mod stripe;
 
 pub use config::{Config, ConfigProvider};
 pub use engine::Engine;
 pub use observer::{Event, Observer};
 pub use pool::{PoolConfig, PoolError, PoolStatus, PooledSession, RelayPool};
 pub use relay::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
-pub use secrets::{SecretStore, Secrets};
+pub use stripe::{
+    ApiError, ApiErrorKind, ErrorType, RateLimitReason, StripeApi, StripeApiExt, StripeError,
+    StripeRequest, StripeResponse, StripeTransportError,
+};
 
 pub use async_trait::async_trait;
+pub use bytes::Bytes;
 pub use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, SecureStream, SessionStats};
+pub use ductkit_stripe_schema::ApiVersion;
+pub use http;
 pub use tokio::sync::watch;
 pub use tokio_util::sync::CancellationToken;

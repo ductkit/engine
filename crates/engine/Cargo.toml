@@ -7,10 +7,14 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 deadpool.workspace = true
 futures-util.workspace = true
 ductkit-relay-proto.workspace = true
+ductkit-stripe-schema.workspace = true
+http.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tokio-postgres.workspace = true
@@ -18,5 +22,4 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }

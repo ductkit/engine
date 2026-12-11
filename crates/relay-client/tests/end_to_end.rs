@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::pg::*;
 use common::*;
 use ductkit_engine::{
-    Config, ConfigProvider, Engine, Event, Observer, PoolConfig, RelayExt, SecretStore, Secrets,
-    async_trait, watch,
+    Bytes, Config, ConfigProvider, Engine, Event, Observer, PoolConfig, RelayExt, StripeApi,
+    StripeRequest, StripeResponse, StripeTransportError, async_trait, http, watch,
 };
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
@@ -26,12 +26,17 @@ impl ConfigProvider for StaticConfig {
     }
 }
 
-struct StaticSecrets(watch::Sender<Secrets>);
+/// A `StripeApi` that answers each request with an empty object.
+struct NoStripe;
 
 #[async_trait]
-impl SecretStore for StaticSecrets {
-    async fn subscribe(&self) -> watch::Receiver<Secrets> {
-        self.0.subscribe()
+impl StripeApi for NoStripe {
+    async fn send(&self, _request: StripeRequest) -> Result<StripeResponse, StripeTransportError> {
+        Ok(StripeResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            body: Bytes::from_static(b"{}"),
+        })
     }
 }
 
@@ -76,14 +81,11 @@ async fn run(pg: Pg) {
     let agents = server.agents(&project("p")).borrow().clone();
 
     let recorder = Recorder::new();
-    let secrets = Secrets {
-        stripe_secret_key: "sk_test_123".to_owned(),
-    };
     let _engine = Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        Arc::new(StaticSecrets(watch::Sender::new(secrets))),
         Arc::new(recorder.clone()),
         relay.clone(),
+        Arc::new(NoStripe),
     );
 
     // The pool has one session, so each `get` gives the same session.
