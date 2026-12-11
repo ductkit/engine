@@ -458,7 +458,7 @@ Each fault is one module with one config block and its own random stream, so ena
 | signature skew, invalid signature | | `t` outside tolerance; a wrong `v1` |
 | stale read | simulated | the view's as-of point is up to `max_lag` in the past |
 | pagination write | | on a list request with a cursor, one flow of the listed type runs first |
-| rate limit | real | token bucket; 429 with `Retry-After` |
+| rate limit | real | token bucket; 429 with `Stripe-Should-Retry: true` and no `Retry-After` (Stripe documents none) |
 | errors | | 500, 503 |
 | timeout, reset | real | the response hangs for a configured time, then drops; or drops at once |
 | latency | real | added to every response |

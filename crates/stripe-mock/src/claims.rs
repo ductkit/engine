@@ -852,8 +852,8 @@ fn fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.transport",
-            "a 429 is invalid_request_error with code rate_limit, Retry-After: 1 and \
-             Stripe-Should-Retry: true",
+            "a 429 is invalid_request_error with code rate_limit and Stripe-Should-Retry: \
+             true, with no Retry-After (Stripe documents none)",
             Tag::Assumed(
                 "G.6 saw no 429 and G.5 did not read the headers; the spec's error type enum has no rate_limit_error",
             ),

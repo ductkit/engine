@@ -1,8 +1,8 @@
 //! A Stripe API client that survives the mock's transport faults, and the backfill both
 //! consumers start with.
 //!
-//! Retries, as Stripe's own libraries do: a 429 after its `Retry-After`, a 500 or 503 that
-//! carries `Stripe-Should-Retry: true`, and a dropped connection (a reset, or a timeout,
+//! Retries, as Stripe recommends: a 429 after an exponential backoff (Stripe sends no time to
+//! wait), a 500 or 503 that carries `Stripe-Should-Retry: true`, and a dropped connection (a reset, or a timeout,
 //! which the suite keeps off). Requests go one at a time, so the mock's per-scope request
 //! ordinals, and with them every drawn fault, are the same in every run.
 
@@ -22,6 +22,10 @@ const KEY: &str = "sk_test_mock";
 const PAGE: usize = 20;
 /// Gives up on a request after this many tries: a fault never fires this often in a row.
 const TRIES: usize = 20;
+/// The first wait after a 429. Each next 429 of the same request doubles it.
+const BACKOFF_START: Duration = Duration::from_millis(500);
+/// The longest wait after a 429.
+const BACKOFF_MAX: Duration = Duration::from_secs(4);
 
 /// One answer the client did not retry: a 2xx or a 404 (anything else panics).
 pub struct Reply {
@@ -42,7 +46,6 @@ impl Reply {
 pub struct Raw {
     pub status: u16,
     pub body: Value,
-    pub retry_after: Option<String>,
     pub should_retry: bool,
 }
 
@@ -77,6 +80,7 @@ impl Client {
     /// `GET path` with `Stripe-Context: context` (none for the platform), retried past the
     /// transport faults. Panics on an answer other than 2xx or 404.
     pub async fn get(&self, path: &str, context: Option<&str>) -> Reply {
+        let mut backoff = BACKOFF_START;
         for _ in 0..TRIES {
             let mut req = self
                 .http
@@ -101,11 +105,9 @@ impl Client {
             };
             let request_id = header("request-id").unwrap_or_default();
             if status == 429 {
-                let wait = header("retry-after")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(1);
                 self.retried("429");
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
                 continue;
             }
             if header("stripe-should-retry").as_deref() == Some("true") {
@@ -146,13 +148,11 @@ impl Client {
                 .map(str::to_string)
         };
         let status = resp.status().as_u16();
-        let retry_after = header("retry-after");
         let should_retry = header("stripe-should-retry").as_deref() == Some("true");
         let body = resp.json().await.expect("a JSON body");
         Raw {
             status,
             body,
-            retry_after,
             should_retry,
         }
     }

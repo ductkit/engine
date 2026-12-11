@@ -65,7 +65,6 @@ pub(crate) async fn gate(
 ) -> Response {
     let request_id = shared.request_id();
     let v2 = req.uri().path().starts_with("/v2/");
-    let mut retry_after = false;
     let mut should_retry = false;
     let mut response = match check(&shared, &req) {
         Err(e) => e.into_response(),
@@ -85,8 +84,7 @@ pub(crate) async fn gate(
                 }
                 Verdict::Refuse(fault) => {
                     should_retry = true;
-                    retry_after = fault.retry_after;
-                    fault.error.into_response()
+                    fault.into_response()
                 }
                 Verdict::Drop => match req.extensions().get::<ConnectInfo<Conn>>() {
                     Some(ConnectInfo(conn)) => {
@@ -117,9 +115,6 @@ pub(crate) async fn gate(
     );
     if should_retry {
         headers.insert("Stripe-Should-Retry", HeaderValue::from_static("true"));
-    }
-    if retry_after {
-        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     response
 }

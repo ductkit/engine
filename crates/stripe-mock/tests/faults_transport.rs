@@ -214,12 +214,13 @@ async fn errors_carry_should_retry_and_request_id() {
 }
 
 #[tokio::test]
-async fn forced_storm_returns_429_with_retry_after() {
+async fn forced_storm_returns_429_with_should_retry_and_no_retry_after() {
     let m = mock(config()).await;
     m.force_rate_limit(Duration::from_secs(30));
     let r = get(&m, "/v1/customers").await;
     assert_eq!(r.status(), 429);
-    assert_eq!(header(&r, "Retry-After"), Some("1"));
+    // Stripe documents no `Retry-After`: a client backs off on its own.
+    assert_eq!(header(&r, "Retry-After"), None);
     assert_eq!(header(&r, "Stripe-Should-Retry"), Some("true"));
     assert!(header(&r, "Request-Id").is_some());
     let body = json(r).await;
@@ -227,7 +228,8 @@ async fn forced_storm_returns_429_with_retry_after() {
     assert_eq!(body["error"]["code"], "rate_limit", "{body}");
     let r = get(&m, "/v2/core/events").await;
     assert_eq!(r.status(), 429);
-    assert_eq!(header(&r, "Retry-After"), Some("1"));
+    assert_eq!(header(&r, "Retry-After"), None);
+    assert_eq!(header(&r, "Stripe-Should-Retry"), Some("true"));
     assert_eq!(json(r).await["error"]["code"], "rate_limit");
 }
 
@@ -277,7 +279,8 @@ async fn bucket_is_per_scope_and_refuses_past_its_burst() {
     assert!(s.contains(&429), "{s:?}");
     let r = get(&m, "/v1/customers").await;
     if r.status() == 429 {
-        assert_eq!(header(&r, "Retry-After"), Some("1"));
+        assert_eq!(header(&r, "Retry-After"), None);
+        assert_eq!(header(&r, "Stripe-Should-Retry"), Some("true"));
     }
     // Another scope has its own bucket.
     let r = get_with(&m, "/v1/customers", &[("Stripe-Account", acct.as_str())]).await;

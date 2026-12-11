@@ -162,7 +162,7 @@ Our guesses, not observed on Stripe: each one is a to-do. Many are the mock's ow
 
 ### faults.transport
 
-- a 429 is invalid_request_error with code rate_limit, Retry-After: 1 and Stripe-Should-Retry: true. *Note:* G.6 saw no 429 and G.5 did not read the headers; the spec's error type enum has no rate_limit_error
+- a 429 is invalid_request_error with code rate_limit and Stripe-Should-Retry: true, with no Retry-After (Stripe documents none). *Note:* G.6 saw no 429 and G.5 did not read the headers; the spec's error type enum has no rate_limit_error
 - a drawn 500 or 503 is api_error with no code and Stripe-Should-Retry: true. *Note:* no 500 or 503 was observed; G.5 did not read the headers
 - a fault's error response is not checked by payload validation, which checks 2xx bodies only. *Note:* the mock's own rule (spec 13.1)
 - a request to a scope already disconnected is account_invalid and draws nothing; in wall mode, a scope disconnected between the gate's check and the draw can still draw a fault, which then answers instead of account_invalid. *Note:* the mock's own rule; the window is the gate's check and the handler's lock

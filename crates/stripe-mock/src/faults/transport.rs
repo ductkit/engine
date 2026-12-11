@@ -10,7 +10,7 @@
 //! - **Storm and bucket** run on real time, so which requests they refuse is not
 //!   reproducible. The storm refuses every scope's requests; the bucket is per scope, full
 //!   at the scope's first request, refilled at `requests_per_second` up to `burst`. A
-//!   refused request takes no token. A 429 carries `Retry-After: 1`.
+//!   refused request takes no token. A 429 carries no `Retry-After`, as Stripe documents none.
 //! - **Drawn errors.** Reset, timeout, 503 and 500 each have their own draw (`Faults::fires`
 //!   under the names `reset`, `timeout`, `error503`, `error500`). When several fire for one
 //!   request the first of that order applies, so raising one probability never changes
@@ -110,16 +110,9 @@ pub(crate) enum Verdict {
     /// Runs the handler.
     Pass,
     /// Answers with the fault's error.
-    Refuse(FaultError),
+    Refuse(ApiError),
     /// Drops the connection without a response.
     Drop,
-}
-
-/// An error a fault answers with, and the headers that go with it.
-pub(crate) struct FaultError {
-    pub(crate) error: ApiError,
-    /// `Retry-After: 1` (a 429).
-    pub(crate) retry_after: bool,
 }
 
 /// Decides, records and waits out the transport faults of the request of `ticket`, which
@@ -149,10 +142,7 @@ pub(crate) async fn apply(shared: &Shared, ticket: &Ticket, request_id: &str) ->
     };
     let verdict = if let Some(why) = refused {
         record(FaultKind::RateLimit, format!("429: {why}"));
-        Verdict::Refuse(FaultError {
-            error: ApiError::rate_limited(),
-            retry_after: true,
-        })
+        Verdict::Refuse(ApiError::rate_limited())
     } else {
         // In precedence order; each its own draw.
         let drawn = [
@@ -190,10 +180,7 @@ pub(crate) async fn apply(shared: &Shared, ticket: &Ticket, request_id: &str) ->
                     ApiError::server_error()
                 };
                 record(kind, format!("{} api_error", error.status.as_u16()));
-                Verdict::Refuse(FaultError {
-                    error,
-                    retry_after: false,
-                })
+                Verdict::Refuse(error)
             }
             None => Verdict::Pass,
         }

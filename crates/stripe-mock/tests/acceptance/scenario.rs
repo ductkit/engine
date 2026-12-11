@@ -371,14 +371,13 @@ fn script_draft_rename(
 }
 
 /// Forces a storm that never ends and sends one request into it: a 429 with
-/// `Retry-After: 1` and `Stripe-Should-Retry: true`, logged once. After it every request
+/// `Stripe-Should-Retry: true`, logged once. After it every request
 /// is refused, so it comes after the run's last request. (The client's wait on a 429 is
 /// shown by `hazards::the_client_waits_out_a_rate_limit`.)
 async fn rate_limit_last(m: &MockStripe, client: &Client) {
     m.force_rate_limit(Duration::MAX);
     let r = client.get_once("/v1/customers?limit=1", None).await;
     assert_eq!(r.status, 429, "{}", r.body);
-    assert_eq!(r.retry_after.as_deref(), Some("1"));
     assert!(r.should_retry);
     let storms = m
         .fault_log()

@@ -450,8 +450,8 @@ async fn stale_read_regresses_after_a_webhook() {
     assert_eq!(client.get(&path, None).await.body, newest);
 }
 
-/// A rate-limit storm answers 429 with `Retry-After: 1` until it ends; the client waits
-/// that long and tries again, and its request goes through once the storm is over. The
+/// A rate-limit storm answers 429 until it ends; the client backs off exponentially and
+/// tries again, and its request goes through once the storm is over. The
 /// storm runs on real time, so how many requests it refuses depends on the machine: the
 /// test asserts only that there was at least one (the storm outlasts the first request by
 /// seconds) and that the client saw every one the mock logged.
@@ -461,7 +461,7 @@ async fn the_client_waits_out_a_rate_limit() {
     let m = quiet(&hooks, PayloadFormat::Snapshot, |_| {}).await;
     let client = Client::new(&m);
     m.force_rate_limit(2 * SEC);
-    // Naive: a 429 is an error. Correct: wait `Retry-After`, then try again.
+    // Naive: a 429 is an error. Correct: back off, then try again.
     let reply = client.get("/v1/customers", None).await;
     assert_eq!(reply.status, 200);
     let refused = m
