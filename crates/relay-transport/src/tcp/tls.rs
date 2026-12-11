@@ -84,3 +84,60 @@ pub(crate) fn check_alpn(protocol: Option<&[u8]>) -> io::Result<()> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConnection, NamedGroup, ServerConnection};
+
+    use super::*;
+
+    /// Runs a TLS handshake in memory between the client config and the server config.
+    fn handshake() -> (ClientConnection, ServerConnection) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["relay.test".to_string()]).unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let chain_pem = certificate.pem().into_bytes();
+        let key_pem = key.serialize_pem().into_bytes();
+
+        let server_certificate = ServerCertificate::from_pem(&chain_pem, &key_pem).unwrap();
+        let server = Arc::new(server_config(server_certificate).unwrap());
+        let client = Arc::new(client_config(Some(&chain_pem)).unwrap());
+
+        let name = ServerName::try_from("relay.test").unwrap();
+        let mut client = ClientConnection::new(client, name).unwrap();
+        let mut server = ServerConnection::new(server).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut &bytes[..]).unwrap();
+            server.process_new_packets().unwrap();
+            bytes.clear();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut &bytes[..]).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        (client, server)
+    }
+
+    /// The transport uses the hybrid post-quantum key exchange X25519MLKEM768
+    /// (ML-KEM, FIPS 203), with no HelloRetryRequest (design section 5.1).
+    #[test]
+    fn the_handshake_uses_the_post_quantum_key_exchange() {
+        let (client, server) = handshake();
+        for side in [
+            client.negotiated_key_exchange_group(),
+            server.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(
+                side.map(|group| group.name()),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+        }
+        assert_eq!(
+            client.handshake_kind(),
+            Some(rustls::HandshakeKind::Full),
+            "the client must offer X25519MLKEM768 first, so the server does not ask again"
+        );
+    }
+}
