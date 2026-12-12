@@ -214,7 +214,7 @@ pub struct Page {
 
 `ListParams` holds `limit`, one optional `cursor` (`Cursor::After(id)` for `starting_after`, `Cursor::Before(id)` for `ending_before`, so a request cannot have both), the `parent` ID for a list route with a parent, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
 
-The client percent-encodes each ID that it puts in a path segment or a cursor, and each filter value in the query. Only letters, digits, `-`, `.`, `_` and `~` stay as they are. So an ID from an unverified source, for example a webhook, cannot change the route of a request, and a custom ID, for example the product ID `gold-plan`, still works. The client rejects only an empty ID, with `ClientError::InvalidId`, and sends no request. **[C]**
+The client percent-encodes each ID that it puts in a path segment or a cursor, and each filter value in the query. Only letters, digits, `-`, `.`, `_` and `~` stay as they are. So an ID from an unverified source, for example a webhook, cannot change the route of a request, and a custom ID, for example the product ID `gold-plan`, still works. The client rejects only an empty ID and the IDs `.` and `..`, with `ClientError::InvalidId`, and sends no request. A URL parser removes the segments `.` and `..` from a path, also in the encoded forms such as `%2e%2e`, so encoding does not protect them. **[C]**
 
 The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]**
 
@@ -385,7 +385,8 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | a transport error that cannot be retried | `Neutral` | none | no |
 | 404 with `resource_missing` on a retrieve | `Success` | none | no; `Fetched::NotFound` |
 | 404 on a request for a sub-list (the parent was deleted between the requests) | `Neutral` | none | no; the call fails with `ClientError::Api` |
-| 404 `resource_missing` on a list with a parent (for example the payment methods of a deleted customer) | `Neutral` | none | no; `ClientError::ParentNotFound` |
+| 404 `resource_missing` on `list` or `list_all` whose `param` is `starting_after` or `ending_before` (the object of the cursor no longer is in the list) | `Neutral` | none | no; `ClientError::CursorNotFound` |
+| 404 `resource_missing` on `list` or `list_all` of a resource with a `list_parent`, whose `param` is not a cursor (for example the payment methods of a deleted customer) | `Neutral` | none | no; `ClientError::ParentNotFound` |
 | other 404, 400 | `Neutral` | `Backoff(<leaf>)` for a backfill or a sweep; none for the other work | no |
 | 401 or 403 with the code `account_invalid`, on a connected scope | `Neutral` | `Backoff("connect/<a>")` | no; `ClientError::AccountInvalid` and `ClientEvent::AccountInvalid` |
 | other 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
@@ -436,8 +437,12 @@ pub enum ClientError {
     NotAvailable { resource: Resource, reason: &'static str },
     /// A filter that the resource does not have, or a required filter that is missing.
     UnsupportedFilter { resource: Resource, filter: String },
-    /// An empty ID.
+    /// An empty ID, or the ID `.` or `..`.
     InvalidId { id: String },
+    /// A list whose cursor names an object that is no longer in the list: Stripe answered
+    /// 404 `resource_missing` with the cursor as its `param`. The caller starts the list
+    /// again, or continues from another cursor.
+    CursorNotFound { resource: Resource, cursor: Cursor },
     /// A list with a parent (for example the payment methods of a customer) whose parent
     /// does not exist: Stripe answered 404 `resource_missing`.
     ParentNotFound { resource: Resource, parent: String },
@@ -551,8 +556,9 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - The test of the table (section 6.4).
 - Each resource of the first set lists and retrieves against the mock, at each version that has it. `invoice_payment` at acacia gives `NotAvailable`. `account` in a connected scope gives `NotAvailable`.
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
-- An ID with `/`, `?`, `#` or `%` is percent-encoded, so the request goes to the route of the call. A custom product ID with `-` (for example `gold-plan`) retrieves, and works as a list cursor. An empty ID gives `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
+- An ID with `/`, `?`, `#` or `%` is percent-encoded, so the request goes to the route of the call. A custom product ID with `-` (for example `gold-plan`) retrieves, and works as a list cursor. An empty ID, `.` and `..` give `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
 - In a sweep of payment methods, the list for a deleted customer gives `ParentNotFound`, and the leaf gets no backoff.
+- A list with a cursor whose object was removed (for example a payment method detached between two pages of `/v1/customers/{id}/payment_methods`, or a deleted invoice in `/v1/invoices`) gives `CursorNotFound`, not `ParentNotFound`, and the leaf gets no backoff.
 - A list of payment methods with a customer as the parent uses `/v1/customers/{id}/payment_methods`; without a parent it gives `UnsupportedFilter`.
 - `own_account` in the platform scope gives the platform's account, and in a connected scope gives the connected account.
 - A `Cursor::Before` page gives a `Before` cursor of its first object.
@@ -624,7 +630,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | Payment methods are listed through their customer; `own_account` reads `/v1/account`. | [D] |
 | The shape check requires `deadline` on `sweep` and a `backoff` on the template of `connect`. | [D] |
 | `account_invalid` is classified by its code, not its status. | [D] |
-| IDs and filter values are percent-encoded; only an empty ID is rejected. | [D] |
-| A 404 on a list with a parent gives `ParentNotFound`, with no backoff. | [C] |
+| IDs and filter values are percent-encoded; only an empty ID, `.` and `..` are rejected. | [D] |
+| On a list, a 404 for the cursor gives `CursorNotFound`, and a 404 for the parent gives `ParentNotFound`, each with no backoff. | [C] |
 | The limit key uses the path of the route only; the fallback route replaces each query value. | [D] |
 | A seed for the jitter of the retries; one cursor direction for each request; events skip the completion. | [D] |
