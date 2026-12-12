@@ -259,7 +259,13 @@ async fn webhook_endpoints_view_lists_snapshot_destinations() {
     let r = get(&m, "/v1/webhook_endpoints?starting_after=we_nope").await;
     // 400, not 404 (calibration T.25).
     assert_eq!(r.status(), 400);
-    assert_eq!(json(r).await["error"]["param"], "starting_after");
+    let body = json(r).await;
+    assert_eq!(body["error"]["code"], "resource_missing");
+    assert_eq!(body["error"]["param"], "starting_after");
+    assert_eq!(
+        body["error"]["message"],
+        "No such webhook endpoint: 'we_nope'"
+    );
     let r = get(&m, "/v1/webhook_endpoints?url=x").await;
     assert_eq!(r.status(), 400);
     // Retrieve.

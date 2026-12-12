@@ -944,9 +944,9 @@ async fn payment_lists_judge_their_filters_on_empty_lists() {
         assert_eq!(error["param"], param, "{path}");
     }
     for path in [
-        // A lookup filter naming an object that does not exist is 404 (calibration T.21):
-        // see `filters_naming_an_unknown_object_are_404`. `charges?payment_intent=` is no
-        // lookup.
+        // A lookup filter naming an object that does not exist is refused (calibration
+        // T.21): see `filters_naming_an_unknown_object_are_refused`.
+        // `charges?payment_intent=` is no lookup.
         "/v1/payment_intents?created[gt]=1",
         "/v1/charges?payment_intent=pi_1&created[lte]=1",
         "/v1/refunds?created[gt]=1",
@@ -1495,6 +1495,12 @@ async fn an_unknown_cursor_names_its_param_and_noun() {
             400,
             "starting_after",
             "No such invoice: 'in_x'",
+        ),
+        (
+            "/v1/accounts?starting_after=acct_x",
+            400,
+            "starting_after",
+            "No such account: 'acct_x'",
         ),
         (
             "/v1/refunds?starting_after=re_x",

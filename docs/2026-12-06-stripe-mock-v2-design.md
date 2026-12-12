@@ -399,7 +399,7 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 **Lists**
 
 - Newest first by creation; ties in creation order. `limit` defaults to 10 and is clamped to 1 to 100 (H.1; the clamp is *assumed*).
-- `starting_after` and `ending_before`; a cursor naming no object is 400 `resource_missing` (T.25; 404 on `/v1/invoice_payments`, T.24). A cursor naming a deleted object still works. On most lists any object of the type is a position, also one outside a list confined to a parent (T.19). Subscription items, an invoice's lines and a charge's refunds sub-list refuse a cursor that is not their member (T.19). **[C]**
+- `starting_after` and `ending_before`; a cursor naming no object is 400 `resource_missing` (T.25; 404 on `/v1/invoice_payments`, T.24). On most lists a cursor naming a deleted object still works, and any object of the type is a position, also one outside a list confined to a parent (H.4, T.19). Subscription items, an invoice's lines and a charge's refunds sub-list refuse a cursor that is not their member (T.19). **[C]**
 - A filter naming an object that does not exist is `resource_missing` on it, usually 400 (T.21, T.25). A sub-list path naming no parent is 404 (T.8, T.20). When the parent and the cursor both name nothing, the endpoint decides which one the error names (T.23).
 - `created[gt|gte|lt|lte]` only on types whose schema has `created`.
 - Deleted objects leave lists; archived ones stay (H.2).

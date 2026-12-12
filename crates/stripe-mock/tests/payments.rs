@@ -378,6 +378,36 @@ async fn refund_cursors_of_another_charge() {
     assert_valid(&m);
 }
 
+/// A deleted customer's charges and payment intents keep their `customer` and still list
+/// under `customer=` (calibration T.26).
+#[tokio::test]
+async fn a_deleted_customers_charges_and_intents_still_list() {
+    let m = mock(config()).await;
+    let customer = create_customer(&m);
+    let paid = pay(&m, Some(&customer), 1000);
+    m.run(
+        &m.platform(),
+        Flow::DeleteCustomer {
+            id: customer.clone(),
+        },
+    )
+    .unwrap();
+    for (list, id) in [
+        ("/v1/charges", &paid.charge),
+        ("/v1/payment_intents", &paid.intent),
+    ] {
+        let path = format!("{list}?customer={customer}");
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(
+            ids(json(r).await["data"].as_array().unwrap()),
+            std::slice::from_ref(id),
+            "{path}"
+        );
+    }
+    assert_valid(&m);
+}
+
 #[tokio::test]
 async fn embedded_refunds_are_the_list_at_their_url() {
     let m = mock(config()).await;

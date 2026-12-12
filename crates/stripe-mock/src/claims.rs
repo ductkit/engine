@@ -129,8 +129,25 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a deleted customer as a filter lists as usual on invoices, charges, subscriptions, invoiceitems and payment_intents; payment_methods?customer= and checkout/sessions?customer= refuse it, 400 resource_missing",
+            "a deleted customer as a filter is 200 on invoices, charges, subscriptions, invoiceitems and payment_intents; payment_methods?customer= and checkout/sessions?customer= refuse it, 400 resource_missing",
             Tag::Calibrated("T.22, T.25"),
+        ),
+        claim(
+            "rest.list",
+            "charges and payment_intents filtered by a deleted customer list that customer's objects",
+            Tag::Calibrated("T.26"),
+        ),
+        claim(
+            "rest.list",
+            "invoices, subscriptions and invoiceitems filtered by a deleted customer list that customer's objects",
+            Tag::Assumed("T.22 saw 200 with an empty list only; T.26 tried charges and payment intents"),
+        ),
+        claim(
+            "rest.list",
+            "a deleted product as prices?product= filters as usual, 200",
+            Tag::Assumed(
+                "not observed; Stripe does not delete a product that has prices, so only the status (200 or a refusal) is open",
+            ),
         ),
         claim(
             "rest.list",
@@ -1188,11 +1205,18 @@ fn consistency_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "on the other lists a cursor is a position: one naming an object that left a list \
-             confined to a parent (a card detached between pages), or that was never in it \
-             (another customer's card, a refund of another charge on refunds?charge=), pages \
-             from where it sorts",
+            "on /v1/customers/{id}/payment_methods and /v1/refunds?charge= a cursor is a \
+             position: one naming an object that left the list (a card detached between \
+             pages), or that was never in it (another customer's card, a refund of another \
+             charge), pages from where it sorts",
             Tag::Calibrated("T.19"),
+        ),
+        claim(
+            "rest.list",
+            "on the other lists that do not accept only their members, a cursor naming an \
+             object of another parent (an invoice of another customer on invoices?customer=) \
+             is a position too",
+            Tag::Assumed("T.19 tried the two lists above only"),
         ),
         claim(
             "rest.list",

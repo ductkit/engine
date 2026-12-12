@@ -258,6 +258,10 @@ pub struct Filter {
     pub required: bool,
     /// The versions that have it.
     pub versions: &'static [ApiVersion],
+    /// The `param` that Stripe names when the object of the filter does not exist, if it is
+    /// not `name`. For example, the filter `subscription` of `/v1/invoices` has `id`
+    /// (mock calibration T.21).
+    pub error_param: Option<&'static str>,
 }
 
 pub struct ListField {
@@ -293,7 +297,7 @@ The first set is the resources of the mock's endpoints (mock design, section 5.3
 | `product`, `price` | none; the retrieve of a deleted product gives 404 `resource_missing`, so `Fetched::NotFound` (mock design, section 9.2, T.2) |
 | `subscription` | `items` is `Sent` (Stripe does not cut it, but the client completes it if `has_more` is true) |
 | `subscription_item` | the list requires `subscription` |
-| `invoice` | `lines` is `Sent` and cut at 10; `payments` is `Expand`, at dahlia and endive only |
+| `invoice` | `lines` is `Sent` and cut at 10; `payments` is `Expand`, at dahlia and endive only; the filter `subscription` has the `error_param` `id` |
 | `invoiceitem` | none |
 | `invoice_payment` | not at acacia |
 | `payment_intent` | `amount_details.line_items` is `Expand`, at dahlia and endive only (up to 200 items; its route is `/v1/payment_intents/{id}/amount_details_line_items`) |
@@ -384,9 +388,9 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | 5xx, a transport error that can be retried, a time-out of the attempt | `Fault` | none | yes |
 | a transport error that cannot be retried | `Neutral` | none | no |
 | 404 with `resource_missing` on a retrieve | `Success` | none | no; `Fetched::NotFound` |
-| 400 or 404 on a request for a sub-list (for example, the parent was deleted between the requests, or the object of the cursor left a list that accepts only its members) | `Neutral` | none | no; the call fails with `ClientError::Api` |
-| 400 or 404 `resource_missing` on `list` or `list_all` whose `param` is the `list_parent` of the resource, `id` (the parent in the path of the list route), or a filter of the request (for example the payment methods of a deleted customer, or `/v1/subscription_items?subscription=` for a subscription that does not exist) | `Neutral` | none | no; `ClientError::ParentNotFound` |
-| 400 or 404 on `list` or `list_all` with a cursor, whose `param` is `starting_after`, `ending_before` or `invoice_payment` (the cursor names no object, or an object that the list does not accept as its cursor) | `Neutral` | none | no; `ClientError::CursorNotFound` |
+| 400 or 404 on a request for a sub-list (for example, the parent was deleted between the requests) | `Neutral` | none | no; the call fails with `ClientError::Api` |
+| 400 or 404 `resource_missing` on `list` or `list_all` whose `param` is the `list_parent` of the resource, `id`, a filter of the request, or the `error_param` of a filter (for example the payment methods of a deleted customer, or `/v1/subscription_items?subscription=` for a subscription that does not exist) | `Neutral` | none | no; `ClientError::ParentNotFound` |
+| 400 or 404 on `list` or `list_all` with a cursor, whose `param` is `starting_after`, `ending_before` or `invoice_payment` (the cursor names an object that does not exist, or an object that the list does not accept as its cursor) | `Neutral` | none | no; `ClientError::CursorNotFound` |
 | other 404, 400 | `Neutral` | `Backoff(<leaf>)` for a backfill or a sweep; none for the other work | no |
 | 401 or 403 with the code `account_invalid`, on a connected scope | `Neutral` | `Backoff("connect/<a>")` | no; `ClientError::AccountInvalid` and `ClientEvent::AccountInvalid` |
 | other 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
@@ -397,13 +401,32 @@ The row for `account_invalid` uses the code, not the status, because it is not k
 
 The client uses the first row that matches, from the top of the table. So an error on a request for a sub-list is always `ClientError::Api`, also when its `param` is a cursor. **[C]**
 
-On a list, the `param` tells the parent from the cursor, not the status. Stripe answers most of these errors with 400, and some with 404: a cursor of `/v1/invoice_payments` (its `param` is `invoice_payment`), the filters `/v1/invoices?subscription=` (its `param` is `id`) and `/v1/refunds?payment_intent=`, and a parent in the path of a list route (mock calibration T.20, T.21, T.24, T.25). A retrieve of an ID that does not exist is always 404. **[C]**
+On a list, the `param` of the error tells the parent from the cursor. The status does not. Stripe answers most of these errors with 400 (mock calibration T.25). These errors are 404:
 
-When the parent and the cursor both name nothing, the error names one of them, and the endpoint decides which (T.23): the parent on `/v1/subscriptions`, `/v1/subscription_items`, `/v1/invoices/{id}/lines` and `/v1/charges/{id}/refunds`, the cursor on the other lists. So the caller can get `CursorNotFound` first. When it starts the list again without the cursor, it gets `ParentNotFound`. **[C]**
+- a cursor of `/v1/invoice_payments`, with the `param` `invoice_payment` (T.24);
+- the filter `subscription` of `/v1/invoices`, with the `param` `id` (T.21);
+- the filter `payment_intent` of `/v1/refunds` (T.21);
+- a parent in the path of a list route (T.20).
 
-A filter that names a deleted object is not always an error. A deleted customer as a filter lists as usual on `/v1/invoices`, `/v1/charges`, `/v1/subscriptions`, `/v1/invoiceitems` and `/v1/payment_intents`; `/v1/payment_methods?customer=` and `/v1/checkout/sessions?customer=` refuse it with 400 (T.22). Subscriptions are never deleted, so a subscription filter gives `ParentNotFound` only for an ID that does not exist. **[C]**
+A retrieve of an ID that does not exist always gives 404. **[C]**
 
-On most lists, a cursor is a position in the list, not a check that its object is in the list. A cursor that names a deleted object, an object that left the list (for example a payment method detached between two pages), or an object that never was in the list (a payment method of another customer, or a refund of another charge in `/v1/refunds?charge=`) still pages (mock calibration H.4, T.19). Three lists accept only their own members as the cursor: `/v1/subscription_items?subscription=`, `/v1/invoices/{id}/lines` and `/v1/charges/{id}/refunds` (T.19). So `CursorNotFound` comes from a cursor that names no object, from an object that is not a member of one of these three lists (for example a subscription item removed between two pages), and from an event after its retention. **[C]**
+Sometimes the parent and the cursor both name objects that do not exist. Then the error names only one of them, and the endpoint decides which (T.23). These lists name the parent: `/v1/subscriptions`, `/v1/subscription_items`, `/v1/invoices/{id}/lines` and `/v1/charges/{id}/refunds`. The other lists name the cursor. So the caller can get `CursorNotFound` first. When it starts the list again without the cursor, it gets `ParentNotFound`. **[C]**
+
+A filter that names a deleted object is not always an error. Five lists accept a deleted customer as a filter: `/v1/invoices`, `/v1/charges`, `/v1/subscriptions`, `/v1/invoiceitems` and `/v1/payment_intents` (T.22). The charges and payment intents of a deleted customer stay in their lists (T.26). `/v1/payment_methods?customer=` and `/v1/checkout/sessions?customer=` refuse a deleted customer with 400 (T.22). Stripe never deletes a subscription. So a subscription filter gives `ParentNotFound` only for an ID that does not exist. **[C]**
+
+On most lists, a cursor is a position in the list. It is not a check that its object is in the list. In these cases, the list continues from the position of the cursor (mock calibration H.4, T.19):
+
+- the cursor names a deleted object;
+- the object left the list, for example a payment method detached between two pages;
+- the object never was in the list, for example a payment method of another customer, or a refund of another charge in `/v1/refunds?charge=`.
+
+T.19 tried two lists. The other lists are *assumed* to do the same. Three lists accept only their own members as the cursor: `/v1/subscription_items?subscription=`, `/v1/invoices/{id}/lines` and `/v1/charges/{id}/refunds` (T.19). So `CursorNotFound` comes from these cursors:
+
+- a cursor that names an object that does not exist;
+- an object that is not a member of one of these three lists, for example a subscription item removed between two pages;
+- an event after its retention.
+
+**[C]**
 
 `Stripe-Should-Retry` wins over the Retry column when the response has it. All requests are `GET`, so a retry is always safe.
 
@@ -449,15 +472,17 @@ pub enum ClientError {
     UnsupportedFilter { resource: Resource, filter: String },
     /// An empty ID, or the ID `.` or `..`.
     InvalidId { id: String },
-    /// A list whose cursor names no object, or an object that the list does not accept as
-    /// its cursor: Stripe answered 400 or 404 with the cursor's parameter as its `param`.
+    /// A list whose cursor names an object that does not exist, or an object that the list
+    /// does not accept as its cursor. Stripe answered 400 or 404. Its `param` is the name of
+    /// the cursor, or `invoice_payment` on invoice payments.
     /// A deleted object as the cursor does not give this error (section 8.1). The caller
     /// starts the list again, or continues from another cursor.
     CursorNotFound { resource: Resource, cursor: Cursor },
     /// A list whose parent or filter object does not exist, for example the payment
-    /// methods of a deleted customer: Stripe answered 400 or 404 `resource_missing` with
-    /// the parent, the filter or `id` as its `param`. `param` is that name, and `id` the
-    /// value of the parent or the filter.
+    /// methods of a deleted customer. Stripe answered 400 or 404 `resource_missing`.
+    /// `param` is the name of the parent or the filter, and `id` is its value. When Stripe
+    /// names `id`, the client uses the `list_parent` for a parent in the path, or the
+    /// filter whose `error_param` is `id` (section 8.1).
     ParentNotFound { resource: Resource, param: String, id: String },
     /// A connected account that the platform cannot use, for example after a disconnect
     /// (the code `account_invalid`).
@@ -571,11 +596,12 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
 - An ID with `/`, `?`, `#` or `%` is percent-encoded, so the request goes to the route of the call. A custom product ID with `-` (for example `gold-plan`) retrieves, and works as a list cursor. An empty ID, `.` and `..` give `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
 - In a sweep of payment methods, the list for a deleted customer gives `ParentNotFound`, and the leaf gets no backoff.
-- A list with a cursor that names no object (400), a list of `/v1/invoice_payments` with such a cursor (404, `param` `invoice_payment`), and a list of `/v1/subscription_items?subscription=` with a cursor that is an item of another subscription (400 with no code), give `CursorNotFound`, and the leaf gets no backoff.
+- A list with a cursor that names an object that does not exist (400), a list of `/v1/invoice_payments` with such a cursor (404, `param` `invoice_payment`), and a list of `/v1/subscription_items?subscription=` with a cursor that is an item of another subscription (400 with no code), give `CursorNotFound`, and the leaf gets no backoff.
 - A list with a cursor that is a deleted object (for example a deleted invoice in `/v1/invoices`), a payment method detached between two pages, or a payment method of another customer in `/v1/customers/{id}/payment_methods`, continues from the position of the cursor, with no error.
-- A list of `/v1/subscription_items?subscription=` for a subscription that does not exist, of `/v1/refunds?charge=` for a charge that does not exist (each 400), and of `/v1/invoices?subscription=` for a subscription that does not exist (404, `param` `id`), give `ParentNotFound` with the `param` and the `id`, and the leaf gets no backoff.
+- A list of `/v1/subscription_items?subscription=` for a subscription that does not exist, of `/v1/refunds?charge=` for a charge that does not exist (each 400), and of `/v1/invoices?subscription=` for a subscription that does not exist (404, `param` `id`), give `ParentNotFound` with the `param` and the `id`, and the leaf gets no backoff. For `/v1/invoices?subscription=`, the `param` of the error is `subscription`, not `id`, and the `id` is the subscription ID, also when the request has the filter `customer` too.
 - A list of `/v1/invoices?customer=` for a deleted customer gives a list, not an error.
-- A list of payment methods for a deleted customer, with a cursor that names a payment method, gives `ParentNotFound`. With a cursor that names no object, it gives `CursorNotFound`, and the same list without the cursor then gives `ParentNotFound`.
+- A list of `/v1/subscription_items?subscription=` for a subscription that does not exist, with a cursor that names an object that does not exist, gives `ParentNotFound`, because this list names the parent first (T.23).
+- A list of payment methods for a deleted customer, with a cursor that names a payment method, gives `ParentNotFound`. With a cursor that names an object that does not exist, it gives `CursorNotFound`, and the same list without the cursor then gives `ParentNotFound`.
 - A list of payment methods with a customer as the parent uses `/v1/customers/{id}/payment_methods`; without a parent it gives `UnsupportedFilter`.
 - `own_account` in the platform scope gives the platform's account, and in a connected scope gives the connected account.
 - A `Cursor::Before` page gives a `Before` cursor of its first object.
