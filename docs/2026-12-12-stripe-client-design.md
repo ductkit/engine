@@ -289,6 +289,8 @@ The first set is the set of resources that the mock serves (mock design, section
 
 The spec does not tell a list that Stripe sends from a list that needs `expand[]`: `x-expandableFields` also names `invoice.lines` and `subscription.items`. So the mode of each list comes from the mock's calibration and the API reference. The mode of `amount_details.line_items` is *assumed* (`Expand`) and is not calibrated yet. **[C]**
 
+The mock does not have `amount_details.line_items` now: it answers 400 to an expand path that a type does not declare (`crates/stripe-mock/src/claims.rs`), and it has no route for this sub-list. So this work makes one small change to the mock. The mock's `payment_intent` declares the expand path `amount_details.line_items` at dahlia and endive, and renders it as an empty list object (`has_more: false`), because the mock has no line items. The change goes in the mock's assumption report as a known deviation, and the mock design gets a line in section 5.3. **[C]** The completion of this list is tested with the scripted adapter only (section 12).
+
 ### 6.3 Routes
 
 A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The limit key uses the route, not the path.
@@ -511,7 +513,8 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 
 - An invoice with 11 lines and more than 100 lines, by retrieve and in a list page, has all its lines, and `has_more` is false.
 - A subscription whose `items` has `has_more: true` (scripted adapter) gets all its items through the `url` with the query `subscription=`. The request has one `?`, and its endpoint limit uses the route `/v1/subscription_items?subscription={id}`.
-- `invoice.payments`, `charge.refunds`, the `line_items` of a checkout session and `payment_intent.amount_details.line_items` are there and complete, by retrieve and in a list page (`expand[]=data.<path>`). `invoice.payments` uses the `url` with the query `invoice=`.
+- `invoice.payments`, `charge.refunds` and the `line_items` of a checkout session are there and complete against the mock, by retrieve and in a list page (`expand[]=data.<path>`). `invoice.payments` uses the `url` with the query `invoice=`.
+- `payment_intent.amount_details.line_items` with `has_more: true` (scripted adapter) is complete, by retrieve and in a list page, through `/v1/payment_intents/{id}/amount_details_line_items`. Against the mock, a payment intent at dahlia and endive retrieves and lists with the expand path, and has an empty list.
 - A list item that has a list with `has_more: true` (scripted adapter) gives `ClientError::InvalidResponse`, and the client returns no object.
 - In a connected scope, each request for a sub-list sends the `Stripe-Account` header.
 - `fetched_at` of an object whose lists needed more requests is the time of the first response.
@@ -563,3 +566,4 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | Events through a non-blocking callback. | [C] |
 | `forget_account` removes the nodes of a connected account. | [C] |
 | The engine only re-exports in this step; it does not make a client yet. | [C] |
+| The mock declares `amount_details.line_items` of a payment intent and renders it empty, as a known deviation. | [C] |
