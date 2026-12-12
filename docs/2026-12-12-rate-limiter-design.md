@@ -576,7 +576,7 @@ The engine's configuration gets a field for the limiter, and the engine calls `L
 
 ### 12.1 The crate
 
-`crates/ratelimit` (package `ductkit-ratelimit`) is new. **[D]** It depends on `tokio` (`sync`, `time`, `rt`), `rand`, `serde` and `thiserror`. It does not depend on `ductkit-engine` or on any Stripe crate. `ductkit-engine` depends on it.
+`crates/ratelimit` (package `ductkit-ratelimit`) is new. **[D]** It depends on `tokio` (`sync`, `time`, `rt`), `rand`, `serde` and `thiserror`. It does not depend on `ductkit-engine` or on any Stripe crate. `ductkit-engine` does not depend on it yet. It will depend on it when the engine uses the limiter (section 11). **[D]**
 
 | Module | Contents |
 |---|---|
