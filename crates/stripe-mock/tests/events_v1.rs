@@ -699,7 +699,8 @@ async fn cursor_must_name_a_listed_event() {
     for param in ["starting_after", "ending_before"] {
         for id in ["evt_nothing", cus.as_str()] {
             let r = get(&m, &format!("/v1/events?{param}={id}")).await;
-            assert_eq!(r.status(), 404, "{param}={id}");
+            // 400, not 404 (calibration T.25).
+            assert_eq!(r.status(), 400, "{param}={id}");
             let body = json(r).await;
             assert_eq!(body["error"]["code"], "resource_missing");
             assert_eq!(body["error"]["type"], "invalid_request_error");

@@ -202,7 +202,7 @@ async fn event_is_not_listed_before_its_lag() {
     assert_eq!(status(&m, &format!("/v1/events/{}", e.id)).await, 404);
     assert_eq!(status(&m, &format!("/v2/core/events/{thin}")).await, 404);
     let r = get(&m, &format!("/v1/events?starting_after={}", e.id)).await;
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 400);
     assert_eq!(json(r).await["error"]["code"], "resource_missing");
     m.step(Duration::from_millis(4999)).await.unwrap();
     assert_eq!(listed(&m, "/v1/events").await, Vec::<String>::new());
@@ -419,10 +419,11 @@ async fn same_second_events_can_list_out_of_truth_order_and_the_order_is_stable(
     assert_valid(&other);
 }
 
-/// Review Focus 4: an expired event's ID as a cursor is 404, never an empty page or a crash;
+/// Review Focus 4: an expired event's ID as a cursor is 400 `resource_missing` (calibration
+/// T.25), never an empty page or a crash;
 /// its retrieve is 404 on both APIs, and a v2 page token naming it is refused.
 #[tokio::test]
-async fn expired_events_leave_the_list_and_their_cursor_is_404() {
+async fn expired_events_leave_the_list_and_their_cursor_is_refused() {
     let mut c = config();
     c.events.retention = DAY;
     let m = mock(c).await;
@@ -447,7 +448,7 @@ async fn expired_events_leave_the_list_and_their_cursor_is_404() {
     );
     for param in ["starting_after", "ending_before"] {
         let r = get(&m, &format!("/v1/events?{param}={}", old.id)).await;
-        assert_eq!(r.status(), 404, "{param}");
+        assert_eq!(r.status(), 400, "{param}");
         let body = json(r).await;
         assert_eq!(body["error"]["code"], "resource_missing", "{param}");
         assert_eq!(body["error"]["param"], param);
@@ -493,7 +494,7 @@ async fn history_older_than_retention_is_never_listed() {
     let old = expired.last().unwrap();
     assert_eq!(status(&m, &format!("/v1/events/{}", old.id)).await, 404);
     let r = get(&m, &format!("/v1/events?starting_after={}", old.id)).await;
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 400);
     // Five days on, more history has left the list (and the generator added some).
     m.step(5 * DAY).await.unwrap();
     let cutoff = m.now().minus(30 * DAY);
@@ -793,7 +794,7 @@ async fn check_scopes(m: &MockStripe, scopes: &[AccountId]) {
         for e in timeline.iter().filter(|e| &e.scope != s) {
             let url = format!("/v1/events?starting_after={}", e.id);
             let r = get_with(m, &url, &hs).await;
-            assert_eq!(r.status(), 404, "{url} in {s:?}");
+            assert_eq!(r.status(), 400, "{url} in {s:?}");
             let url = format!("/v1/events/{}", e.id);
             assert_eq!(get_with(m, &url, &hs).await.status(), 404);
             if let Some(thin) = &e.thin_id {

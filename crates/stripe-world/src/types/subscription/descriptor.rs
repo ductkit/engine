@@ -4,8 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::{SubStatus, Subscription};
 use crate::registry::{
-    DeleteStyle, Embedded, ExpandPath, ListEndpoint, Model, Object, ObjectType, Order,
-    TypeDescriptor,
+    CursorRule, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType,
+    Order, TypeDescriptor,
 };
 use crate::types::subscription_item::SubscriptionItem;
 use crate::view::View;
@@ -21,7 +21,25 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/subscriptions",
         required: &[],
         created: true,
-        lookups: &[],
+        // An unknown `customer` or `price` is 400, and before a cursor (calibration T.21, T.23).
+        lookups: &[
+            Lookup {
+                param: "customer",
+                ty: ObjectType::Customer,
+                error_param: "customer",
+                not_found: false,
+                deleted_missing: false,
+            },
+            Lookup {
+                param: "price",
+                ty: ObjectType::Price,
+                error_param: "price",
+                not_found: false,
+                deleted_missing: false,
+            },
+        ],
+        parent_first: true,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[],

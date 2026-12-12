@@ -4,7 +4,7 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Product;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+    CursorRule, DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
 };
 use crate::types::parse_bool;
 use crate::view::View;
@@ -21,6 +21,8 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         required: &[],
         created: true,
         lookups: &[],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[],

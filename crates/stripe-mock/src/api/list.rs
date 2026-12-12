@@ -3,8 +3,9 @@
 //! - Newest first by creation ordinal (calibration H.1).
 //! - `limit` defaults to 10 and is clamped to 1..=100 (H.1; the clamp is assumed).
 //! - `starting_after` / `ending_before` name any object of the type, deleted ones included
-//!   (H.4); one naming nothing is 404 `resource_missing` (E.3). The cursor object itself is
-//!   never listed; `ending_before` gives the page just before the cursor, newest first.
+//!   (H.4); one naming nothing is 400 `resource_missing` (E.3, T.25), 404 where
+//!   `CursorRule::not_found` says so (invoice payments). The cursor object itself is never
+//!   listed; `ending_before` gives the page just before the cursor, newest first.
 //! - `created[gt|gte|lt|lte]` on lists whose descriptor says so (`ListEndpoint::created`),
 //!   or through a descriptor filter named `created` that reads another field (invoice items'
 //!   `date`); the descriptor's filters; any other parameter is 400 `parameter_unknown`. Only
@@ -13,20 +14,29 @@
 //!   leave lists, archived ones stay (H.2).
 //! - A list that serves an embedded list (`/v1/subscription_items?subscription=`) is in that
 //!   list's order; a sub-list (`/v1/invoices/{id}/lines`) is in its declared order.
-//! - A child list (a sub-list, or a list requiring its parent's parameter) of a parent that
-//!   does not exist is 404 `resource_missing` on the parent, `param` the parameter or, for a
-//!   sub-list, the parent's object (T.8). Its cursor must name a child of the same parent.
-//! - A cursor is a position, not a membership test: it may name an object that no longer
+//! - A child list of a parent that does not exist is `resource_missing` on the parent: a
+//!   list requiring its parent's parameter is 400 naming the parameter (T.8, T.25); a
+//!   sub-list is 404 naming its `SubList::missing_param` (T.8, T.20). A lookup filter naming
+//!   no object is `resource_missing` on it, `param` its `Lookup::error_param`, 400 unless
+//!   `Lookup::not_found`; a deleted object is refused too only when the lookup says so
+//!   (T.21, T.22, T.25).
+//! - On most lists a cursor is a position, not a membership test (`CursorScope::Any`): it
+//!   may name any object of the listed type, deleted ones included (H.4), one that no longer
 //!   passes the list's filters or default view (a subscription canceled while it is the
-//!   cursor), and, in a list confined by a filter (`SubList::by`, a lookup), one that was a
-//!   member at any version the view sees but left (a card detached between pages); the page
-//!   continues from where it sorts (assumed, by analogy with H.4's deleted cursor). One that
-//!   was never a member (a card of another customer, a refund of another charge) is 404, as
-//!   one naming nothing. Telling the two apart reads the cursor object's own versions
-//!   (`View::versions`), never the whole log.
+//!   cursor), one that left a confined list (a card detached between pages), and one that
+//!   was never in it (a card of another customer, a refund of another charge on
+//!   `/v1/refunds?charge=`, T.19). The page continues from where it sorts. Subscription
+//!   items, an invoice's lines and a charge's refunds sub-list accept their members only
+//!   (`CursorScope::Members`, `CursorScope::MembersOr`, T.19).
+//! - When the parent (or a lookup's object) and the cursor both name nothing, the list
+//!   answers the one that Stripe judges first: `ListEndpoint::parent_first`,
+//!   `SubList::parent_first` (T.23). An unknown cursor's `param` is its name, or
+//!   `ListEndpoint::cursor_param` (invoice payments' `invoice_payment`); its message uses
+//!   Stripe's noun for the type (T.24).
 
 use ductkit_stripe_world::{
-    DeepFilter, Found, Obj, ObjectType, Order, SubList, TypeDescriptor, View, World, descriptor,
+    CursorRule, CursorScope, DeepFilter, Found, Obj, ObjectType, Order, SubList, TypeDescriptor,
+    View, World, descriptor,
 };
 
 use crate::api::error::ApiError;
@@ -264,37 +274,66 @@ fn cursor(param: &str, value: &str) -> Result<String, ApiError> {
     Ok(value.to_string())
 }
 
-/// The one object a list is confined to: a sub-list's path parent, a list's required parent
-/// parameter (`/v1/subscription_items?subscription=`), or a parameter that must name an
-/// existing object (`ListEndpoint::lookups`).
+/// An object that a list request names and that must exist: a sub-list's path parent, a
+/// list's required parent parameter (`/v1/subscription_items?subscription=`), or a parameter
+/// that must name an existing object (`ListEndpoint::lookups`).
 #[derive(Clone, Copy)]
 pub(crate) struct ParentScope<'a> {
     pub(crate) ty: ObjectType,
     pub(crate) id: &'a str,
-    /// What an error names: the parameter, or for a sub-list the parent's object.
+    /// What an error names (calibration T.8, T.20, T.21).
     pub(crate) param: &'a str,
-    /// How a listed object belongs to it: through the list filter `by` (`SubList::by`), or,
-    /// when `None`, as its child.
-    pub(crate) by: Option<&'a str>,
+    /// Whether a deleted object is refused as one that does not exist (T.22).
+    pub(crate) deleted_missing: bool,
+    /// `true`: the error is 404 (a sub-list's path parent, some lookups); `false`: 400
+    /// (calibration T.20, T.21, T.25).
+    pub(crate) not_found: bool,
 }
 
 impl ParentScope<'_> {
-    /// 404 `resource_missing` on the parent unless `view` sees it live (calibration T.8).
+    /// `resource_missing` on the object unless `view` sees it live, or deleted when a
+    /// deleted one is accepted.
     pub(crate) fn check(&self, view: &View) -> Result<(), ApiError> {
         match view.find(self.ty, self.id) {
             Some(Found::Live(_)) => Ok(()),
-            Some(Found::Deleted(_)) | None => Err(ApiError::resource_missing(
-                descriptor(self.ty).object,
-                self.id,
-                self.param,
-            )),
+            Some(Found::Deleted(_)) if !self.deleted_missing => Ok(()),
+            Some(Found::Deleted(_)) | None => {
+                let object = descriptor(self.ty).object;
+                Err(if self.not_found {
+                    ApiError::resource_missing(object, self.id, self.param)
+                } else {
+                    ApiError::list_missing(object, self.id, self.param)
+                })
+            }
         }
+    }
+}
+
+/// How a list is judged before it is paged: its parent scopes, which comes first, and its
+/// cursor rule.
+#[derive(Clone, Copy)]
+pub(crate) struct Judged<'s, 'a> {
+    pub(crate) scopes: &'s [ParentScope<'a>],
+    pub(crate) parent_first: bool,
+    pub(crate) cursor: &'s CursorRule,
+    /// The parent's ID, which a `CursorScope::MembersOr` message names.
+    pub(crate) parent: Option<&'a str>,
+}
+
+/// Stripe's noun for a type in the message of a cursor naming nothing (calibration T.24).
+fn cursor_noun(d: &TypeDescriptor) -> &'static str {
+    match d.object {
+        "payment_method" => "PaymentMethod",
+        "payment_intent" => "paymentintent",
+        "invoiceitem" => "invoice item",
+        "checkout.session" => "checkout session",
+        other => other,
     }
 }
 
 /// One page of the list of `d`'s type as `view` sees it, in the list's order, and
 /// `has_more`. A list that requires its parent's parameter is confined to that parent; a
-/// lookup parameter naming no live object is 404 (`ListEndpoint::lookups`).
+/// lookup parameter naming no live object is refused (`ListEndpoint::lookups`).
 pub(crate) fn page<'w>(
     world: &'w World,
     view: &View<'w>,
@@ -310,7 +349,8 @@ pub(crate) fn page<'w>(
                 ty: parent.ty,
                 id,
                 param: parent.field,
-                by: None,
+                deleted_missing: true,
+                not_found: false,
             }),
         _ => None,
     };
@@ -321,14 +361,17 @@ pub(crate) fn page<'w>(
             .map(|(_, id)| ParentScope {
                 ty: lookup.ty,
                 id,
-                param: lookup.param,
-                by: Some(lookup.param),
+                param: lookup.error_param,
+                deleted_missing: lookup.deleted_missing,
+                not_found: lookup.not_found,
             })
     });
+    let parent = scope.map(|s| s.id);
     let scopes: Vec<ParentScope> = scope.into_iter().chain(lookups).collect();
-    for scope in &scopes {
-        scope.check(view)?;
-    }
+    let (parent_first, cursor) = d
+        .list
+        .as_ref()
+        .map_or((false, &CursorRule::ANY), |l| (l.parent_first, &l.cursor));
     page_of(
         world,
         view,
@@ -336,14 +379,18 @@ pub(crate) fn page<'w>(
         p,
         view.all(d.ty),
         d.list_order(&p.filters),
-        &scopes,
+        Judged {
+            scopes: &scopes,
+            parent_first,
+            cursor,
+            parent,
+        },
     )
 }
 
 /// One page of `objs` (all live objects of `d`'s type that the list may show, in creation
-/// order), listed in `order`, and `has_more`. Within `scopes`, a cursor naming an object
-/// outside any of them (a child of another parent, a refund of another charge) is refused as
-/// one naming nothing.
+/// order), listed in `order`, and `has_more`. The scopes of `judged` and the cursor are
+/// checked first, in the order of `judged.parent_first`.
 pub(crate) fn page_of<'w>(
     world: &'w World,
     view: &View<'w>,
@@ -351,7 +398,7 @@ pub(crate) fn page_of<'w>(
     p: &ListParams,
     objs: Vec<Obj<'w>>,
     order: Order,
-    scopes: &[ParentScope],
+    judged: Judged,
 ) -> Result<(Vec<Obj<'w>>, bool), ApiError> {
     // `cut` takes the list in descending key order: oldest first is descending negated.
     let key = |o: &Obj| {
@@ -361,33 +408,52 @@ pub(crate) fn page_of<'w>(
             Order::CreationAsc => -ordinal,
         }
     };
+    let check_scopes = || judged.scopes.iter().try_for_each(|s| s.check(view));
+    if judged.parent_first {
+        check_scopes()?;
+    }
+    // On most lists any object of the type is a position, wherever it is; a confined list
+    // accepts its members only (calibration H.4, T.19).
     let bound = match &p.cursor {
         None => None,
         Some(c) => {
-            let (param, id) = c.param_and_id();
-            let found = view
-                .find(d.ty, id)
-                .ok_or_else(|| ApiError::resource_missing(d.object, id, param))?;
-            let (Found::Live(obj) | Found::Deleted(obj)) = found;
-            for scope in scopes {
-                let within = match scope.by {
-                    // Ever a member, as far as the view sees: a member that left the list
-                    // (a card detached between two pages) is still a position.
-                    Some(by) => view
-                        .versions(d.ty, id)
-                        .iter()
-                        .any(|v| v.passes(view, by, scope.id) == Some(true)),
-                    None => world
-                        .parent_of(&obj.key())
-                        .is_some_and(|k| k.ty == scope.ty && k.id == scope.id),
-                };
-                if !within {
-                    return Err(ApiError::resource_missing(d.object, id, param));
+            let (name, id) = c.param_and_id();
+            let rule = judged.cursor;
+            let param = rule.param.unwrap_or(name);
+            let missing = || {
+                if rule.not_found {
+                    ApiError::resource_missing(cursor_noun(d), id, param)
+                } else {
+                    ApiError::list_missing(cursor_noun(d), id, param)
                 }
-            }
+            };
+            let found = view.find(d.ty, id).map(|f| match f {
+                Found::Live(obj) | Found::Deleted(obj) => obj,
+            });
+            let member = |obj: &Obj| {
+                objs.iter().any(|o| o.key() == obj.key())
+                    && p.filters
+                        .iter()
+                        .all(|(k, v)| obj.passes(view, k, v) == Some(true))
+            };
+            let obj = match (&rule.scope, found) {
+                (CursorScope::Any, Some(obj)) => obj,
+                (CursorScope::Members, Some(obj)) if member(&obj) => obj,
+                (CursorScope::MembersOr(_), Some(obj)) if member(&obj) => obj,
+                (CursorScope::MembersOr(message), _) => {
+                    let message = message
+                        .replace("{parent}", judged.parent.unwrap_or_default())
+                        .replace("{id}", id);
+                    return Err(ApiError::not_a_member(name, message));
+                }
+                _ => return Err(missing()),
+            };
             Some((c, key(&obj)))
         }
     };
+    if !judged.parent_first {
+        check_scopes()?;
+    }
     let defaults = !p
         .filters
         .iter()
@@ -558,6 +624,8 @@ mod tests {
                 required: &["owner"],
                 created: false,
                 lookups: &[],
+                parent_first: false,
+                cursor: CursorRule::ANY,
                 deep: &[],
             }),
             sublists: &[],

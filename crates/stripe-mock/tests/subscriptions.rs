@@ -173,14 +173,25 @@ async fn subscription_items_list_in_creation_order_under_its_parent() {
         ids(page["data"].as_array().unwrap()),
         [items[1]["id"].as_str().unwrap()]
     );
-    // A cursor from another subscription's items is 404.
+    // A cursor from another subscription's items, or naming nothing, is refused: 400 with
+    // no `code` (calibration T.19).
     let theirs = page_all(&m, &format!("/v1/subscription_items?subscription={other}")).await;
     let foreign = theirs[0]["id"].as_str().unwrap();
     for param in ["starting_after", "ending_before"] {
-        let path = format!("/v1/subscription_items?subscription={sub}&{param}={foreign}");
-        let r = get(&m, &path).await;
-        assert_eq!(r.status(), 404, "{path}");
-        assert_eq!(json(r).await["error"]["code"], "resource_missing");
+        for id in [foreign, "si_x"] {
+            let path = format!("/v1/subscription_items?subscription={sub}&{param}={id}");
+            let r = get(&m, &path).await;
+            assert_eq!(r.status(), 400, "{path}");
+            let error = &json(r).await["error"];
+            assert_eq!(error["type"], "invalid_request_error", "{path}");
+            assert_eq!(error["code"], Value::Null, "{path}");
+            assert_eq!(error["param"], param, "{path}");
+            assert_eq!(
+                error["message"],
+                format!("Subscription {sub} does not have a subscription item with ID {id}"),
+                "{path}"
+            );
+        }
     }
     // Each item retrieves as listed.
     for item in &items {

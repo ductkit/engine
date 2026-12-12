@@ -257,7 +257,8 @@ async fn webhook_endpoints_view_lists_snapshot_destinations() {
     .await;
     assert_eq!(ids(&rest), all[2..]);
     let r = get(&m, "/v1/webhook_endpoints?starting_after=we_nope").await;
-    assert_eq!(r.status(), 404);
+    // 400, not 404 (calibration T.25).
+    assert_eq!(r.status(), 400);
     assert_eq!(json(r).await["error"]["param"], "starting_after");
     let r = get(&m, "/v1/webhook_endpoints?url=x").await;
     assert_eq!(r.status(), 400);
@@ -266,7 +267,14 @@ async fn webhook_endpoints_view_lists_snapshot_destinations() {
     assert_eq!(one, data[0]);
     let r = get(&m, "/v1/webhook_endpoints/we_nope").await;
     assert_eq!(r.status(), 404);
-    assert_eq!(json(r).await["error"]["code"], "resource_missing");
+    let body = json(r).await;
+    assert_eq!(body["error"]["code"], "resource_missing");
+    // Stripe names the object, not `id` (calibration T.25).
+    assert_eq!(body["error"]["param"], "webhook_endpoint");
+    assert_eq!(
+        body["error"]["message"],
+        "No such webhook endpoint: 'we_nope'"
+    );
     // The same at another version.
     let old = json(
         get_with(

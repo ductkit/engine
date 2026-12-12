@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::InvoiceItem;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+    CursorRule, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType,
+    TypeDescriptor,
 };
 use crate::types::{created_matches, parse_bool};
 use crate::view::View;
@@ -21,7 +22,25 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/invoiceitems",
         required: &[],
         created: false,
-        lookups: &[],
+        // An unknown `customer` or `invoice` is 400 (calibration T.21, T.25).
+        lookups: &[
+            Lookup {
+                param: "customer",
+                ty: ObjectType::Customer,
+                error_param: "customer",
+                not_found: false,
+                deleted_missing: false,
+            },
+            Lookup {
+                param: "invoice",
+                ty: ObjectType::Invoice,
+                error_param: "invoice",
+                not_found: false,
+                deleted_missing: false,
+            },
+        ],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[],

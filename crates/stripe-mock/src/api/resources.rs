@@ -6,15 +6,13 @@
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use ductkit_stripe_world::{
-    DeleteStyle, Found, SubList, TypeDescriptor, descriptor, render, render_deleted,
-};
+use ductkit_stripe_world::{DeleteStyle, Found, SubList, TypeDescriptor, render, render_deleted};
 use serde_json::{Value, json};
 
 use crate::api::error::ApiError;
 use crate::api::expand;
 use crate::api::gate::Served;
-use crate::api::list::{ListParams, ParentScope, decode, page, page_of};
+use crate::api::list::{Judged, ListParams, ParentScope, decode, page, page_of};
 use crate::faults::{RequestFaults, pagination_write, reading};
 use crate::handle::Shared;
 
@@ -101,8 +99,8 @@ pub(crate) struct SubRoute {
 
 /// `GET <sub-list path>` (`/v1/invoices/{id}/lines`): one page of the live members of the
 /// parent `parent_id` (its children, or those `SubList::by` selects) in the sub-list's
-/// order, as a list. A parent the view does not see
-/// live is 404 `resource_missing` with `param` the parent's object (calibration T.8).
+/// order, as a list. A parent the view does not see live is 404 `resource_missing` with
+/// `param` the sub-list's `missing_param` (calibration T.8, T.20).
 pub(crate) fn sublist(
     shared: &Shared,
     SubRoute { d, sub }: SubRoute,
@@ -138,25 +136,29 @@ pub(crate) fn sublist(
         let scope = ParentScope {
             ty: sub.parent,
             id: parent_id,
-            // Stripe names the parent's object (calibration T.8).
-            param: descriptor(sub.parent).object,
-            by: sub.by,
+            // What Stripe names differs by sub-list (calibration T.8, T.20).
+            param: sub.missing_param,
+            deleted_missing: true,
+            not_found: true,
         };
-        scope.check(&view).and_then(|()| {
-            let children = view.members(sub.parent, parent_id, d.ty, sub.by);
-            page_of(
-                world,
-                &view,
-                d,
-                &params,
-                children,
-                sub.child_order,
-                &[scope],
-            )
-            .map(|(objs, has_more)| {
-                let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
-                json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
-            })
+        let children = view.members(sub.parent, parent_id, d.ty, sub.by);
+        page_of(
+            world,
+            &view,
+            d,
+            &params,
+            children,
+            sub.child_order,
+            Judged {
+                scopes: &[scope],
+                parent_first: sub.parent_first,
+                cursor: &sub.cursor,
+                parent: Some(parent_id),
+            },
+        )
+        .map(|(objs, has_more)| {
+            let data: Vec<Value> = objs.iter().map(|o| render(&view, o, &tree)).collect();
+            json!({ "object": "list", "data": data, "has_more": has_more, "url": path })
         })
     };
     respond(body)

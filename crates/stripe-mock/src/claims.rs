@@ -114,10 +114,28 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a filter naming an object by ID or a value (customer=, subscription=, price=, email=) that matches nothing lists nothing, 200; a status value outside the type's statuses is 400",
-            Tag::Assumed(
-                "not observed; H.8 saw refunds?charge= naming no charge answer 404, and T.8 a required parent parameter",
-            ),
+            "a filter naming an object that does not exist is resource_missing, No such <object>, param the filter: 400 on subscriptions (customer, price), invoices (customer), invoiceitems (customer, invoice), charges, payment_intents, payment_methods and checkout/sessions (customer), prices (product), refunds (charge) and invoice_payments (invoice); 404 on invoices?subscription= (param id) and refunds?payment_intent=",
+            Tag::Calibrated("T.21, T.25"),
+        ),
+        claim(
+            "rest.list",
+            "charges?payment_intent=, checkout/sessions?payment_intent= and ?subscription=, and invoice_payments?payment[payment_intent]= naming nothing list nothing, 200",
+            Tag::Calibrated("T.21"),
+        ),
+        claim(
+            "rest.list",
+            "a filter by a value (email=) that matches nothing lists nothing, 200; a status value outside the type's statuses is 400",
+            Tag::Assumed("not observed"),
+        ),
+        claim(
+            "rest.list",
+            "a deleted customer as a filter lists as usual on invoices, charges, subscriptions, invoiceitems and payment_intents; payment_methods?customer= and checkout/sessions?customer= refuse it, 400 resource_missing",
+            Tag::Calibrated("T.22, T.25"),
+        ),
+        claim(
+            "rest.list",
+            "when a filter's or parent's object and the cursor both name nothing, the error names the parent on subscriptions, subscription_items, an invoice's lines and a charge's refunds sub-list, and the cursor on the other lists",
+            Tag::Calibrated("T.23"),
         ),
         claim(
             "rest.list",
@@ -148,8 +166,8 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a cursor naming no object is 404 resource_missing",
-            Tag::Calibrated("E.3, H.4"),
+            "a cursor naming no object is 400 resource_missing (404 on invoice_payments, param invoice_payment)",
+            Tag::Calibrated("E.3, T.24, T.25"),
         ),
         claim(
             "rest.list",
@@ -283,38 +301,33 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a required parent parameter naming nothing is 404 resource_missing, No such <parent>, param the parameter",
-            Tag::Calibrated("T.8"),
+            "a required parent parameter naming nothing is 400 resource_missing, No such <parent>, param the parameter",
+            Tag::Calibrated("T.8, T.25"),
         ),
         claim(
             "rest.list",
-            "a sub-list path naming no parent is 404 resource_missing, No such <parent>, param the parent's object",
-            Tag::Calibrated("T.8"),
+            "a sub-list path naming no parent is 404 resource_missing, No such <parent>, param the parent's object (an invoice's lines, a charge's refunds), or id (a customer's payment methods)",
+            Tag::Calibrated("T.8, T.20, T.25"),
         ),
         claim(
             "rest.list",
-            "a child list's cursor naming a child of another parent is 404 resource_missing, param the cursor",
-            Tag::Assumed("not run; treated as a cursor naming nothing (E.3)"),
+            "subscription_items and an invoice's lines refuse a cursor that is not one of their members, naming an object or not: 400 invalid_request_error with no code, param the cursor, Subscription <s> does not have a subscription item with ID <id> / Invoice <i> does not have a line item <id>",
+            Tag::Calibrated("T.19, T.25"),
         ),
         claim(
             "rest.list",
-            "a child list whose parent was deleted is 404 like one naming nothing",
-            Tag::Assumed("T.8 tried IDs that never existed"),
+            "/v1/charges/{id}/refunds refuses a refund of another charge as a cursor naming nothing, 400 resource_missing, No such refund; /v1/refunds?charge= takes it as a position",
+            Tag::Calibrated("T.19"),
         ),
         claim(
             "rest.list",
-            "/v1/refunds?charge= naming no charge is 404",
-            Tag::Calibrated("H.8"),
+            "a deleted customer's payment methods sub-list is 404 on id, like an unknown customer's",
+            Tag::Calibrated("T.20"),
         ),
         claim(
             "rest.list",
-            "that 404 is resource_missing, No such charge, param charge",
-            Tag::Assumed("H.8 recorded the status only; as a required parent parameter (T.8)"),
-        ),
-        claim(
-            "rest.list",
-            "/v1/refunds?charge= confines its cursor to that charge's refunds",
-            Tag::Assumed("not run; treated as a cursor naming nothing (E.3)"),
+            "a deleted invoice's lines and a deleted subscription's items are refused like a parent naming nothing",
+            Tag::Assumed("T.8 and T.20 tried IDs that never existed for these parents"),
         ),
         claim(
             "rest.list",
@@ -327,11 +340,6 @@ pub fn claims() -> Vec<Claim> {
             "rest.list",
             "a sub-key on a filter that takes none (status[x]) is 400 parameter_unknown",
             Tag::Assumed("a parameter the spec does not have, as any unknown parameter"),
-        ),
-        claim(
-            "rest.list",
-            "/v1/refunds?payment_intent= naming no intent lists nothing",
-            Tag::Assumed("H.8 recorded the charge filter only"),
         ),
         claim(
             "rest.list",
@@ -489,13 +497,13 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "events.list",
-            "a cursor naming an unknown event ID is 404 resource_missing",
-            Tag::Calibrated("E.3"),
+            "a cursor naming an unknown event ID is 400 resource_missing",
+            Tag::Calibrated("E.3, T.25"),
         ),
         claim(
             "events.list",
             "a cursor naming an event that exists but is not listed (another scope's, or one \
-             not visible yet) is 404 resource_missing, as an unknown one",
+             not visible yet) is 400 resource_missing, as an unknown one",
             Tag::Assumed("E.3 tried unknown IDs only"),
         ),
         claim(
@@ -555,8 +563,8 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "an unknown cursor says No such <object>, with the cursor's name as param",
-            Tag::Calibrated("T.6"),
+            "an unknown cursor says No such <object>, with the cursor's name as param; invoice_payments name invoice_payment; the noun is Stripe's: PaymentMethod, paymentintent, invoice item, checkout session, webhook endpoint",
+            Tag::Calibrated("T.6, T.24"),
         ),
         claim(
             "rest.request",
@@ -1066,12 +1074,12 @@ fn event_fault_claims() -> Vec<Claim> {
         ),
         claim(
             "faults.events",
-            "a cursor or retrieve naming an expired event is 404 resource_missing on /v1/events, as an unknown one; on /v2/core/events the retrieve is 404 not_found and a page token naming it is 400 invalid_fields on page",
+            "a cursor naming an expired event is 400 resource_missing and its retrieve 404 on /v1/events, as an unknown one's; on /v2/core/events the retrieve is 404 not_found and a page token naming it is 400 invalid_fields on page",
             Tag::Assumed("E.3 checked unknown cursors only; retention was not testable"),
         ),
         claim(
             "faults.events",
-            "an event not visible yet is not listed, not a cursor (404, as an unknown one) and not retrievable (404), on both APIs",
+            "an event not visible yet is not listed, not a cursor (400, as an unknown one) and not retrievable (404), on both APIs",
             Tag::Assumed("the mock's own rule: not observed, as no event was seen late (E.2)"),
         ),
         claim(
@@ -1117,7 +1125,7 @@ fn consistency_claims() -> Vec<Claim> {
             "faults.stale_read",
             "a stale view can hide an object created inside the lag (its retrieve is 404 \
              resource_missing) and show one deleted inside it as live; a cursor naming an \
-             object the stale view does not have is 404 resource_missing, as an unknown one",
+             object the stale view does not have is 400 resource_missing, as an unknown one",
             Tag::Assumed(
                 "a consequence of the mock's model (a stale read reads an older seq), not \
                  Stripe behaviour: Stripe's replicas were not observed (H.6)",
@@ -1180,12 +1188,18 @@ fn consistency_claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a cursor is a position: one naming an object that no longer passes the list's \
-             filters or default view, or that left a list confined to a parent (a card \
-             detached between pages), pages from where it sorts; one naming an object that \
-             was never in a confined list (another customer's card) is 404 resource_missing",
+            "on the other lists a cursor is a position: one naming an object that left a list \
+             confined to a parent (a card detached between pages), or that was never in it \
+             (another customer's card, a refund of another charge on refunds?charge=), pages \
+             from where it sorts",
+            Tag::Calibrated("T.19"),
+        ),
+        claim(
+            "rest.list",
+            "a cursor naming an object that no longer passes the list's filters or default view \
+             (a subscription canceled while it is the cursor) pages from where it sorts",
             Tag::Assumed(
-                "by analogy with H.4, where a cursor naming a deleted customer still pages; not observed for these cases",
+                "by analogy with H.4, where a cursor naming a deleted customer still pages; not observed",
             ),
         ),
         claim(
@@ -1594,9 +1608,10 @@ fn webhook_claims() -> Vec<Claim> {
         ),
         claim(
             "webhooks.view",
-            "an unknown webhook endpoint ID or cursor is 404 resource_missing, No such webhook \
+            "an unknown webhook endpoint ID is 404 resource_missing, param webhook_endpoint, and \
+             an unknown cursor 400 resource_missing, param the cursor; both say No such webhook \
              endpoint",
-            Tag::Assumed("the T.6 pattern; the object's name in the message is unchecked"),
+            Tag::Calibrated("T.25"),
         ),
         claim(
             "webhooks.view",

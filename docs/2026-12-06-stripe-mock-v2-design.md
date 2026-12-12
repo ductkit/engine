@@ -399,7 +399,8 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 **Lists**
 
 - Newest first by creation; ties in creation order. `limit` defaults to 10 and is clamped to 1 to 100 (H.1; the clamp is *assumed*).
-- `starting_after` and `ending_before`; a cursor naming no object is 404 `resource_missing`. A cursor naming a deleted object still works. **[C]**
+- `starting_after` and `ending_before`; a cursor naming no object is 400 `resource_missing` (T.25; 404 on `/v1/invoice_payments`, T.24). A cursor naming a deleted object still works. On most lists any object of the type is a position, also one outside a list confined to a parent (T.19). Subscription items, an invoice's lines and a charge's refunds sub-list refuse a cursor that is not their member (T.19). **[C]**
+- A filter naming an object that does not exist is `resource_missing` on it, usually 400 (T.21, T.25). A sub-list path naming no parent is 404 (T.8, T.20). When the parent and the cursor both name nothing, the endpoint decides which one the error names (T.23).
 - `created[gt|gte|lt|lte]` only on types whose schema has `created`.
 - Deleted objects leave lists; archived ones stay (H.2).
 - Subscriptions: the default hides `canceled` only (H.3). `status=all` shows everything; `status=ended` shows `canceled` and `incomplete_expired`. Whether the default hides `incomplete_expired` is *assumed* (shown) until checked. **[C]**
@@ -415,7 +416,7 @@ Every read goes through one view: (scope, API version, as-of point). The as-of p
 
 - Fields: `id` (`evt_`), `type`, `created`, `data.object`, `data.previous_attributes`, `api_version`, `livemode: false`, `pending_webhooks`, `request {id, idempotency_key}` (filled for request-caused steps, D.5), and for a connected account `account` and `context` (the path `{platform}/{account}`, D.6). The platform's own events carry `context` too, holding the platform's account ID, and no `account` (D.6, T.4).
 - `GET /v1/events`: newest first by `created` in whole seconds. Filters `type`, `types[]` (wildcards allowed; both together is 400, E.4), `created`, `delivery_success`.
-- An event is listed once it is visible and while it is inside retention. A cursor must name a listed event, else 404 (E.3).
+- An event is listed once it is visible and while it is inside retention. A cursor must name a listed event, else 400 (E.3, T.25).
 - Events are scoped; reading another scope's event is 404 (E.5).
 
 ### 9.4 Thin events

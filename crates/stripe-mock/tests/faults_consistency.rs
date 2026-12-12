@@ -325,10 +325,11 @@ async fn stale_read_can_hide_a_new_object_and_show_a_deleted_one() {
     stale(&records);
     let (_, found, _) = read(&m, "/v1/customers?email=new@example.com", &[]).await;
     assert_eq!(ids(&found), Vec::<String>::new());
-    // A cursor naming an object the stale view does not have is 404, as an unknown one.
+    // A cursor naming an object the stale view does not have is 400, as an unknown one
+    // (calibration T.25).
     for param in ["starting_after", "ending_before"] {
         let (status, body, _) = read(&m, &format!("/v1/customers?{param}={new}"), &[]).await;
-        assert_eq!(status, 404, "{param}");
+        assert_eq!(status, 400, "{param}");
         assert_eq!(body["error"]["code"], "resource_missing", "{param}");
         assert_eq!(body["error"]["param"], param);
     }
@@ -1022,7 +1023,7 @@ fn paid_card(m: &MockStripe, customer: &str, price: &str) -> String {
 
 /// A cursor whose object left a filter-confined list (a card detached by the request's own
 /// pagination write) is a position: the page continues from where it sorts. A card that was
-/// never in the list (another customer's) is still 404. The mock's flows never attach a
+/// never in the list (another customer's) is a position too (calibration T.19). The mock's flows never attach a
 /// second card to a customer, so a customer's list holds at most one card: the card that
 /// stayed attached throughout is the one checked.
 #[tokio::test]
@@ -1052,13 +1053,14 @@ async fn a_cursor_that_left_its_list_is_a_position() {
     // Now detached: still a position, either way.
     let path = format!("/v1/customers/{x}/payment_methods?ending_before={cx}");
     assert_eq!(read(&m, &path, &[]).await.0, 200, "{path}");
-    // Y's card was never in X's list: 404, as a cursor naming nothing.
+    // Y's card was never in X's list: a position too (calibration T.19).
+    m.update_faults(|f| f.api.pagination_writes = 0.0).unwrap();
     for param in ["starting_after", "ending_before"] {
         let path = format!("/v1/customers/{x}/payment_methods?{param}={cy}");
         let (status, body, _) = read(&m, &path, &[]).await;
-        assert_eq!(status, 404, "{path}: {body}");
-        assert_eq!(body["error"]["param"], param);
+        assert_eq!(status, 200, "{path}: {body}");
     }
+    m.update_faults(|f| f.api.pagination_writes = 1.0).unwrap();
     // A card that stayed attached throughout is paged exactly once, under writes.
     m.update_faults(|f| f.api.pagination_writes = 0.0).unwrap();
     let cz = paid_card(&m, &z, &price);

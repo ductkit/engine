@@ -1264,10 +1264,14 @@ async fn nothing_leaks_across_scopes() {
     // Every way to name another scope's object or event, from each scope. The expected
     // answers are those of an ID this scope does not have:
     // - a retrieve: 404 resource_missing, "No such <object>: '<id>'", param id (T.6);
-    // - starting_after / ending_before: 404 resource_missing, param the cursor (E.3, H.4);
-    // - a sub-list's parent: 404 resource_missing, param the parent's object, and
-    //   subscription_items' subscription: param subscription (T.8);
-    // - /v1/events/{id} and its cursors: 404 resource_missing (E.5);
+    // - starting_after / ending_before: 400 resource_missing, param the cursor (E.3, H.4,
+    //   T.25), but 404 with param invoice_payment on invoice payments (T.24), and 400 with
+    //   no code, "Subscription … does not have a subscription item with ID …", on
+    //   subscription_items (T.19);
+    // - a sub-list's parent: 404 resource_missing, param the parent's object (T.8), or id
+    //   for a customer's payment methods (T.20); subscription_items' subscription: 400,
+    //   param subscription (T.8, T.25);
+    // - /v1/events/{id}: 404 resource_missing (E.5); its cursors: 400 (T.25);
     // - /v2/core/events/{id}: 404 not_found (G.5);
     // - another scope's /v2 page URL: 400 invalid_fields on page, as any token naming no
     //   listed event (T.7).
@@ -1323,28 +1327,53 @@ async fn nothing_leaks_across_scopes() {
             for cursor in ["starting_after", "ending_before"] {
                 let url = format!("{list}{sep}{cursor}={theirs}");
                 let r = get_with(&m, &url, &hs).await;
-                assert_eq!(r.status(), 404, "{url} in {scope:?}");
-                missing(&json(r).await, &theirs, cursor, &url);
+                match ty {
+                    ObjectType::InvoicePayment => {
+                        assert_eq!(r.status(), 404, "{url} in {scope:?}");
+                        missing(&json(r).await, &theirs, "invoice_payment", &url);
+                    }
+                    ObjectType::SubscriptionItem => {
+                        assert_eq!(r.status(), 400, "{url} in {scope:?}");
+                        let body = json(r).await;
+                        let e = error_of(&body);
+                        assert_eq!(e["code"], Value::Null, "{url}: {body}");
+                        assert_eq!(e["param"], cursor, "{url}: {body}");
+                        assert_eq!(
+                            e["message"],
+                            format!(
+                                "Subscription {first_sub} does not have a subscription item \
+                                 with ID {theirs}"
+                            ),
+                            "{url}"
+                        );
+                    }
+                    _ => {
+                        assert_eq!(r.status(), 400, "{url} in {scope:?}");
+                        missing(&json(r).await, &theirs, cursor, &url);
+                    }
+                }
             }
         }
-        for (path, parent, param) in [
-            ("/v1/invoices/{}/lines", ObjectType::Invoice, "invoice"),
+        for (path, parent, status, param) in [
+            ("/v1/invoices/{}/lines", ObjectType::Invoice, 404, "invoice"),
             (
                 "/v1/customers/{}/payment_methods",
                 ObjectType::Customer,
-                "customer",
+                404,
+                "id",
             ),
-            ("/v1/charges/{}/refunds", ObjectType::Charge, "charge"),
+            ("/v1/charges/{}/refunds", ObjectType::Charge, 404, "charge"),
             (
                 "/v1/subscription_items?subscription={}",
                 ObjectType::Subscription,
+                400,
                 "subscription",
             ),
         ] {
             let theirs = of_another(parent);
             let url = path.replace("{}", &theirs);
             let r = get_with(&m, &url, &hs).await;
-            assert_eq!(r.status(), 404, "{url} in {scope:?}");
+            assert_eq!(r.status(), status, "{url} in {scope:?}");
             missing(&json(r).await, &theirs, param, &url);
         }
         for (other, (snapshot, thin)) in &events_of {
@@ -1359,7 +1388,7 @@ async fn nothing_leaks_across_scopes() {
             for cursor in ["starting_after", "ending_before"] {
                 let url = format!("/v1/events?{cursor}={evt}");
                 let r = get_with(&m, &url, &hs).await;
-                assert_eq!(r.status(), 404, "{url} in {scope:?}");
+                assert_eq!(r.status(), 400, "{url} in {scope:?}");
                 missing(&json(r).await, evt, cursor, &url);
             }
             let thin_id = &thin[0];

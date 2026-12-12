@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::{CheckoutSession, CsStatus};
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+    CursorRule, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType,
+    TypeDescriptor,
 };
 use crate::types::created_matches;
 use crate::view::View;
@@ -23,7 +24,17 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/checkout/sessions",
         required: &[],
         created: false,
-        lookups: &[],
+        // `customer` naming no customer, or a deleted one, is 400 (calibration T.21, T.22); an
+        // unknown `payment_intent` or `subscription` lists nothing (T.21).
+        lookups: &[Lookup {
+            param: "customer",
+            ty: ObjectType::Customer,
+            error_param: "customer",
+            not_found: false,
+            deleted_missing: true,
+        }],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[],

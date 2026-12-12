@@ -840,11 +840,21 @@ fn payment_lists_filter_by_their_links() {
     let d = descriptor(ip);
     assert!(!(d.filter_value)("payment[type]", "charge"));
     assert!(!(d.filter_value)("payment", "pi_paid"));
-    // A refund list's charge must exist; the mock answers 404 for one that does not.
+    // A refund list's charge and payment intent must exist: the mock refuses one that does
+    // not, 400 for a charge and 404 for an intent (calibration T.21, T.25).
     let refunds = descriptor(ObjectType::Refund).list.as_ref().unwrap();
-    assert_eq!(refunds.lookups.len(), 1);
-    assert_eq!(refunds.lookups[0].param, "charge");
-    assert_eq!(refunds.lookups[0].ty, ObjectType::Charge);
+    let lookups: Vec<_> = refunds
+        .lookups
+        .iter()
+        .map(|l| (l.param, l.ty, l.not_found))
+        .collect();
+    assert_eq!(
+        lookups,
+        [
+            ("charge", ObjectType::Charge, false),
+            ("payment_intent", ObjectType::PaymentIntent, true)
+        ]
+    );
 }
 
 #[test]

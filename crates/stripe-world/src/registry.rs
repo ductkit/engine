@@ -127,9 +127,14 @@ pub struct ListEndpoint {
     /// A type can have `created` and a list without it (subscription items, payment
     /// methods).
     pub created: bool,
-    /// Filters whose value must name an existing object: one naming none is 404 on it
-    /// (refunds' `charge`).
+    /// Filters whose value must name an existing object: one naming none is
+    /// `resource_missing` on it (calibration T.21).
     pub lookups: &'static [Lookup],
+    /// `true`: a missing parent or lookup object is answered before a cursor naming
+    /// nothing; `false`: the cursor is judged first (calibration T.23).
+    pub parent_first: bool,
+    /// How the list judges its cursor.
+    pub cursor: CursorRule,
     /// Filters that take keys (`payment[type]`) rather than a value of their own.
     pub deep: &'static [DeepFilter],
 }
@@ -142,10 +147,54 @@ pub struct DeepFilter {
     pub required: &'static [&'static str],
 }
 
+/// How a list judges a cursor: which objects are a position, and the error for any other.
+pub struct CursorRule {
+    /// The `param` of the error for a cursor naming nothing: `None` for the cursor's own
+    /// name, or a fixed name (invoice payments' `invoice_payment`, calibration T.24).
+    pub param: Option<&'static str>,
+    /// `true`: a cursor naming nothing is 404 (invoice payments); `false`: 400, as on most
+    /// lists (calibration T.25).
+    pub not_found: bool,
+    pub scope: CursorScope,
+}
+
+impl CursorRule {
+    /// Any object of the type is a position; one naming nothing is 400 on the cursor.
+    pub const ANY: CursorRule = CursorRule {
+        param: None,
+        not_found: false,
+        scope: CursorScope::Any,
+    };
+}
+
+/// Which objects a list accepts as its cursor (calibration H.4, T.19).
+pub enum CursorScope {
+    /// Any object of the type, deleted ones included, wherever it is: the page continues
+    /// from where it sorts.
+    Any,
+    /// Only the list's members; any other object is refused as one naming nothing (a
+    /// charge's refunds sub-list).
+    Members,
+    /// Only the list's members; any other ID, naming an object or not, is 400 with no
+    /// `code` and this message, `{parent}` and `{id}` replaced (subscription items, an
+    /// invoice's lines).
+    MembersOr(&'static str),
+}
+
 /// A list filter whose value names an object of type `ty`.
 pub struct Lookup {
     pub param: &'static str,
     pub ty: ObjectType,
+    /// The `param` of the error when the object does not exist: usually `param`; `id` for
+    /// invoices' `subscription` (calibration T.21).
+    pub error_param: &'static str,
+    /// `true`: the error is 404 (invoices' `subscription`, refunds' `payment_intent`);
+    /// `false`: 400, as for most filters (calibration T.21, T.25).
+    pub not_found: bool,
+    /// `true`: a deleted object is refused as one that does not exist (payment methods' and
+    /// Checkout Sessions' `customer`); `false`: the filter applies as usual (calibration
+    /// T.22, T.1).
+    pub deleted_missing: bool,
 }
 
 /// A list of this type nested under a parent's path, e.g. `/v1/invoices/{id}/lines`.
@@ -159,6 +208,14 @@ pub struct SubList {
     pub by: Option<&'static str>,
     /// The sub-list's own filters, beyond paging.
     pub filters: &'static [&'static str],
+    /// The `param` of the 404 for a parent that the view does not see live: the parent's
+    /// object for an invoice's lines (calibration T.8), `id` for a customer's payment
+    /// methods (T.20).
+    pub missing_param: &'static str,
+    /// As `ListEndpoint::parent_first` (calibration T.23).
+    pub parent_first: bool,
+    /// As `ListEndpoint::cursor`.
+    pub cursor: CursorRule,
 }
 
 /// An embedded list this type carries.

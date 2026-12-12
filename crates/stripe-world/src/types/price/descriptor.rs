@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Price;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, TypeDescriptor,
+    CursorRule, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType,
+    TypeDescriptor,
 };
 use crate::types::parse_bool;
 use crate::view::View;
@@ -20,7 +21,17 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/prices",
         required: &[],
         created: true,
-        lookups: &[],
+        // An unknown `product` is 400 (calibration T.21, T.25). A deleted product is assumed to filter
+        // as usual, as a deleted customer does on most lists (T.22).
+        lookups: &[Lookup {
+            param: "product",
+            ty: ObjectType::Product,
+            error_param: "product",
+            not_found: false,
+            deleted_missing: false,
+        }],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[],

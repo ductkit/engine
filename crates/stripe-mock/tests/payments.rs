@@ -309,8 +309,11 @@ async fn charge_refunded_shows_what_was_refunded_before() {
     assert_valid(&m);
 }
 
+/// A refund of another charge is a position in `/v1/refunds?charge=`, as a card of another
+/// customer is in a customer's payment methods; `/v1/charges/{id}/refunds` refuses it as one
+/// naming nothing, 400 `resource_missing` (calibration T.19, T.25).
 #[tokio::test]
-async fn refund_cursors_are_confined_to_their_charge() {
+async fn refund_cursors_of_another_charge() {
     let m = mock(config()).await;
     let a = pay(&m, None, 1000).charge;
     let b = pay(&m, None, 1000).charge;
@@ -334,14 +337,37 @@ async fn refund_cursors_are_confined_to_their_charge() {
             ids(json(r).await["data"].as_array().unwrap()),
             std::slice::from_ref(&a2)
         );
-        // A refund of another charge is no cursor here.
-        for cursor in ["starting_after", "ending_before"] {
-            let path = format!("{base}{cursor}={b1}");
-            let r = get(&m, &path).await;
-            assert_eq!(r.status(), 404, "{path}");
-            let body = json(r).await;
-            assert_eq!(body["error"]["code"], "resource_missing", "{path}");
-        }
+    }
+    // A refund of another charge is a position on the filtered list: b1 sorts between a1
+    // and a2.
+    let base = format!("/v1/refunds?charge={a}&");
+    {
+        let r = get(&m, &format!("{base}starting_after={b1}")).await;
+        assert_eq!(r.status(), 200, "{base}");
+        assert_eq!(
+            ids(json(r).await["data"].as_array().unwrap()),
+            std::slice::from_ref(&a1)
+        );
+        let r = get(&m, &format!("{base}ending_before={b1}")).await;
+        assert_eq!(r.status(), 200, "{base}");
+        assert_eq!(
+            ids(json(r).await["data"].as_array().unwrap()),
+            std::slice::from_ref(&a2)
+        );
+    }
+    // The sub-list refuses it.
+    for cursor in ["starting_after", "ending_before"] {
+        let path = format!("/v1/charges/{a}/refunds?{cursor}={b1}");
+        let r = get(&m, &path).await;
+        assert_eq!(r.status(), 400, "{path}");
+        let error = &json(r).await["error"];
+        assert_eq!(error["code"], "resource_missing", "{path}");
+        assert_eq!(error["param"], cursor, "{path}");
+        assert_eq!(
+            error["message"],
+            format!("No such refund: '{b1}'"),
+            "{path}"
+        );
     }
     // Unconfined, it pages.
     let r = get(&m, &format!("/v1/refunds?starting_after={b1}")).await;

@@ -6,7 +6,7 @@
 //!   `events.same_second_shuffle`, ties by a drawn tiebreak (`event_visibility.rs`).
 //! - Listed: visible (`visible_at` passed) and inside retention. A cursor is a position in
 //!   that order; one naming an event not listed now (not visible yet, expired, another
-//!   scope's) is 404 as an unknown one, and so is its retrieve.
+//!   scope's) is 400 as an unknown one, and its retrieve 404.
 //! - Filters: `type` or `types[]` (at most 20; a trailing `*` matches a prefix; both together
 //!   is 400, E.4), `created`, `delivery_success`. Paging as every list (`api/list.rs`).
 //! - `pending_webhooks`: the snapshot destinations that take the event and have not
@@ -16,8 +16,9 @@
 //!   spec's parameter description says.
 //! - Only the request scope's events (`Stripe-Account` or `Stripe-Context`; the platform's by
 //!   default), listed ones only (E.5), of a type the rendered version's
-//!   event enum has and about an object type that version has; a cursor or ID naming no
-//!   such event is 404 `resource_missing`, "No such notification" (E.3, T.6).
+//!   event enum has and about an object type that version has; a cursor naming no such
+//!   event is 400 `resource_missing`, an ID 404, each "No such notification" (E.3, T.6,
+//!   T.25).
 //! - Malformed patterns are 400 (assumed): an empty `type` or `types[]` value, a `*`
 //!   anywhere but the end, a repeated `type`.
 
@@ -201,7 +202,7 @@ pub(crate) fn list(shared: &Shared, scope: &Scope, query: Option<&str>) -> Respo
                     let (param, id) = c.param_and_id();
                     let (_, key) = listing
                         .find(id)
-                        .ok_or_else(|| ApiError::resource_missing("notification", id, param))?;
+                        .ok_or_else(|| ApiError::list_missing("notification", id, param))?;
                     Some((c, key))
                 }
             };

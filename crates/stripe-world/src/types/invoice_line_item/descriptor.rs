@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::InvoiceLineItem;
 use crate::registry::{
-    DeleteStyle, ExpandPath, Model, Object, ObjectType, Order, Parent, SubList, TypeDescriptor,
+    CursorRule, CursorScope, DeleteStyle, ExpandPath, Model, Object, ObjectType, Order, Parent,
+    SubList, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -25,6 +26,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/invoices/{id}/lines",
         parent: ObjectType::Invoice,
         // Newest first (calibration H.11).
+        // A missing invoice names `invoice` and is judged before a cursor (calibration T.8, T.23).
+        missing_param: "invoice",
+        parent_first: true,
+        // Calibration T.19.
+        cursor: CursorRule {
+            scope: CursorScope::MembersOr("Invoice {parent} does not have a line item {id}"),
+            ..CursorRule::ANY
+        },
         child_order: Order::NewestFirst,
         by: None,
         filters: &[],

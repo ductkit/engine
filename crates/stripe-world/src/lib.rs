@@ -29,8 +29,8 @@ pub use flows::{
 };
 pub use id::{AccountId, new_id};
 pub use registry::{
-    DeepFilter, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup, ObjectKey, ObjectType,
-    Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
+    CursorRule, CursorScope, DeepFilter, DeleteStyle, Embedded, ExpandPath, ListEndpoint, Lookup,
+    ObjectKey, ObjectType, Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
 };
 pub use render::{
     ExpandError, ExpandTree, Presence, field_presence, render, render_application, render_deleted,

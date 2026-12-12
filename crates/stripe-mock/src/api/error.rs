@@ -98,6 +98,19 @@ impl ApiError {
             .with_param(param)
     }
 
+    /// `resource_missing` as a list answers it: 400, not 404 (calibration T.25).
+    pub(crate) fn list_missing(object: &str, id: &str, param: &str) -> ApiError {
+        let mut e = ApiError::resource_missing(object, id, param);
+        e.status = StatusCode::BAD_REQUEST;
+        e
+    }
+
+    /// A cursor that is not a member of its confined list: 400 with no `code`, `message`
+    /// Stripe's (calibration T.19).
+    pub(crate) fn not_a_member(param: &str, message: String) -> ApiError {
+        ApiError::invalid_request(StatusCode::BAD_REQUEST, message).with_param(param)
+    }
+
     pub(crate) fn parameter_unknown(param: &str) -> ApiError {
         ApiError::invalid_request(
             StatusCode::BAD_REQUEST,

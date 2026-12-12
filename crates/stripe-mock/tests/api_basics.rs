@@ -374,7 +374,7 @@ async fn cursor_naming_a_deleted_customer_still_pages() {
 }
 
 #[tokio::test]
-async fn unknown_cursor_is_404() {
+async fn unknown_cursor_is_400() {
     let m = mock(config()).await;
     create_customer(&m, None);
     let product = create_product(&m, "Not a customer");
@@ -384,7 +384,8 @@ async fn unknown_cursor_is_404() {
         ("starting_after", product.as_str()),
     ] {
         let r = get(&m, &format!("/v1/customers?{param}={id}")).await;
-        assert_eq!(r.status(), 404, "{param}={id}");
+        // 400, not 404 (calibration T.25).
+        assert_eq!(r.status(), 400, "{param}={id}");
         let body = json(r).await;
         let error = error_of(&body);
         assert_eq!(error["code"], "resource_missing");
@@ -685,11 +686,12 @@ async fn billing_lists_judge_status_and_pending_on_empty_lists() {
         "/v1/subscriptions?status=ended",
         "/v1/subscriptions?status=canceled",
         "/v1/subscriptions?status=incomplete_expired",
-        "/v1/subscriptions?price=price_1&customer=cus_1",
         "/v1/subscriptions?created[gt]=1",
-        "/v1/invoices?status=paid&customer=cus_1&subscription=sub_1",
+        // A filter naming an object that does not exist is refused (calibration T.21): see
+        // `filters_naming_an_unknown_object_are_refused`.
+        "/v1/invoices?status=paid",
         "/v1/invoices?created[lte]=1",
-        "/v1/invoiceitems?pending=true&invoice=in_1&customer=cus_1",
+        "/v1/invoiceitems?pending=true",
     ] {
         let r = get(&m, path).await;
         assert_eq!(r.status(), 200, "{path}");
@@ -746,28 +748,38 @@ async fn billing_objects_that_do_not_exist_are_404() {
     assert_valid(&m);
 }
 
-/// A child list naming a parent that does not exist is 404 on the parent (calibration T.8):
-/// a required parent parameter names the parameter; a sub-list path names the parent's
-/// object.
+/// A child list naming a parent that does not exist is refused, `resource_missing` on the
+/// parent (calibration T.8, T.20, T.25): a required parent parameter is 400 and names the
+/// parameter; a sub-list path is 404 and names what that sub-list names on Stripe: the
+/// parent's object for an invoice's lines, `id` for a customer's payment methods.
 #[tokio::test]
-async fn child_lists_naming_an_unknown_parent_are_404() {
+async fn child_lists_naming_an_unknown_parent_are_refused() {
     let m = mock(config()).await;
-    for (path, object, id, param) in [
+    for (path, status, object, id, param) in [
         (
             "/v1/subscription_items?subscription=sub_unknown",
+            400,
             "subscription",
             "sub_unknown",
             "subscription",
         ),
         (
             "/v1/invoices/in_unknown/lines",
+            404,
             "invoice",
             "in_unknown",
             "invoice",
         ),
+        (
+            "/v1/customers/cus_unknown/payment_methods",
+            404,
+            "customer",
+            "cus_unknown",
+            "id",
+        ),
     ] {
         let r = get(&m, path).await;
-        assert_eq!(r.status(), 404, "{path}");
+        assert_eq!(r.status(), status, "{path}");
         let body = json(r).await;
         let error = error_of(&body);
         assert_eq!(error["type"], "invalid_request_error", "{path}");
@@ -802,10 +814,11 @@ fn invoice_lines(m: &MockStripe, customer: &str, price: &str, lines: u32) -> Vec
         .collect()
 }
 
-/// A sub-list cursor must name a child of the same parent (cursor confinement, as E.3): a
-/// line of another invoice is 404 on `/v1/invoices/{id}/lines`, either way.
+/// An invoice's lines refuse a cursor that is not one of the invoice's lines: a line of
+/// another invoice, or an ID naming nothing, is 400 `invalid_request_error` with no `code`,
+/// `param` the cursor (calibration T.19).
 #[tokio::test]
-async fn a_child_list_cursor_from_another_parent_is_404() {
+async fn a_line_cursor_of_another_invoice_is_refused() {
     let m = mock(config()).await;
     let customer = create_customer(&m, None);
     let product = create_product(&m, "Hours");
@@ -838,12 +851,22 @@ async fn a_child_list_cursor_from_another_parent_is_404() {
     // A cursor of the invoice's own works.
     let path = format!("/v1/invoices/{invoice}/lines?starting_after={}", own[1]);
     assert_eq!(get(&m, &path).await.status(), 200, "{path}");
-    for param in ["starting_after", "ending_before"] {
-        let path = format!("/v1/invoices/{invoice}/lines?{param}={}", other[0]);
-        let r = get(&m, &path).await;
-        assert_eq!(r.status(), 404, "{path}");
-        let body = json(r).await;
-        assert_eq!(error_of(&body)["code"], "resource_missing", "{path}");
+    for cursor in ["starting_after", "ending_before"] {
+        for id in [other[0].as_str(), "il_x"] {
+            let path = format!("/v1/invoices/{invoice}/lines?{cursor}={id}");
+            let r = get(&m, &path).await;
+            assert_eq!(r.status(), 400, "{path}");
+            let body = json(r).await;
+            let error = error_of(&body);
+            assert_eq!(error["type"], "invalid_request_error", "{path}");
+            assert_eq!(error["code"], Value::Null, "{path}");
+            assert_eq!(error["param"], cursor, "{path}");
+            assert_eq!(
+                error["message"],
+                format!("Invoice {invoice} does not have a line item {id}"),
+                "{path}"
+            );
+        }
     }
     assert_valid(&m);
 }
@@ -921,12 +944,15 @@ async fn payment_lists_judge_their_filters_on_empty_lists() {
         assert_eq!(error["param"], param, "{path}");
     }
     for path in [
-        "/v1/payment_intents?customer=cus_1&created[gt]=1",
-        "/v1/charges?customer=cus_1&payment_intent=pi_1&created[lte]=1",
-        "/v1/refunds?payment_intent=pi_1&created[gt]=1",
-        "/v1/payment_methods?customer=cus_1&type=card",
+        // A lookup filter naming an object that does not exist is 404 (calibration T.21):
+        // see `filters_naming_an_unknown_object_are_404`. `charges?payment_intent=` is no
+        // lookup.
+        "/v1/payment_intents?created[gt]=1",
+        "/v1/charges?payment_intent=pi_1&created[lte]=1",
+        "/v1/refunds?created[gt]=1",
+        "/v1/payment_methods?type=card",
         "/v1/payment_methods?type=sepa_debit",
-        "/v1/invoice_payments?invoice=in_1&created[gt]=1",
+        "/v1/invoice_payments?created[gt]=1",
         "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_1",
         "/v1/invoice_payments?payment[type]=payment_record",
         "/v1/charges?expand[]=data.refunds.data.payment_intent",
@@ -968,34 +994,38 @@ async fn payment_objects_that_do_not_exist_are_404() {
     assert_valid(&m);
 }
 
-/// A refund list naming a charge that does not exist is 404 on the charge (calibration
-/// H.8), as a customer's payment methods of a customer that does not exist are.
+/// A refund list naming a charge that does not exist is refused on the charge: 400 for
+/// `refunds?charge=`, 404 for the sub-list paths (calibration H.8, T.20, T.25).
 #[tokio::test]
-async fn payment_lists_naming_an_unknown_object_are_404() {
+async fn payment_lists_naming_an_unknown_object_are_refused() {
     let m = mock(config()).await;
-    for (path, object, id, param) in [
+    for (path, status, object, id, param) in [
         (
             "/v1/refunds?charge=ch_unknown",
+            400,
             "charge",
             "ch_unknown",
             "charge",
         ),
+        // `param` is `id` here (calibration T.20).
         (
             "/v1/customers/cus_unknown/payment_methods",
+            404,
             "customer",
             "cus_unknown",
-            "customer",
+            "id",
         ),
         // The url of a charge's embedded refunds (in the specs).
         (
             "/v1/charges/ch_unknown/refunds",
+            404,
             "charge",
             "ch_unknown",
             "charge",
         ),
     ] {
         let r = get(&m, path).await;
-        assert_eq!(r.status(), 404, "{path}");
+        assert_eq!(r.status(), status, "{path}");
         let body = json(r).await;
         let error = error_of(&body);
         assert_eq!(error["code"], "resource_missing", "{path}");
@@ -1006,9 +1036,9 @@ async fn payment_lists_naming_an_unknown_object_are_404() {
         );
         assert_eq!(error["param"], param, "{path}");
     }
-    // An intent that does not exist only empties the list: no source says otherwise.
+    // An intent that does not exist is 404 on it (calibration T.21, T.25).
     let r = get(&m, "/v1/refunds?payment_intent=pi_unknown").await;
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 404);
     assert_valid(&m);
 }
 
@@ -1132,5 +1162,352 @@ async fn repeated_list_parameters_and_an_empty_email() {
     assert_eq!(error["type"], "invalid_request_error");
     assert_eq!(error["param"], "email");
     assert_eq!(error["code"], Value::Null);
+    assert_valid(&m);
+}
+
+/// The `param` and message of a `resource_missing` error at `path`, which must have the
+/// HTTP status `status`.
+async fn missing(m: &MockStripe, path: &str, status: u16) -> (String, String) {
+    let r = get(m, path).await;
+    assert_eq!(r.status(), status, "{path}");
+    let body = json(r).await;
+    let error = error_of(&body);
+    assert_eq!(error["code"], "resource_missing", "{path}");
+    assert_eq!(error["type"], "invalid_request_error", "{path}");
+    (
+        error["param"].as_str().unwrap_or_default().to_string(),
+        error["message"].as_str().unwrap().to_string(),
+    )
+}
+
+/// A list filter that names an object that does not exist is refused, `resource_missing` on
+/// that filter, as on Stripe (calibration T.21, T.25): 400, but 404 for
+/// `invoices?subscription=`, which names `id`, and for `refunds?payment_intent=`.
+#[tokio::test]
+async fn filters_naming_an_unknown_object_are_refused() {
+    let m = mock(config()).await;
+    for (path, status, param, message) in [
+        (
+            "/v1/subscriptions?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/subscriptions?price=price_x",
+            400,
+            "price",
+            "No such price: 'price_x'",
+        ),
+        (
+            "/v1/invoices?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/invoices?subscription=sub_x",
+            404,
+            "id",
+            "No such subscription: 'sub_x'",
+        ),
+        (
+            "/v1/invoiceitems?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/invoiceitems?invoice=in_x",
+            400,
+            "invoice",
+            "No such invoice: 'in_x'",
+        ),
+        (
+            "/v1/charges?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/payment_intents?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/payment_methods?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+        (
+            "/v1/prices?product=prod_x",
+            400,
+            "product",
+            "No such product: 'prod_x'",
+        ),
+        (
+            "/v1/refunds?charge=ch_x",
+            400,
+            "charge",
+            "No such charge: 'ch_x'",
+        ),
+        (
+            "/v1/refunds?payment_intent=pi_x",
+            404,
+            "payment_intent",
+            "No such payment_intent: 'pi_x'",
+        ),
+        (
+            "/v1/invoice_payments?invoice=in_x",
+            400,
+            "invoice",
+            "No such invoice: 'in_x'",
+        ),
+        (
+            "/v1/checkout/sessions?customer=cus_x",
+            400,
+            "customer",
+            "No such customer: 'cus_x'",
+        ),
+    ] {
+        assert_eq!(
+            missing(&m, path, status).await,
+            (param.to_string(), message.to_string()),
+            "{path}"
+        );
+    }
+    assert_valid(&m);
+}
+
+/// The filters that Stripe does not judge: one naming an object that does not exist lists
+/// nothing, 200 (calibration T.21).
+#[tokio::test]
+async fn filters_that_do_not_judge_their_object_list_nothing() {
+    let m = mock(config()).await;
+    for path in [
+        "/v1/charges?payment_intent=pi_x",
+        "/v1/checkout/sessions?payment_intent=pi_x",
+        "/v1/checkout/sessions?subscription=sub_x",
+        "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_x",
+    ] {
+        let r = get(&m, path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(
+            json(r).await["data"].as_array().unwrap().is_empty(),
+            "{path}"
+        );
+    }
+    assert_valid(&m);
+}
+
+/// A deleted customer as a filter: the payment methods and Checkout Sessions lists answer
+/// 400 on it; the other lists filter by it as usual (calibration T.22, T.25, T.1).
+#[tokio::test]
+async fn a_deleted_customer_as_a_filter() {
+    let m = mock(config()).await;
+    let customer = create_customer(&m, None);
+    m.run(
+        &m.platform(),
+        Flow::DeleteCustomer {
+            id: customer.clone(),
+        },
+    )
+    .unwrap();
+    for list in ["/v1/payment_methods", "/v1/checkout/sessions"] {
+        let path = format!("{list}?customer={customer}");
+        assert_eq!(
+            missing(&m, &path, 400).await,
+            (
+                "customer".to_string(),
+                format!("No such customer: '{customer}'")
+            ),
+            "{path}"
+        );
+    }
+    for list in [
+        "/v1/invoices",
+        "/v1/charges",
+        "/v1/subscriptions",
+        "/v1/invoiceitems",
+        "/v1/payment_intents",
+    ] {
+        let path = format!("{list}?customer={customer}");
+        assert_eq!(get(&m, &path).await.status(), 200, "{path}");
+    }
+    // The customer's payment methods sub-list is 404 on `id`, as for an unknown customer
+    // (T.20); an unknown cursor is judged first, 400 (T.23, T.25).
+    let path = format!("/v1/customers/{customer}/payment_methods");
+    assert_eq!(
+        missing(&m, &path, 404).await,
+        ("id".to_string(), format!("No such customer: '{customer}'")),
+        "{path}"
+    );
+    let path = format!("/v1/customers/{customer}/payment_methods?starting_after=pm_x");
+    assert_eq!(
+        missing(&m, &path, 400).await,
+        (
+            "starting_after".to_string(),
+            "No such PaymentMethod: 'pm_x'".to_string()
+        ),
+        "{path}"
+    );
+    assert_valid(&m);
+}
+
+/// When the parent (or a filter's object) and the cursor both name nothing, the error names
+/// the one that Stripe checks first (calibration T.23).
+#[tokio::test]
+async fn the_parent_or_the_cursor_is_named_first_as_on_stripe() {
+    let m = mock(config()).await;
+    for (path, status, param) in [
+        (
+            "/v1/subscriptions?customer=cus_x&starting_after=sub_x",
+            400,
+            "customer",
+        ),
+        (
+            "/v1/subscriptions?price=price_x&starting_after=sub_x",
+            400,
+            "price",
+        ),
+        (
+            "/v1/subscription_items?subscription=sub_x&starting_after=si_x",
+            400,
+            "subscription",
+        ),
+        (
+            "/v1/invoices/in_x/lines?starting_after=il_x",
+            404,
+            "invoice",
+        ),
+        (
+            "/v1/charges/ch_x/refunds?starting_after=re_x",
+            404,
+            "charge",
+        ),
+        (
+            "/v1/customers/cus_x/payment_methods?starting_after=pm_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/invoices?customer=cus_x&starting_after=in_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/invoices?subscription=sub_x&starting_after=in_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/invoiceitems?invoice=in_x&starting_after=ii_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/charges?customer=cus_x&starting_after=ch_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/payment_intents?customer=cus_x&starting_after=pi_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/payment_methods?customer=cus_x&starting_after=pm_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/prices?product=prod_x&starting_after=price_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/refunds?charge=ch_x&starting_after=re_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/checkout/sessions?customer=cus_x&starting_after=cs_x",
+            400,
+            "starting_after",
+        ),
+        (
+            "/v1/invoice_payments?invoice=in_x&starting_after=inpay_x",
+            404,
+            "invoice_payment",
+        ),
+    ] {
+        assert_eq!(missing(&m, path, status).await.0, param, "{path}");
+    }
+    assert_valid(&m);
+}
+
+/// An unknown cursor names the cursor, except on invoice payments; the noun of its message
+/// is Stripe's (calibration T.24).
+#[tokio::test]
+async fn an_unknown_cursor_names_its_param_and_noun() {
+    let m = mock(config()).await;
+    for (path, status, param, message) in [
+        (
+            "/v1/invoice_payments?starting_after=inpay_x",
+            404,
+            "invoice_payment",
+            "No such invoice_payment: 'inpay_x'",
+        ),
+        (
+            "/v1/invoice_payments?ending_before=inpay_x",
+            404,
+            "invoice_payment",
+            "No such invoice_payment: 'inpay_x'",
+        ),
+        (
+            "/v1/payment_methods?customer=cus_x&starting_after=pm_x",
+            400,
+            "starting_after",
+            "No such PaymentMethod: 'pm_x'",
+        ),
+        (
+            "/v1/payment_intents?starting_after=pi_x",
+            400,
+            "starting_after",
+            "No such paymentintent: 'pi_x'",
+        ),
+        (
+            "/v1/invoiceitems?starting_after=ii_x",
+            400,
+            "starting_after",
+            "No such invoice item: 'ii_x'",
+        ),
+        (
+            "/v1/checkout/sessions?ending_before=cs_x",
+            400,
+            "ending_before",
+            "No such checkout session: 'cs_x'",
+        ),
+        (
+            "/v1/invoices?starting_after=in_x",
+            400,
+            "starting_after",
+            "No such invoice: 'in_x'",
+        ),
+        (
+            "/v1/refunds?starting_after=re_x",
+            400,
+            "starting_after",
+            "No such refund: 're_x'",
+        ),
+    ] {
+        assert_eq!(
+            missing(&m, path, status).await,
+            (param.to_string(), message.to_string()),
+            "{path}"
+        );
+    }
     assert_valid(&m);
 }

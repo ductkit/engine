@@ -5,8 +5,8 @@ use ductkit_stripe_schema::generated::endive;
 
 use super::model::PaymentMethod;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Order, SubList,
-    TypeDescriptor,
+    CursorRule, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType, Order,
+    SubList, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -23,13 +23,26 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/payment_methods",
         required: &[],
         created: false,
-        lookups: &[],
+        // `customer` naming no customer, or a deleted one, is 400 (calibration T.21, T.22).
+        lookups: &[Lookup {
+            param: "customer",
+            ty: ObjectType::Customer,
+            error_param: "customer",
+            not_found: false,
+            deleted_missing: true,
+        }],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     sublists: &[SubList {
         path: "/v1/customers/{id}/payment_methods",
         parent: ObjectType::Customer,
         // Assumed: newest first, as the type's own list.
+        // A missing customer names `id`, and a cursor is judged first (calibration T.20, T.23).
+        missing_param: "id",
+        parent_first: false,
+        cursor: CursorRule::ANY,
         child_order: Order::NewestFirst,
         by: Some("customer"),
         filters: &["type"],

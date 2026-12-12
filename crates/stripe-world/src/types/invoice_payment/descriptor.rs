@@ -5,8 +5,8 @@ use ductkit_stripe_schema::generated::dahlia::InvoicesPaymentsInvoicePaymentAsso
 
 use super::model::InvoicePayment;
 use crate::registry::{
-    DeepFilter, DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent,
-    TypeDescriptor,
+    CursorRule, CursorScope, DeepFilter, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model,
+    Object, ObjectType, Parent, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -27,8 +27,23 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/invoice_payments",
         required: &[],
         created: true,
-        lookups: &[],
+        // An unknown `invoice` is 400 (calibration T.21, T.25); `payment[...]` naming nothing lists
+        // nothing (T.21).
+        lookups: &[Lookup {
+            param: "invoice",
+            ty: ObjectType::Invoice,
+            error_param: "invoice",
+            not_found: false,
+            deleted_missing: false,
+        }],
         // The specs require `type` inside `payment` (assumed: not calibrated).
+        parent_first: false,
+        // Its unknown cursor is 404 on `invoice_payment` (calibration T.24, T.25).
+        cursor: CursorRule {
+            param: Some("invoice_payment"),
+            not_found: true,
+            scope: CursorScope::Any,
+        },
         deep: &[DeepFilter {
             name: "payment",
             keys: &["type", "payment_intent", "payment_record"],

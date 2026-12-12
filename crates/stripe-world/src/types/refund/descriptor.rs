@@ -4,8 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::Refund;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object, ObjectType, Order, SubList,
-    TypeDescriptor,
+    CursorRule, CursorScope, DeleteStyle, ExpandPath, ListEndpoint, Lookup, Model, Object,
+    ObjectType, Order, SubList, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -20,18 +20,40 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/refunds",
         required: &[],
         created: true,
-        // `charge` naming no charge is 404 (calibration H.8). An unknown `payment_intent`
-        // is not calibrated: it filters to an empty list.
-        lookups: &[Lookup {
-            param: "charge",
-            ty: ObjectType::Charge,
-        }],
+        // An unknown `charge` is 400, an unknown `payment_intent` 404 (calibration H.8, T.21,
+        // T.25).
+        lookups: &[
+            Lookup {
+                param: "charge",
+                ty: ObjectType::Charge,
+                error_param: "charge",
+                not_found: false,
+                deleted_missing: false,
+            },
+            Lookup {
+                param: "payment_intent",
+                ty: ObjectType::PaymentIntent,
+                error_param: "payment_intent",
+                not_found: true,
+                deleted_missing: false,
+            },
+        ],
+        parent_first: false,
+        cursor: CursorRule::ANY,
         deep: &[],
     }),
     // A charge's refunds: the url of its embedded `refunds`.
     sublists: &[SubList {
         path: "/v1/charges/{id}/refunds",
         parent: ObjectType::Charge,
+        // The charge first, and a refund of another charge is refused (calibration T.19,
+        // T.20, T.23).
+        missing_param: "charge",
+        parent_first: true,
+        cursor: CursorRule {
+            scope: CursorScope::Members,
+            ..CursorRule::ANY
+        },
         child_order: Order::NewestFirst,
         by: Some("charge"),
         // The specs give it paging parameters only.

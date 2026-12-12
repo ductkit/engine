@@ -150,7 +150,8 @@ pub(crate) fn list_v1(shared: &Shared, query: Option<&str>) -> Response {
                 all.iter()
                     .find(|d| d.id == id)
                     .map(|d| Some((c, d.rank())))
-                    .ok_or_else(|| missing_endpoint(id, param))
+                    // 400 on a list (calibration T.25).
+                    .ok_or_else(|| ApiError::list_missing("webhook endpoint", id, param))
             }
         };
         bound.map(|bound| {
@@ -177,7 +178,8 @@ pub(crate) fn retrieve_v1(shared: &Shared, id: &str, query: Option<&str>) -> Res
         snapshot_destinations(&sim.delivery)
             .find(|d| d.id == id)
             .map(webhook_endpoint)
-            .ok_or_else(|| missing_endpoint(id, "id"))
+            // Stripe names the object here, not `id` (calibration T.25).
+            .ok_or_else(|| missing_endpoint(id, "webhook_endpoint"))
     };
     respond_v1(body)
 }

@@ -4,7 +4,8 @@ use ductkit_stripe_schema::ApiVersion;
 
 use super::model::SubscriptionItem;
 use crate::registry::{
-    DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType, Parent, TypeDescriptor,
+    CursorRule, CursorScope, DeleteStyle, ExpandPath, ListEndpoint, Model, Object, ObjectType,
+    Parent, TypeDescriptor,
 };
 use crate::view::View;
 
@@ -25,6 +26,14 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         required: &["subscription"],
         created: false,
         lookups: &[],
+        parent_first: true,
+        // Calibration T.19.
+        cursor: CursorRule {
+            scope: CursorScope::MembersOr(
+                "Subscription {parent} does not have a subscription item with ID {id}",
+            ),
+            ..CursorRule::ANY
+        },
         deep: &[],
     }),
     sublists: &[],
