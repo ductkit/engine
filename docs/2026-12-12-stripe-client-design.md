@@ -385,8 +385,8 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | a transport error that cannot be retried | `Neutral` | none | no |
 | 404 with `resource_missing` on a retrieve | `Success` | none | no; `Fetched::NotFound` |
 | 404 on a request for a sub-list (the parent was deleted between the requests) | `Neutral` | none | no; the call fails with `ClientError::Api` |
-| 404 `resource_missing` on `list` or `list_all` whose `param` is `starting_after` or `ending_before` (the object of the cursor no longer is in the list) | `Neutral` | none | no; `ClientError::CursorNotFound` |
-| 404 `resource_missing` on `list` or `list_all` of a resource with a `list_parent`, whose `param` is not a cursor (for example the payment methods of a deleted customer) | `Neutral` | none | no; `ClientError::ParentNotFound` |
+| 404 `resource_missing` on `list` or `list_all` whose `param` is the `list_parent` of the resource or a filter of the request (for example the payment methods of a deleted customer, or `/v1/subscription_items?subscription=` for a deleted subscription) | `Neutral` | none | no; `ClientError::ParentNotFound` |
+| 404 `resource_missing` on `list` or `list_all` whose `param` is `starting_after` or `ending_before` (the cursor names no object, or an object that never was in this list) | `Neutral` | none | no; `ClientError::CursorNotFound` |
 | other 404, 400 | `Neutral` | `Backoff(<leaf>)` for a backfill or a sweep; none for the other work | no |
 | 401 or 403 with the code `account_invalid`, on a connected scope | `Neutral` | `Backoff("connect/<a>")` | no; `ClientError::AccountInvalid` and `ClientEvent::AccountInvalid` |
 | other 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
@@ -394,6 +394,10 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | other 4xx (for example 402, 405) | `Neutral` | none | no |
 
 The row for `account_invalid` uses the code, not the status, because it is not known whether Stripe answers 401 or 403 for a connected account that the platform cannot use. The mock answers 403 (its calibration G.2: the code and the type are calibrated, the status is *assumed*). This needs calibration on a Connect platform. **[C]**
+
+The client uses the first row that matches, from the top of the table. So a 404 on a request for a sub-list is always `ClientError::Api`, also when its `param` is a cursor. On a list, the row of the parent comes before the row of the cursor, because Stripe checks the parent first: a deleted parent with a cursor gives `param` the parent. **[C]**
+
+A cursor is a position in the list, not a check that its object is still in the list. A cursor that names a deleted object, or an object that left the list (for example a payment method detached between two pages), still pages (mock calibration H.4). So `CursorNotFound` comes only from a cursor that names no object, an object that never was in this list (for example a payment method of another customer), or an event after its retention. **[C]**
 
 `Stripe-Should-Retry` wins over the Retry column when the response has it. All requests are `GET`, so a retry is always safe.
 
@@ -439,13 +443,15 @@ pub enum ClientError {
     UnsupportedFilter { resource: Resource, filter: String },
     /// An empty ID, or the ID `.` or `..`.
     InvalidId { id: String },
-    /// A list whose cursor names an object that is no longer in the list: Stripe answered
-    /// 404 `resource_missing` with the cursor as its `param`. The caller starts the list
-    /// again, or continues from another cursor.
+    /// A list whose cursor names no object, or an object that never was in this list:
+    /// Stripe answered 404 `resource_missing` with the cursor as its `param`. A deleted
+    /// object as the cursor does not give this error (section 8.1). The caller starts the
+    /// list again, or continues from another cursor.
     CursorNotFound { resource: Resource, cursor: Cursor },
-    /// A list with a parent (for example the payment methods of a customer) whose parent
-    /// does not exist: Stripe answered 404 `resource_missing`.
-    ParentNotFound { resource: Resource, parent: String },
+    /// A list whose parent or filter object does not exist, for example the payment
+    /// methods of a deleted customer: Stripe answered 404 `resource_missing` with the
+    /// parent or the filter as its `param`. `param` is that name, and `id` its value.
+    ParentNotFound { resource: Resource, param: String, id: String },
     /// A connected account that the platform cannot use, for example after a disconnect
     /// (the code `account_invalid`).
     AccountInvalid { account: AccountId, error: Box<ApiError> },
@@ -558,7 +564,10 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
 - An ID with `/`, `?`, `#` or `%` is percent-encoded, so the request goes to the route of the call. A custom product ID with `-` (for example `gold-plan`) retrieves, and works as a list cursor. An empty ID, `.` and `..` give `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
 - In a sweep of payment methods, the list for a deleted customer gives `ParentNotFound`, and the leaf gets no backoff.
-- A list with a cursor whose object was removed (for example a payment method detached between two pages of `/v1/customers/{id}/payment_methods`, or a deleted invoice in `/v1/invoices`) gives `CursorNotFound`, not `ParentNotFound`, and the leaf gets no backoff.
+- A list with a cursor that names no object, and a list of `/v1/customers/{id}/payment_methods` with a cursor that is a payment method of another customer, give `CursorNotFound`, and the leaf gets no backoff.
+- A list with a cursor that is a deleted object (for example a deleted invoice in `/v1/invoices`), or a payment method detached between two pages, continues from the position of the cursor, with no error.
+- A list of `/v1/subscription_items?subscription=` for a deleted subscription, and of `/v1/refunds?charge=` for a charge that does not exist, give `ParentNotFound` with the `param` and the `id`, and the leaf gets no backoff.
+- A list for a deleted customer, with a cursor, gives `ParentNotFound`, not `CursorNotFound`.
 - A list of payment methods with a customer as the parent uses `/v1/customers/{id}/payment_methods`; without a parent it gives `UnsupportedFilter`.
 - `own_account` in the platform scope gives the platform's account, and in a connected scope gives the connected account.
 - A `Cursor::Before` page gives a `Before` cursor of its first object.
@@ -631,6 +640,6 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | The shape check requires `deadline` on `sweep` and a `backoff` on the template of `connect`. | [D] |
 | `account_invalid` is classified by its code, not its status. | [D] |
 | IDs and filter values are percent-encoded; only an empty ID, `.` and `..` are rejected. | [D] |
-| On a list, a 404 for the cursor gives `CursorNotFound`, and a 404 for the parent gives `ParentNotFound`, each with no backoff. | [C] |
+| On a list, a 404 for the parent or for a filter gives `ParentNotFound`, and a 404 for the cursor gives `CursorNotFound`, each with no backoff. The first row of section 8.1 that matches wins. | [D] |
 | The limit key uses the path of the route only; the fallback route replaces each query value. | [D] |
 | A seed for the jitter of the retries; one cursor direction for each request; events skip the completion. | [D] |
