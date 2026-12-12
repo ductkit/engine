@@ -315,6 +315,20 @@ impl Limit {
         self.template = template;
     }
 
+    /// The end of the current AIMD interval, if that end can increase the rate or the
+    /// concurrency limit: the interval has a success, and the value is below its ceiling.
+    pub fn next_increase(&self) -> Option<Instant> {
+        let rate = self.bucket.as_ref().and_then(|b| {
+            let a = b.aimd.as_ref()?;
+            (a.success && b.rate < b.ceiling).then(|| a.start + a.interval())
+        });
+        let slots = self.concurrency.as_ref().and_then(|c| {
+            let a = c.aimd.as_ref()?;
+            (a.success && c.current < f64::from(c.max)).then(|| a.start + a.interval())
+        });
+        rate.into_iter().chain(slots).min()
+    }
+
     /// The burst of the bucket, if the limit has one.
     pub fn burst(&self) -> Option<f64> {
         self.bucket.as_ref().map(|b| b.burst)

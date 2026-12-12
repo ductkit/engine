@@ -240,8 +240,10 @@ impl RetryBudget {
         }
     }
 
-    /// Adds an amount, up to `max`.
-    pub fn add(&mut self, cfg: &RetryBudgetConfig, amount: f64) {
-        self.tokens = (self.tokens + amount).min(cfg.max);
+    /// Adds an amount, up to `max`. Returns the amount that it added.
+    pub fn add(&mut self, cfg: &RetryBudgetConfig, amount: f64) -> f64 {
+        let old = self.tokens;
+        self.tokens = (self.tokens + amount).min(cfg.max).max(old);
+        self.tokens - old
     }
 }

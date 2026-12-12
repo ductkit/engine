@@ -7,10 +7,10 @@ use std::sync::Arc;
 use common::*;
 use ductkit_ratelimit::{
     AcquireError, AdaptConfig, BreakerConfig, BreakerSnapshot, Effect, LimitConfig, Limiter,
-    LimiterConfig, LimiterEvent, NodeConfig, Outcome, Policy, RateConfig, Request,
+    LimiterConfig, LimiterEvent, Outcome, Policy, RateConfig, Request, RetryBudgetConfig,
 };
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 fn adaptive(rate: f64, burst: f64) -> LimitConfig {
     LimitConfig {
@@ -24,7 +24,7 @@ fn adaptive(rate: f64, burst: f64) -> LimitConfig {
                 min: 1.0,
             }),
         }),
-        ..LimitConfig::default()
+        ..no_limit()
     }
 }
 
@@ -107,6 +107,49 @@ async fn a_reconfiguration_keeps_the_pass_values() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_policy_starts_the_pass_values_again() {
+    // As in the test above, `a` waits for about 1000 grants of `b`. A change of the policy
+    // sets the pass values to 0, so `a` (the first child) gets the next grant.
+    let mut c = config(rate(10.0, 1.0), vec![node("a", 1), node("b", 1000)]);
+    let l = limiter(c.clone());
+    let log = Log::default();
+    let mut h = callers(&l, "a", 1, &log);
+    h.extend(callers(&l, "b", 1, &log));
+    sleep(secs(2)).await;
+    c.root.policy = Policy::Priority;
+    l.reconfigure(c.clone()).unwrap();
+    c.root.policy = Policy::Weighted;
+    l.reconfigure(c).unwrap();
+    let t = Instant::now();
+    sleep(secs(1)).await;
+    assert_eq!(count(&log, "a", t, t + secs(1)), 1);
+    stop(h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_policy_starts_the_virtual_time_again() {
+    // `a` alone gets 20 grants, so the virtual time is about 19 strides. Without a reset,
+    // `b` would start at that pass and wait for about 19 grants of `a`.
+    let mut c = config(rate(10.0, 1.0), vec![node("a", 1), node("b", 1)]);
+    let l = limiter(c.clone());
+    let log = Log::default();
+    let mut h = callers(&l, "a", 1, &log);
+    // Between two tokens, so that `b` starts to wait before the next grant. (A grant of `a`
+    // first sets the virtual time to the new pass of `a`.)
+    sleep(ms(1_950)).await;
+    c.root.policy = Policy::Priority;
+    l.reconfigure(c.clone()).unwrap();
+    c.root.policy = Policy::Weighted;
+    l.reconfigure(c).unwrap();
+    h.extend(callers(&l, "b", 1, &log));
+    let t = Instant::now();
+    sleep(secs(2)).await;
+    let b = count(&log, "b", t, t + secs(2));
+    assert!(b >= 8, "b gets about half of 20 grants, got {b}");
+    stop(h);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_seed_has_no_effect_after_the_start() {
     let mut a = node("a", 1);
     a.breaker = Some(BreakerConfig {
@@ -169,8 +212,8 @@ async fn a_new_static_node_starts_at_the_virtual_time() {
 
 #[tokio::test(start_paused = true)]
 async fn a_removed_static_node_fails_its_waiting_requests() {
-    let mut sweep = NodeConfig::named("sweep");
-    sweep.dynamic = Some(Box::new(NodeConfig::default()));
+    let mut sweep = base_node("sweep");
+    sweep.dynamic = Some(Box::new(base_node("")));
     let mut c = config(concurrency(2), vec![node("a", 1), sweep]);
     let l = limiter(c.clone());
     let p1 = l.acquire(Request::new("a")).await.unwrap();
@@ -234,9 +277,9 @@ async fn a_new_policy_applies_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn the_deadlines_stay_when_a_policy_changes() {
-    let mut sweep = NodeConfig::named("sweep");
+    let mut sweep = base_node("sweep");
     sweep.policy = Policy::Deadline;
-    sweep.dynamic = Some(Box::new(NodeConfig::default()));
+    sweep.dynamic = Some(Box::new(base_node("")));
     let mut c = config(rate(1.0, 1.0), vec![sweep]);
     let l = limiter(c.clone());
     let t0 = Instant::now();
@@ -278,8 +321,8 @@ async fn the_deadlines_stay_when_a_policy_changes() {
 
 #[tokio::test(start_paused = true)]
 async fn existing_dynamic_children_get_the_new_template() {
-    let mut sweep = NodeConfig::named("sweep");
-    sweep.dynamic = Some(Box::new(NodeConfig::default()));
+    let mut sweep = base_node("sweep");
+    sweep.dynamic = Some(Box::new(base_node("")));
     let mut c = config(rate(100.0, 10.0), vec![sweep]);
     c.limits.insert("slow".into(), rate(1.0, 1.0));
     let l = limiter(c.clone());
@@ -337,6 +380,31 @@ async fn a_higher_ceiling_moves_a_rate_that_was_at_the_old_ceiling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn aimd_increases_a_decreased_rate_above_the_old_ceiling() {
+    let mut c = config(adaptive(100.0, 10.0), vec![node("a", 1)]);
+    c.limits.insert("other".into(), adaptive(10.0, 1.0));
+    let l = limiter(c.clone());
+    l.acquire(Request::new("a").limit("other"))
+        .await
+        .unwrap()
+        .finish(Outcome::neutral().with(Effect::RateExceeded("other".into())));
+    c.limits.insert("other".into(), adaptive(20.0, 1.0));
+    l.reconfigure(c).unwrap();
+    let t = Instant::now();
+    assert_eq!(rate_of(&l, "other"), 5.0);
+    let lc = l.clone();
+    let h = tokio::spawn(async move {
+        loop {
+            let p = lc.acquire(Request::new("a").limit("other")).await.unwrap();
+            p.finish(Outcome::success());
+        }
+    });
+    sleep_until(t + ms(7_500)).await;
+    assert_eq!(rate_of(&l, "other"), 12.0);
+    h.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fixed_rate_follows_its_new_value() {
     let mut c = config(rate(10.0, 10.0), vec![node("a", 1)]);
     let l = limiter(c.clone());
@@ -389,6 +457,50 @@ async fn a_removed_limit_fails_the_requests_that_name_it() {
         Some(AcquireError::UnknownLimit("ep".into()))
     );
     p.finish(Outcome::success());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_that_comes_back_keeps_the_count_of_its_permits_in_flight() {
+    let mut c = config(rate(100.0, 10.0), vec![node("a", 1)]);
+    c.limits.insert("ep".into(), concurrency(1));
+    let l = limiter(c.clone());
+    let p1 = l.acquire(Request::new("a").limit("ep")).await.unwrap();
+    let mut without = c.clone();
+    without.limits.remove("ep");
+    l.reconfigure(without).unwrap();
+    l.reconfigure(c).unwrap();
+    assert_eq!(l.snapshot().limit("ep").unwrap().in_flight, 1);
+    assert!(
+        timeout(ms(10), l.acquire(Request::new("a").limit("ep")))
+            .await
+            .is_err(),
+        "the permit in flight still holds the only slot"
+    );
+    p1.finish(Outcome::success());
+    timeout(ms(1), l.acquire(Request::new("a").limit("ep")))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconfiguration_fills_the_retry_budget_at_the_old_rate_first() {
+    let mut c = config(rate(1000.0, 100.0), vec![node("a", 1)]);
+    c.root.retry_budget = Some(RetryBudgetConfig {
+        ratio: 0.0,
+        min_per_second: 0.01,
+        max: 3.0,
+    });
+    let l = limiter(c.clone());
+    for _ in 0..3 {
+        l.acquire(Request::new("a").attempt(1)).await.unwrap();
+    }
+    sleep(secs(60)).await;
+    c.root.retry_budget.as_mut().unwrap().min_per_second = 10.0;
+    l.reconfigure(c).unwrap();
+    // 60 s at 0.01 each second: 0.6.
+    let budget = l.snapshot().node("").unwrap().retry_budget.unwrap();
+    assert!((budget - 0.6).abs() < 0.01, "{budget}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -525,6 +637,22 @@ async fn follow_applies_each_change_of_the_channel() {
         take(&events).as_slice(),
         [LimiterEvent::ConfigRejected { .. }]
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_compares_with_the_configuration_that_the_limiter_applied_last() {
+    let (tx, rx) = watch::channel(host(10.0));
+    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), quiet()).unwrap();
+    l.reconfigure(host(20.0).limiter).unwrap();
+    assert_eq!(rate_of(&l, "account"), 20.0);
+    // The channel sends its first configuration again, in a different larger value.
+    tx.send(HostConfig {
+        name: "other",
+        ..host(10.0)
+    })
+    .unwrap();
+    settle().await;
+    assert_eq!(rate_of(&l, "account"), 10.0);
 }
 
 #[tokio::test(start_paused = true)]

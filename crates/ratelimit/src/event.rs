@@ -37,10 +37,24 @@ pub enum LimiterEvent {
         node: NodePath,
         until: Instant,
     },
+    /// An `Effect::Backoff` did nothing.
+    BackoffIgnored {
+        node: NodePath,
+        reason: BackoffIgnoredReason,
+    },
     ConfigApplied,
     ConfigRejected {
         error: ConfigError,
     },
+}
+
+/// Why an `Effect::Backoff` did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackoffIgnoredReason {
+    /// The node has no `backoff` setting.
+    NotConfigured,
+    /// No node has the path of the effect.
+    NoSuchNode,
 }
 
 /// Receives the events. The limiter calls it outside its lock. It must not block.

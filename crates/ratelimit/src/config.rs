@@ -6,8 +6,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// The configuration of a limiter.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+///
+/// Each field is required, except the fields of type `Option`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LimiterConfig {
     pub root: NodeConfig,
     /// Limits by key.
@@ -21,68 +23,42 @@ pub struct LimiterConfig {
 
 /// A node of the scheduling tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// Empty for the root and for a template.
     pub name: String,
-    /// How the node chooses among its children. Default: weighted.
+    /// How the node chooses among its children. A leaf has a policy too, which it does not use.
     pub policy: Policy,
-    /// Used when the parent's policy is weighted. Default 1, at least 1.
+    /// Used when the parent's policy is weighted. At least 1.
     pub weight: u32,
     /// Limits that each request under this node uses.
     pub limits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaker: Option<BreakerConfig>,
-    pub backoff: BackoffConfig,
+    /// Without it, an `Effect::Backoff` on this node does nothing and sends
+    /// `LimiterEvent::BackoffIgnored`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<BackoffConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_budget: Option<RetryBudgetConfig>,
     pub children: Vec<NodeConfig>,
     /// The template for the children that the caller makes at run time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<Box<NodeConfig>>,
-    /// For a dynamic node: the idle time before the limiter removes it. Default 600000.
+    /// For a dynamic node: the idle time before the limiter removes it.
     pub idle_ttl_ms: u64,
     /// For a `deadline` node: the deadline of a waiting child with no deadline, from the
-    /// time when it started to wait. Default 3600000.
+    /// time when it started to wait.
     pub default_deadline_ms: u64,
 }
 
-impl Default for NodeConfig {
-    fn default() -> Self {
-        NodeConfig {
-            name: String::new(),
-            policy: Policy::Weighted,
-            weight: 1,
-            limits: Vec::new(),
-            breaker: None,
-            backoff: BackoffConfig::default(),
-            retry_budget: None,
-            children: Vec::new(),
-            dynamic: None,
-            idle_ttl_ms: 600_000,
-            default_deadline_ms: 3_600_000,
-        }
-    }
-}
-
-impl NodeConfig {
-    /// A node with this name and the default settings.
-    pub fn named(name: impl Into<String>) -> Self {
-        NodeConfig {
-            name: name.into(),
-            ..NodeConfig::default()
-        }
-    }
-}
-
 /// How a node chooses among its ready children (design section 4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     /// The first ready child in the order of the configuration.
     Priority,
     /// Stride scheduling with the weights of the children.
-    #[default]
     Weighted,
     /// The ready child with the earliest deadline.
     Deadline,
@@ -90,25 +66,14 @@ pub enum Policy {
 
 /// A limit: a token bucket, a concurrency limit, or both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct LimitConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<RateConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<ConcurrencyConfig>,
     /// For a limit made from a template: the idle time before the limiter removes it.
-    /// Default 600000.
     pub idle_ttl_ms: u64,
-}
-
-impl Default for LimitConfig {
-    fn default() -> Self {
-        LimitConfig {
-            rate: None,
-            concurrency: None,
-            idle_ttl_ms: 600_000,
-        }
-    }
 }
 
 /// A token bucket.
@@ -157,33 +122,18 @@ pub struct BreakerConfig {
     pub base_ms: u64,
     pub cap_ms: u64,
     /// Adaptive limits whose current rate goes to `restart_fraction × ceiling` when the
-    /// breaker closes. Default: none.
-    #[serde(default)]
+    /// breaker closes. Empty: no slow start.
     pub restart_limits: Vec<String>,
-    /// Default 1 (no slow start).
-    #[serde(default = "one")]
+    /// 1: no slow start.
     pub restart_fraction: f64,
 }
 
-fn one() -> f64 {
-    1.0
-}
-
-/// The backoff of a node (design section 7.2). Default: `base_ms = 1000`, `cap_ms = 300000`.
+/// The backoff of a node (design section 7.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct BackoffConfig {
     pub base_ms: u64,
     pub cap_ms: u64,
-}
-
-impl Default for BackoffConfig {
-    fn default() -> Self {
-        BackoffConfig {
-            base_ms: 1_000,
-            cap_ms: 300_000,
-        }
-    }
 }
 
 /// A retry budget (design section 7.3).
@@ -260,7 +210,7 @@ impl LimiterConfig {
         for (prefix, limit) in &self.limit_templates {
             v.limit(&format!("limit_templates.{prefix}"), limit);
         }
-        v.node("root", &self.root);
+        v.node("root", &self.root, true);
         if v.problems.is_empty() {
             Ok(())
         } else {
@@ -285,6 +235,12 @@ impl Validator<'_> {
     }
 
     fn limit(&mut self, path: &str, limit: &LimitConfig) {
+        if limit.rate.is_none() && limit.concurrency.is_none() {
+            self.problems.push(ConfigProblem {
+                path: path.to_owned(),
+                message: "a limit needs a rate, a concurrency limit, or both".into(),
+            });
+        }
         if let Some(r) = &limit.rate {
             let p = format!("{path}.rate");
             if !(r.rate > 0.0 && r.rate.is_finite()) {
@@ -337,7 +293,15 @@ impl Validator<'_> {
         self.config.resolve_limit(key).is_some()
     }
 
-    fn node(&mut self, path: &str, node: &NodeConfig) {
+    /// Checks a node and its subtree. `unnamed` is true for the root and for a template.
+    fn node(&mut self, path: &str, node: &NodeConfig, unnamed: bool) {
+        if unnamed && !node.name.is_empty() {
+            self.problem(
+                path,
+                "name",
+                "must be empty for the root and for a template",
+            );
+        }
         if node.weight < 1 {
             self.problem(path, "weight", "must be at least 1");
         }
@@ -350,7 +314,9 @@ impl Validator<'_> {
                 );
             }
         }
-        if node.backoff.base_ms > node.backoff.cap_ms {
+        if let Some(b) = &node.backoff
+            && b.base_ms > b.cap_ms
+        {
             self.problem(
                 &format!("{path}.backoff"),
                 "base_ms",
@@ -403,13 +369,6 @@ impl Validator<'_> {
                 self.problem(&p, "max", "must be at least 1");
             }
         }
-        if node.children.is_empty() && node.dynamic.is_none() && node.policy != Policy::default() {
-            self.problem(
-                path,
-                "policy",
-                "a node with no children and no template has no policy",
-            );
-        }
         let mut seen = std::collections::BTreeSet::new();
         for child in &node.children {
             let child_path = format!("{path}/{}", child.name);
@@ -420,10 +379,10 @@ impl Validator<'_> {
             } else if !seen.insert(child.name.as_str()) {
                 self.problem(&child_path, "name", "is the name of a sibling");
             }
-            self.node(&child_path, child);
+            self.node(&child_path, child, false);
         }
         if let Some(t) = &node.dynamic {
-            self.node(&format!("{path}/*"), t);
+            self.node(&format!("{path}/*"), t, true);
         }
     }
 }

@@ -17,7 +17,7 @@ pub use config::{
     AdaptConfig, BackoffConfig, BreakerConfig, ConcurrencyConfig, ConfigError, ConfigProblem,
     LimitConfig, LimiterConfig, NodeConfig, Policy, RateConfig, RetryBudgetConfig,
 };
-pub use event::{EventSink, LimiterEvent};
+pub use event::{BackoffIgnoredReason, EventSink, LimiterEvent};
 pub use limit::LimitKey;
 pub use limiter::{
     AcquireError, BreakerSnapshot, Effect, Health, LimitSnapshot, Limiter, NodeSnapshot, Outcome,

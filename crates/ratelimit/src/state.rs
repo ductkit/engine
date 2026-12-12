@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::config::{LimitConfig, LimiterConfig, NodeConfig, Policy};
-use crate::event::LimiterEvent;
+use crate::event::{BackoffIgnoredReason, LimiterEvent};
 use crate::limit::{Limit, LimitKey};
 use crate::limiter::{
     AcquireError, BreakerSnapshot, Effect, Health, LimitSnapshot, NodeSnapshot, Outcome, Request,
@@ -48,6 +48,8 @@ pub(crate) struct Grant {
     pub cost: u32,
     /// The nodes whose retry budget holds a reservation for this request.
     pub budgets: Vec<NodeId>,
+    /// The amount that a first attempt added to the retry budget of each node.
+    pub ratio_added: Vec<(NodeId, f64)>,
 }
 
 pub(crate) type Reply = Result<Grant, AcquireError>;
@@ -56,6 +58,10 @@ pub(crate) struct State {
     pub config: LimiterConfig,
     pub tree: Tree,
     pub limits: BTreeMap<String, Limit>,
+    /// Limits that a reconfiguration removed while permits that use them were in flight. No new
+    /// request uses them. Each one goes when its last permit finishes, or comes back to
+    /// `limits` if a new configuration has its key again.
+    draining: BTreeMap<String, Limit>,
     waiters: HashMap<WaiterId, Waiter>,
     next_waiter: WaiterId,
     /// The events to send after the lock is released.
@@ -85,6 +91,7 @@ impl State {
         State {
             tree,
             limits,
+            draining: BTreeMap::new(),
             waiters: HashMap::new(),
             next_waiter: 0,
             events: Vec::new(),
@@ -108,14 +115,23 @@ impl State {
         if self.limits.contains_key(key) {
             return true;
         }
-        let made = if let Some(cfg) = self.config.limits.get(key) {
-            Limit::new(cfg.clone(), None, now)
+        let (cfg, template) = if let Some(cfg) = self.config.limits.get(key) {
+            (cfg.clone(), None)
         } else if let Some((prefix, cfg)) = self.template_for(key) {
-            Limit::new(cfg.clone(), Some(prefix.clone()), now)
+            (cfg.clone(), Some(prefix.clone()))
         } else {
             return false;
         };
-        self.limits.insert(key.to_owned(), made);
+        let limit = match self.draining.remove(key) {
+            // The key comes back: the limit keeps the count of its permits in flight.
+            Some(mut l) => {
+                l.advance(now, key, &mut self.events);
+                l.reconfigure(cfg, template, now);
+                l
+            }
+            None => Limit::new(cfg, template, now),
+        };
+        self.limits.insert(key.to_owned(), limit);
         true
     }
 
@@ -420,8 +436,9 @@ impl State {
         let seq = self.tree.next_seq;
         self.tree.next_seq += 1;
         let nodes = self.tree.path_to(w.node);
-        for &n in &nodes {
-            let n = self.tree.node_mut(n);
+        let mut ratio_added = Vec::new();
+        for &id in &nodes {
+            let n = self.tree.node_mut(id);
             n.in_flight += 1;
             n.grants += 1;
             n.last_used = now;
@@ -432,7 +449,7 @@ impl State {
                 && let (Some(b), Some(cfg)) = (&mut n.budget, &n.cfg.retry_budget)
             {
                 b.refill(cfg, now);
-                b.add(cfg, cfg.ratio);
+                ratio_added.push((id, b.add(cfg, cfg.ratio)));
             }
         }
         // Stride scheduling (design section 4.3, rules 1, 3 and 5).
@@ -441,6 +458,7 @@ impl State {
             if self.tree.node(parent).cfg.policy != Policy::Weighted {
                 continue;
             }
+            // Rule 3: the virtual time is the pass of the child before the increase.
             let vtime = self.tree.node(child).pass;
             self.tree.node_mut(parent).vtime = vtime;
             let c = self.tree.node_mut(child);
@@ -464,6 +482,7 @@ impl State {
             limits: keys,
             cost: w.cost,
             budgets: w.budgets,
+            ratio_added,
         };
         if let Err(Ok(grant)) = w.tx.send(Ok(grant)) {
             self.rollback(grant, now);
@@ -474,14 +493,38 @@ impl State {
     /// certainly not sent.
     pub fn rollback(&mut self, grant: Grant, now: Instant) {
         for k in &grant.limits {
-            if let Some(l) = self.limits.get_mut(k) {
-                l.return_tokens(grant.cost);
-                l.release(now);
-            }
+            self.release_limit(k, Some(grant.cost), now);
         }
         self.release_nodes(&grant, now);
+        for &id in &grant.nodes {
+            if let Some(n) = self.tree.get_mut(id) {
+                n.grants = n.grants.saturating_sub(1);
+            }
+        }
         self.lose_probe(&grant);
         self.return_budgets(&grant.budgets);
+        // The ratio that the grant of a first attempt added to the retry budgets.
+        for &(id, added) in &grant.ratio_added {
+            if let Some(b) = self.tree.get_mut(id).and_then(|n| n.budget.as_mut()) {
+                b.tokens = (b.tokens - added).max(0.0);
+            }
+        }
+    }
+
+    /// Gives back the slot of a permit, and the tokens if `tokens` is set. A limit that a
+    /// reconfiguration removed stays as a draining limit until its last permit finishes.
+    fn release_limit(&mut self, key: &str, tokens: Option<u32>, now: Instant) {
+        if let Some(l) = self.limits.get_mut(key) {
+            if let Some(cost) = tokens {
+                l.return_tokens(cost);
+            }
+            l.release(now);
+        } else if let Some(l) = self.draining.get_mut(key) {
+            l.release(now);
+            if l.in_flight == 0 {
+                self.draining.remove(key);
+            }
+        }
     }
 
     /// The grant has no outcome. If it was a probe, the next grant is a new probe.
@@ -505,9 +548,7 @@ impl State {
     /// The caller finished the permit, or dropped it (`outcome` is `None`, a neutral outcome).
     pub fn finish(&mut self, grant: Grant, outcome: Option<Outcome>, now: Instant) {
         for k in &grant.limits {
-            if let Some(l) = self.limits.get_mut(k) {
-                l.release(now);
-            }
+            self.release_limit(k, None, now);
         }
         self.release_nodes(&grant, now);
         let Some(outcome) = outcome else {
@@ -590,14 +631,26 @@ impl State {
                     }
                 }
                 Effect::Backoff(path) => {
-                    if let Some(id) = self.tree.find(&path) {
-                        let n = self.tree.node_mut(id);
-                        if let Some(until) =
-                            n.backoff
-                                .start(&n.cfg.backoff, seq, now, next_seq, &mut self.rng)
-                        {
-                            self.events
-                                .push(LimiterEvent::NodeBackedOff { node: path, until });
+                    let Some(id) = self.tree.find(&path) else {
+                        self.events.push(LimiterEvent::BackoffIgnored {
+                            node: path,
+                            reason: BackoffIgnoredReason::NoSuchNode,
+                        });
+                        continue;
+                    };
+                    let n = self.tree.node_mut(id);
+                    match &n.cfg.backoff {
+                        None => self.events.push(LimiterEvent::BackoffIgnored {
+                            node: path,
+                            reason: BackoffIgnoredReason::NotConfigured,
+                        }),
+                        Some(cfg) => {
+                            if let Some(until) =
+                                n.backoff.start(cfg, seq, now, next_seq, &mut self.rng)
+                            {
+                                self.events
+                                    .push(LimiterEvent::NodeBackedOff { node: path, until });
+                            }
                         }
                     }
                 }
@@ -616,18 +669,22 @@ impl State {
     }
 
     /// True if a node of the subtree has an active backoff, or a breaker that is open, or
-    /// half-open with a probe in flight.
+    /// half-open with a probe in flight, or if a dynamic node below has not been idle for its
+    /// own idle time.
     fn subtree_held(&self, n: &Node, now: Instant) -> bool {
         let breaker_held = n.breaker.as_ref().is_some_and(|b| match b.state {
             BreakerState::Closed => false,
             BreakerState::Open { until } => until > now,
             BreakerState::HalfOpen { probe } => probe.is_some(),
         });
+        // A dynamic node below waits for its own idle time too.
         !n.backoff.eligible(now)
             || breaker_held
-            || n.children
-                .iter()
-                .any(|c| self.subtree_held(self.tree.node(*c), now))
+            || n.children.iter().any(|c| {
+                let c = self.tree.node(*c);
+                (c.dynamic && c.last_used + ms(c.cfg.idle_ttl_ms) > now)
+                    || self.subtree_held(c, now)
+            })
     }
 
     /// Removes the idle dynamic nodes and the idle limits made from templates.
@@ -704,6 +761,9 @@ impl State {
         for l in self.limits.values() {
             if l.template.is_some() && l.in_flight == 0 {
                 at(l.last_used + ms(l.cfg.idle_ttl_ms));
+            }
+            if let Some(t) = l.next_increase() {
+                at(t);
             }
         }
         next
@@ -789,7 +849,11 @@ impl State {
                     }
                 }
                 None => {
-                    self.limits.remove(&key);
+                    if let Some(l) = self.limits.remove(&key)
+                        && l.in_flight > 0
+                    {
+                        self.draining.insert(key, l);
+                    }
                 }
             }
         }
@@ -841,10 +905,13 @@ impl State {
             (Some(b), Some(_)) => Some(b),
             (None, Some(_)) => Some(Breaker::new(next_seq)),
         };
+        // Fill the time before the change at the old rate.
+        if let (Some(b), Some(old)) = (&mut n.budget, &n.cfg.retry_budget) {
+            b.refill(old, now);
+        }
         n.budget = match (n.budget.take(), &cfg.retry_budget) {
             (_, None) => None,
             (Some(mut b), Some(c)) => {
-                b.refill(c, now);
                 b.tokens = b.tokens.min(c.max);
                 Some(b)
             }

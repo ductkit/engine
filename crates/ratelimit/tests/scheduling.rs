@@ -145,7 +145,7 @@ fn deadline_limiter(default_deadline_ms: u64) -> ductkit_ratelimit::Limiter {
     let mut c = config(rate(1.0, 1.0), vec![]);
     c.root.policy = Policy::Deadline;
     c.root.default_deadline_ms = default_deadline_ms;
-    c.root.dynamic = Some(Box::new(NodeConfig::default()));
+    c.root.dynamic = Some(Box::new(base_node("")));
     limiter(c)
 }
 
@@ -275,11 +275,11 @@ async fn a_request_that_waits_for_its_limit_does_not_block_the_others() {
 }
 
 fn dynamic_config() -> LimiterConfig {
-    let mut sweep = NodeConfig::named("sweep");
+    let mut sweep = base_node("sweep");
     sweep.policy = Policy::Deadline;
     sweep.dynamic = Some(Box::new(NodeConfig {
         idle_ttl_ms: 1_000,
-        ..NodeConfig::default()
+        ..base_node("")
     }));
     let mut c = config(rate(100.0, 10.0), vec![node("fetch", 1), sweep]);
     c.limit_templates.insert(
@@ -326,6 +326,77 @@ async fn dynamic_nodes_are_made_on_use_and_removed_when_idle() {
         "removed also with a deadline"
     );
     assert!(s.node("sweep").is_some(), "a static node stays");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_that_comes_back_is_not_behind_by_the_stride_of_its_sibling() {
+    // Stride rule 3: the virtual time is the pass of `a` before its last increase. So `b`
+    // starts at the pass of `a` minus one stride, and gets the next grant.
+    let l = limiter(config(rate(10.0, 1.0), vec![node("a", 1), node("b", 1)]));
+    let log = Log::default();
+    let mut h = callers(&l, "a", 3, &log);
+    sleep(ms(1_050)).await;
+    h.extend(callers(&l, "b", 1, &log));
+    let t = Instant::now();
+    sleep(ms(100)).await;
+    assert_eq!(count(&log, "b", t, t + ms(100)), 1, "b gets the next grant");
+    stop(h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dynamic_parent_waits_for_the_idle_time_of_its_children() {
+    let mut c = config(rate(100.0, 10.0), vec![]);
+    c.root.dynamic = Some(Box::new(NodeConfig {
+        idle_ttl_ms: 1_000,
+        policy: Policy::Deadline,
+        dynamic: Some(Box::new(NodeConfig {
+            idle_ttl_ms: 100_000,
+            ..base_node("")
+        })),
+        ..base_node("")
+    }));
+    let l = limiter(c);
+    let t0 = Instant::now();
+    l.set_deadline(&"p/c".into(), Some(t0 + secs(3600)))
+        .unwrap();
+    sleep(secs(2)).await;
+    assert_eq!(
+        l.snapshot().node("p/c").map(|n| n.deadline),
+        Some(Some(t0 + secs(3600))),
+        "the child is kept for its own idle time"
+    );
+    sleep(secs(100)).await;
+    let s = l.snapshot();
+    assert!(s.node("p/c").is_none());
+    assert!(s.node("p").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_limit_from_a_template_stays_while_a_request_waits_for_it() {
+    let mut c = config(rate(100.0, 10.0), vec![node("a", 1)]);
+    c.limit_templates.insert(
+        "endpoint:".into(),
+        LimitConfig {
+            idle_ttl_ms: 1_000,
+            ..rate(0.001, 1.0)
+        },
+    );
+    let l = limiter(c);
+    l.acquire(Request::new("a").limit("endpoint:/x"))
+        .await
+        .unwrap()
+        .finish(Outcome::success());
+    let lw = l.clone();
+    let w = tokio::spawn(async move {
+        lw.acquire(Request::new("a").limit("endpoint:/x"))
+            .await
+            .map(|_| ())
+    });
+    settle().await;
+    sleep(secs(3)).await;
+    assert!(l.snapshot().limit("endpoint:/x").is_some());
+    assert!(!w.is_finished());
+    w.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -537,6 +608,7 @@ async fn a_grant_that_the_caller_did_not_receive_returns_its_tokens_and_slots() 
     let s = l.snapshot();
     assert_eq!(s.limit("account").unwrap().in_flight, 0);
     assert_eq!(s.limit("account").unwrap().tokens, Some(1.0));
+    assert_eq!(s.node("a").unwrap().grants, 0, "the grant does not count");
     timeout(ms(1), l.acquire(Request::new("a")))
         .await
         .expect("the token came back")

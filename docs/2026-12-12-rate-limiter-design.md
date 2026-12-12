@@ -88,7 +88,7 @@ Each node that has children has one policy. **[C]**
 | `weighted` | Stride scheduling with the weights of the children (section 4.3). | Fetch, backfill and sweep with the weights 6, 3 and 1. |
 | `deadline` | The ready child with the earliest deadline. The caller sets the deadlines (section 4.4). A child with no deadline gets the deadline "the time when it started to wait, plus `default_deadline_ms`", so it cannot starve. | Sweeps, where each resource has a target period. |
 
-A leaf has no policy. It gives its waiting requests in the order in which they arrived, but it skips a request that is not ready (section 4.2). So a request that waits for its own endpoint limit does not block the other requests of the leaf.
+A leaf has a `policy` in its configuration, because each field is required (section 9.1), but it does not use it. A leaf gives its waiting requests in the order in which they arrived, but it skips a request that is not ready (section 4.2). So a request that waits for its own endpoint limit does not block the other requests of the leaf.
 
 The policies are an enum, not a trait, so that the configuration can be serialized. **[C]** A trait for custom policies can come later.
 
@@ -140,8 +140,9 @@ The caller makes a dynamic node when it first uses its path, in `acquire` or in 
 The limiter removes a dynamic node when all of these are true **[C]**:
 
 - it has no waiting requests and no permits in flight;
-- its backoff and its breaker are closed or have expired;
-- it was not used for the time `idle_ttl_ms` of its template.
+- no node of its subtree has an active backoff, an open breaker, or a half-open breaker with a probe in flight;
+- it was not used for the time `idle_ttl_ms` of its template;
+- each dynamic node of its subtree was not used for its own time `idle_ttl_ms`. **[D]** So a parent with a short idle time does not remove a child with a longer one.
 
 A removed node loses its deadline. The caller sets the deadline again before its next `acquire` on that path. The caller can also remove a dynamic node with `Limiter::remove`. The waiting requests of a removed node get the error `AcquireError::NodeRemoved`.
 
@@ -159,6 +160,8 @@ A token bucket can have an `adapt` setting. Then the configured rate is a **ceil
 - **Decrease:** when an outcome has `Effect::RateExceeded(key)`, the limiter multiplies the current rate by `decrease` (for example 0.5), but not below `min`.
 - **Only once for each burst of errors:** the limiter decreases only if the permit was granted **after** the last decrease. Many requests are in flight at the same time, so one overload gives many errors. Without this rule, the rate falls almost to zero.
 - **Increase:** after each interval `increase_interval_ms` with at least one success and no decrease, the limiter adds `increase` to the current rate, up to the ceiling.
+
+The driver wakes at the end of an interval that can increase the value: the interval had a success, and the value is below its ceiling. So a waiting request gets the new capacity at once, also when no permit finishes and no request arrives. **[D]**
 
 ### 5.2 Adaptive concurrency
 
@@ -204,7 +207,7 @@ A `Permit` holds the concurrency slots of the request. The caller holds it while
 | When the caller stops | Tokens | Slots |
 |---|---|---|
 | Before the grant: the caller drops the `acquire` future while the request waits. | None were taken. | None were taken. |
-| During the grant: the limiter granted the request, but the caller dropped the `acquire` future before it got the permit. The request was certainly not sent. | Returned to each bucket, up to its burst. | Returned. Also rolled back: the reservation of the retry budget (section 7.3) and the probe of a half-open breaker (section 7.1). The `pass` values are not rolled back, because the error is at most one stride. |
+| During the grant: the limiter granted the request, but the caller dropped the `acquire` future before it got the permit. The request was certainly not sent. | Returned to each bucket, up to its burst. | Returned. Also rolled back: the reservation of the retry budget (section 7.3), the `ratio` that a first attempt added to each retry budget (but the budget does not go below 0), the count of grants in the snapshot, and the probe of a half-open breaker (section 7.1). The `pass` values are not rolled back, because the error is at most one stride. |
 | After the grant: the caller drops the `Permit` without `finish`. The request was perhaps sent. | Not returned. | Returned. |
 
 After the grant, the limiter cannot know if the request reached the remote service. If it returned the tokens, the real rate could go above the limit. So it keeps them. A dropped permit has a neutral outcome (no effects). This is the case when the caller cancels its work.
@@ -263,7 +266,7 @@ A permit that was granted before the breaker opened can still finish. The breake
 
 ### 7.2 Node backoff
 
-`Effect::Backoff(path)` makes a node not eligible for a delay with full jitter: `random(0, min(cap, base × 2^k))`, where `k` is the number of backoffs of that node since its last success. The settings come from the node's `backoff` configuration. **[C]**
+`Effect::Backoff(path)` makes a node not eligible for a delay with full jitter: `random(0, min(cap, base × 2^k))`, where `k` is the number of backoffs of that node since its last success. The settings come from the node's `backoff` configuration. **[C]** If the node has no `backoff` configuration, or if no node has the path, the effect does nothing, and the limiter sends `LimiterEvent::BackoffIgnored { node, reason }`. **[D]**
 
 As for AIMD (section 5.1), one burst of errors counts once: `k` increases only if the permit was granted after the start of the last backoff of that node. A `Success` resets `k` only if its permit was granted after that start. A backoff that is active continues to its end, also after a `Success`. Use it to park one resource that fails again and again, for example after a 400 for an unknown parameter. Its sibling nodes continue, because the policies skip nodes that are not eligible.
 
@@ -277,7 +280,7 @@ The library gives a helper for the delay of one retry:
 pub fn full_jitter(base: Duration, cap: Duration, attempt: u32, rng: &mut impl Rng) -> Duration;
 ```
 
-A node can have a **retry budget**. **[C]** A budget starts full, at `max`. Each first attempt (`attempt == 0`) that is granted through the node adds `ratio` to the budget, up to `max`. The budget also gets `min_per_second` each second, up to `max`. Each retry (`attempt > 0`) reserves 1 from the budget of each node on its path that has a budget, at `acquire`, before it waits. If one of these budgets has less than 1, `acquire` reserves nothing and returns `AcquireError::RetryBudgetExhausted` at once. If the caller drops the `acquire` future before the grant, or never receives the grant, the reservation goes back to each budget. The caller then gives up on the request. For example, a sweep can leave the page for its next pass.
+A node can have a **retry budget**. **[C]** A budget starts full, at `max`. Each first attempt (`attempt == 0`) that is granted through the node adds `ratio` to the budget, up to `max`. The budget also gets `min_per_second` each second, up to `max`. Each retry (`attempt > 0`) reserves 1 from the budget of each node on its path that has a budget, at `acquire`, before it waits. If one of these budgets has less than 1, `acquire` reserves nothing and returns `AcquireError::RetryBudgetExhausted` at once. If the caller drops the `acquire` future before the grant, or never receives the grant, the reservation goes back to each budget. If the caller never receives the grant of a first attempt, the limiter removes the `ratio` that the grant added, but a budget does not go below 0. The caller then gives up on the request. For example, a sweep can leave the page for its next pass.
 
 The caller counts the attempts only when a request fails. A request that waits for an open breaker does not fail, so the wait does not use up its attempts.
 
@@ -310,22 +313,23 @@ pub struct LimiterConfig {
 pub struct NodeConfig {
     /// Empty for the root and for a template.
     pub name: String,
-    /// How the node chooses among its children. Default: weighted.
+    /// How the node chooses among its children. A leaf has a policy too, which it does not use.
     pub policy: Policy,
-    /// Used when the parent's policy is weighted. Default 1, at least 1.
+    /// Used when the parent's policy is weighted. At least 1.
     pub weight: u32,
     /// Limits that each request under this node uses.
     pub limits: Vec<String>,
     pub breaker: Option<BreakerConfig>,
-    pub backoff: BackoffConfig,
+    /// Without it, an `Effect::Backoff` on this node does nothing (section 7.2).
+    pub backoff: Option<BackoffConfig>,
     pub retry_budget: Option<RetryBudgetConfig>,
     pub children: Vec<NodeConfig>,
     /// The template for the children that the caller makes at run time.
     pub dynamic: Option<Box<NodeConfig>>,
-    /// For a dynamic node: the idle time before the limiter removes it. Default 600000.
+    /// For a dynamic node: the idle time before the limiter removes it.
     pub idle_ttl_ms: u64,
     /// For a `deadline` node: the deadline of a waiting child with no deadline, from the
-    /// time when it started to wait. Default 3600000.
+    /// time when it started to wait.
     pub default_deadline_ms: u64,
 }
 
@@ -335,7 +339,6 @@ pub struct LimitConfig {
     pub rate: Option<RateConfig>,
     pub concurrency: Option<ConcurrencyConfig>,
     /// For a limit made from a template: the idle time before the limiter removes it.
-    /// Default 600000.
     pub idle_ttl_ms: u64,
 }
 
@@ -376,11 +379,13 @@ pub struct BackoffConfig { pub base_ms: u64, pub cap_ms: u64 }
 pub struct RetryBudgetConfig { pub ratio: f64, pub min_per_second: f64, pub max: f64 }
 ```
 
-Durations are integers in milliseconds, so the crate needs no parser of durations. **[D]** Each field with a default is optional in the serialized form.
+Durations are integers in milliseconds, so the crate needs no parser of durations. **[D]**
+
+No field has a default. Each field is required in the serialized form, except the fields of type `Option`: there, "not there" is the meaning, not a default. So the host configures each value. **[D]**
 
 ### 9.2 Example
 
-This is a possible configuration for the engine, in TOML. It is an example only. The values are not tuned.
+This is a possible configuration for the engine, in TOML. It is an example only. The values are not tuned. Each field that is not an `Option` is there, because no field has a default.
 
 ```toml
 seed = 7
@@ -388,56 +393,102 @@ seed = 7
 [limits.account]
 rate = { rate = 50.0, burst = 10.0, adapt = { decrease = 0.5, increase = 1.0, increase_interval_ms = 1000, min = 1.0 } }
 concurrency = { max = 20, adapt = { decrease = 0.5, increase = 1.0, increase_interval_ms = 1000, min = 2.0 } }
+idle_ttl_ms = 600000
 
 [limit_templates."endpoint:"]
 rate = { rate = 20.0, burst = 5.0, adapt = { decrease = 0.5, increase = 0.5, increase_interval_ms = 1000, min = 0.5 } }
+idle_ttl_ms = 600000
 
 [root]
+name = ""
 policy = "weighted"
+weight = 1
 limits = ["account"]
 breaker = { window = 20, min_failures = 5, failure_ratio = 0.5, base_ms = 1000, cap_ms = 300000, restart_limits = ["account"], restart_fraction = 0.1 }
 retry_budget = { ratio = 0.1, min_per_second = 1.0, max = 50.0 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
 
 [[root.children]]
 name = "events"
+policy = "weighted"
 weight = 90
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
 
 [[root.children]]
 name = "bulk"
-weight = 10
 policy = "weighted"
+weight = 10
+limits = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
 
   [[root.children.children]]
   name = "fetch"
+  policy = "weighted"
   weight = 6
+  limits = []
+  children = []
+  idle_ttl_ms = 600000
+  default_deadline_ms = 3600000
 
   [[root.children.children]]
   name = "backfill"
+  policy = "weighted"
   weight = 3
-  dynamic = { backoff = { base_ms = 60000, cap_ms = 3600000 } }
+  limits = []
+  children = []
+  idle_ttl_ms = 600000
+  default_deadline_ms = 3600000
+
+    [root.children.children.dynamic]
+    name = ""
+    policy = "weighted"
+    weight = 1
+    limits = []
+    children = []
+    backoff = { base_ms = 60000, cap_ms = 3600000 }
+    idle_ttl_ms = 600000
+    default_deadline_ms = 3600000
 
   [[root.children.children]]
   name = "sweep"
-  weight = 1
   policy = "deadline"
-  dynamic = { backoff = { base_ms = 60000, cap_ms = 3600000 } }
+  weight = 1
+  limits = []
+  children = []
+  idle_ttl_ms = 600000
+  default_deadline_ms = 3600000
+
+    [root.children.children.dynamic]
+    name = ""
+    policy = "weighted"
+    weight = 1
+    limits = []
+    children = []
+    backoff = { base_ms = 60000, cap_ms = 3600000 }
+    idle_ttl_ms = 600000
+    default_deadline_ms = 3600000
 ```
 
 ### 9.3 Validation
 
 `Limiter::new` and `Limiter::reconfigure` check the configuration first. If it is not valid, they return a `ConfigError` with each problem and its path, and they change nothing. **[C]** The checks:
 
-- The names of siblings are unique, not empty, and contain no `/`.
+- The names of siblings are unique, not empty, and contain no `/`. The name of the root and of a template is empty. **[D]**
 - Each weight is at least 1.
+- Each limit and each limit template has a rate, a concurrency limit, or both. **[D]**
 - Each rate is more than 0. Each burst is at least 1. Each `max` is at least 1.
 - In each `adapt`: `min` is more than 0 and at most the ceiling (`rate` or `max`); `increase` is more than 0; `increase_interval_ms` is more than 0. For a concurrency limit, `min` is at least 1. Without these rules, a decrease can make a limit 0, and the limit then never increases, because an increase needs a success.
 - Each `decrease` is in (0, 1). Each `failure_ratio` and `restart_fraction` is in (0, 1]. `min_failures` is at most `window`.
 - Each `base_ms` is at most its `cap_ms`.
 - Each limit key that a node or a breaker names exists, or matches a template.
 - Each limit in `restart_limits` has an adaptive rate.
-- A node with no children and no template has no `policy` other than the default. **[C]** (This catches a mistake in the configuration.)
 
-`acquire` checks the request: the path must lead to a static node or to a node that a template can make, each limit key must exist or match a template, and the cost must not be more than the burst of any of its buckets. Otherwise it returns `AcquireError::UnknownNode`, `UnknownLimit` or `CostTooHigh` at once.
+`acquire` checks the request: the path must lead to a static node or to a node that a template can make, each limit key must exist or match a template, and the cost must not be more than the burst of any of its buckets. The path must also lead to a leaf. Otherwise it returns `AcquireError::UnknownNode`, `NotALeaf`, `UnknownLimit` or `CostTooHigh` at once. **[C]** `Limiter::remove` on a static node returns `AcquireError::NotDynamic`. **[C]**
 
 ## 10. Runtime reconfiguration
 
@@ -454,7 +505,8 @@ impl Limiter {
     /// Makes a limiter that follows a watch channel. The `select` function takes the
     /// limiter's configuration out of a larger value, for example the engine's `Config`.
     /// When the value changes, the limiter applies the new configuration if it is
-    /// different. If the new configuration is not valid, it keeps the old one and sends
+    /// different from the configuration that the limiter applied last, by `follow` or by
+    /// `reconfigure`. If the new configuration is not valid, it keeps the old one and sends
     /// `LimiterEvent::ConfigRejected`.
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
@@ -493,7 +545,9 @@ The limiter matches the old and the new configuration by node path and by limit 
 | A rate ceiling decreases | The current rate becomes `min(current, new ceiling)`. The tokens become `min(tokens, new burst)`. |
 | A rate ceiling increases | If the current rate was at the old ceiling, it goes to the new ceiling. If AIMD had decreased it, AIMD increases it as usual. |
 | A concurrency limit decreases | Permits in flight stay valid. New grants wait until the number in flight is below the limit. |
-| A limit is removed | A request that names it directly gets `AcquireError::UnknownLimit` at its next `acquire`. A waiting request with that limit is woken with this error. |
+| A limit is removed | A request that names it directly gets `AcquireError::UnknownLimit` at its next `acquire`. A waiting request with that limit is woken with this error. The limiter keeps the state of the limit, with its count of permits in flight, until these permits finish. No new request uses it. If the key comes back before that, the limit keeps this state. **[D]** |
+| A retry budget changes | The budget first gets its refill for the time before the change, at the old rate. Then it is at most the new `max`. **[D]** |
+| A leaf gets children or a template | Its waiting requests get `AcquireError::NotALeaf`. **[C]** |
 | A breaker is added or removed | A new breaker starts closed. A removed breaker stops to block its node. |
 | The seed changes | No effect after the start. |
 
@@ -541,6 +595,7 @@ The engine's configuration gets a field for the limiter, and the engine calls `L
 - `RateChanged { limit, rate }` and `ConcurrencyChanged { limit, max }`, after each AIMD decrease, and after an increase reaches the ceiling;
 - `BreakerOpened { node, until }`, `BreakerHalfOpen { node }`, `BreakerClosed { node }`;
 - `NodeBackedOff { node, until }`;
+- `BackoffIgnored { node, reason }`, when an `Effect::Backoff` does nothing (section 7.2): the reason is `NotConfigured` (the node has no `backoff` setting) or `NoSuchNode` (no node has this path);
 - `ConfigApplied` and `ConfigRejected { error }`.
 
 `Limiter::snapshot()` gives the current state for a status page: for each node, the waiting requests, the grants, the state of its breaker and backoff; for each limit, the current rate, the tokens and the permits in flight.
@@ -556,25 +611,26 @@ Each test runs with the paused Tokio time. The tests check behaviour that a call
 - Work-conserving: one leaf alone gets the full rate of the root limit.
 - Weights: with three leaves that always wait, the grants over 1000 tokens are in the ratio of the weights, within a small tolerance.
 - No saved credit: a leaf that was idle for a long time does not get more than its share when it comes back.
+- Rule 3: a leaf that comes back while its sibling has several requests waiting gets the next grant. It is not behind by the stride of its sibling.
 - No saved credit after a hold: a leaf held for a long time by its own endpoint limit, and a leaf whose only waiting requests are under a descendant with a backoff, each get at most about one extra grant when the hold ends. Their siblings continue to get their shares.
 - Priority: the first child gets each grant while it waits. With a rate limit on the first child, the second child gets the rest of the root rate.
 - Deadline: the earliest deadline goes first. A child with no deadline gets grants when its default deadline is the earliest. `set_deadline(path, None)` clears a deadline. `set_deadline` on a new dynamic path makes the node.
 - Weights with callers that have one request at a time: each caller sends its next request at once after its grant, and the grants are still in the ratio of the weights.
 - No starvation when a shared limit adapts: with the example configuration, the account rate falls to its `min`, and `bulk` still gets its share.
 - No blocking at the head: a request that waits for an empty endpoint limit does not block a later request in the same leaf, or in another leaf.
-- Dynamic nodes: a new path under a template is made at `acquire`. It is removed after its idle time, also if it has a deadline. A path with no template gives `UnknownNode`. `Limiter::remove` fails the waiting requests with `NodeRemoved`.
-- Limits from templates: the longest matching prefix wins. An idle limit from a template is removed after its idle time. A key that matches no limit and no template gives `UnknownLimit`. A cost above a burst gives `CostTooHigh`.
-- Cancel safety: a dropped `acquire` future frees its place. A grant that the caller did not receive returns its tokens and its slots. A dropped permit returns its slots, but not its tokens.
+- Dynamic nodes: a new path under a template is made at `acquire`. It is removed after its idle time, also if it has a deadline. A dynamic parent stays until each dynamic child has been idle for its own idle time. An open breaker keeps an idle dynamic node, also as part of the subtree of a dynamic parent. A path with no template gives `UnknownNode`. `Limiter::remove` fails the waiting requests with `NodeRemoved`.
+- Limits from templates: the longest matching prefix wins. An idle limit from a template is removed after its idle time, but not while a request waits for it. A key that matches no limit and no template gives `UnknownLimit`. A cost above a burst gives `CostTooHigh`.
+- Cancel safety: a dropped `acquire` future frees its place. A grant that the caller did not receive returns its tokens and its slots, does not count as a grant, and removes the `ratio` that it added to a retry budget. A dropped permit returns its slots, but not its tokens.
 
 **Limits and recovery**
 
 - A burst of `RateExceeded` from permits that were granted before the first decrease causes one decrease only.
-- The current rate increases by `increase` each interval, up to the ceiling, and no further.
+- The current rate increases by `increase` each interval, up to the ceiling, and no further. A higher concurrency limit at the end of an interval wakes a waiting request.
 - `ConcurrencyExceeded` lowers the number of permits in flight, once for each burst. The limit then increases to its `max`, and no further.
 - A breaker opens after the configured faults, sends one probe after the delay, and closes after the probe succeeds. A failed probe opens it again with a longer delay. When it closes, the restart limits are at `restart_fraction`.
 - Neutral outcomes do not open a breaker. A `Neutral` probe, a dropped probe permit and a probe grant that the caller never receives each give a new probe.
 - The outcome of a permit granted before the breaker opened does not change the breaker: a late `Fault` does not open it again, and a late `Success` does not close it.
-- `Backoff` parks one node. Its siblings continue. Many `Backoff` effects from permits granted before the backoff started increase the delay once. A success from a permit granted after the start resets the counter.
+- `Backoff` parks one node. Its siblings continue. A `Backoff` on a node with no `backoff` setting, or on a path with no node, sends `BackoffIgnored` and parks nothing. Many `Backoff` effects from permits granted before the backoff started increase the delay once. A success from a permit granted after the start resets the counter.
 - A retry with no budget gets `RetryBudgetExhausted` at once. A budget starts full, fills from first attempts and from `min_per_second`, and stops at `max`. A cancelled retry returns its reservation.
 - The events: each AIMD change, each breaker state and each backoff sends its event.
 - With the same seed, the breaker and backoff delays are the same.
@@ -584,9 +640,10 @@ Each test runs with the paused Tokio time. The tests check behaviour that a call
 **Configuration**
 
 - Each validation rule rejects a configuration with the expected path in the error.
-- `reconfigure` keeps the `pass` values, the breaker state and the current rates of the nodes and limits that stay.
+- Each field that is not an `Option` is required; the `Option` fields can be absent.
+- `reconfigure` keeps the `pass` values, the breaker state and the current rates of the nodes and limits that stay. A new policy sets the `pass` values and the virtual time to 0. After a higher ceiling, AIMD increases a decreased rate above the old ceiling.
 - Each row of the table in section 10.2.
-- `follow` applies a change from the channel, keeps the old configuration and sends `ConfigRejected` for a configuration that is not valid, and stops when the channel closes or when the last `Limiter` is dropped.
+- `follow` applies a change from the channel when it is different from the configuration that the limiter applied last (by `follow` or by `reconfigure`), keeps the old configuration and sends `ConfigRejected` for a configuration that is not valid, and stops when the channel closes or when the last `Limiter` is dropped.
 
 The engine's tests later check the mapping in section 11 against the Stripe mock, which can send 429 and 5xx responses on simulated time.
 
@@ -614,6 +671,16 @@ The engine's tests later check the mapping in section 11 against the Stripe mock
 | The library does not classify errors; the caller gives an `Outcome`. | [C] |
 | A dropped permit has a neutral outcome. The tokens of a grant come back only if the caller did not receive the permit; a dropped permit keeps them. No `cancel_unsent` for now. | [D] |
 | Durations in milliseconds. | [D] |
+| No defaults: each field is required, except the fields of type `Option`. | [D] |
+| An `Effect::Backoff` that cannot apply sends `BackoffIgnored`. | [D] |
+| A dynamic parent stays until each dynamic node of its subtree has been idle for its own idle time. | [D] |
+| A removed limit keeps its state until its permits in flight finish. | [D] |
+| `follow` compares with the configuration that the limiter applied last, from either source. | [D] |
+| The driver wakes at the end of an AIMD interval that can increase a value. | [D] |
+| A grant that the caller did not receive does not count as a grant, and removes the `ratio` that it added to a retry budget, but not below 0. | [D] |
+| At a reconfiguration, a retry budget first gets its refill at the old rate. | [D] |
+| `AcquireError::NotALeaf` (a request or a reconfiguration for a node that is not a leaf), `NotDynamic` (`remove` on a static node) and `CostTooHigh`. | [C] |
+| The root and the templates have an empty name. Each limit has a rate, a concurrency limit, or both. | [D] |
 | A configuration that is not valid changes nothing. | [C] |
 | A removed static node fails its waiting requests with `NodeRemoved`. | [D] |
 | One mutex and one driver task. | [C] |

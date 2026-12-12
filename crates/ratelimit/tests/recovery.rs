@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use common::*;
 use ductkit_ratelimit::{
-    AcquireError, AdaptConfig, BackoffConfig, BreakerConfig, BreakerSnapshot, ConcurrencyConfig,
-    Effect, LimitConfig, Limiter, LimiterConfig, LimiterEvent, NodeConfig, Outcome, Permit,
-    RateConfig, Request, RetryBudgetConfig, full_jitter,
+    AcquireError, AdaptConfig, BackoffConfig, BackoffIgnoredReason, BreakerConfig, BreakerSnapshot,
+    ConcurrencyConfig, Effect, LimitConfig, Limiter, LimiterConfig, LimiterEvent, NodeConfig,
+    Outcome, Permit, RateConfig, Request, RetryBudgetConfig, full_jitter,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -32,7 +32,7 @@ fn adaptive_rate(rate: f64, burst: f64) -> LimitConfig {
             burst,
             adapt: Some(adapt(1.0)),
         }),
-        ..LimitConfig::default()
+        ..no_limit()
     }
 }
 
@@ -208,6 +208,39 @@ async fn a_concurrency_error_decreases_the_limit_once_and_it_increases_again() {
         }]
     );
     stop(h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_higher_concurrency_limit_wakes_a_waiting_request() {
+    let account = LimitConfig {
+        concurrency: Some(ConcurrencyConfig {
+            max: 3,
+            adapt: Some(adapt(1.0)),
+        }),
+        ..rate(100.0, 10.0)
+    };
+    let l = limiter(config(account, vec![node("a", 1)]));
+    let p1 = l.acquire(Request::new("a")).await.unwrap();
+    let p2 = l.acquire(Request::new("a")).await.unwrap();
+    let p3 = l.acquire(Request::new("a")).await.unwrap();
+    // 3 × 0.5 = 1.5, so the limit is 1, and a new interval starts now.
+    p3.finish(Outcome::neutral().with(Effect::ConcurrencyExceeded("account".into())));
+    // A success in this interval, so the limit becomes 2 when it ends.
+    p2.finish(Outcome::success());
+    let t0 = Instant::now();
+    let lw = l.clone();
+    let w =
+        tokio::spawn(async move { lw.acquire(Request::new("a")).await.map(|p| p.granted_at()) });
+    settle().await;
+    assert!(!w.is_finished(), "1 in flight is not below the limit 1");
+    // No permit finishes and no request arrives: only the end of the interval can wake it.
+    let granted = timeout(secs(5), w)
+        .await
+        .expect("granted at the end of the interval")
+        .unwrap()
+        .unwrap();
+    assert!(granted - t0 <= ms(1_001), "{:?}", granted - t0);
+    drop(p1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -476,10 +509,10 @@ async fn the_same_seed_gives_the_same_delays() {
     async fn delays(seed: u64) -> (Duration, Duration) {
         let mut c = breaker_config(1_000, 100_000);
         c.seed = Some(seed);
-        c.root.children[1].backoff = BackoffConfig {
+        c.root.children[1].backoff = Some(BackoffConfig {
             base_ms: 1_000,
             cap_ms: 100_000,
-        };
+        });
         let (l, events) = with_events(c);
         let t = Instant::now();
         let open_for = open(&l, &events).await - t;
@@ -497,10 +530,10 @@ async fn the_same_seed_gives_the_same_delays() {
 // ---- The node backoff ----
 
 fn sweep_config(base_ms: u64, cap_ms: u64) -> LimiterConfig {
-    let mut sweep = NodeConfig::named("sweep");
+    let mut sweep = base_node("sweep");
     sweep.dynamic = Some(Box::new(NodeConfig {
-        backoff: BackoffConfig { base_ms, cap_ms },
-        ..NodeConfig::default()
+        backoff: Some(BackoffConfig { base_ms, cap_ms }),
+        ..base_node("")
     }));
     config(rate(100.0, 10.0), vec![sweep])
 }
@@ -652,18 +685,18 @@ async fn an_idle_node_is_not_removed_while_its_backoff_is_active() {
 #[tokio::test(start_paused = true)]
 async fn a_dynamic_parent_is_not_removed_while_a_child_has_a_backoff() {
     // sweep/<resource>/<range>: a template inside a template.
-    let mut sweep = NodeConfig::named("sweep");
+    let mut sweep = base_node("sweep");
     sweep.dynamic = Some(Box::new(NodeConfig {
         idle_ttl_ms: 1_000,
         dynamic: Some(Box::new(NodeConfig {
             idle_ttl_ms: 1_000,
-            backoff: BackoffConfig {
+            backoff: Some(BackoffConfig {
                 base_ms: 100_000,
                 cap_ms: 100_000,
-            },
-            ..NodeConfig::default()
+            }),
+            ..base_node("")
         })),
-        ..NodeConfig::default()
+        ..base_node("")
     }));
     let (l, events) = with_events(config(rate(100.0, 10.0), vec![sweep]));
     l.acquire(Request::new("sweep/subs/range-3"))
@@ -676,6 +709,85 @@ async fn a_dynamic_parent_is_not_removed_while_a_child_has_a_backoff() {
     assert!(l.snapshot().node("sweep/subs/range-3").is_some());
     let p = l.acquire(Request::new("sweep/subs/range-3")).await.unwrap();
     assert!(p.granted_at() >= until, "the backoff still holds the node");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backoff_that_cannot_apply_is_ignored_with_an_event() {
+    let (l, events) = with_events(config(rate(100.0, 10.0), vec![node("a", 1), node("b", 1)]));
+    l.acquire(Request::new("a")).await.unwrap().finish(
+        Outcome::neutral()
+            .with(Effect::Backoff("a".into()))
+            .with(Effect::Backoff("nope/x".into())),
+    );
+    assert_eq!(
+        take(&events),
+        [
+            LimiterEvent::BackoffIgnored {
+                node: "a".into(),
+                reason: BackoffIgnoredReason::NotConfigured,
+            },
+            LimiterEvent::BackoffIgnored {
+                node: "nope/x".into(),
+                reason: BackoffIgnoredReason::NoSuchNode,
+            },
+        ]
+    );
+    assert_eq!(l.snapshot().node("a").unwrap().backoff_until, None);
+    timeout(ms(1), l.acquire(Request::new("a")))
+        .await
+        .expect("the node is not parked")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_breaker_keeps_an_idle_dynamic_node_and_its_parent() {
+    let open_breaker = || BreakerConfig {
+        window: 1,
+        min_failures: 1,
+        failure_ratio: 1.0,
+        base_ms: 100_000,
+        cap_ms: 100_000,
+        restart_limits: vec![],
+        restart_fraction: 1.0,
+    };
+    // One level: sweep/<resource>, and two levels: sweep/<resource>/<range>.
+    for path in ["sweep/x", "sweep/x/range-3"] {
+        let child = NodeConfig {
+            idle_ttl_ms: 1_000,
+            breaker: Some(open_breaker()),
+            ..base_node("")
+        };
+        let template = if path == "sweep/x" {
+            child
+        } else {
+            NodeConfig {
+                idle_ttl_ms: 1_000,
+                dynamic: Some(Box::new(child)),
+                ..base_node("")
+            }
+        };
+        let mut sweep = base_node("sweep");
+        sweep.dynamic = Some(Box::new(template));
+        let l = limiter(config(rate(100.0, 10.0), vec![sweep]));
+        l.acquire(Request::new(path))
+            .await
+            .unwrap()
+            .finish(Outcome::fault());
+        let until = match breaker_of(&l, path) {
+            BreakerSnapshot::Open { until } => until,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            until - Instant::now() > secs(5),
+            "the test needs a long open time"
+        );
+        sleep(secs(3)).await;
+        assert_eq!(
+            breaker_of(&l, path),
+            BreakerSnapshot::Open { until },
+            "{path}"
+        );
+    }
 }
 
 // ---- The retry budget ----
@@ -781,15 +893,33 @@ async fn a_retry_grant_that_the_caller_did_not_receive_returns_its_reservation()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_first_attempt_that_the_caller_did_not_receive_adds_nothing_to_the_budget() {
+    let l = limiter(budget_config(0.5, 0.0, 2.0));
+    l.acquire(Request::new("a").attempt(1)).await.unwrap();
+    l.acquire(Request::new("a").attempt(1)).await.unwrap();
+    assert_eq!(budget(&l), 0.0);
+    let mut fut = Box::pin(l.acquire(Request::new("a")));
+    tokio::select! {
+        biased;
+        _ = &mut fut => panic!("the future is ready before the driver runs"),
+        _ = std::future::ready(()) => {}
+    }
+    settle().await;
+    assert_eq!(budget(&l), 0.5, "the grant added the ratio");
+    drop(fut);
+    assert_eq!(budget(&l), 0.0, "the rollback removed it");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_budget_on_a_template_applies_to_each_dynamic_node() {
-    let mut sweep = NodeConfig::named("sweep");
+    let mut sweep = base_node("sweep");
     sweep.dynamic = Some(Box::new(NodeConfig {
         retry_budget: Some(RetryBudgetConfig {
             ratio: 0.0,
             min_per_second: 0.0,
             max: 1.0,
         }),
-        ..NodeConfig::default()
+        ..base_node("")
     }));
     let l = limiter(config(rate(1000.0, 100.0), vec![sweep]));
     l.acquire(Request::new("sweep/x").attempt(1)).await.unwrap();

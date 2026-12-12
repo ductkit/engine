@@ -306,7 +306,8 @@ impl Limiter {
 
     /// Makes a limiter that follows a watch channel. The `select` function takes the limiter's
     /// configuration out of a larger value. When the value changes, the limiter applies the new
-    /// configuration if it is different. If the new configuration is not valid, it keeps the old
+    /// configuration if it is different from the configuration that it applied last, by
+    /// `follow` or by `reconfigure`. If the new configuration is not valid, it keeps the old
     /// one and sends `LimiterEvent::ConfigRejected`. Returns an error only if the first
     /// configuration is not valid. The task stops when the channel closes or when the last
     /// clone of the `Limiter` is dropped.
@@ -317,11 +318,10 @@ impl Limiter {
     ) -> Result<Limiter, ConfigError> {
         let mut config = config;
         let first = select(&config.borrow_and_update());
-        let limiter = Limiter::new(first.clone(), events)?;
+        let limiter = Limiter::new(first, events)?;
         let shared = limiter.shared.clone();
         let mut closed = limiter.alive.subscribe();
         tokio::spawn(async move {
-            let mut current = first;
             loop {
                 tokio::select! {
                     r = config.changed() => {
@@ -334,14 +334,15 @@ impl Limiter {
                     _ = closed.changed() => break,
                 }
                 let next = select(&config.borrow_and_update());
-                if next == current {
+                // Compare with the configuration that the limiter applied last, by `follow` or
+                // by `reconfigure`.
+                if shared.with(|st| st.config == next) {
                     continue;
                 }
                 match next.validate() {
                     Ok(()) => {
-                        shared.with(|st| st.reconfigure(next.clone(), Instant::now()));
+                        shared.with(|st| st.reconfigure(next, Instant::now()));
                         shared.notify.notify_one();
-                        current = next;
                     }
                     Err(error) => (shared.events)(LimiterEvent::ConfigRejected { error }),
                 }
