@@ -214,7 +214,7 @@ pub struct Page {
 
 `ListParams` holds `limit`, one optional `cursor` (`Cursor::After(id)` for `starting_after`, `Cursor::Before(id)` for `ending_before`, so a request cannot have both), the `parent` ID for a list route with a parent, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
 
-The client checks each ID that it puts in a path or a cursor: an ID has only letters, digits and `_`, or the client returns `ClientError::InvalidId` and sends no request. It percent-encodes each filter value in the query. So an ID from an unverified source, for example a webhook, cannot change the route of a request. **[C]**
+The client percent-encodes each ID that it puts in a path segment or a cursor, and each filter value in the query. Only letters, digits, `-`, `.`, `_` and `~` stay as they are. So an ID from an unverified source, for example a webhook, cannot change the route of a request, and a custom ID, for example the product ID `gold-plan`, still works. The client rejects only an empty ID, with `ClientError::InvalidId`, and sends no request. **[C]**
 
 The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]**
 
@@ -385,6 +385,7 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | a transport error that cannot be retried | `Neutral` | none | no |
 | 404 with `resource_missing` on a retrieve | `Success` | none | no; `Fetched::NotFound` |
 | 404 on a request for a sub-list (the parent was deleted between the requests) | `Neutral` | none | no; the call fails with `ClientError::Api` |
+| 404 `resource_missing` on a list with a parent (for example the payment methods of a deleted customer) | `Neutral` | none | no; `ClientError::ParentNotFound` |
 | other 404, 400 | `Neutral` | `Backoff(<leaf>)` for a backfill or a sweep; none for the other work | no |
 | 401 or 403 with the code `account_invalid`, on a connected scope | `Neutral` | `Backoff("connect/<a>")` | no; `ClientError::AccountInvalid` and `ClientEvent::AccountInvalid` |
 | other 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
@@ -435,8 +436,11 @@ pub enum ClientError {
     NotAvailable { resource: Resource, reason: &'static str },
     /// A filter that the resource does not have, or a required filter that is missing.
     UnsupportedFilter { resource: Resource, filter: String },
-    /// An ID with a character other than a letter, a digit or `_`.
+    /// An empty ID.
     InvalidId { id: String },
+    /// A list with a parent (for example the payment methods of a customer) whose parent
+    /// does not exist: Stripe answered 404 `resource_missing`.
+    ParentNotFound { resource: Resource, parent: String },
     /// A connected account that the platform cannot use, for example after a disconnect
     /// (the code `account_invalid`).
     AccountInvalid { account: AccountId, error: Box<ApiError> },
@@ -547,7 +551,8 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - The test of the table (section 6.4).
 - Each resource of the first set lists and retrieves against the mock, at each version that has it. `invoice_payment` at acacia gives `NotAvailable`. `account` in a connected scope gives `NotAvailable`.
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
-- An ID with `/`, `?`, `#` or `%` gives `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
+- An ID with `/`, `?`, `#` or `%` is percent-encoded, so the request goes to the route of the call. A custom product ID with `-` (for example `gold-plan`) retrieves, and works as a list cursor. An empty ID gives `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
+- In a sweep of payment methods, the list for a deleted customer gives `ParentNotFound`, and the leaf gets no backoff.
 - A list of payment methods with a customer as the parent uses `/v1/customers/{id}/payment_methods`; without a parent it gives `UnsupportedFilter`.
 - `own_account` in the platform scope gives the platform's account, and in a connected scope gives the connected account.
 - A `Cursor::Before` page gives a `Before` cursor of its first object.
@@ -557,7 +562,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 **Complete lists**
 
 - An invoice with 11 lines and more than 100 lines, by retrieve and in a list page, has all its lines, and `has_more` is false.
-- A subscription whose `items` has `has_more: true` (scripted adapter) gets all its items through the `url` with the query `subscription=`. The request has one `?`, and its endpoint limit uses the route `/v1/subscription_items?subscription={id}`.
+- A subscription whose `items` has `has_more: true` (scripted adapter) gets all its items through the `url` with the query `subscription=`. The request has one `?`. The client finds its route `/v1/subscription_items?subscription={id}`, and its endpoint limit key is `endpoint:<a>:/v1/subscription_items`.
 - `invoice.payments`, `charge.refunds` and the `line_items` of a checkout session are there and complete against the mock, by retrieve and in a list page (`expand[]=data.<path>`). `invoice.payments` uses the `url` with the query `invoice=`.
 - `payment_intent.amount_details.line_items` with `has_more: true` (scripted adapter) is complete, by retrieve and in a list page, through `/v1/payment_intents/{id}/amount_details_line_items`. Against the mock, a payment intent at dahlia and endive retrieves and lists with the expand path, and has an empty list.
 - A list item that has a list with `has_more: true` (scripted adapter) gives `ClientError::InvalidResponse`, and the client returns no object.
@@ -619,6 +624,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | Payment methods are listed through their customer; `own_account` reads `/v1/account`. | [D] |
 | The shape check requires `deadline` on `sweep` and a `backoff` on the template of `connect`. | [D] |
 | `account_invalid` is classified by its code, not its status. | [D] |
-| IDs are checked and filter values are percent-encoded. | [D] |
+| IDs and filter values are percent-encoded; only an empty ID is rejected. | [D] |
+| A 404 on a list with a parent gives `ParentNotFound`, with no backoff. | [C] |
 | The limit key uses the path of the route only; the fallback route replaces each query value. | [D] |
 | A seed for the jitter of the retries; one cursor direction for each request; events skip the completion. | [D] |
