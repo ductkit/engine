@@ -1,0 +1,449 @@
+//! The limiter: requests, permits, outcomes and the driver task (design sections 6 and 10).
+
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::{Instant, sleep_until};
+
+use crate::config::{ConfigError, LimiterConfig};
+use crate::event::{EventSink, LimiterEvent};
+use crate::limit::LimitKey;
+use crate::state::{Grant, Reply, State};
+use crate::tree::{NodePath, WaiterId};
+
+/// A request for a permit (design section 6.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub node: NodePath,
+    /// Limits for this request, in addition to the limits of its nodes.
+    pub limits: Vec<LimitKey>,
+    /// Tokens to take from each bucket. Default 1.
+    pub cost: u32,
+    /// 0 for a first attempt, 1 or more for a retry.
+    pub attempt: u32,
+    /// The request is not ready before this time. Used for the backoff of one retry.
+    pub not_before: Option<Instant>,
+}
+
+impl Request {
+    /// A first attempt at this node, with the cost 1.
+    pub fn new(node: impl Into<NodePath>) -> Self {
+        Request {
+            node: node.into(),
+            limits: Vec::new(),
+            cost: 1,
+            attempt: 0,
+            not_before: None,
+        }
+    }
+
+    /// Adds a limit for this request.
+    pub fn limit(mut self, key: impl Into<LimitKey>) -> Self {
+        self.limits.push(key.into());
+        self
+    }
+
+    pub fn cost(mut self, cost: u32) -> Self {
+        self.cost = cost;
+        self
+    }
+
+    pub fn attempt(mut self, attempt: u32) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    pub fn not_before(mut self, at: Instant) -> Self {
+        self.not_before = Some(at);
+        self
+    }
+}
+
+/// What happened to a request (design section 6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub health: Health,
+    pub effects: Vec<Effect>,
+}
+
+impl Outcome {
+    pub fn success() -> Self {
+        Outcome {
+            health: Health::Success,
+            effects: Vec::new(),
+        }
+    }
+
+    pub fn fault() -> Self {
+        Outcome {
+            health: Health::Fault,
+            effects: Vec::new(),
+        }
+    }
+
+    pub fn neutral() -> Self {
+        Outcome {
+            health: Health::Neutral,
+            effects: Vec::new(),
+        }
+    }
+
+    /// Adds an effect.
+    pub fn with(mut self, effect: Effect) -> Self {
+        self.effects.push(effect);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// The remote service worked. Counts as a success in each breaker on the path of the request.
+    Success,
+    /// The remote service failed. Counts as a failure in each breaker on the path of the request.
+    Fault,
+    /// Counts in no breaker. For example, a rate-limit error or a "not found".
+    Neutral,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Decrease the current rate of this limit.
+    RateExceeded(LimitKey),
+    /// Decrease the current concurrency limit of this limit.
+    ConcurrencyExceeded(LimitKey),
+    /// Start or extend the backoff of this node.
+    Backoff(NodePath),
+}
+
+/// Why `acquire` (or `set_deadline`, or `remove`) failed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum AcquireError {
+    #[error("the node {0} does not exist and no template can make it")]
+    UnknownNode(NodePath),
+    #[error("the node {0} has children or a template, so a request cannot wait at it")]
+    NotALeaf(NodePath),
+    #[error("the node {0} is not a dynamic node")]
+    NotDynamic(NodePath),
+    #[error("the limit {0} does not exist and matches no template")]
+    UnknownLimit(LimitKey),
+    #[error("the cost {cost} is more than the burst {burst} of the limit {limit}")]
+    CostTooHigh {
+        limit: LimitKey,
+        cost: u32,
+        burst: f64,
+    },
+    #[error("the retry budget of the node {0} is exhausted")]
+    RetryBudgetExhausted(NodePath),
+    #[error("the node {0} was removed")]
+    NodeRemoved(NodePath),
+}
+
+/// A grant. It holds the concurrency slots of the request (design section 6.2).
+///
+/// If the caller drops a permit without `finish`, the outcome is neutral: the slots come back,
+/// and the tokens do not, because the request was perhaps sent.
+pub struct Permit {
+    shared: Arc<Shared>,
+    grant: Option<Grant>,
+}
+
+impl Permit {
+    /// The time of the grant.
+    pub fn granted_at(&self) -> Instant {
+        self.grant
+            .as_ref()
+            .expect("a permit holds its grant")
+            .granted_at
+    }
+
+    /// Gives the outcome to the limiter and frees the slots.
+    pub fn finish(mut self, outcome: Outcome) {
+        self.end(Some(outcome));
+    }
+
+    fn end(&mut self, outcome: Option<Outcome>) {
+        if let Some(grant) = self.grant.take() {
+            self.shared
+                .with(|st| st.finish(grant, outcome, Instant::now()));
+            self.shared.notify.notify_one();
+        }
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.end(None);
+    }
+}
+
+impl fmt::Debug for Permit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permit")
+            .field("grant", &self.grant)
+            .finish()
+    }
+}
+
+/// The current state, for a status page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub nodes: Vec<NodeSnapshot>,
+    pub limits: Vec<LimitSnapshot>,
+}
+
+impl Snapshot {
+    pub fn node(&self, path: &str) -> Option<&NodeSnapshot> {
+        self.nodes.iter().find(|n| n.path.as_str() == path)
+    }
+
+    pub fn limit(&self, key: &str) -> Option<&LimitSnapshot> {
+        self.limits.iter().find(|l| l.key.as_str() == key)
+    }
+}
+
+/// The state of one node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeSnapshot {
+    pub path: NodePath,
+    /// The waiting requests in the subtree of the node.
+    pub waiting: usize,
+    /// The permits in flight in the subtree of the node.
+    pub in_flight: usize,
+    /// The grants through the node.
+    pub grants: u64,
+    pub deadline: Option<Instant>,
+    /// The state of the breaker of the node, if it has one.
+    pub breaker: Option<BreakerSnapshot>,
+    /// The end of the backoff of the node, if a backoff is active.
+    pub backoff_until: Option<Instant>,
+    /// The current retry budget of the node, if it has one.
+    pub retry_budget: Option<f64>,
+}
+
+/// The state of a breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakerSnapshot {
+    Closed,
+    Open { until: Instant },
+    HalfOpen { probe_in_flight: bool },
+}
+
+/// The state of one limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitSnapshot {
+    pub key: LimitKey,
+    /// The current rate.
+    pub rate: Option<f64>,
+    pub tokens: Option<f64>,
+    /// The current concurrency limit.
+    pub concurrency: Option<u32>,
+    pub in_flight: u32,
+}
+
+/// The state and the signals that the limiter, its driver task and the permits share.
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    notify: Notify,
+    events: EventSink,
+}
+
+impl Shared {
+    /// Runs `f` with the lock, then sends the events of `f` outside the lock.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let (r, events) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let r = f(&mut st);
+            (r, std::mem::take(&mut st.events))
+        };
+        for e in events {
+            (self.events)(e);
+        }
+        r
+    }
+}
+
+/// The rate limiter. It is cheap to clone. Its driver task stops when the last clone is dropped.
+#[derive(Clone)]
+pub struct Limiter {
+    shared: Arc<Shared>,
+    /// Dropped with the last clone. Then the driver task stops.
+    alive: Arc<watch::Sender<()>>,
+}
+
+impl fmt::Debug for Limiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Limiter").finish_non_exhaustive()
+    }
+}
+
+impl Limiter {
+    /// Makes a limiter. It spawns its driver task on the current Tokio runtime.
+    pub fn new(config: LimiterConfig, events: EventSink) -> Result<Limiter, ConfigError> {
+        config.validate()?;
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::new(config, Instant::now())),
+            notify: Notify::new(),
+            events,
+        });
+        let (alive, closed) = watch::channel(());
+        tokio::spawn(drive(shared.clone(), closed));
+        Ok(Limiter {
+            shared,
+            alive: Arc::new(alive),
+        })
+    }
+
+    /// Applies a new configuration (design section 10.2). If it is not valid, returns the
+    /// problems and changes nothing.
+    pub fn reconfigure(&self, config: LimiterConfig) -> Result<(), ConfigError> {
+        config.validate()?;
+        self.shared
+            .with(|st| st.reconfigure(config, Instant::now()));
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+
+    /// Makes a limiter that follows a watch channel. The `select` function takes the limiter's
+    /// configuration out of a larger value. When the value changes, the limiter applies the new
+    /// configuration if it is different. If the new configuration is not valid, it keeps the old
+    /// one and sends `LimiterEvent::ConfigRejected`. Returns an error only if the first
+    /// configuration is not valid. The task stops when the channel closes or when the last
+    /// clone of the `Limiter` is dropped.
+    pub fn follow<T: Send + Sync + 'static>(
+        config: watch::Receiver<T>,
+        select: impl Fn(&T) -> LimiterConfig + Send + 'static,
+        events: EventSink,
+    ) -> Result<Limiter, ConfigError> {
+        let mut config = config;
+        let first = select(&config.borrow_and_update());
+        let limiter = Limiter::new(first.clone(), events)?;
+        let shared = limiter.shared.clone();
+        let mut closed = limiter.alive.subscribe();
+        tokio::spawn(async move {
+            let mut current = first;
+            loop {
+                tokio::select! {
+                    r = config.changed() => {
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    // The sender never sends, so this ends only when the last `Limiter` is
+                    // dropped.
+                    _ = closed.changed() => break,
+                }
+                let next = select(&config.borrow_and_update());
+                if next == current {
+                    continue;
+                }
+                match next.validate() {
+                    Ok(()) => {
+                        shared.with(|st| st.reconfigure(next.clone(), Instant::now()));
+                        shared.notify.notify_one();
+                        current = next;
+                    }
+                    Err(error) => (shared.events)(LimiterEvent::ConfigRejected { error }),
+                }
+            }
+        });
+        Ok(limiter)
+    }
+
+    /// Waits for a grant. It is cancel-safe: if the caller drops the future before it gets the
+    /// permit, the limiter gives back what it took.
+    pub async fn acquire(&self, request: Request) -> Result<Permit, AcquireError> {
+        let path = request.node.clone();
+        let (id, rx) = self.shared.with(|st| st.enqueue(request, Instant::now()))?;
+        self.shared.notify.notify_one();
+        let mut wait = Wait {
+            shared: &self.shared,
+            id,
+            rx: Some(rx),
+        };
+        let reply = wait.rx.as_mut().expect("set above").await;
+        // The reply is here, so the guard has nothing to give back.
+        wait.rx = None;
+        match reply {
+            Ok(Ok(grant)) => Ok(Permit {
+                shared: self.shared.clone(),
+                grant: Some(grant),
+            }),
+            Ok(Err(e)) => Err(e),
+            // The state drops a sender only with a reply, so this does not occur.
+            Err(_) => Err(AcquireError::NodeRemoved(path)),
+        }
+    }
+
+    /// Sets or clears the deadline of a child of a `deadline` node.
+    /// Makes the node if it is dynamic and does not exist.
+    pub fn set_deadline(
+        &self,
+        node: &NodePath,
+        deadline: Option<Instant>,
+    ) -> Result<(), AcquireError> {
+        self.shared
+            .with(|st| st.set_deadline(node, deadline, Instant::now()))?;
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+
+    /// Removes a dynamic node. Its waiting requests get `AcquireError::NodeRemoved`.
+    pub fn remove(&self, node: &NodePath) -> Result<(), AcquireError> {
+        self.shared.with(|st| st.remove(node))?;
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+
+    /// The current state, for a status page.
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.with(|st| st.snapshot(Instant::now()))
+    }
+}
+
+/// Undoes a request whose `acquire` future the caller dropped.
+struct Wait<'a> {
+    shared: &'a Arc<Shared>,
+    id: WaiterId,
+    rx: Option<oneshot::Receiver<Reply>>,
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else {
+            return;
+        };
+        let id = self.id;
+        // The driver sends a grant with the lock, so this check under the lock sees either the
+        // waiting request or its grant.
+        self.shared.with(|st| match rx.try_recv() {
+            Ok(Ok(grant)) => st.rollback(grant, Instant::now()),
+            Ok(Err(_)) => {}
+            Err(_) => st.cancel(id, Instant::now()),
+        });
+        self.shared.notify.notify_one();
+    }
+}
+
+/// The driver task: grants the ready requests, then sleeps until the next time when something
+/// can change, or until a caller wakes it.
+async fn drive(shared: Arc<Shared>, mut closed: watch::Receiver<()>) {
+    loop {
+        let next = shared.with(|st| st.run(Instant::now()));
+        let sleep = async {
+            match next {
+                Some(t) => sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = shared.notify.notified() => {}
+            _ = sleep => {}
+            r = closed.changed() => {
+                if r.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

@@ -780,6 +780,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ductkit-ratelimit"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "serde",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "ductkit-relay"
 version = "0.1.0"
 dependencies = [
