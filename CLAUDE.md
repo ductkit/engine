@@ -39,7 +39,7 @@ Packages are prefixed `ductkit-` (a bare `core` would clash with Rust's built-in
 
 ## Design docs
 
-Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests. The relay's design (the engine's `Relay` and `RelayExt` traits, the transport traits, the relay, the token and the secure channel, the agent) is `docs/2026-12-07-relay-design.md`; read it before working on a relay crate.
+Specs live in `docs/`. The Stripe mock's design is `docs/2026-12-06-stripe-mock-v2-design.md`; read it before working on the mock or on sync tests. The relay's design (the engine's `Relay` and `RelayExt` traits, the transport traits, the relay, the token and the secure channel, the agent) is `docs/2026-12-07-relay-design.md`; read it before working on a relay crate. The design of the rate limiter for the engine's Stripe requests (a generic library, not written yet) is `docs/2026-12-12-rate-limiter-design.md`.
 
 ## Commands
 
