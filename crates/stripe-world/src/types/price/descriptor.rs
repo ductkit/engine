@@ -21,14 +21,13 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
         path: "/v1/prices",
         required: &[],
         created: true,
-        // An unknown `product` is 400 (calibration T.21, T.25). A deleted product is assumed to filter
-        // as usual, as a deleted customer does on most lists (T.22).
+        // An unknown or deleted `product` is 400 (calibration T.21, T.25, T.27).
         lookups: &[Lookup {
             param: "product",
             ty: ObjectType::Product,
             error_param: "product",
             not_found: false,
-            deleted_missing: false,
+            deleted_missing: true,
         }],
         parent_first: false,
         cursor: CursorRule::ANY,

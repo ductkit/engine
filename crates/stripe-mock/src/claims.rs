@@ -144,10 +144,8 @@ pub fn claims() -> Vec<Claim> {
         ),
         claim(
             "rest.list",
-            "a deleted product as prices?product= filters as usual, 200",
-            Tag::Assumed(
-                "not observed; Stripe does not delete a product that has prices, so only the status (200 or a refusal) is open",
-            ),
+            "a deleted product as prices?product= is refused as an unknown one, 400 resource_missing, param product; only a product without prices can be deleted",
+            Tag::Calibrated("T.27"),
         ),
         claim(
             "rest.list",

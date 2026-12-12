@@ -1281,6 +1281,31 @@ async fn filters_naming_an_unknown_object_are_refused() {
     assert_valid(&m);
 }
 
+/// A deleted product as `prices?product=` is refused as an unknown one: 400
+/// `resource_missing` on `product` (calibration T.27).
+#[tokio::test]
+async fn a_deleted_product_as_a_filter_is_refused() {
+    let m = mock(config()).await;
+    let product = create_product(&m, "Gone");
+    m.run(
+        &m.platform(),
+        Flow::DeleteProduct {
+            id: product.clone(),
+        },
+    )
+    .unwrap();
+    let path = format!("/v1/prices?product={product}");
+    assert_eq!(
+        missing(&m, &path, 400).await,
+        (
+            "product".to_string(),
+            format!("No such product: '{product}'")
+        ),
+        "{path}"
+    );
+    assert_valid(&m);
+}
+
 /// The filters that Stripe does not judge: one naming an object that does not exist lists
 /// nothing, 200 (calibration T.21).
 #[tokio::test]
