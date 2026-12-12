@@ -203,7 +203,7 @@ pub struct Page {
 }
 ```
 
-`ListParams` holds `limit`, `starting_after`, `ending_before`, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
+`ListParams` holds `limit`, `starting_after`, `ending_before`, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
 
 The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]**
 
@@ -224,66 +224,97 @@ pub struct ResourceSpec {
     /// The retrieve route, for example `/v1/invoices/{id}`. None if it has none.
     pub retrieve: Option<&'static str>,
     /// The filters of the list, beyond the pagination and `created`.
-    pub filters: &'static [&'static str],
-    /// The filters that the list requires.
-    pub required_filters: &'static [&'static str],
+    pub filters: &'static [Filter],
     /// True if the list takes `created`.
     pub created_filter: bool,
-    /// The lists that Stripe sends only when the request expands them, and that the client
-    /// expands.
-    pub includable_lists: &'static [&'static str],
-    /// The includable lists that the client does not expand, each with the reason.
-    pub skipped_lists: &'static [(&'static str, &'static str)],
+    /// Each list object in the object, at each version (section 7).
+    pub lists: &'static [ListField],
     /// The versions that have this resource.
     pub versions: &'static [ApiVersion],
     /// The platform account only (for example `/v1/accounts`).
     pub platform_only: bool,
 }
+
+pub struct Filter {
+    pub name: &'static str,
+    /// True if the list requires it.
+    pub required: bool,
+    /// The versions that have it.
+    pub versions: &'static [ApiVersion],
+}
+
+pub struct ListField {
+    /// The path of the list in the object, with dots for a nested object, for example
+    /// `lines` or `amount_details.line_items`.
+    pub path: &'static str,
+    pub mode: ListMode,
+    /// The versions that have it.
+    pub versions: &'static [ApiVersion],
+}
+
+pub enum ListMode {
+    /// Stripe sends the list. The client completes it.
+    Sent,
+    /// Stripe sends the list only when the request expands it. The client expands it and
+    /// completes it.
+    Expand,
+    /// Stripe sends the list only when the request expands it. The client does not expand
+    /// it, for the reason given.
+    Skip(&'static str),
+}
 ```
 
-`Resource::spec(self) -> &'static ResourceSpec`. A request for a resource at a version that does not have it, or for a platform-only resource in a connected scope, fails at once with `ClientError::NotAvailable`. **[C]**
+`Resource::spec(self) -> &'static ResourceSpec`. A request for a resource at a version that does not have it, or for a platform-only resource in a connected scope, fails at once with `ClientError::NotAvailable`. The client uses only the filters and the lists of the version of the request. So it never sends `expand[]=payments` for an invoice at acacia. **[C]**
 
 ### 6.2 The first set
 
-The first set is the set of resources that the mock serves (mock design, section 5.3). **[C]** It has common resources and resources with special lists:
+The first set is the set of resources that the mock serves (mock design, section 5.3). **[C]** It has common resources and resources with special lists. The lists come from a walk of the object schemas of the three specs, nested objects included:
 
 | Resource | Special lists and filters |
 |---|---|
-| `customer` | the retrieve of a deleted customer gives a stub; `sources`, `subscriptions` and `tax_ids` are not expanded (section 7.1) |
-| `product`, `price` | none; the retrieve of a deleted product gives a stub |
-| `subscription` | `items` (Stripe does not cut it, but the client completes it if `has_more` is true) |
+| `customer` | the retrieve of a deleted customer gives a stub; `sources`, `subscriptions` and `tax_ids` are `Skip` (section 7.1) |
+| `product`, `price` | none; the retrieve of a deleted product gives 404 `resource_missing`, so `Fetched::NotFound` (mock design, section 9.2, T.2) |
+| `subscription` | `items` is `Sent` (Stripe does not cut it, but the client completes it if `has_more` is true) |
 | `subscription_item` | the list requires `subscription` |
-| `invoice` | `lines` is cut at 10; `payments` only with `expand[]` (not at acacia) |
+| `invoice` | `lines` is `Sent` and cut at 10; `payments` is `Expand`, at dahlia and endive only |
 | `invoiceitem` | none |
 | `invoice_payment` | not at acacia |
-| `payment_intent` | none |
-| `charge` | `refunds` only with `expand[]` |
-| `refund`, `payment_method` | `payment_method` filters on `customer` and `type` |
-| `checkout.session` | `line_items` only with `expand[]` |
+| `payment_intent` | `amount_details.line_items` is `Expand`, at dahlia and endive only (up to 200 items; its route is `/v1/payment_intents/{id}/amount_details_line_items`) |
+| `charge` | `refunds` is `Expand` |
+| `refund` | none |
+| `payment_method` | filters on `customer` and `type`; `allow_redisplay` and `customer_account` at dahlia and endive only |
+| `checkout.session` | `line_items` is `Expand` |
 | `event` | section 7.4 |
-| `account` | platform only; `external_accounts` is completed if Stripe sends it |
+| `account` | platform only; `external_accounts` is `Sent` |
+
+The spec does not tell a list that Stripe sends from a list that needs `expand[]`: `x-expandableFields` also names `invoice.lines` and `subscription.items`. So the mode of each list comes from the mock's calibration and the API reference. The mode of `amount_details.line_items` is *assumed* (`Expand`) and is not calibrated yet. **[C]**
 
 ### 6.3 Routes
 
-A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The limit key uses the route, not the path. For the URL of a sub-list (section 7.1), the client finds the route in a table of the known sub-list routes. If the URL matches no known route, the client replaces each path segment that looks like a Stripe ID (letters, `_`, then letters and digits) with `{id}`, and sends a `ClientEvent::UnknownRoute`. **[C]**
+A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The limit key uses the route, not the path.
+
+The `url` of a sub-list can have a query, for example `/v1/subscription_items?subscription=sub_123` for `subscription.items` and `/v1/invoice_payments?invoice=in_123` for `invoice.payments`. So a route has a path and the names of its query keys, for example `/v1/subscription_items?subscription={id}`. **[C]** For the URL of a sub-list (section 7.1), the client parses the path and the query, and finds the route in a table of the known sub-list routes by the path and the names of the query keys. If the URL matches no known route, the client replaces each path segment and each query value that looks like a Stripe ID (letters, `_`, then letters and digits) with `{id}`, and sends a `ClientEvent::UnknownRoute`. **[C]**
+
+When the client lists a sub-list, it keeps the query of the `url` and adds `limit` and `starting_after` to it. **[C]**
 
 ### 6.4 The test of the table
 
 For each resource and each version in `versions`, a test checks against the vendored spec: **[C]**
 
 - the list route and the retrieve route exist as `GET` paths;
-- each filter, each required filter and `created` is a query parameter of the list route, and each required filter is required in the spec;
+- each filter and `created` is a query parameter of the list route at each version of the filter, and only at those versions; each required filter is required in the spec;
 - the response schema of the route has `object` with the value of the entry;
-- each includable list is a field of the object that the spec marks as expandable and that is a list, and its items have no list;
+- each `ListField` is a list object at its path at each of its versions, and only at those versions; each `Expand` and `Skip` list is in the `x-expandableFields` of the schema that holds it; the items of each `Sent` and `Expand` list have no list;
+- each sub-list route in the table of section 6.3 is a `GET` path of the spec, with its query keys;
 - for each version that is not in `versions`, the routes do not exist.
 
-The test also walks each object schema of the table and lists each field that is a list object. Each such field must be in one of three groups, which the table records: a list that Stripe sends and the client completes, an includable list that the client expands, or an includable list that the client does not expand (with the reason, for example "its own resource"). So a new version that adds a list fails the test until someone looks at it.
+The test also walks each object schema of the table, nested objects included, and lists each field that is a list object. Each such field must have a `ListField` for that version. So a new version that adds a list fails the test until someone gives it a mode.
 
 ## 7. Complete lists
 
 ### 7.1 The rule
 
-After each response, the client walks the JSON of each object. For each value that is a list object (`"object": "list"`) with `has_more: true`, it lists the list's `url` again from the start, with `limit=100`, until `has_more` is false. It then replaces `data` with all the items, and sets `has_more` to false. **[C]** It keeps `total_count` and `url` as Stripe sent them.
+After each response, the client walks the JSON of each object. For each value that is a list object (`"object": "list"`) with `has_more: true`, it lists the list's `url` again from the start, with `limit=100`, until `has_more` is false (section 6.3 for a `url` with a query). It then replaces `data` with all the items, and sets `has_more` to false. **[C]** It keeps `total_count` and `url` as Stripe sent them.
 
 The client lists the whole sub-list again, and does not continue after the last embedded item. This costs one request more, but it does not depend on the order of the embedded items being the same as the order of the list. **[C]**
 
@@ -291,11 +322,11 @@ The walk finds each list in the object's own fields, also in a nested object tha
 
 In the specs of the three versions, no list item of the first set has a list of its own. The only case is `customer.subscriptions`: each subscription has `items`. Stripe sends `customer.subscriptions` only when the request expands it, and the client does not expand it, because subscriptions are their own resource. The test of section 6.4 keeps this true: an includable list in the table must have items with no lists. If a response still has a list with `has_more: true` in a list item, the client returns `ClientError::InvalidResponse`, so it never returns an incomplete list.
 
-An includable list that is not in the table (for example `customer.sources`) is not in the response, so it is not incomplete. The table names only the lists that belong to the object and have no resource of their own. **[C]**
+A `Skip` list (for example `customer.sources`) is not in the response, so it is not incomplete. The client expands only the lists that belong to the object and have no resource of their own. **[C]**
 
 ### 7.2 Includable lists
 
-For each includable list of the resource, the client adds `expand[]=<field>` to a retrieve, and `expand[]=data.<field>` to a list. The rule of section 7.1 then completes the list. **[C]**
+For each `Expand` list of the resource at the version of the request, the client adds `expand[]=<path>` to a retrieve, and `expand[]=data.<path>` to a list. The path can have dots, for example `expand[]=data.amount_details.line_items`. The rule of section 7.1 then completes the list. **[C]**
 
 ### 7.3 Requests and errors
 
@@ -464,18 +495,26 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - Each rule of section 9.3 rejects a configuration, with the path of the problem. A change that is not valid keeps the old configuration and sends `ConfigRejected`. A valid change applies to the next request.
 - The TOML example parses and passes the validation.
 - `AccountId` rejects a value without `acct_`, or with `/` or `:`.
+- `forget_account` removes the nodes of the account; a request that waits there fails with `ClientError::Limiter(NodeRemoved)`, and the next request of the account makes the nodes again.
+- `set_sweep_deadline` changes the order of the grants among the sweeps: the sweep with the earlier deadline goes first.
+- `list_all` gives each object of a list with more than one page, in order, and stops after the last page. An error in a page ends the stream with that error.
 
 **Resources**
 
 - The test of the table (section 6.4).
 - Each resource of the first set lists and retrieves against the mock, at each version that has it. `invoice_payment` at acacia gives `NotAvailable`. `account` in a connected scope gives `NotAvailable`.
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
-- The retrieve of a deleted customer gives `Deleted`. The retrieve of an ID that does not exist gives `NotFound`.
+- The retrieve of a deleted customer gives `Deleted`. The retrieve of a deleted product, and of an ID that does not exist, gives `NotFound`.
+- At acacia, a request for an invoice sends no `expand[]=payments`, and a filter that exists only at dahlia gives `UnsupportedFilter`.
 
 **Complete lists**
 
 - An invoice with 11 lines and more than 100 lines, by retrieve and in a list page, has all its lines, and `has_more` is false.
-- `invoice.payments`, `charge.refunds` and the `line_items` of a checkout session are there and complete.
+- A subscription whose `items` has `has_more: true` (scripted adapter) gets all its items through the `url` with the query `subscription=`. The request has one `?`, and its endpoint limit uses the route `/v1/subscription_items?subscription={id}`.
+- `invoice.payments`, `charge.refunds`, the `line_items` of a checkout session and `payment_intent.amount_details.line_items` are there and complete, by retrieve and in a list page (`expand[]=data.<path>`). `invoice.payments` uses the `url` with the query `invoice=`.
+- A list item that has a list with `has_more: true` (scripted adapter) gives `ClientError::InvalidResponse`, and the client returns no object.
+- In a connected scope, each request for a sub-list sends the `Stripe-Account` header.
+- `fetched_at` of an object whose lists needed more requests is the time of the first response.
 - A failed request for a sub-list, after its retries, fails the whole request.
 - An event payload is returned as Stripe sent it.
 - An unknown sub-list URL gets a route with `{id}` and sends `UnknownRoute`.
@@ -508,7 +547,9 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | The client checks the shape of the limiter configuration. | [C] |
 | Two limits of each request: `account:<a>` and `endpoint:<a>:<route>`. | [C] |
 | Each connected account is assumed to have its own Stripe limits; the configuration can do both. | [C] |
-| A static table of resources, checked against the specs by a test. | [C] |
+| A static table of resources, checked against the specs by a test. Each filter and each list has its own versions. | [C] |
+| A route has a path and the names of its query keys, so a sub-list `url` with a query has a route. | [C] |
+| Each list has a mode (`Sent`, `Expand`, `Skip`) from calibration, because the spec does not tell them apart. | [C] |
 | The first set is the set of the mock. | [C] |
 | A sub-list is completed by a full new listing of its `url`. Only the lists of the object itself, not the lists in list items. | [C] |
 | The table names the includable lists to expand; the others (for example `customer.subscriptions`) are not expanded. | [C] |
