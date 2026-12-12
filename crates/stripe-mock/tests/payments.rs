@@ -401,8 +401,10 @@ async fn a_deleted_customers_charges_and_intents_still_list() {
         assert_eq!(r.status(), 200, "{path}");
         let data = json(r).await["data"].as_array().unwrap().clone();
         assert_eq!(ids(&data), std::slice::from_ref(id), "{path}");
-        // Each still names the deleted customer.
+        // Each still names the deleted customer, in the list and on its retrieve.
         assert_eq!(data[0]["customer"], customer.as_str(), "{path}");
+        let one = json(get(&m, &format!("{list}/{id}")).await).await;
+        assert_eq!(one["customer"], customer.as_str(), "{list}/{id}");
     }
     assert_valid(&m);
 }
