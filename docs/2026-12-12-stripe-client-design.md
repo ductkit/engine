@@ -114,8 +114,8 @@ So the configuration controls the share of the connected accounts with the weigh
 The client checks the limiter configuration when it starts and at each change (section 9.3). It must have these nodes: **[C]**
 
 - The root has two static children, `platform` and `connect`. Other static children are allowed, but the client does not use them.
-- `platform` has the **work subtree**: a static leaf `events`, and a static node `bulk`. `bulk` has a static leaf `fetch`, and two static nodes `backfill` and `sweep`. Each of these two has a template that is a leaf.
-- `connect` has a template. The template has the same work subtree.
+- `platform` has the **work subtree**: a static leaf `events`, and a static node `bulk`. `bulk` has a static leaf `fetch`, and two static nodes `backfill` and `sweep`. Each of these two has a template that is a leaf. `sweep` has the policy `deadline`, so that `set_sweep_deadline` has an effect.
+- `connect` has a template. The template has the same work subtree, and a `backoff` setting, so that the backoff of an account that is not valid (section 8.1) has an effect.
 
 The limiter itself already rejects a path that does not lead to a leaf. The check of the client finds the problem at start, with a clear message, and not at the first request of a scope.
 
@@ -128,7 +128,7 @@ Each request also names two limits of its own. **[C]**
 | `account:<a>` | All requests for one account. `<a>` is `platform` or the `acct_` ID. |
 | `endpoint:<a>:<route>` | All requests for one account to one route, for example `endpoint:platform:/v1/invoices/{id}/lines`. |
 
-The route is the path with each ID replaced by a name in braces (section 6.3). So the number of keys stays bounded. The configuration must have a fixed limit or a limit template that matches each key. In practice, this means the two limit templates `account:` and `endpoint:`. The check of section 9.3 rejects a configuration without a match for `account:platform`, `endpoint:platform:/`, `account:acct_` and `endpoint:acct_`. **[C]**
+`<route>` in the key is the path of the route only, with each ID replaced by a name in braces, and with no query (section 6.3). So a direct list of `/v1/subscription_items` and the completion of `subscription.items` use the same key, and the number of keys stays bounded. The configuration must have a fixed limit or a limit template that matches each key. The check of section 9.3 requires a limit template with the prefix `account:` and a limit template with the prefix `endpoint:`. A longer template, for example `endpoint:platform:`, is allowed beside them. A fixed limit can replace a template for one key, for example `account:platform`. **[C]**
 
 A limit for each account is in the key, not in the nodes, because the nodes of a template all name the same keys. If Stripe counts the requests for connected accounts against the platform, put a fixed limit on the node `connect` in the configuration. If Stripe counts them against each connected account, the template `account:` does this. The client works with both. Which one is true is *assumed* to be "each connected account has its own limits", and is not calibrated yet. **[C]**
 
@@ -156,6 +156,9 @@ impl StripeClient {
     pub fn set_sweep_deadline(&self, account: &Account, resource: Resource, deadline: Option<Instant>)
         -> Result<(), ClientError>;
 
+    /// Removes the nodes of a connected account (section 11).
+    pub fn forget_account(&self, account: &AccountId) -> Result<(), ClientError>;
+
     /// The limiter's snapshot, for a status page.
     pub fn snapshot(&self) -> Snapshot;
 }
@@ -166,6 +169,10 @@ impl ScopedClient {
 
     /// Lists one page. Each list in each object is complete.
     pub async fn list(&self, resource: Resource, params: &ListParams) -> Result<Page, ClientError>;
+
+    /// Retrieves the account of the scope: the platform's own account, or the connected
+    /// account (`/v1/account`).
+    pub async fn own_account(&self) -> Result<Object, ClientError>;
 
     /// Lists each page, from `params`, as a stream.
     pub fn list_all(&self, resource: Resource, params: ListParams)
@@ -198,12 +205,16 @@ pub enum Fetched {
 pub struct Page {
     pub objects: Vec<Object>,
     pub has_more: bool,
-    /// The ID to give to `starting_after` for the next page. None if the page is empty.
-    pub next_cursor: Option<String>,
+    /// The cursor of the next page, in the direction of the request: `After` the last
+    /// object for a forward page, `Before` the first object for a backward page. None if
+    /// the page is empty.
+    pub next_cursor: Option<Cursor>,
 }
 ```
 
-`ListParams` holds `limit`, `starting_after`, `ending_before`, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
+`ListParams` holds `limit`, one optional `cursor` (`Cursor::After(id)` for `starting_after`, `Cursor::Before(id)` for `ending_before`, so a request cannot have both), the `parent` ID for a list route with a parent, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
+
+The client checks each ID that it puts in a path or a cursor: an ID has only letters, digits and `_`, or the client returns `ClientError::InvalidId` and sends no request. It percent-encodes each filter value in the query. So an ID from an unverified source, for example a webhook, cannot change the route of a request. **[C]**
 
 The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]**
 
@@ -221,6 +232,9 @@ pub struct ResourceSpec {
     pub object: &'static str,
     /// The list route, for example `/v1/invoices`. None if the resource has no list.
     pub list: Option<&'static str>,
+    /// The parent of the list route, if the route has one, for example `customer` for
+    /// `/v1/customers/{id}/payment_methods`. `ListParams::parent` gives its ID.
+    pub list_parent: Option<&'static str>,
     /// The retrieve route, for example `/v1/invoices/{id}`. None if it has none.
     pub retrieve: Option<&'static str>,
     /// The filters of the list, beyond the pagination and `created`.
@@ -233,6 +247,9 @@ pub struct ResourceSpec {
     pub versions: &'static [ApiVersion],
     /// The platform account only (for example `/v1/accounts`).
     pub platform_only: bool,
+    /// False if the client returns the objects as Stripe sent them, with no completion
+    /// of lists and no check of section 7.1. Only `event` has false (section 7.4).
+    pub complete_lists: bool,
 }
 
 pub struct Filter {
@@ -268,11 +285,11 @@ pub enum ListMode {
 
 ### 6.2 The first set
 
-The first set is the set of resources that the mock serves (mock design, section 5.3). **[C]** It has common resources and resources with special lists. The lists come from a walk of the object schemas of the three specs, nested objects included:
+The first set is the resources of the mock's endpoints (mock design, section 5.3), with these differences: payment methods are listed only through their customer, and `/v1/account` is a retrieve of the scope's own account (section 5), not a resource. The mock's `/v1/webhook_endpoints` and `/v2/core/*` are not in the first set. **[C]** It has common resources and resources with special lists. The lists come from a walk of the object schemas of the three specs, nested objects included:
 
 | Resource | Special lists and filters |
 |---|---|
-| `customer` | the retrieve of a deleted customer gives a stub; `sources`, `subscriptions` and `tax_ids` are `Skip` (section 7.1) |
+| `customer` | the retrieve of a deleted customer gives a stub; `tax_ids` is `Expand` (its route is `/v1/customers/{id}/tax_ids`); `sources` (deprecated) and `subscriptions` (its own resource) are `Skip` (section 7.1) |
 | `product`, `price` | none; the retrieve of a deleted product gives 404 `resource_missing`, so `Fetched::NotFound` (mock design, section 9.2, T.2) |
 | `subscription` | `items` is `Sent` (Stripe does not cut it, but the client completes it if `has_more` is true) |
 | `subscription_item` | the list requires `subscription` |
@@ -282,20 +299,28 @@ The first set is the set of resources that the mock serves (mock design, section
 | `payment_intent` | `amount_details.line_items` is `Expand`, at dahlia and endive only (up to 200 items; its route is `/v1/payment_intents/{id}/amount_details_line_items`) |
 | `charge` | `refunds` is `Expand` |
 | `refund` | none |
-| `payment_method` | filters on `customer` and `type`; `allow_redisplay` and `customer_account` at dahlia and endive only |
+| `payment_method` | the list is `/v1/customers/{id}/payment_methods`, with the parent `customer` and the filter `type` (see below) |
 | `checkout.session` | `line_items` is `Expand` |
 | `event` | section 7.4 |
 | `account` | platform only; `external_accounts` is `Sent` |
 
+On Stripe, `/v1/payment_methods` without `customer` does not list the payment methods that are attached to customers; the API reference sends the caller to `/v1/customers/{customer}/payment_methods` for those. So a backfill or a sweep of payment methods goes through each customer. **[C]** The mock serves both routes (its calibration H.9 says only that `customer` is not required).
+
 The spec does not tell a list that Stripe sends from a list that needs `expand[]`: `x-expandableFields` also names `invoice.lines` and `subscription.items`. So the mode of each list comes from the mock's calibration and the API reference. The mode of `amount_details.line_items` is *assumed* (`Expand`) and is not calibrated yet. **[C]**
 
-The mock does not have `amount_details.line_items` now: it answers 400 to an expand path that a type does not declare (`crates/stripe-mock/src/claims.rs`), and it has no route for this sub-list. So this work makes one small change to the mock. The mock's `payment_intent` declares the expand path `amount_details.line_items` at dahlia and endive, and renders it as an empty list object (`has_more: false`), because the mock has no line items. The change goes in the mock's assumption report as a known deviation, and the mock design gets a line in section 5.3. **[C]** The completion of this list is tested with the scripted adapter only (section 12).
+The mock does not have `amount_details.line_items` or `customer.tax_ids` now: it answers 400 to an expand path that a type does not declare (`crates/stripe-mock/src/claims.rs`), and it has no route for these sub-lists. So this work makes one small change to the mock: **[C]**
+
+- The mock's `payment_intent` declares the expand path `amount_details.line_items`. The mock declares expand paths for each type, not for each version, so it accepts the path at each version. It renders an empty list object only at dahlia and endive, where the field exists, with `has_more: false` and the `url` `/v1/payment_intents/<id>/amount_details_line_items`.
+- The mock's `customer` declares the expand path `tax_ids`, and renders an empty list object with `has_more: false` and the `url` `/v1/customers/<id>/tax_ids`.
+- The mock has no line items and no tax IDs, so the lists are empty. Each change goes in the mock's assumption report as *assumed* (not observed), and the mock design gets a line in section 5.3.
+
+The completion of these two lists is tested with the scripted adapter only (section 12).
 
 ### 6.3 Routes
 
-A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The limit key uses the route, not the path.
+A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The table always writes `{id}`, also where the spec has another name (`{invoice}`, `{intent}`). The limit key uses the route, not the path.
 
-The `url` of a sub-list can have a query, for example `/v1/subscription_items?subscription=sub_123` for `subscription.items` and `/v1/invoice_payments?invoice=in_123` for `invoice.payments`. So a route has a path and the names of its query keys, for example `/v1/subscription_items?subscription={id}`. **[C]** For the URL of a sub-list (section 7.1), the client parses the path and the query, and finds the route in a table of the known sub-list routes by the path and the names of the query keys. If the URL matches no known route, the client replaces each path segment and each query value that looks like a Stripe ID (letters, `_`, then letters and digits) with `{id}`, and sends a `ClientEvent::UnknownRoute`. **[C]**
+The `url` of a sub-list can have a query, for example `/v1/subscription_items?subscription=sub_123` for `subscription.items` and `/v1/invoice_payments?invoice=in_123` for `invoice.payments`. So a route has a path and the names of its query keys, for example `/v1/subscription_items?subscription={id}`. **[C]** For the URL of a sub-list (section 7.1), the client parses the path and the query, and finds the route in a table of the known sub-list routes by the path and the names of the query keys. If the URL matches no known route, the client replaces each path segment that looks like a Stripe ID (letters, `_`, then letters and digits) with `{id}`, replaces each query value with `{value}`, and sends a `ClientEvent::UnknownRoute`. **[C]** The query keys of a route are only for this match. The limit key uses the path only (section 4.4).
 
 When the client lists a sub-list, it keeps the query of the `url` and adds `limit` and `starting_after` to it. **[C]**
 
@@ -308,6 +333,7 @@ For each resource and each version in `versions`, a test checks against the vend
 - the response schema of the route has `object` with the value of the entry;
 - each `ListField` is a list object at its path at each of its versions, and only at those versions; each `Expand` and `Skip` list is in the `x-expandableFields` of the schema that holds it; the items of each `Sent` and `Expand` list have no list;
 - each sub-list route in the table of section 6.3 is a `GET` path of the spec, with its query keys;
+- in these checks, each name in braces matches each name in braces of the spec path, so `{id}` matches `{invoice}`;
 - for each version that is not in `versions`, the routes do not exist.
 
 The test also walks each object schema of the table, nested objects included, and lists each field that is a list object. Each such field must have a `ListField` for that version. So a new version that adds a list fails the test until someone gives it a mode.
@@ -358,16 +384,20 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | 5xx, a transport error that can be retried, a time-out of the attempt | `Fault` | none | yes |
 | a transport error that cannot be retried | `Neutral` | none | no |
 | 404 with `resource_missing` on a retrieve | `Success` | none | no; `Fetched::NotFound` |
+| 404 on a request for a sub-list (the parent was deleted between the requests) | `Neutral` | none | no; the call fails with `ClientError::Api` |
 | other 404, 400 | `Neutral` | `Backoff(<leaf>)` for a backfill or a sweep; none for the other work | no |
-| 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
-| 403 on a connected scope (for example `account_invalid`) | `Neutral` | `Backoff("connect/<a>")` | no |
+| 401 or 403 with the code `account_invalid`, on a connected scope | `Neutral` | `Backoff("connect/<a>")` | no; `ClientError::AccountInvalid` and `ClientEvent::AccountInvalid` |
+| other 401 | `Neutral` | none | no; `ClientError::Unauthorized` and `ClientEvent::Unauthorized` |
 | other 403 | `Neutral` | none | no |
+| other 4xx (for example 402, 405) | `Neutral` | none | no |
+
+The row for `account_invalid` uses the code, not the status, because it is not known whether Stripe answers 401 or 403 for a connected account that the platform cannot use. The mock answers 403 (its calibration G.2: the code and the type are calibrated, the status is *assumed*). This needs calibration on a Connect platform. **[C]**
 
 `Stripe-Should-Retry` wins over the Retry column when the response has it. All requests are `GET`, so a retry is always safe.
 
 A 404 with `resource_missing` is a `Success`, because Stripe answered correctly. The rate limiter design says `Neutral`. The difference is that a run of 404s then closes a half-open breaker. **[C]**
 
-A `Backoff` needs a `backoff` setting on the node. The example configuration has it on the templates of backfill and sweep. The client does not require it: without it, the limiter sends `BackoffIgnored`.
+A `Backoff` needs a `backoff` setting on the node. The example configuration has it on the templates of backfill and sweep, and on the template of `connect`. The client requires it only on the template of `connect` (section 4.3): without it on the other nodes, the limiter sends `BackoffIgnored`.
 
 ### 8.2 The retry loop
 
@@ -405,6 +435,11 @@ pub enum ClientError {
     NotAvailable { resource: Resource, reason: &'static str },
     /// A filter that the resource does not have, or a required filter that is missing.
     UnsupportedFilter { resource: Resource, filter: String },
+    /// An ID with a character other than a letter, a digit or `_`.
+    InvalidId { id: String },
+    /// A connected account that the platform cannot use, for example after a disconnect
+    /// (the code `account_invalid`).
+    AccountInvalid { account: AccountId, error: Box<ApiError> },
     /// A 2xx body that is not the JSON that the client expects.
     InvalidResponse { route: &'static str, reason: String },
 }
@@ -423,6 +458,9 @@ pub struct ClientConfig {
     pub limiter: LimiterConfig,
     /// The retries of each kind of work.
     pub retry: RetryConfigs,
+    /// The seed of the random numbers for the delays of the retries. None: a random seed.
+    /// The limiter has its own seed in `limiter.seed`.
+    pub seed: Option<u64>,
 }
 
 pub struct RetryConfigs {
@@ -450,7 +488,7 @@ The retry settings are by kind of work, not by account. A connected account uses
 
 ### 9.2 Example
 
-The documentation of the crate has a full TOML example: the limiter of the rate limiter design, section 9.2, changed to the shape of section 4.3. The root has the policy `weighted`, `platform` has the weight 80 and `connect` the weight 20, and `connect` has the policy `weighted` with a template of weight 1 for each account. A test parses this example. **[C]**
+The documentation of the crate has a full TOML example: the limiter of the rate limiter design, section 9.2, changed to the shape of section 4.3. The root has the policy `weighted`, `platform` has the weight 80 and `connect` the weight 20, and `connect` has the policy `weighted` with a template of weight 1 for each account. The template of `connect` has a `backoff`, and each `sweep` has the policy `deadline`. A test parses this example. **[C]**
 
 ### 9.3 Validation and changes
 
@@ -463,7 +501,7 @@ The documentation of the crate has a full TOML example: the limiter of the rate 
 
 If a change is not valid, the client keeps the old configuration, and sends `ClientEvent::ConfigRejected` with each problem and its path. If it is valid, the client gives the limiter configuration to `Limiter::reconfigure`, and uses the new version and retry settings for each request that starts after the change. A request in progress keeps its settings. **[C]**
 
-The client follows the channel itself and calls `reconfigure`. It does not use `Limiter::follow`, because it must check the shape and the retry settings first. **[C]**
+The client follows the channel itself and calls `reconfigure`. It does not use `Limiter::follow`, because it must check the shape and the retry settings first. **[C]** As `Limiter::follow` does, it applies a value only if it is different from the configuration that the client applied last, so a change to another part of the engine's `Config` does nothing. Its task stops when the channel closes or when the last clone of the `StripeClient` is dropped. **[C]**
 
 ## 10. Events
 
@@ -472,7 +510,8 @@ The client follows the channel itself and calls `reconfigure`. It does not use `
 - `Limiter(LimiterEvent)`: each event of the limiter;
 - `Retry { scope, route, attempt, delay, error }`: before each retry;
 - `GaveUp { scope, route, attempts, error }`: a request that failed after a retry;
-- `Unauthorized { scope }`: a 401;
+- `Unauthorized { scope }`: a 401 that is not `account_invalid`;
+- `AccountInvalid { account }`: section 8.1;
 - `UnknownRoute { url }`: section 6.3;
 - `ConfigApplied` and `ConfigRejected { error }`.
 
@@ -497,6 +536,8 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - Each rule of section 9.3 rejects a configuration, with the path of the problem. A change that is not valid keeps the old configuration and sends `ConfigRejected`. A valid change applies to the next request.
 - The TOML example parses and passes the validation.
 - `AccountId` rejects a value without `acct_`, or with `/` or `:`.
+- The configuration watcher does not apply a value that is the same as the last applied configuration (no `ConfigApplied`), and its task stops when the channel closes and when the last client is dropped.
+- A configuration without `deadline` on a `sweep`, without a `backoff` on the template of `connect`, or without a limit template `account:` or `endpoint:` is rejected. A configuration with only a fixed limit `account:acct_` is rejected.
 - `forget_account` removes the nodes of the account; a request that waits there fails with `ClientError::Limiter(NodeRemoved)`, and the next request of the account makes the nodes again.
 - `set_sweep_deadline` changes the order of the grants among the sweeps: the sweep with the earlier deadline goes first.
 - `list_all` gives each object of a list with more than one page, in order, and stops after the last page. An error in a page ends the stream with that error.
@@ -506,6 +547,10 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - The test of the table (section 6.4).
 - Each resource of the first set lists and retrieves against the mock, at each version that has it. `invoice_payment` at acacia gives `NotAvailable`. `account` in a connected scope gives `NotAvailable`.
 - A filter that the resource does not have, and a missing required filter, give `UnsupportedFilter` with no request.
+- An ID with `/`, `?`, `#` or `%` gives `InvalidId` with no request. A filter value with `&`, `=` or a space is percent-encoded.
+- A list of payment methods with a customer as the parent uses `/v1/customers/{id}/payment_methods`; without a parent it gives `UnsupportedFilter`.
+- `own_account` in the platform scope gives the platform's account, and in a connected scope gives the connected account.
+- A `Cursor::Before` page gives a `Before` cursor of its first object.
 - The retrieve of a deleted customer gives `Deleted`. The retrieve of a deleted product, and of an ID that does not exist, gives `NotFound`.
 - At acacia, a request for an invoice sends no `expand[]=payments`, and a filter that exists only at dahlia gives `UnsupportedFilter`.
 
@@ -519,12 +564,15 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - In a connected scope, each request for a sub-list sends the `Stripe-Account` header.
 - `fetched_at` of an object whose lists needed more requests is the time of the first response.
 - A failed request for a sub-list, after its retries, fails the whole request.
-- An event payload is returned as Stripe sent it.
-- An unknown sub-list URL gets a route with `{id}` and sends `UnknownRoute`.
+- An event whose `data.object` is an invoice with `lines.has_more: true` is returned as Stripe sent it, with no request for the lines and no `InvalidResponse`.
+- An unknown sub-list URL gets a route with `{id}` and `{value}` and sends `UnknownRoute`.
+- A direct list of `/v1/subscription_items` and the completion of `subscription.items` use the same endpoint limit key.
+- A customer's `tax_ids` with `has_more: true` (scripted adapter) is complete through `/v1/customers/{id}/tax_ids`. Against the mock, a customer retrieves and lists with `expand[]=tax_ids`, and has an empty list.
+- A 404 on a request for a sub-list fails the call with no backoff.
 
 **Retries**
 
-- Each row of the table in section 8.1 gives its outcome, effects and decision.
+- Each row of the table in section 8.1 gives its outcome, effects and decision. A 401 and a 403 with `account_invalid` on a connected scope both give `AccountInvalid`, and on the platform a 401 gives `Unauthorized`.
 - `Stripe-Should-Retry: false` stops a retry of a 5xx; `true` allows a retry.
 - The delays follow `full_jitter` with the seed; a lock time-out uses `lock_base_ms`.
 - A request stops after `max_attempts`, with the last error and the count.
@@ -553,7 +601,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | A static table of resources, checked against the specs by a test. Each filter and each list has its own versions. | [C] |
 | A route has a path and the names of its query keys, so a sub-list `url` with a query has a route. | [C] |
 | Each list has a mode (`Sent`, `Expand`, `Skip`) from calibration, because the spec does not tell them apart. | [C] |
-| The first set is the set of the mock. | [C] |
+| The first set is the resources of the mock's endpoints, with the differences of section 6.2. | [C] |
 | A sub-list is completed by a full new listing of its `url`. Only the lists of the object itself, not the lists in list items. | [C] |
 | The table names the includable lists to expand; the others (for example `customer.subscriptions`) are not expanded. | [C] |
 | The client never returns an object with a list that is not complete. | [C] |
@@ -566,4 +614,11 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | Events through a non-blocking callback. | [C] |
 | `forget_account` removes the nodes of a connected account. | [C] |
 | The engine only re-exports in this step; it does not make a client yet. | [C] |
-| The mock declares `amount_details.line_items` of a payment intent and renders it empty, as a known deviation. | [C] |
+| The mock declares `amount_details.line_items` of a payment intent and `tax_ids` of a customer and renders them empty, as *assumed*. | [C] |
+| `customer.tax_ids` is expanded and completed. | [D] |
+| Payment methods are listed through their customer; `own_account` reads `/v1/account`. | [D] |
+| The shape check requires `deadline` on `sweep` and a `backoff` on the template of `connect`. | [D] |
+| `account_invalid` is classified by its code, not its status. | [D] |
+| IDs are checked and filter values are percent-encoded. | [D] |
+| The limit key uses the path of the route only; the fallback route replaces each query value. | [D] |
+| A seed for the jitter of the retries; one cursor direction for each request; events skip the completion. | [D] |
