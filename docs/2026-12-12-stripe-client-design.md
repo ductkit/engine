@@ -8,7 +8,7 @@ Every decision here is marked as one of:
 
 - **[D]** decided by Violet in the design conversation;
 - **[C]** a call made while writing. Violet approved all of them with this document on 2026-12-12;
-- **[I]** a change or an addition made during the implementation. Violet has not approved these yet.
+- **[I]** a change or an addition made during the implementation. Violet approved all of them on 2026-12-13.
 
 Section 13 lists all of them in one place. Section 13.1 lists the [I] items.
 
@@ -731,6 +731,6 @@ These items are not in the approved design. They came up during the implementati
 | The mock serves `line_items` of a checkout session: `expand[]=line_items`, `expand[]=data.line_items`, and the route `/v1/checkout/sessions/{id}/line_items`. The tests of section 12 need them. The shapes, the order and the errors are calibrated against a Stripe sandbox (mock calibration T.28); the cut at 10 items stays *assumed*. | 12 |
 | The tests of the client against the mock turn on the mock's feature `validate-payloads`. | 12 |
 
-Violet approved these changes on 2026-12-13, except three that later reviews added: the limit of 1,000 values, the match of a percent-encoded ID, and an empty reason as no reason.
+Violet approved these changes on 2026-12-13. This includes the three that later reviews added: the limit of 1,000 values, the match of a percent-encoded ID, and an empty reason as no reason.
 
 **A known gap in the tests.** No HTTP test makes the client page through more than one checkout line item from the mock, because the mock's `Flow::Checkout` always makes one line. The world tests and the mock's unit tests page through more lines on the route `/v1/checkout/sessions/{id}/line_items`. An HTTP test with `nested_list_page_size` 1 pages through the other sub-lists, with the same client code. Violet accepted this gap on 2026-12-13.
