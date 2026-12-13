@@ -42,6 +42,11 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "test_clock",
             target: None,
         },
+        // The mock has no tax IDs: when expanded, the list is empty (assumed).
+        ExpandPath {
+            path: "tax_ids",
+            target: None,
+        },
     ],
     delete: DeleteStyle::Stub,
     events: &["customer.created", "customer.updated", "customer.deleted"],

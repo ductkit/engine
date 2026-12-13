@@ -81,8 +81,18 @@ impl ExpandTree {
                     .ok_or_else(unknown)?;
                 i += len;
                 node = node.children.entry(step.path.to_owned()).or_default();
-                // A field the mock never sets: nothing further to check or expand.
-                let Some(target) = step.target else { break };
+                // A path with no target: nothing further to expand. When the type declares
+                // longer paths below it (`line_items.data.price`), the longest match took any
+                // of them, so a path that goes on below it names nothing.
+                let Some(target) = step.target else {
+                    let below = format!("{}.", step.path);
+                    if i < segments.len()
+                        && expand_of(ty).iter().any(|e| e.path.starts_with(&below))
+                    {
+                        return Err(unknown());
+                    }
+                    break;
+                };
                 // An includable list: what follows names its items, through `data`.
                 let is_list = embedded_of(ty)
                     .iter()
@@ -102,6 +112,24 @@ impl ExpandTree {
     /// The subtree for the expand path `field`, if the request expands it.
     pub fn child(&self, field: &str) -> Option<&ExpandTree> {
         self.children.get(field)
+    }
+}
+
+/// The line items of the Checkout session `id` as the sub-list
+/// `/v1/checkout/sessions/{id}/line_items` serves them: every line, in the order of the
+/// lines, each item expanded as `expand` says. `None` if the view does not see the session.
+pub fn checkout_line_items(
+    view: &View,
+    id: &str,
+    expand: &checkout_session::LineItemExpand,
+) -> Option<Vec<Value>> {
+    match view.find(ObjectType::CheckoutSession, id)? {
+        Found::Live(obj) | Found::Deleted(obj) => match obj.state() {
+            Object::CheckoutSession(s) => {
+                Some(checkout_session::render::line_items(view, s, expand))
+            }
+            _ => unreachable!("a checkout session's key holds a checkout session"),
+        },
     }
 }
 
@@ -327,6 +355,22 @@ pub(crate) fn included_list<T>(
     }))
 }
 
+/// An includable list that the mock has no items for (`customer.tax_ids`, a payment intent's
+/// `amount_details.line_items`): `None` unless the request expands `field`. An expanded list
+/// is empty, with `has_more` false, `total_count` 0 and the url `url`.
+pub(crate) fn empty_included_list<T>(
+    expand: &ExpandTree,
+    field: &str,
+    url: String,
+) -> Option<List<T>> {
+    expand.child(field).map(|_| List {
+        data: Vec::new(),
+        has_more: false,
+        url,
+        total_count: Some(0),
+    })
+}
+
 /// The object `id` of type `T` as the view sees it, deleted or not. Panics if the view does
 /// not see it: a renderer reads it only through a link the flows keep valid.
 pub(crate) fn linked<'w, T: crate::registry::Model>(view: &View<'w>, id: &str) -> &'w T {
@@ -487,6 +531,36 @@ mod tests {
             parse(&["other"], false),
             Err(ExpandError::Unknown("other".to_owned()))
         );
+    }
+
+    /// A path with no target stops the parse, but when the type declares a longer path
+    /// below it, a path that goes on below it must be that longer path.
+    #[test]
+    fn a_targetless_path_with_a_longer_path_below_it_refuses_other_paths() {
+        use ObjectType::*;
+        static OWNER: [ExpandPath; 2] = [
+            ExpandPath {
+                path: "p",
+                target: None,
+            },
+            ExpandPath {
+                path: "p.q",
+                target: Some(Price),
+            },
+        ];
+        let of =
+            |ty: ObjectType| -> &'static [ExpandPath] { if ty == Customer { &OWNER } else { &[] } };
+        let parse =
+            |path: &str| ExpandTree::parse_with(of, |_| &[], Customer, &[path.to_owned()], false);
+        assert_eq!(flatten(&parse("p").unwrap()), ["p"]);
+        assert_eq!(flatten(&parse("p.q").unwrap()), ["p.q"]);
+        for path in ["p.r", "p.q.r"] {
+            assert_eq!(
+                parse(path),
+                Err(ExpandError::Unknown(path.to_owned())),
+                "{path}"
+            );
+        }
     }
 
     #[test]

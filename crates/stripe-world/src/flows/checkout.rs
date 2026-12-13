@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::payments::{MAX_AMOUNT, attempt_payment, create_intent, ensure_attached_card};
 use super::subscriptions::{NewSubscription, check_currency, check_items, start_in};
 use super::{Ev, Flow, FlowDecl, FlowError, Request, Run, StepDecl};
+use crate::id::new_id;
 use crate::registry::ObjectType;
 use crate::tags::{Claim, Tag};
 use crate::tasks::TaskClass;
@@ -31,8 +32,11 @@ use crate::types::checkout_session::{
 };
 use crate::types::customer::Customer;
 use crate::types::price::Price;
+use crate::types::product::Product;
 use crate::write::{Announce, Evidence, Step, WhenOff};
 
+/// The ID prefix of a session's line item (an `item`).
+const LINE_ITEM_PREFIX: &str = "li_";
 /// How long a session stays open (A.15).
 const EXPIRES_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// The chance that a session's customer pays.
@@ -403,6 +407,16 @@ pub(crate) fn checkout(
     };
     let pays_after = Duration::from_secs(run.rng("checkout/time_to_pay").range(TIME_TO_PAY));
     let id = run.new_id(ObjectType::CheckoutSession);
+    // The item is no object of the registry. Its ID comes from a stream of its own, so it
+    // never moves the other IDs.
+    // `li_` and 24 letters or digits, as Stripe's (calibration T.28).
+    let line_id = new_id(run.rng("ids/item"), LINE_ITEM_PREFIX, 24);
+    // `delete_product` refuses a product that a price names, so the product is live.
+    let description = run
+        .live::<Product>(&price.product)
+        .expect("a price's product is live")
+        .name
+        .clone();
     let now = run.now();
     let session = CheckoutSession {
         id: id.clone(),
@@ -418,9 +432,11 @@ pub(crate) fn checkout(
         subscription: None,
         invoice: None,
         line_items: vec![CheckoutLine {
+            id: line_id,
             price: price.id.clone(),
             quantity,
             unit_amount: price.unit_amount,
+            description,
         }],
         customer_details: None,
     };

@@ -103,6 +103,97 @@ pub fn claims() -> Vec<Claim> {
             Tag::Assumed("not observed: whether Stripe refuses a path its version lacks"),
         ),
         claim(
+            "rest.expand",
+            "expand[]=tax_ids on a customer, on retrieve and on the list (data.tax_ids), renders tax_ids as an empty list: data [], has_more false, total_count 0, url /v1/customers/{id}/tax_ids; tax_ids is absent unless expand[] names it",
+            Tag::Assumed(
+                "the mock has no tax IDs; the shape is the spec's TaxIDsList plus total_count, as the mock's other embedded lists; not observed",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "expand[]=amount_details.line_items on a payment intent, on retrieve and on the list (data.amount_details.line_items), renders amount_details.line_items at dahlia and endive as an empty list: data [], has_more false, total_count 0, url /v1/payment_intents/{id}/amount_details_line_items; the field is absent unless expand[] names it, and at acacia, where the field does not exist, the path is accepted and expands nothing",
+            Tag::Assumed(
+                "the mock has no line items; the shape is the spec's PaymentFlowsAmountDetailsResourceLineItemsList plus total_count, as the mock's other embedded lists; not observed",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "expand[]=line_items on a Checkout session, on retrieve and on the list (data.line_items), embeds the items in the order of the lines, with has_more and url /v1/checkout/sessions/{id}/line_items and no total_count; line_items is absent unless expand[] names it or a path below it (line_items.data.price.product); T.28 saw 3 items, and the cut at 10 is the assumed claim below",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.expand",
+            "the line_items that a Checkout session embeds are cut at nested_list_page_size (10), with has_more true",
+            Tag::Assumed(
+                "the cap of 10 is the page of invoice.lines (H.10); T.28 had 3 lines, so no cut was observed",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "a Checkout line item is an item: amount_subtotal and amount_total the unit amount times the quantity; amount_discount and amount_tax 0; currency the session's; description the product's name; price the whole price, its product expandable; quantity; at dahlia and endive adjustable_quantity null and metadata {}; discounts and taxes absent unless expand[] names them, then empty arrays",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.expand",
+            "the amounts and the description of a Checkout line item are fixed when the session opens, and its price is rendered as the read sees it; the item fields at acacia are those of the spec",
+            Tag::Assumed(
+                "T.28 changed nothing after the session opened, and read the items at dahlia and endive only",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "a Checkout line item ID is li_ and 24 letters or digits, drawn when the session opens",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.list",
+            "GET /v1/checkout/sessions/{id}/line_items lists every item of the session in the order of the lines, paged by limit, starting_after and ending_before, with no total_count; a session that does not exist is 404 resource_missing on session, No such checkout session; a starting_after or ending_before that names nothing is 400 resource_missing on the cursor, No such lineitem, and the cursor is judged first, also when the session does not exist; expand[] takes data.price, data.price.product, data.discounts and data.taxes, and refuses a path below data. that names no field of an item with 400, no code and no param, and the message This property cannot be expanded (<path>).",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.list",
+            "on GET /v1/checkout/sessions/{id}/line_items, a session of another scope is 404 as one that does not exist; a cursor that is an item of another session is refused as one that names nothing; expand[] takes the paths below data.discounts and data.taxes",
+            Tag::Assumed(
+                "as the mock's other sub-lists; T.28 tried one scope, cursors that name an item of the session or nothing, and the paths named in the calibrated claim only",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "on the line items sub-list, a path that does not start with data., a path below data.price that names no field, and a path deeper than 4 levels are 400 invalid_request_error with param expand and the message Invalid expand path: <path>. …",
+            Tag::Assumed(
+                "the mock's errors of the other routes; T.28 tried only a path below data. that names no field of an item",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "on every route but the line items sub-list, an expand path that names no expandable field is 400 invalid_request_error with param expand and the message Invalid expand path: <path>. It is not an expandable field here.",
+            Tag::Assumed(
+                "known deviation: on the line items sub-list T.28 saw 400 with no code and no param, and the message This property cannot be expanded (<path>).; the other routes were not tried, and T.8 saw a list answer 200; a consumer keys on the status and the type",
+            ),
+        ),
+        claim(
+            "rest.expand",
+            "expand[]=data.price on the line items sub-list is accepted and changes nothing, as the price of an item is always whole",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.expand",
+            "expand[]=line_items.data.price on a Checkout session is accepted and changes nothing, as the price of an item is always whole",
+            Tag::Assumed("as data.price on the sub-list (T.28); not tried on a session"),
+        ),
+        claim(
+            "rest.expand",
+            "the discounts and taxes of a Checkout line item are includable: absent by default, and an empty array when expand[] names line_items.data.discounts or line_items.data.taxes on a session, or data.discounts or data.taxes on the line items sub-list",
+            Tag::Calibrated("T.28"),
+        ),
+        claim(
+            "rest.expand",
+            "both line item routes accept a path below discounts or taxes (discounts.discount, taxes.rate) and expand nothing, as the arrays are empty; both refuse any other path below line_items with 400",
+            Tag::Assumed(
+                "the spec's item lists discounts and taxes in x-expandableFields; the mock has no discounts and no tax; T.28 did not try these paths",
+            ),
+        ),
+        claim(
             "rest.list",
             "newest first by creation",
             Tag::Calibrated("H.1"),

@@ -238,8 +238,11 @@ pub struct Embedded {
 pub struct ExpandPath {
     pub path: &'static str,
     /// The type the path expands to. `None`: Stripe can expand the field but the mock never
-    /// sets it (it always renders null, or an empty array for an array of references), so
-    /// the path is accepted as a no-op, with any nested path under it unchecked.
+    /// sets it (it always renders null, an empty array for an array of references, or an
+    /// empty list for an includable list with no items), or the field is an includable list
+    /// whose items are no objects of the registry (a Checkout session's `line_items`). The
+    /// path is accepted, with any nested path under it unchecked, unless a longer path of
+    /// the type matches it (`line_items.data.price`).
     pub target: Option<ObjectType>,
 }
 

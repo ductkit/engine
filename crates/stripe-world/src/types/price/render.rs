@@ -29,6 +29,18 @@ pub(crate) fn acacia_embedded(p: &Price) -> acacia::Price {
     acacia(p, Expandable::Id(p.product.clone()))
 }
 
+/// The price as an acacia Checkout line item embeds it: whole, its product expanded as
+/// `expand` asks.
+pub(crate) fn acacia_expanded(view: &View, p: &Price, expand: &ExpandTree) -> acacia::Price {
+    acacia(p, product(view, p, expand))
+}
+
+/// The price as a dahlia or endive Checkout line item embeds it: whole, its product
+/// expanded as `expand` asks.
+pub(crate) fn dahlia_endive_expanded(view: &View, p: &Price, expand: &ExpandTree) -> dahlia::Price {
+    dahlia_endive(p, product(view, p, expand))
+}
+
 /// The price as a dahlia or endive subscription item embeds it: whole, its product an ID.
 pub(crate) fn dahlia_endive_embedded(p: &Price) -> dahlia::Price {
     dahlia_endive(p, Expandable::Id(p.product.clone()))

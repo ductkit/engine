@@ -45,7 +45,7 @@ const ACACIA: &[(&str, Presence)] = &[
     ("id", Present),
     ("invoice", Present),
     ("invoice_creation", Present),
-    // Includable only; the mock does not serve it.
+    // Includable: present only when `expand[]` names it.
     ("line_items", Absent),
     ("livemode", Present),
     ("locale", Null),
@@ -114,7 +114,7 @@ const DAHLIA: &[(&str, Presence)] = &[
     ("integration_identifier", Null),
     ("invoice", Present),
     ("invoice_creation", Present),
-    // Includable only; the mock does not serve it.
+    // Includable: present only when `expand[]` names it.
     ("line_items", Absent),
     ("livemode", Present),
     ("locale", Null),
@@ -193,7 +193,7 @@ const ENDIVE: &[(&str, Presence)] = &[
     ("integration_identifier", Null),
     ("invoice", Present),
     ("invoice_creation", Present),
-    // Includable only; the mock does not serve it.
+    // Includable: present only when `expand[]` names it.
     ("line_items", Absent),
     ("livemode", Present),
     ("locale", Null),

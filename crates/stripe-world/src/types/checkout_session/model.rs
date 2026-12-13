@@ -39,11 +39,16 @@ pub struct CheckoutSession {
 }
 
 /// One line of a session: a price, its quantity, and its unit amount when the session opened.
+/// The session's `line_items` renders each line as an `item`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CheckoutLine {
+    /// The item's ID: `li_` and 14 letters or digits.
+    pub id: String,
     pub price: String,
     pub quantity: u32,
     pub unit_amount: i64,
+    /// The name of the price's product when the session opened (Stripe's default).
+    pub description: String,
 }
 
 /// The details a completed session collected.

@@ -7,20 +7,27 @@
 //! Absent where Stripe left them out (calibration M.1): `optional_items` and
 //! `tax_id_collection`. Absent as optional and not nullable, in situations the mock does not
 //! model: `excluded_payment_method_types`, `name_collection`, `presentment_details`,
-//! `redirect_on_completion` and `return_url` (embedded and Elements sessions). `line_items`
-//! is includable only, and the mock does not serve it.
+//! `redirect_on_completion` and `return_url` (embedded and Elements sessions).
+//!
+//! `line_items` is includable: it is present only when `expand[]` names it. Then it is a
+//! list of the first `nested_list_page_size` lines (10 by default) in the order of the
+//! lines, with `has_more` and the url of the sub-list (no `total_count`, calibration T.28),
+//! `/v1/checkout/sessions/{id}/line_items`, which serves every line (`line_items`). The
+//! `discounts` and `taxes` of an item are includable too. The mock has no discounts and no
+//! tax, so each is an empty list when `expand[]` names it.
 
 use std::collections::BTreeMap;
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::generated::{acacia, dahlia, endive};
-use ductkit_stripe_schema::support::Expandable;
+use ductkit_stripe_schema::support::{Expandable, List};
 use serde_json::{Value, json};
 
-use super::model::{CheckoutMode, CheckoutSession, CsPaymentStatus, CsStatus};
+use super::model::{CheckoutLine, CheckoutMode, CheckoutSession, CsPaymentStatus, CsStatus};
 use crate::registry::ObjectType;
-use crate::render::{ExpandTree, link, link_opt, to_value};
+use crate::render::{ExpandTree, link, link_opt, linked, to_value};
 use crate::types::customer::render::address;
+use crate::types::price::{Price, render as price};
 use crate::view::View;
 
 /// Where a completed session sends the customer: a hosted session needs one.
@@ -52,10 +59,161 @@ pub(crate) fn render(view: &View, s: &CheckoutSession, expand: &ExpandTree) -> V
         ),
     };
     match view.version {
-        ApiVersion::Acacia => to_value(acacia(s, l)),
-        ApiVersion::Dahlia => to_value(dahlia(s, l)),
-        ApiVersion::Endive => to_value(endive(s, l)),
+        ApiVersion::Acacia => to_value(acacia(view, s, l, expand)),
+        ApiVersion::Dahlia => to_value(dahlia(view, s, l, expand)),
+        ApiVersion::Endive => to_value(endive(view, s, l, expand)),
     }
+}
+
+/// The expand path of an item's price, below the session's `line_items`. Its subtree
+/// holds the paths below the price (`product`).
+const LINE_ITEMS_PRICE: &str = "line_items.data.price";
+/// The expand paths of an item's includable `discounts` and `taxes`.
+const LINE_ITEMS_DISCOUNTS: &str = "line_items.data.discounts";
+const LINE_ITEMS_TAXES: &str = "line_items.data.taxes";
+
+/// What a request expands on each line item of a Checkout session.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct LineItemExpand {
+    /// A tree for a price (`ExpandTree::parse` with `ObjectType::Price`): it expands the
+    /// links of the item's price. The price itself is always whole.
+    pub price: ExpandTree,
+    /// `true`: the item has `discounts`, an empty list. `false`: the field is absent.
+    pub discounts: bool,
+    /// `true`: the item has `taxes`, an empty list. `false`: the field is absent.
+    pub taxes: bool,
+}
+
+impl LineItemExpand {
+    /// What the session's tree `expand` asks for on each item. `None` unless it names
+    /// `line_items` or a path below it.
+    fn of_session(expand: &ExpandTree) -> Option<LineItemExpand> {
+        let price = expand.child(LINE_ITEMS_PRICE);
+        let discounts = expand.child(LINE_ITEMS_DISCOUNTS).is_some();
+        let taxes = expand.child(LINE_ITEMS_TAXES).is_some();
+        if expand.child("line_items").is_none() && price.is_none() && !discounts && !taxes {
+            return None;
+        }
+        Some(LineItemExpand {
+            price: price.cloned().unwrap_or_default(),
+            discounts,
+            taxes,
+        })
+    }
+}
+
+/// Every line of the session as the sub-list `/v1/checkout/sessions/{id}/line_items`
+/// serves it, in the order of the lines, each item expanded as `price` says.
+pub(crate) fn line_items(view: &View, s: &CheckoutSession, price: &LineItemExpand) -> Vec<Value> {
+    s.line_items
+        .iter()
+        .map(|line| match view.version {
+            ApiVersion::Acacia => to_value(acacia_item(view, s, line, price)),
+            ApiVersion::Dahlia => to_value(dahlia_item(view, s, line, price)),
+            ApiVersion::Endive => to_value(endive_item(view, s, line, price)),
+        })
+        .collect()
+}
+
+/// The session's `line_items`: `None` unless the request expands `line_items` or a path
+/// below it. Then the first `nested_list_page_size` lines in the order of the lines, each
+/// rendered by `item` as the paths below `line_items` ask.
+fn included_items<T>(
+    view: &View,
+    s: &CheckoutSession,
+    expand: &ExpandTree,
+    item: impl Fn(&CheckoutLine, &LineItemExpand) -> T,
+) -> Option<List<T>> {
+    let price = LineItemExpand::of_session(expand)?;
+    let total = s.line_items.len();
+    let shown = view.page_size();
+    Some(List {
+        data: s
+            .line_items
+            .iter()
+            .take(shown)
+            .map(|line| item(line, &price))
+            .collect(),
+        has_more: total > shown,
+        url: format!("/v1/checkout/sessions/{}/line_items", s.id),
+        // Stripe sends no total_count on this list (calibration T.28).
+        total_count: None,
+    })
+}
+
+/// The fields of an `item` that every version shares, in the version module `$v`'s types:
+/// `$s` the session, `$line` the line, `$price` the rendered price, then the version's own
+/// fields. The mock has no tax and no discounts: the amounts are the unit amount times the
+/// quantity. `discounts` and `taxes` are includable: an empty list when `$expand` names
+/// them, otherwise absent.
+macro_rules! item {
+    ($v:ident, $s:expr, $line:expr, $expand:expr, $price:expr, { $($extra:tt)* }) => {{
+        let expand: &LineItemExpand = $expand;
+        let s: &CheckoutSession = $s;
+        let line: &CheckoutLine = $line;
+        let amount = line.unit_amount * i64::from(line.quantity);
+        $v::Item {
+            amount_discount: 0,
+            amount_subtotal: amount,
+            amount_tax: 0,
+            amount_total: amount,
+            currency: s.currency.clone(),
+            description: Some(Some(line.description.clone())),
+            discounts: expand.discounts.then(Vec::new),
+            id: line.id.clone(),
+            object: $v::ItemObject::Item,
+            price: Some(Some($price)),
+            quantity: Some(Some(i64::from(line.quantity))),
+            taxes: expand.taxes.then(Vec::new),
+            $($extra)*
+        }
+    }};
+}
+
+fn acacia_item(
+    view: &View,
+    s: &CheckoutSession,
+    line: &CheckoutLine,
+    expand: &LineItemExpand,
+) -> acacia::Item {
+    let p = linked::<Price>(view, &line.price);
+    item!(
+        acacia,
+        s,
+        line,
+        expand,
+        price::acacia_expanded(view, p, &expand.price),
+        {}
+    )
+}
+
+/// Dahlia added `adjustable_quantity` (null: the customer cannot change the quantity) and
+/// `metadata` (empty).
+fn dahlia_item(
+    view: &View,
+    s: &CheckoutSession,
+    line: &CheckoutLine,
+    expand: &LineItemExpand,
+) -> dahlia::Item {
+    let p = linked::<Price>(view, &line.price);
+    item!(dahlia, s, line, expand, price::dahlia_endive_expanded(view, p, &expand.price), {
+        adjustable_quantity: Some(None),
+        metadata: Some(Some(BTreeMap::new())),
+    })
+}
+
+/// As `dahlia_item`.
+fn endive_item(
+    view: &View,
+    s: &CheckoutSession,
+    line: &CheckoutLine,
+    expand: &LineItemExpand,
+) -> endive::Item {
+    let p = linked::<Price>(view, &line.price);
+    item!(endive, s, line, expand, price::dahlia_endive_expanded(view, p, &expand.price), {
+        adjustable_quantity: Some(None),
+        metadata: Some(Some(BTreeMap::new())),
+    })
 }
 
 /// The session's links, expanded as the request asks.
@@ -132,7 +290,6 @@ macro_rules! session {
                     "rendering_options": null,
                 },
             })))),
-            line_items: None,
             livemode: false,
             locale: Some(None),
             metadata: Some(Some(BTreeMap::new())),
@@ -227,8 +384,16 @@ fn branding_settings() -> dahlia::PaymentPagesCheckoutSessionBrandingSettings {
     }
 }
 
-fn acacia(s: &CheckoutSession, l: Links) -> acacia::CheckoutSession {
+fn acacia(
+    view: &View,
+    s: &CheckoutSession,
+    l: Links,
+    expand: &ExpandTree,
+) -> acacia::CheckoutSession {
     session!(acacia, s, l, {
+        line_items: included_items(view, s, expand, |line, price| {
+            acacia_item(view, s, line, price)
+        }),
         automatic_tax: acacia::PaymentPagesCheckoutSessionAutomaticTax {
             enabled: false,
             liability: Some(None),
@@ -240,8 +405,16 @@ fn acacia(s: &CheckoutSession, l: Links) -> acacia::CheckoutSession {
     })
 }
 
-fn dahlia(s: &CheckoutSession, l: Links) -> dahlia::CheckoutSession {
+fn dahlia(
+    view: &View,
+    s: &CheckoutSession,
+    l: Links,
+    expand: &ExpandTree,
+) -> dahlia::CheckoutSession {
     session!(dahlia, s, l, {
+        line_items: included_items(view, s, expand, |line, price| {
+            dahlia_item(view, s, line, price)
+        }),
         automatic_tax: dahlia::PaymentPagesCheckoutSessionAutomaticTax {
             enabled: false,
             liability: Some(None),
@@ -265,8 +438,16 @@ fn dahlia(s: &CheckoutSession, l: Links) -> dahlia::CheckoutSession {
     })
 }
 
-fn endive(s: &CheckoutSession, l: Links) -> endive::CheckoutSession {
+fn endive(
+    view: &View,
+    s: &CheckoutSession,
+    l: Links,
+    expand: &ExpandTree,
+) -> endive::CheckoutSession {
     session!(endive, s, l, {
+        line_items: included_items(view, s, expand, |line, price| {
+            endive_item(view, s, line, price)
+        }),
         allowed_payment_method_types: Some(None),
         automatic_tax: endive::PaymentPagesCheckoutSessionAutomaticTax {
             address_collection_precision: Some(None),

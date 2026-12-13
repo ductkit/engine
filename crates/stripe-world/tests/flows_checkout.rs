@@ -787,6 +787,7 @@ fn checkout_draws_from_its_own_streams() {
         "checkout/completes",
         "checkout/time_to_pay",
         "ids/checkout.session",
+        "ids/item",
     ]
     .iter()
     .map(|s| format!("{scope}/{s}"))
@@ -1266,4 +1267,97 @@ fn a_subscription_session_in_another_currency_than_an_active_subscription_expire
         before,
         "the session started no subscription"
     );
+}
+
+/// A session with 12 lines: `expand[]=line_items` embeds the first 10 in the order of the
+/// lines, with `has_more` and the url of the sub-list and no `total_count` (calibration
+/// T.28), at every version.
+/// `checkout_line_items` gives all 12 for the sub-list. The checkout flow sells one line,
+/// so the test writes the session itself.
+#[test]
+fn line_items_embed_the_first_ten_lines() {
+    use ductkit_stripe_world::testing::{Announce, CheckoutLine, Evidence, WhenOff, with_step};
+    use ductkit_stripe_world::{LineItemExpand, checkout_line_items};
+    let mut w = world(true);
+    let cus = customer(&mut w);
+    let price_id = price(&mut w, 1200, false);
+    let lines: Vec<CheckoutLine> = (0..12)
+        .map(|i| CheckoutLine {
+            id: format!("li_{i:02}"),
+            price: price_id.clone(),
+            quantity: i + 1,
+            unit_amount: 1200,
+            description: "Plan".into(),
+        })
+        .collect();
+    let id = "cs_test_twelve".to_owned();
+    let session = CheckoutSession {
+        id: id.clone(),
+        created: w.now(),
+        customer: cus,
+        mode: CheckoutMode::Payment,
+        status: CsStatus::Open,
+        payment_status: CsPaymentStatus::Unpaid,
+        amount_total: lines.iter().map(|l| 1200 * i64::from(l.quantity)).sum(),
+        currency: "usd".into(),
+        expires_at: w.now().plus(DAY),
+        payment_intent: None,
+        subscription: None,
+        invoice: None,
+        line_items: lines,
+        customer_details: None,
+    };
+    with_step(&mut w, |s| {
+        s.create(
+            id.clone(),
+            session,
+            Announce::Silent {
+                evidence: Evidence::NoEventType,
+                when_off: WhenOff::ByHand,
+            },
+        )
+    });
+    let want: Vec<String> = (0..12).map(|i| format!("li_{i:02}")).collect();
+    for v in ApiVersion::ALL {
+        let body = rendered(&w, v, ObjectType::CheckoutSession, &id, &["line_items"]);
+        valid(v, &body);
+        let list = &body["line_items"];
+        assert_eq!(list["object"], "list");
+        assert_eq!(list["has_more"], true, "{v:?}");
+        assert!(list.get("total_count").is_none(), "{v:?}");
+        assert_eq!(
+            list["url"],
+            format!("/v1/checkout/sessions/{id}/line_items")
+        );
+        let data = list["data"].as_array().unwrap();
+        let ids: Vec<&str> = data.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            want[..10].iter().map(String::as_str).collect::<Vec<_>>(),
+            "{v:?}"
+        );
+        assert_eq!(data[2]["quantity"], 3);
+        assert_eq!(data[2]["amount_subtotal"], 3600);
+        assert_eq!(data[2]["amount_total"], 3600);
+        assert_eq!(data[2]["price"]["id"], price_id.as_str());
+
+        let view = w.view(w.platform().clone(), v, w.truth_len());
+        let all =
+            checkout_line_items(&view, &id, &LineItemExpand::default()).expect("the view sees it");
+        let ids: Vec<&str> = all.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            want.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{v:?}"
+        );
+        for item in &all {
+            if let Err(violations) = validate_schema(v, "item", item) {
+                panic!("{v:?}: {violations:?}\n{item:#}");
+            }
+        }
+        assert_eq!(
+            checkout_line_items(&view, "cs_test_nothing", &LineItemExpand::default()),
+            None
+        );
+    }
 }

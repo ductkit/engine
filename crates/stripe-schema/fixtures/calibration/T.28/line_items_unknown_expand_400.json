@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "This property cannot be expanded (data.nonsense).",
+    "request_log_url": "https://dashboard.stripe.com/acct_1AAAAAAAAAAAAAAA/test/workbench/logs?object=req_AAAAAAAAAAAAAA",
+    "type": "invalid_request_error"
+  }
+}

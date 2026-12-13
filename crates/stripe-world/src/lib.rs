@@ -33,15 +33,15 @@ pub use registry::{
     ObjectKey, ObjectType, Order, Parent, REGISTRY, SubList, TypeDescriptor, descriptor,
 };
 pub use render::{
-    ExpandError, ExpandTree, Presence, field_presence, render, render_application, render_deleted,
-    render_platform_account, render_upcoming,
+    ExpandError, ExpandTree, Presence, checkout_line_items, field_presence, render,
+    render_application, render_deleted, render_platform_account, render_upcoming,
 };
 pub use rng::{RngStreams, SimRng};
 pub use tags::{Claim, Tag, claims};
 pub use tasks::{ClockError, TaskClass};
 pub use time::SimTime;
 pub use truth::{Announced, Cause, ChangeKind, Entry, Origin};
-pub use types::checkout_session::CheckoutMode;
+pub use types::checkout_session::{CheckoutMode, LineItemExpand};
 pub use types::price::{Interval, Recurring};
 pub use view::{Found, Obj, View};
 pub use world::{StepRecord, World};

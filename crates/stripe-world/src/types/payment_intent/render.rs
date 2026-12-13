@@ -5,12 +5,12 @@
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::generated::{acacia, dahlia, endive};
-use ductkit_stripe_schema::support::Expandable;
+use ductkit_stripe_schema::support::{Expandable, List};
 use serde_json::Value;
 
 use super::model::{PaymentIntent, PiStatus};
 use crate::registry::ObjectType;
-use crate::render::{ExpandTree, link_opt, linked, to_value};
+use crate::render::{ExpandTree, empty_included_list, link_opt, linked, to_value};
 use crate::time::SimTime;
 use crate::types::payment_method::{self, PaymentMethod};
 use crate::view::View;
@@ -45,6 +45,11 @@ pub(crate) fn render(view: &View, p: &PaymentIntent, expand: &ExpandTree) -> Val
             ObjectType::Invoice,
             p.invoice.as_deref(),
         ),
+        line_items: empty_included_list(
+            expand,
+            "amount_details.line_items",
+            format!("/v1/payment_intents/{}/amount_details_line_items", p.id),
+        ),
     };
     match view.version {
         ApiVersion::Acacia => to_value(acacia(view, p, l)),
@@ -60,6 +65,9 @@ struct Links {
     latest_charge: Option<Expandable<Value>>,
     /// Acacia's only (spec 6.1).
     invoice: Option<Expandable<Value>>,
+    /// `amount_details.line_items`, from dahlia: absent unless the request expands it.
+    /// Acacia has no such field, so its renderer ignores this value.
+    line_items: Option<List<dahlia::PaymentIntentAmountDetailsLineItem>>,
 }
 
 /// What the intent has collected: all of it once succeeded.
@@ -150,12 +158,15 @@ fn acacia_amount_details() -> acacia::PaymentFlowsAmountDetails {
     }
 }
 
-/// Dahlia's and endive's amount details: no tip, no line items.
-fn amount_details() -> dahlia::PaymentFlowsAmountDetails {
+/// Dahlia's and endive's amount details: no tip. `line_items` is absent unless the request
+/// expands it. The mock has no line items, so the list is empty.
+fn amount_details(
+    line_items: Option<List<dahlia::PaymentIntentAmountDetailsLineItem>>,
+) -> dahlia::PaymentFlowsAmountDetails {
     dahlia::PaymentFlowsAmountDetails {
         discount_amount: None,
         error: None,
-        line_items: None,
+        line_items,
         shipping: None,
         tax: None,
         tip: Some(acacia::PaymentFlowsAmountDetailsClientResourceTip { amount: None }),
@@ -219,7 +230,9 @@ fn dahlia(view: &View, p: &PaymentIntent, l: Links) -> dahlia::PaymentIntent {
         amount: Some(p.amount),
         amount_capturable: Some(0),
         amount_details: Some(
-            dahlia::PaymentIntentAmountDetailsUnion::PaymentFlowsAmountDetails(amount_details()),
+            dahlia::PaymentIntentAmountDetailsUnion::PaymentFlowsAmountDetails(amount_details(
+                l.line_items,
+            )),
         ),
         amount_received: Some(amount_received(p)),
         application: Some(None),
@@ -274,7 +287,9 @@ fn endive(view: &View, p: &PaymentIntent, l: Links) -> endive::PaymentIntent {
         amount: Some(p.amount),
         amount_capturable: Some(0),
         amount_details: Some(
-            endive::PaymentIntentAmountDetailsUnion::PaymentFlowsAmountDetails(amount_details()),
+            endive::PaymentIntentAmountDetailsUnion::PaymentFlowsAmountDetails(amount_details(
+                l.line_items,
+            )),
         ),
         amount_received: Some(amount_received(p)),
         application: Some(None),

@@ -68,6 +68,27 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "invoice",
             target: Some(ObjectType::Invoice),
         },
+        // Includable: present only when expanded. The items are no objects of the registry,
+        // so the path has no target; `render` gives each line as an item.
+        ExpandPath {
+            path: "line_items",
+            target: None,
+        },
+        // Below the items, a path through `data` to the price expands the price's links.
+        ExpandPath {
+            path: "line_items.data.price",
+            target: Some(ObjectType::Price),
+        },
+        // The items' includable lists: the mock has no discounts and no tax, so each is an
+        // empty list when expanded. Any other path below `line_items` is refused.
+        ExpandPath {
+            path: "line_items.data.discounts",
+            target: None,
+        },
+        ExpandPath {
+            path: "line_items.data.taxes",
+            target: None,
+        },
         // The mock makes no payment links and no setup-mode sessions: always null.
         ExpandPath {
             path: "payment_link",

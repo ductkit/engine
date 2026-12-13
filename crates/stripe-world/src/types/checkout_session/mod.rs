@@ -9,3 +9,4 @@ pub(crate) use descriptor::DESCRIPTOR;
 pub use model::{
     CheckoutLine, CheckoutMode, CheckoutSession, CsPaymentStatus, CsStatus, CustomerDetails,
 };
+pub use render::LineItemExpand;

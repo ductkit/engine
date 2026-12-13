@@ -405,6 +405,48 @@ const NOT_APPLIED: &[(&str, &str, &str, &str)] = &[
         "request_log_url",
         "not modelled: the mock has no request log (G.5, T.7)",
     ),
+    (
+        "T.28/line_items_unknown_cursor_400.json",
+        "error",
+        "doc_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_unknown_cursor_400.json",
+        "error",
+        "request_log_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_unknown_session_404.json",
+        "error",
+        "doc_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_unknown_session_404.json",
+        "error",
+        "request_log_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_both_unknown_400.json",
+        "error",
+        "doc_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_both_unknown_400.json",
+        "error",
+        "request_log_url",
+        "not modelled: as for T.2",
+    ),
+    (
+        "T.28/line_items_unknown_expand_400.json",
+        "error",
+        "request_log_url",
+        "not modelled: as for T.2",
+    ),
 ];
 
 /// For each fixture, the mock's rendering of the same thing at the fixture's version has the
@@ -512,6 +554,124 @@ async fn rendering_matches_fixture_shapes() {
         theirs["error"].clone(),
         json(resp).await["error"].clone(),
     ));
+
+    // T.28: the line items of a Checkout session, the sub-list and its errors. Only the keys
+    // are compared: the mock's session has one line, Stripe's had three, so values such as
+    // `has_more` differ.
+    let buyer = created(
+        Flow::CreateCustomer {
+            email: None,
+            name: Some("line items".into()),
+        },
+        ObjectType::Customer,
+    );
+    m.run(
+        &p,
+        Flow::Checkout {
+            customer: buyer,
+            mode: Some(ductkit_stripe_mock::CheckoutMode::Payment),
+            completes: Some(false),
+        },
+    )
+    .unwrap();
+    // A session is written when it ends.
+    m.step(Duration::from_secs(24 * 3600 + 60)).await.unwrap();
+    let sessions = json(get_with(&m, "/v1/checkout/sessions?limit=1", &[]).await).await;
+    let session = sessions["data"][0]["id"]
+        .as_str()
+        .expect("a session")
+        .to_owned();
+    let read = |path: String, status: u16| {
+        let m = &m;
+        async move {
+            let resp = get_with(m, &path, &at(ApiVersion::Endive)).await;
+            assert_eq!(resp.status(), status, "{path}");
+            json(resp).await
+        }
+    };
+    let (theirs, _) = fixture("T.28/session_expand_line_items.json");
+    let mine = read(
+        format!("/v1/checkout/sessions/{session}?expand[]=line_items"),
+        200,
+    )
+    .await;
+    compared.push((
+        "T.28/session_expand_line_items.json",
+        "line_items",
+        theirs["line_items"].clone(),
+        mine["line_items"].clone(),
+    ));
+    compared.push((
+        "T.28/session_expand_line_items.json",
+        "line_items.data.0",
+        theirs["line_items"]["data"][0].clone(),
+        mine["line_items"]["data"][0].clone(),
+    ));
+    let (theirs, _) = fixture("T.28/line_items_page.json");
+    let mine = read(
+        format!("/v1/checkout/sessions/{session}/line_items?limit=1"),
+        200,
+    )
+    .await;
+    compared.push((
+        "T.28/line_items_page.json",
+        "list",
+        theirs.clone(),
+        mine.clone(),
+    ));
+    compared.push((
+        "T.28/line_items_page.json",
+        "data.0",
+        theirs["data"][0].clone(),
+        mine["data"][0].clone(),
+    ));
+    let (theirs, _) = fixture("T.28/line_items_expand_discounts_taxes.json");
+    let mine = read(
+        format!(
+            "/v1/checkout/sessions/{session}/line_items?expand[]=data.discounts&expand[]=data.taxes"
+        ),
+        200,
+    )
+    .await;
+    compared.push((
+        "T.28/line_items_expand_discounts_taxes.json",
+        "data.0",
+        theirs["data"][0].clone(),
+        mine["data"][0].clone(),
+    ));
+    for (name, path, status) in [
+        (
+            "T.28/line_items_unknown_cursor_400.json",
+            format!("/v1/checkout/sessions/{session}/line_items?starting_after=li_nothing"),
+            400,
+        ),
+        (
+            "T.28/line_items_unknown_session_404.json",
+            "/v1/checkout/sessions/cs_test_nothing/line_items".to_string(),
+            404,
+        ),
+        (
+            "T.28/line_items_both_unknown_400.json",
+            "/v1/checkout/sessions/cs_test_nothing/line_items?starting_after=li_nothing"
+                .to_string(),
+            400,
+        ),
+        (
+            "T.28/line_items_unknown_expand_400.json",
+            format!("/v1/checkout/sessions/{session}/line_items?expand[]=data.nonsense"),
+            400,
+        ),
+    ] {
+        let (theirs, _) = fixture(name);
+        let mine = read(path, status).await;
+        assert_eq!(mine["error"]["param"], theirs["error"]["param"], "{name}");
+        compared.push((
+            name,
+            "error",
+            theirs["error"].clone(),
+            mine["error"].clone(),
+        ));
+    }
 
     let mut differences = Vec::new();
     for (name, place, theirs, mine) in &compared {

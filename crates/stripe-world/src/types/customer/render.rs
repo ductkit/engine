@@ -3,19 +3,26 @@
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::generated::{acacia, dahlia, endive};
+use ductkit_stripe_schema::support::List;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::model::{Address, Customer};
-use crate::render::ExpandTree;
+use crate::render::{ExpandTree, empty_included_list};
 use crate::view::View;
 
-pub(crate) fn render(view: &View, c: &Customer, _expand: &ExpandTree) -> Value {
+pub(crate) fn render(view: &View, c: &Customer, expand: &ExpandTree) -> Value {
     match view.version {
-        ApiVersion::Acacia => to_value(acacia(c)),
-        ApiVersion::Dahlia => to_value(dahlia(c)),
-        ApiVersion::Endive => to_value(endive(c)),
+        ApiVersion::Acacia => to_value(acacia(c, expand)),
+        ApiVersion::Dahlia => to_value(dahlia(c, expand)),
+        ApiVersion::Endive => to_value(endive(c, expand)),
     }
+}
+
+/// `tax_ids`: absent unless the request expands it. The mock has no tax IDs, so the list
+/// is empty.
+fn tax_ids<T>(c: &Customer, expand: &ExpandTree) -> Option<List<T>> {
+    empty_included_list(expand, "tax_ids", format!("/v1/customers/{}/tax_ids", c.id))
 }
 
 /// The `deleted: true` stub. One shape serves every version.
@@ -29,7 +36,7 @@ fn to_value(shape: impl Serialize) -> Value {
     serde_json::to_value(shape).expect("a generated shape serializes")
 }
 
-fn acacia(c: &Customer) -> acacia::Customer {
+fn acacia(c: &Customer, expand: &ExpandTree) -> acacia::Customer {
     acacia::Customer {
         address: Some(c.address.as_ref().map(address)),
         balance: Some(c.balance),
@@ -58,12 +65,12 @@ fn acacia(c: &Customer) -> acacia::Customer {
         subscriptions: None,
         tax: None,
         tax_exempt: Some(Some(acacia::CustomerTaxExempt::None)),
-        tax_ids: None,
+        tax_ids: tax_ids(c, expand),
         test_clock: Some(None),
     }
 }
 
-fn dahlia(c: &Customer) -> dahlia::Customer {
+fn dahlia(c: &Customer, expand: &ExpandTree) -> dahlia::Customer {
     dahlia::Customer {
         address: Some(c.address.as_ref().map(address)),
         balance: Some(c.balance),
@@ -95,12 +102,12 @@ fn dahlia(c: &Customer) -> dahlia::Customer {
         subscriptions: None,
         tax: None,
         tax_exempt: Some(Some(dahlia::CustomerTaxExempt::None)),
-        tax_ids: None,
+        tax_ids: tax_ids(c, expand),
         test_clock: Some(None),
     }
 }
 
-fn endive(c: &Customer) -> endive::Customer {
+fn endive(c: &Customer, expand: &ExpandTree) -> endive::Customer {
     endive::Customer {
         address: Some(c.address.as_ref().map(address)),
         balance: Some(c.balance),
@@ -131,7 +138,7 @@ fn endive(c: &Customer) -> endive::Customer {
         subscriptions: None,
         tax: None,
         tax_exempt: Some(Some(endive::CustomerTaxExempt::None)),
-        tax_ids: None,
+        tax_ids: tax_ids(c, expand),
         test_clock: Some(None),
     }
 }

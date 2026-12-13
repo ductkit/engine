@@ -2,6 +2,7 @@
 //! registry; every request passes the gate first.
 
 mod accounts;
+mod checkout;
 mod destinations;
 pub(crate) mod error;
 mod events_v1;
@@ -117,6 +118,31 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
                  RawQuery(q): RawQuery| async move {
                     match id {
                         Ok(Path(id)) => destinations::retrieve_v1(&s, &id, q.as_deref()),
+                        Err(_) => ApiError::invalid_path().into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            checkout::PATH,
+            get(
+                |State(s): State<Arc<Shared>>,
+                 Extension(served): Extension<Served>,
+                 Extension(ticket): Extension<Ticket>,
+                 Extension(RequestId(request_id)): Extension<RequestId>,
+                 id: Result<Path<String>, PathRejection>,
+                 uri: axum::http::Uri,
+                 RawQuery(q): RawQuery| async move {
+                    let request = RequestFaults { ticket, request_id };
+                    match id {
+                        Ok(Path(id)) => checkout::line_items(
+                            &s,
+                            served,
+                            &request,
+                            &id,
+                            uri.path(),
+                            q.as_deref(),
+                        ),
                         Err(_) => ApiError::invalid_path().into_response(),
                     }
                 },

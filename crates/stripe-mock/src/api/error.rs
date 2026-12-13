@@ -24,7 +24,7 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
-    fn invalid_request(status: StatusCode, message: String) -> ApiError {
+    pub(crate) fn invalid_request(status: StatusCode, message: String) -> ApiError {
         ApiError {
             status,
             kind: INVALID_REQUEST,

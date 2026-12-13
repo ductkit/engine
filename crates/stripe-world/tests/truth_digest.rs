@@ -15,6 +15,11 @@
 //! finalization only (the name: T.11; the email: the API reference); renewal invoice periods (T.15); and the currency rule for
 //! subscriptions with the generator's matching price pick (T.10). The bug fixes A1-A11 of
 //! the same wave left it equal (checked at their commit, c79bd3d).
+//!
+//! Re-pinned when a Checkout session's line got its item ID and description (2026-12-12).
+//! The `Debug` of each session holds the two new fields, so the hash changed. The counts of
+//! entries, events and steps stayed equal: the item IDs come from a stream of their own and
+//! move no other draw.
 
 use std::time::Duration;
 
@@ -106,5 +111,5 @@ fn a_fixed_scenario_s_digest_is_pinned() {
     assert_eq!(off, PINNED_OFF, "silent changes off");
 }
 
-const PINNED_ON: (u64, u64, usize, usize) = (14_715_203_874_549_817_329, 19_485, 16_865, 10_041);
-const PINNED_OFF: (u64, u64, usize, usize) = (11_512_415_607_054_728_751, 18_927, 17_749, 10_041);
+const PINNED_ON: (u64, u64, usize, usize) = (12_738_066_541_631_583_501, 19_485, 16_865, 10_041);
+const PINNED_OFF: (u64, u64, usize, usize) = (10_184_893_543_814_568_181, 18_927, 17_749, 10_041);

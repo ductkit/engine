@@ -1,6 +1,6 @@
 # Calibration fixtures
 
-Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for rows of the calibration record (`docs/stripe-mock-calibration.md`). They are Stripe's bytes, pretty-printed, with identifiers of the sandbox replaced by placeholders of the same length: the account ID and the account fragment inside object and event IDs (`A` characters), request IDs, and idempotency keys. Do the same before committing a new fixture; nothing else is edited.
+Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for rows of the calibration record (`docs/stripe-mock-calibration.md`). They are Stripe's bytes, pretty-printed, with identifiers of the sandbox replaced by placeholders of the same length: the account ID and the account fragment inside object and event IDs (`A` characters), request IDs, and idempotency keys. Do the same before committing a new fixture. Also replace any secret part of a URL, such as the part after `#` of a Checkout session's hosted-page `url`, with `A` characters of the same length, and say so in the contents below. Nothing else is edited.
 
 ## Naming
 
@@ -22,5 +22,19 @@ Raw payloads captured from a Stripe sandbox with the Stripe CLI, as evidence for
 | T.2 | `deleted_product_404.json` | the 404 body of `GET /v1/products/{id}` after the product was deleted |
 | T.3 | `customer.updated.json`, `invoiceitem.created.json` | the events of a customer's first pending invoice item, in that order |
 | T.4 | `customer.created.json` | a platform event, showing `context` (the platform's account ID) and no `account` |
+
+Captured 2026-12-13, `2026-11-18.endive`:
+
+| Row | File | What |
+|---|---|---|
+| T.28 | `session_expand_line_items.json` | `GET /v1/checkout/sessions/{id}?expand[]=line_items` of an unpaid session with three lines |
+| T.28 | `line_items_page.json` | `GET /v1/checkout/sessions/{id}/line_items?limit=1` |
+| T.28 | `line_items_expand_discounts_taxes.json` | the same sub-list with `expand[]=data.discounts` and `expand[]=data.taxes` |
+| T.28 | `line_items_unknown_cursor_400.json` | the error body for a `starting_after` that names nothing |
+| T.28 | `line_items_unknown_session_404.json` | the error body for a session that does not exist |
+| T.28 | `line_items_both_unknown_400.json` | the error body for an unknown session with a `starting_after` that names nothing |
+| T.28 | `line_items_unknown_expand_400.json` | the error body of the sub-list for `expand[]=data.nonsense` |
+
+In `session_expand_line_items.json`, the part after `#` of the session's `url` is replaced by `A` characters of the same length, because it opens the hosted payment page of the session.
 
 The sandbox is not a Connect platform, so no connected-account payload can be captured from it.

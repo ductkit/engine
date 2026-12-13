@@ -58,6 +58,12 @@ pub(crate) static DESCRIPTOR: TypeDescriptor = TypeDescriptor {
             path: "invoice",
             target: Some(ObjectType::Invoice),
         },
+        // From dahlia. The mock has no line items: when expanded, the list is empty
+        // (assumed). At acacia the path is accepted and expands nothing.
+        ExpandPath {
+            path: "amount_details.line_items",
+            target: None,
+        },
         // The mock does not model Connect applications, reviews or payment records, and
         // never sets `on_behalf_of`: always null.
         ExpandPath {
