@@ -32,7 +32,7 @@ fn client_with_endpoint_concurrency(api: Arc<Scripted>, events: &Events) -> Stri
         .get_mut("endpoint:")
         .unwrap()
         .concurrency = account_conc;
-    StripeClient::new(api, c, events.sink()).unwrap()
+    StripeClient::new(api, c, events.emitter()).unwrap()
 }
 
 /// Sends one retrieve of a customer in a scope. Each request gets the reply of `reply`.
@@ -113,7 +113,7 @@ async fn a_429_reason_that_the_client_does_not_know_sends_one_event_for_each_val
         )
     });
     let events = Events::default();
-    let client = StripeClient::new(api.clone(), config(), events.sink()).unwrap();
+    let client = StripeClient::new(api.clone(), config(), events.emitter()).unwrap();
     for id in ["cus_1", "cus_2", "cus_3"] {
         let r = client.scope(fetch()).retrieve(Resource::Customer, id).await;
         assert!(matches!(r, Err(ClientError::Api { .. })), "{r:?}");
@@ -121,6 +121,7 @@ async fn a_429_reason_that_the_client_does_not_know_sends_one_event_for_each_val
     assert_eq!(api.sent().len(), 9);
     let unknown: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::UnknownRateLimitReason { .. }))
         .collect();
@@ -160,7 +161,7 @@ async fn the_client_sends_unknown_rate_limit_reason_for_at_most_1000_values() {
     let events = Events::default();
     let mut c = config();
     c.retry.entity_fetch.max_attempts = 1;
-    let client = StripeClient::new(api.clone(), c, events.sink()).unwrap();
+    let client = StripeClient::new(api.clone(), c, events.emitter()).unwrap();
     for i in 0..1001 {
         let r = client
             .scope(fetch())
@@ -170,6 +171,7 @@ async fn the_client_sends_unknown_rate_limit_reason_for_at_most_1000_values() {
     }
     let unknown = events
         .own()
+        .await
         .iter()
         .filter(|e| matches!(e, ClientEvent::UnknownRateLimitReason { .. }))
         .count();
@@ -196,6 +198,7 @@ async fn a_429_with_a_known_reason_or_no_reason_sends_no_unknown_reason_event() 
         assert!(
             !events
                 .own()
+                .await
                 .iter()
                 .any(|e| matches!(e, ClientEvent::UnknownRateLimitReason { .. })),
             "{headers:?}"
@@ -323,6 +326,7 @@ async fn a_5xx_is_a_fault_and_is_retried() {
     assert!(
         !events
             .all()
+            .await
             .iter()
             .any(|e| matches!(e, ClientEvent::Limiter(LimiterEvent::BreakerOpened { .. })))
     );
@@ -340,7 +344,7 @@ async fn faults_open_the_breaker_and_rate_limits_do_not() {
             .retrieve(Resource::Customer, "cus_1")
             .await;
     }
-    assert!(events.all().iter().any(|e| matches!(
+    assert!(events.all().await.iter().any(|e| matches!(
         e,
         ClientEvent::Limiter(LimiterEvent::BreakerOpened { node, .. }) if node.as_str() == "platform"
     )));
@@ -358,6 +362,7 @@ async fn faults_open_the_breaker_and_rate_limits_do_not() {
     assert!(
         !events
             .all()
+            .await
             .iter()
             .any(|e| matches!(e, ClientEvent::Limiter(LimiterEvent::BreakerOpened { .. })))
     );
@@ -402,6 +407,7 @@ async fn a_permanent_transport_error_is_not_retried() {
     assert!(
         !events
             .all()
+            .await
             .iter()
             .any(|e| matches!(e, ClientEvent::Limiter(LimiterEvent::BreakerOpened { .. })))
     );
@@ -462,7 +468,7 @@ async fn a_404_resource_missing_on_a_retrieve_is_not_found_and_a_success() {
         .await;
     assert!(matches!(r, Ok(Fetched::NotFound)), "{r:?}");
     // The 404 was the probe of the half-open breaker. As a success, it closes the breaker.
-    assert!(events.all().iter().any(|e| matches!(
+    assert!(events.all().await.iter().any(|e| matches!(
         e,
         ClientEvent::Limiter(LimiterEvent::BreakerClosed { node }) if node.as_str() == "platform"
     )));
@@ -528,7 +534,7 @@ async fn account_invalid_on_a_connected_scope_backs_off_the_account() {
             other => panic!("{other:?}"),
         }
         assert_eq!(api.sent().len(), 1);
-        assert!(events.own().contains(&ClientEvent::AccountInvalid {
+        assert!(events.own().await.contains(&ClientEvent::AccountInvalid {
             account: AccountId::new("acct_9").unwrap()
         }));
         let snap = client.snapshot();
@@ -536,6 +542,7 @@ async fn account_invalid_on_a_connected_scope_backs_off_the_account() {
         assert!(
             !events
                 .own()
+                .await
                 .iter()
                 .any(|e| matches!(e, ClientEvent::Unauthorized { .. }))
         );
@@ -559,7 +566,7 @@ async fn a_401_on_the_platform_is_unauthorized_and_the_other_scopes_go_on() {
         .await;
     assert!(matches!(r, Err(ClientError::Unauthorized(_))), "{r:?}");
     assert_eq!(
-        events.own(),
+        events.own().await,
         vec![ClientEvent::Unauthorized { scope: fetch() }]
     );
     // The client does not stop the other scopes.
@@ -588,7 +595,7 @@ async fn a_403_and_other_4xx_are_not_retried_and_change_nothing() {
             "{status}: {r:?}"
         );
         assert_eq!(api.sent().len(), 1);
-        assert!(events.own().is_empty(), "{:?}", events.own());
+        assert!(events.own().await.is_empty(), "{:?}", events.own().await);
         let snap = client.snapshot();
         let leaf = snap.node("platform/bulk/backfill/customer").unwrap();
         assert!(leaf.backoff_until.is_none());
@@ -639,6 +646,7 @@ async fn the_delays_follow_full_jitter_with_the_seed_and_each_retry_sends_an_eve
     }
     let retries: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter_map(|e| match e {
             ClientEvent::Retry {
@@ -682,6 +690,7 @@ async fn a_request_stops_after_max_attempts_with_the_last_error_and_gives_up() {
     assert_eq!(api.sent().len(), 3);
     let gave_up: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::GaveUp { .. }))
         .collect();
@@ -706,7 +715,7 @@ async fn a_request_stops_after_max_attempts_with_the_last_error_and_gives_up() {
 #[tokio::test(start_paused = true)]
 async fn a_failure_with_no_retry_sends_no_give_up() {
     let (_, _, _, events) = retrieve_with(fetch(), || error(400, None, None)).await;
-    assert!(events.own().is_empty());
+    assert!(events.own().await.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -719,7 +728,7 @@ async fn a_retry_with_no_budget_gives_retry_budget_exhausted() {
         min_per_second: 0.0,
         max: 1.0,
     });
-    let client = StripeClient::new(api.clone(), c, events.sink()).unwrap();
+    let client = StripeClient::new(api.clone(), c, events.emitter()).unwrap();
     let r = client
         .scope(fetch())
         .retrieve(Resource::Customer, "cus_1")
@@ -737,6 +746,7 @@ async fn a_retry_with_no_budget_gives_retry_budget_exhausted() {
     assert_eq!(api.sent().len(), 2);
     let gave_up: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::GaveUp { .. }))
         .collect();
@@ -765,7 +775,7 @@ async fn a_budget_that_another_request_used_refuses_the_first_retry() {
         min_per_second: 0.0,
         max: 1.0,
     });
-    let client = StripeClient::new(api.clone(), c, events.sink()).unwrap();
+    let client = StripeClient::new(api.clone(), c, events.emitter()).unwrap();
     let first = client
         .scope(fetch())
         .retrieve(Resource::Customer, "cus_1")
@@ -790,6 +800,7 @@ async fn a_budget_that_another_request_used_refuses_the_first_retry() {
     assert!(b.path.starts_with("/v1/customers/cus_2?"), "{b:?}");
     let retries: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::Retry { .. }))
         .collect();
@@ -805,6 +816,7 @@ async fn a_budget_that_another_request_used_refuses_the_first_retry() {
     );
     let gave_up: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::GaveUp { .. }))
         .collect();
@@ -821,7 +833,7 @@ async fn the_retry_settings_are_by_kind_of_work() {
     let mut c = config();
     c.retry.sweep.max_attempts = 1;
     c.retry.backfill.max_attempts = 2;
-    let client = StripeClient::new(api.clone(), c, events.sink()).unwrap();
+    let client = StripeClient::new(api.clone(), c, events.emitter()).unwrap();
     let account = connected("acct_3");
     let cases = [
         (Scope::new(Work::Sweep(Resource::Customer)), 1),
@@ -862,6 +874,7 @@ where
     assert!(api.sent().len() >= 6);
     events
         .all()
+        .await
         .iter()
         .any(|e| matches!(e, ClientEvent::Limiter(LimiterEvent::BreakerOpened { .. })))
 }
@@ -988,6 +1001,7 @@ async fn a_limiter_error_during_a_retry_gives_up_with_the_limiter_error() {
     );
     let gave_up: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::GaveUp { .. }))
         .collect();
@@ -1072,6 +1086,7 @@ async fn the_wait_for_an_open_breaker_is_not_an_attempt() {
     assert!(
         events
             .all()
+            .await
             .iter()
             .any(|e| matches!(e, ClientEvent::Limiter(LimiterEvent::BreakerOpened { .. })))
     );

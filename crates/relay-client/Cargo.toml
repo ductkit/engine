@@ -13,7 +13,6 @@ direct-access = ["dep:ductkit-agent"]
 [dependencies]
 async-trait.workspace = true
 ductkit-agent = { workspace = true, optional = true }
-ductkit-engine.workspace = true
 ductkit-relay.workspace = true
 ductkit-relay-proto.workspace = true
 getrandom.workspace = true
@@ -23,7 +22,10 @@ tracing.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 ductkit-agent.workspace = true
+ductkit-engine.workspace = true
+ductkit-observer = { workspace = true, features = ["testing"] }
 ductkit-relay-client = { workspace = true, features = ["direct-access"] }
+ductkit-relay-pool.workspace = true
 ductkit-relay-transport.workspace = true
 futures.workspace = true
 rcgen.workspace = true

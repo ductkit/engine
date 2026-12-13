@@ -52,8 +52,8 @@ fn rate_exceeded() -> Outcome {
     Outcome::neutral().with(Effect::RateExceeded("account".into()))
 }
 
-fn take(events: &Events) -> Vec<LimiterEvent> {
-    std::mem::take(&mut *events.lock().unwrap())
+async fn take(events: &Events) -> Vec<LimiterEvent> {
+    events.take().await
 }
 
 fn rate_of(l: &Limiter) -> f64 {
@@ -83,7 +83,7 @@ async fn a_burst_of_rate_errors_decreases_the_rate_once() {
     }
     assert_eq!(rate_of(&l), 5.0);
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [LimiterEvent::RateChanged {
             limit: "account".into(),
             rate: 5.0
@@ -95,7 +95,7 @@ async fn a_burst_of_rate_errors_decreases_the_rate_once() {
         .unwrap()
         .finish(rate_exceeded());
     assert_eq!(rate_of(&l), 2.5);
-    assert_eq!(take(&events).len(), 1);
+    assert_eq!(take(&events).await.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -119,7 +119,7 @@ async fn the_rate_increases_each_interval_up_to_the_ceiling() {
         .finish(rate_exceeded());
     let t0 = Instant::now();
     assert_eq!(rate_of(&l), 5.0);
-    take(&events);
+    take(&events).await;
     let log = Log::default();
     let h = callers(&l, "a", 2, &log);
     for (at_ms, rate) in [
@@ -132,7 +132,7 @@ async fn the_rate_increases_each_interval_up_to_the_ceiling() {
         sleep_until(t0 + ms(at_ms)).await;
         assert_eq!(rate_of(&l), rate, "at {at_ms} ms");
     }
-    let changes: Vec<_> = take(&events);
+    let changes: Vec<_> = take(&events).await;
     assert_eq!(
         changes,
         [LimiterEvent::RateChanged {
@@ -177,7 +177,7 @@ async fn a_concurrency_error_decreases_the_limit_once_and_it_increases_again() {
     }
     assert_eq!(l.snapshot().limit("account").unwrap().concurrency, Some(2));
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [LimiterEvent::ConcurrencyChanged {
             limit: "account".into(),
             max: 2
@@ -201,7 +201,7 @@ async fn a_concurrency_error_decreases_the_limit_once_and_it_increases_again() {
     sleep(secs(10)).await;
     assert_eq!(l.snapshot().limit("account").unwrap().concurrency, Some(4));
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [LimiterEvent::ConcurrencyChanged {
             limit: "account".into(),
             max: 4
@@ -297,7 +297,7 @@ async fn open(l: &Limiter, events: &Events) -> Instant {
     let p2 = l.acquire(Request::new("a")).await.unwrap();
     p1.finish(Outcome::fault());
     p2.finish(Outcome::fault());
-    let evs = take(events);
+    let evs = take(events).await;
     let until = evs
         .iter()
         .find_map(|e| match e {
@@ -339,7 +339,7 @@ async fn a_breaker_opens_sends_one_probe_and_closes() {
     sleep_until(until).await;
     let probe = timeout(ms(1), rx.recv()).await.unwrap().unwrap();
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [LimiterEvent::BreakerHalfOpen { node: "a".into() }]
     );
     assert_eq!(
@@ -354,7 +354,7 @@ async fn a_breaker_opens_sends_one_probe_and_closes() {
     );
     probe.finish(Outcome::success());
     assert_eq!(breaker_of(&l, "a"), BreakerSnapshot::Closed);
-    let evs = take(&events);
+    let evs = take(&events).await;
     assert!(
         evs.contains(&LimiterEvent::BreakerClosed { node: "a".into() }),
         "{evs:?}"
@@ -382,7 +382,7 @@ async fn a_failed_probe_opens_the_breaker_again_with_a_longer_delay() {
         let probe = timeout(ms(1), rx.recv()).await.unwrap().unwrap();
         let now = Instant::now();
         probe.finish(Outcome::fault());
-        until = match take(&events).as_slice() {
+        until = match take(&events).await.as_slice() {
             [
                 LimiterEvent::BreakerHalfOpen { .. },
                 LimiterEvent::BreakerOpened { until, .. },
@@ -488,7 +488,7 @@ async fn late_outcomes_do_not_change_the_breaker() {
         BreakerSnapshot::Open { until },
         "a late fault does not extend it"
     );
-    assert!(take(&events).is_empty());
+    assert!(take(&events).await.is_empty());
     sleep_until(until).await;
     early2.finish(Outcome::success());
     assert_eq!(
@@ -499,7 +499,7 @@ async fn late_outcomes_do_not_change_the_breaker() {
         "a late success does not close it"
     );
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [LimiterEvent::BreakerHalfOpen { node: "a".into() }]
     );
 }
@@ -538,8 +538,9 @@ fn sweep_config(base_ms: u64, cap_ms: u64) -> LimiterConfig {
     config(rate(100.0, 10.0), vec![sweep])
 }
 
-fn backoff_until(events: &Events) -> Vec<Instant> {
+async fn backoff_until(events: &Events) -> Vec<Instant> {
     take(events)
+        .await
         .into_iter()
         .filter_map(|e| match e {
             LimiterEvent::NodeBackedOff { until, .. } => Some(until),
@@ -558,7 +559,7 @@ async fn a_backoff_parks_one_node_and_its_siblings_continue() {
     for p in permits {
         p.finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
     }
-    let until = backoff_until(&events);
+    let until = backoff_until(&events).await;
     assert_eq!(until.len(), 1, "a burst counts once");
     let until = until[0];
     assert!(until - Instant::now() <= ms(10_000));
@@ -593,7 +594,7 @@ async fn the_backoff_grows_and_a_success_resets_it() {
         let p = l.acquire(Request::new("sweep/x")).await.unwrap();
         let now = Instant::now();
         p.finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
-        let delay = backoff_until(&events)[0] - now;
+        let delay = backoff_until(&events).await[0] - now;
         assert!(delay <= ms(1_000 << k));
         longest = longest.max(delay);
     }
@@ -607,7 +608,7 @@ async fn the_backoff_grows_and_a_success_resets_it() {
         let p = l.acquire(Request::new("sweep/x")).await.unwrap();
         let now = Instant::now();
         p.finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
-        let delay = backoff_until(&events)[0] - now;
+        let delay = backoff_until(&events).await[0] - now;
         assert!(delay <= ms(1_000), "reset: {delay:?}");
     }
 }
@@ -619,7 +620,7 @@ async fn a_success_granted_before_the_backoff_does_not_reset_it() {
         let early = l.acquire(Request::new("sweep/x")).await.unwrap();
         let p = l.acquire(Request::new("sweep/x")).await.unwrap();
         p.finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
-        backoff_until(&events);
+        backoff_until(&events).await;
         // Granted before the backoff started: no reset.
         early.finish(Outcome::success());
     }
@@ -628,7 +629,7 @@ async fn a_success_granted_before_the_backoff_does_not_reset_it() {
     p.finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
     // k = 6 here, so the bound is 64 s. With this seed the delay is above 1 s, which a reset
     // would not allow.
-    let delay = backoff_until(&events)[0] - now;
+    let delay = backoff_until(&events).await[0] - now;
     assert!(delay > ms(1_000), "{delay:?}");
 }
 
@@ -642,7 +643,7 @@ async fn a_leaf_under_a_backoff_saves_no_credit() {
         .await
         .unwrap()
         .finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
-    let until = backoff_until(&events)[0];
+    let until = backoff_until(&events).await[0];
     assert!(
         until - Instant::now() > secs(5),
         "the hold is long enough for the test"
@@ -667,7 +668,7 @@ async fn an_idle_node_is_not_removed_while_its_backoff_is_active() {
         .await
         .unwrap()
         .finish(Outcome::neutral().with(Effect::Backoff("sweep/x".into())));
-    let until = backoff_until(&events)[0];
+    let until = backoff_until(&events).await[0];
     assert!(until - Instant::now() > secs(5));
     sleep(secs(3)).await;
     assert_eq!(
@@ -703,7 +704,7 @@ async fn a_dynamic_parent_is_not_removed_while_a_child_has_a_backoff() {
         .await
         .unwrap()
         .finish(Outcome::neutral().with(Effect::Backoff("sweep/subs/range-3".into())));
-    let until = backoff_until(&events)[0];
+    let until = backoff_until(&events).await[0];
     assert!(until - Instant::now() > secs(5));
     sleep(secs(3)).await;
     assert!(l.snapshot().node("sweep/subs/range-3").is_some());
@@ -720,7 +721,7 @@ async fn a_backoff_that_cannot_apply_is_ignored_with_an_event() {
             .with(Effect::Backoff("nope/x".into())),
     );
     assert_eq!(
-        take(&events),
+        take(&events).await,
         [
             LimiterEvent::BackoffIgnored {
                 node: "a".into(),

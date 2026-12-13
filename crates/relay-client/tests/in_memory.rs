@@ -13,10 +13,10 @@ use std::time::Duration;
 use common::pg::*;
 use common::*;
 use ductkit_agent::{PostgresConfig, Rules, SslMode};
-use ductkit_engine::{
-    ConnectError, Event, Observer, PoolConfig, Relay, RelayExt, RelaySession, async_trait,
-};
+use ductkit_observer::{Emitter, Ignore};
 use ductkit_relay_client::LocalRelay;
+use ductkit_relay_pool::{ConnectError, PoolConfig, Relay, RelayExt, RelaySession};
+use ductkit_relay_proto::AgentId;
 use ductkit_relay_proto::Token;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -60,10 +60,7 @@ async fn connect_error(relay: &LocalRelay, database: &str) -> String {
 }
 
 /// Waits until the list holds one agent, and that agent is not `old`. Returns it.
-async fn wait_for_new_agent(
-    relay: &LocalRelay,
-    old: &ductkit_engine::AgentId,
-) -> ductkit_engine::AgentId {
+async fn wait_for_new_agent(relay: &LocalRelay, old: &AgentId) -> AgentId {
     let mut agents = relay.agents().await;
     timeout(
         WAIT,
@@ -73,14 +70,6 @@ async fn wait_for_new_agent(
     .expect("a new agent registers")
     .expect("the relay keeps the list")[0]
         .clone()
-}
-
-/// An observer that ignores each event.
-struct Ignore;
-
-#[async_trait]
-impl Observer for Ignore {
-    async fn observe(&self, _event: Event) {}
 }
 
 /// Waits until Postgres has no connection with this application name.
@@ -221,9 +210,10 @@ async fn a_pool_follows_a_change_of_the_credentials(pg: Pg) {
     let mut engine = tokio_postgres::Config::new();
     engine.dbname("postgres");
     let engine = watch::Sender::new(engine);
-    let pool = relay
-        .clone()
-        .make_pool(PoolConfig::new(engine.subscribe(), Arc::new(Ignore)));
+    let pool = relay.clone().make_pool(PoolConfig::new(
+        engine.subscribe(),
+        Emitter::new(Arc::new(Ignore)).0,
+    ));
     let session = pool.get().await.expect("a session before the change");
     let row = session
         .query_one("SELECT current_user::text", &[])

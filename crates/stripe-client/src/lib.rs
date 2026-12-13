@@ -26,7 +26,7 @@ pub use api::{
 };
 pub use client::{ScopedClient, StripeClient};
 pub use config::{ClientConfig, ConfigError, RetryConfig, RetryConfigs};
-pub use event::{ClientEvent, ClientEventSink};
+pub use event::ClientEvent;
 pub use resource::{Filter, ListField, ListMode, Resource, ResourceSpec, route_path};
 pub use scope::{Account, AccountId, InvalidAccountId, Scope, Work};
 pub use types::{ClientError, CreatedRange, Cursor, Fetched, ListParams, Object, Page};

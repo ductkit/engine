@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use common::pg::*;
 use common::*;
-use ductkit_engine::{AgentId, ConnectError, Relay, RelayExt, RelaySession};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::{LocalRelay, RelayClient};
+use ductkit_relay_pool::{ConnectError, Relay, RelayExt, RelaySession};
+use ductkit_relay_proto::AgentId;
 use ductkit_relay_proto::Token;
 use ductkit_relay_proto::memory::MemoryTransport;
 use tokio::time::timeout;

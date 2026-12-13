@@ -7,8 +7,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{AgentLog, Behaviour, FakeRelay, Recorder, key};
-use ductkit_engine::{AgentId, Event, PoolConfig, PooledSession, RelayExt, RelayPool, watch};
+use common::{AgentLog, Behaviour, FakeRelay, Recorder, emitter, key};
+use ductkit_relay_pool::{PoolConfig, PoolStatus, PooledSession, RelayEvent, RelayExt, RelayPool};
+use ductkit_relay_proto::AgentId;
+use tokio::sync::watch;
 
 /// The key data that a fake agent with `serve(process_id)` reports.
 fn serve(process_id: i32) -> Behaviour {
@@ -47,7 +49,7 @@ struct Fixture {
 fn fixture(relay: &Arc<FakeRelay>, max_size: usize) -> Fixture {
     let config = watch::Sender::new(pg_config());
     let recorder = Recorder::default();
-    let mut pool_config = PoolConfig::new(config.subscribe(), Arc::new(recorder.clone()));
+    let mut pool_config = PoolConfig::new(config.subscribe(), emitter(&recorder));
     pool_config.max_size = max_size;
     let pool = relay.clone().make_pool(pool_config);
     Fixture {
@@ -62,7 +64,7 @@ async fn get(pool: &RelayPool) -> PooledSession {
 }
 
 /// Waits until the status of the pool matches `predicate`.
-async fn wait_status(pool: &RelayPool, predicate: impl Fn(&ductkit_engine::PoolStatus) -> bool) {
+async fn wait_status(pool: &RelayPool, predicate: impl Fn(&PoolStatus) -> bool) {
     within(async {
         while !predicate(&pool.status()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -71,8 +73,8 @@ async fn wait_status(pool: &RelayPool, predicate: impl Fn(&ductkit_engine::PoolS
     .await
 }
 
-fn closed(event: &Event) -> bool {
-    matches!(event, Event::RelaySessionClosed { .. })
+fn closed(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::SessionClosed { .. })
 }
 
 /// Sends a cancel for `session` and waits until the agent of the session records it.

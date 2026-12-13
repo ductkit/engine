@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::*;
 use ductkit_ratelimit::{
     AcquireError, AdaptConfig, BreakerConfig, BreakerSnapshot, Effect, LimitConfig, Limiter,
@@ -33,8 +31,8 @@ fn with_events(c: LimiterConfig) -> (Limiter, Events) {
     (Limiter::new(c, sink).unwrap(), events)
 }
 
-fn take(events: &Events) -> Vec<LimiterEvent> {
-    std::mem::take(&mut *events.lock().unwrap())
+async fn take(events: &Events) -> Vec<LimiterEvent> {
+    events.take().await
 }
 
 fn rate_of(l: &Limiter, key: &str) -> f64 {
@@ -57,9 +55,9 @@ async fn a_configuration_that_is_not_valid_changes_nothing() {
     let err = l.reconfigure(bad).unwrap_err();
     assert_eq!(err.problems[0].path, "root/a.weight");
     assert_eq!(rate_of(&l, "account"), 10.0);
-    assert!(take(&events).is_empty());
+    assert!(take(&events).await.is_empty());
     l.reconfigure(c).unwrap();
-    assert_eq!(take(&events), [LimiterEvent::ConfigApplied]);
+    assert_eq!(take(&events).await, [LimiterEvent::ConfigApplied]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -616,7 +614,7 @@ async fn follow_applies_each_change_of_the_channel() {
     tx.send(host(20.0)).unwrap();
     settle().await;
     assert_eq!(rate_of(&l, "account"), 20.0);
-    assert_eq!(take(&events), [LimiterEvent::ConfigApplied]);
+    assert_eq!(take(&events).await, [LimiterEvent::ConfigApplied]);
 
     // A change of the larger value only: the limiter's configuration is the same.
     tx.send(HostConfig {
@@ -625,7 +623,7 @@ async fn follow_applies_each_change_of_the_channel() {
     })
     .unwrap();
     settle().await;
-    assert!(take(&events).is_empty());
+    assert!(take(&events).await.is_empty());
 
     // A configuration that is not valid: the old one stays.
     let mut bad = host(30.0);
@@ -634,7 +632,7 @@ async fn follow_applies_each_change_of_the_channel() {
     settle().await;
     assert_eq!(rate_of(&l, "account"), 20.0);
     assert!(matches!(
-        take(&events).as_slice(),
+        take(&events).await.as_slice(),
         [LimiterEvent::ConfigRejected { .. }]
     ));
 }
@@ -666,8 +664,8 @@ async fn follow_fails_if_the_first_configuration_is_not_valid() {
 #[tokio::test(start_paused = true)]
 async fn follow_stops_when_the_last_limiter_is_dropped() {
     let (tx, rx) = watch::channel(host(10.0));
-    let (sink, events) = recorder();
-    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), sink).unwrap();
+    let (emitter, drain) = drained();
+    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), emitter).unwrap();
     let l2 = l.clone();
     drop(l);
     settle().await;
@@ -675,18 +673,17 @@ async fn follow_stops_when_the_last_limiter_is_dropped() {
     drop(l2);
     settle().await;
     assert_eq!(tx.receiver_count(), 0, "the task stopped");
-    assert_eq!(
-        Arc::strong_count(&events),
-        1,
-        "the driver stopped and dropped the sink"
+    assert!(
+        drains(drain).await,
+        "the driver stopped and dropped the emitter"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_limiter_works_after_the_channel_closes() {
     let (tx, rx) = watch::channel(host(10.0));
-    let (sink, events) = recorder();
-    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), sink).unwrap();
+    let (emitter, drain) = drained();
+    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), emitter).unwrap();
     drop(tx);
     settle().await;
     l.acquire(Request::new("a"))
@@ -695,21 +692,20 @@ async fn the_limiter_works_after_the_channel_closes() {
         .finish(Outcome::success());
     drop(l);
     settle().await;
-    assert_eq!(
-        Arc::strong_count(&events),
-        1,
+    assert!(
+        drains(drain).await,
         "the follow task and the driver stopped"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_driver_stops_when_the_last_limiter_is_dropped() {
-    let (sink, events) = recorder();
-    let l = Limiter::new(config(rate(1.0, 1.0), vec![node("a", 1)]), sink).unwrap();
+    let (emitter, drain) = drained();
+    let l = Limiter::new(config(rate(1.0, 1.0), vec![node("a", 1)]), emitter).unwrap();
     let p = l.acquire(Request::new("a")).await.unwrap();
     drop(l);
     settle().await;
     // The permit keeps the shared state, and its finish still works.
     p.finish(Outcome::success());
-    assert_eq!(Arc::strong_count(&events), 1);
+    assert!(drains(drain).await);
 }

@@ -1,7 +1,5 @@
 //! The events of the limiter (design section 12.1).
 
-use std::sync::Arc;
-
 use tokio::time::Instant;
 
 use crate::config::ConfigError;
@@ -56,6 +54,3 @@ pub enum BackoffIgnoredReason {
     /// No node has the path of the effect.
     NoSuchNode,
 }
-
-/// Receives the events. The limiter calls it outside its lock. It must not block.
-pub type EventSink = Arc<dyn Fn(LimiterEvent) + Send + Sync>;

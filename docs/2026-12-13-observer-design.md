@@ -7,7 +7,8 @@ The engine, the relay pool, the Stripe client and the rate limiter all send even
 Every decision here is marked as one of:
 
 - **[D]** decided by Violet in the design conversation;
-- **[C]** a call made while writing. Violet approved all of them with this document on 2026-12-13.
+- **[C]** a call made while writing. Violet approved all of them with this document on 2026-12-13;
+- **[I]** a change or an addition made during the implementation (section 12). Violet approved all of them on 2026-12-13.
 
 On 2026-12-13, Violet examined each **[C]** row of section 11 and decided it. These rows, and the marks in the text that they cover, are now **[D]**. The **[C]** marks that stay are of two kinds. Some are lists of dependencies and descriptions that follow from the code (sections 3.1, 3.2, 4.5 and 10). Section 11 has no **[C]** row.
 
@@ -630,3 +631,20 @@ All the tests of the moved code keep their checks. They change only where the ty
 | The implementation updates the relay, Stripe client and rate limiter designs and `CLAUDE.md`. | [D] |
 | `ductkit-relay-pool` also re-exports `Relay` and `RelayError`. | [D] |
 | A check with `cargo tree` that the relay client has no `tokio-postgres` and no `deadpool`, as a step of the review of the implementation, not as a test. | [D] |
+
+## 12. Changes made during the implementation
+
+These items are not in the approved design. They came up during the implementation or its reviews. Violet approved all of them on 2026-12-13. Each one is marked **[I]**.
+
+| Change | Section |
+|---|---|
+| `StripeClient::close_and_wait` closes the limiter at the call, for a client from `new` and for a client from `follow`. It cancels the task of `follow` at the call too. The future waits until the task of `follow` and the limiter have stopped. The design said that the client closes the limiter after the task of `follow` has stopped. With that order, a dropped future left the limiter open. The task of `follow` and `close_and_wait` share a lock, so the task never applies a change after the close starts. | 6.2 |
+| `PooledSession` holds a token of the pool's `TaskTracker` until its `Drop` has started the return of the session. So `close_and_wait` also waits for a consumer whose session already ended and already sent `SessionClosed`. | 6.3 |
+| `RelayPool::close_and_wait`, `Limiter::close_and_wait` and `StripeClient::close_and_wait` close at the call. If the caller drops the future, the part is still closed. Only the wait is lost. `RelayPool::close` does not close the tracker. | 6.1 to 6.3 |
+| After a close, `Limiter::acquire` returns `AcquireError::Closed` before it checks the request. So a request for an unknown node also gets `Closed`. | 6.1 |
+| The retry delay of the client starts when the observer returns from `Retry`. So the time of the observer adds to the delay. | 6.2 |
+| `ductkit-observer` re-exports `async_trait`, so that a user of the limiter alone can implement `Observer`. | 4.1 |
+| The feature `testing` enables the feature `time` of `tokio`, because `Recorder::wait_for` uses it. The normal features of `tokio` stay `sync`, `rt` and `macros`. | 3.1, 4.7 |
+| `Recorder` is `Clone`, and its clones share the events. It also has `new` and `Default`. | 4.7 |
+| If the token is already cancelled when `Engine::start` starts, the engine still sends `Started` and then `Stopped`. | 6.4 |
+| The engine module that holds `Event` and `StopReason` is `event.rs` (it was `observer.rs`). | 5.1 |

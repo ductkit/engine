@@ -494,10 +494,13 @@ default_deadline_ms = 3600000
 
 ### 10.1 The API **[D]** for the two ways, **[C]** for the signatures
 
+`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<LimiterEvent>`, and the limiter has `close_and_wait` and `AcquireError::Closed`.
+
 ```rust
 impl Limiter {
-    /// Makes a limiter. It spawns its driver task on the current Tokio runtime.
-    pub fn new(config: LimiterConfig, events: EventSink) -> Result<Limiter, ConfigError>;
+    /// Makes a limiter. It spawns its driver task on the current Tokio runtime. It sends
+    /// its events to `events` with `Emitter::send`, outside its lock.
+    pub fn new(config: LimiterConfig, events: Emitter<LimiterEvent>) -> Result<Limiter, ConfigError>;
 
     /// Applies a new configuration (section 10.2).
     pub fn reconfigure(&self, config: LimiterConfig) -> Result<(), ConfigError>;
@@ -511,7 +514,7 @@ impl Limiter {
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
         select: impl Fn(&T) -> LimiterConfig + Send + 'static,
-        events: EventSink,
+        events: Emitter<LimiterEvent>,
     ) -> Result<Limiter, ConfigError>;
 
     /// Waits for a grant (sections 4 and 6).
@@ -526,10 +529,19 @@ impl Limiter {
 
     /// The current state, for a status page (section 12.1).
     pub fn snapshot(&self) -> Snapshot;
+
+    /// Stops the driver task and the task of `follow`, and waits until both have stopped.
+    /// Each waiting `acquire` and each later `acquire` returns `AcquireError::Closed`.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<>;
 }
 ```
 
-`follow` returns an error only if the first configuration is not valid. Its task stops when the channel closes or when the last clone of the `Limiter` is dropped. A `Limiter` is cheap to clone.
+`follow` returns an error only if the first configuration is not valid. Its task stops when the channel closes, when the last clone of the `Limiter` is dropped, or when `close_and_wait` closes the limiter. A `Limiter` is cheap to clone.
+
+The limiter spawns its tasks on a `tokio_util::task::TaskTracker`, and stops them with a `CancellationToken`. `close_and_wait` closes the limiter when the caller calls it, not when the caller first polls the future. Each call waits until the tasks have stopped, also a second call or a call from another clone. After `close_and_wait`, the limiter's own tasks send no event. But a `Permit` sends events in `finish` and in its `Drop`, and `reconfigure`, `set_deadline` and `remove` can send events too. So the caller obeys these rules:
+
+- Finish or drop each permit before the close.
+- Do not call `reconfigure`, `set_deadline` or `remove` after the close.
 
 ### 10.2 What a new configuration changes **[C]**
 
@@ -555,6 +567,8 @@ A reconfiguration is atomic: the driver applies it between two grants.
 
 ## 11. The engine's use (an example)
 
+`docs/2026-12-13-observer-design.md` changed this section. Before that design, this section said that the engine forwards the limiter's events to its `Observer`.
+
 The engine's Stripe query client builds the requests and classifies the responses. This is not part of the library. It is a first mapping, to show that the outcomes are sufficient.
 
 | Stripe signal | `Health` | Effects | Retry |
@@ -570,13 +584,13 @@ The engine's Stripe query client builds the requests and classifies the response
 | 404 on a fetch | `Neutral` | none | no |
 | 401 | `Neutral` | none | no; the engine stops all Stripe work and tells the host |
 
-The engine's configuration gets a field for the limiter, and the engine calls `Limiter::follow` with the `watch` of its `Config`. The engine forwards the limiter's events to its `Observer` as engine `Event`s.
+The engine's configuration gets a field for the limiter. The engine does not make the limiter itself. The Stripe client makes it with `Limiter::new`. The client applies each change of the `watch` of the engine's `Config` with `Limiter::reconfigure`. The engine gives the client `events.map(Event::StripeClient)`. The client gives the limiter `events.map(ClientEvent::Limiter)`. So a limiter event gets to the host's `Observer` as `Event::StripeClient(ClientEvent::Limiter(..))`. It has one order with the other events of the engine.
 
 ## 12. Crate and tests
 
 ### 12.1 The crate
 
-`crates/ratelimit` (package `ductkit-ratelimit`) is new. **[D]** It depends on `tokio` (`sync`, `time`, `rt`), `rand`, `serde` and `thiserror`. It does not depend on `ductkit-engine` or on any Stripe crate. `ductkit-engine` does not depend on it yet. It will depend on it when the engine uses the limiter (section 11). **[D]**
+`crates/ratelimit` (package `ductkit-ratelimit`) is new. **[D]** It depends on `ductkit-observer` (for the `Emitter` of its events), `tokio` (`sync`, `time`, `rt`), `tokio-util` (for the `TaskTracker` and the `CancellationToken` of `close_and_wait`), `rand`, `serde` and `thiserror`. Its tests use `ductkit-observer` with its feature `testing`. `ductkit-observer` knows nothing about Stripe, so the limiter stays a generic library. It does not depend on `ductkit-engine` or on any Stripe crate. `ductkit-engine` does not depend on it yet. It will depend on it when the engine uses the limiter (section 11). **[D]** (This is the original decision. `docs/2026-12-13-observer-design.md` changed this section: the crate depends on `ductkit-observer`, and the engine depends on the limiter only through the Stripe client. The engine gets `LimiterEvent` through `ductkit-stripe-client`.)
 
 | Module | Contents |
 |---|---|
@@ -586,11 +600,11 @@ The engine's configuration gets a field for the limiter, and the engine calls `L
 | `limit` | The token bucket, the concurrency limit and AIMD (section 5). |
 | `recovery` | The breaker, the node backoff, the retry budget and `full_jitter` (section 7). |
 | `limiter` | `Limiter`, `Request`, `Permit`, `Outcome`, the driver task and the reconfiguration (sections 6 and 10). |
-| `event` | `LimiterEvent` and `EventSink`. |
+| `event` | `LimiterEvent`. |
 
 **State and driver.** The state is behind one `std::sync::Mutex`. `acquire` adds a waiter with a `oneshot` sender and wakes the driver. The driver task takes the lock, grants each ready request, calculates the next wake time, and sleeps with `tokio::time::sleep_until` or until a `Notify`. The lock is never held across an `.await`. **[C]**
 
-**Events.** `EventSink` is `Arc<dyn Fn(LimiterEvent) + Send + Sync>`. The limiter calls it outside the lock. It must not block. The engine's sink puts each event into a channel, and a task forwards them to the `Observer`. **[C]** The events:
+**Events.** The limiter sends each event to its `Emitter<LimiterEvent>` with `send`, because it makes its events in synchronous code (for example `Permit::finish` and the `Drop` of a permit). `send` never blocks and never drops an event. The limiter calls it outside the lock. The event goes directly into the queue of the emitter, with no channel or forward task of its own. **[C]** A user that does not want the events gives the limiter an emitter of `ductkit_observer::Ignore`. The events:
 
 - `RateChanged { limit, rate }` and `ConcurrencyChanged { limit, max }`, after each AIMD decrease, and after an increase reaches the ceiling;
 - `BreakerOpened { node, until }`, `BreakerHalfOpen { node }`, `BreakerClosed { node }`;
@@ -684,6 +698,6 @@ The engine's tests later check the mapping in section 11 against the Stripe mock
 | A configuration that is not valid changes nothing. | [C] |
 | A removed static node fails its waiting requests with `NodeRemoved`. | [D] |
 | One mutex and one driver task. | [C] |
-| Events through a non-blocking callback. | [C] |
+| Events through an `Emitter<LimiterEvent>` with `send` (it was a non-blocking callback. `docs/2026-12-13-observer-design.md` changed this row.) | [C] |
 | Tokio time for tests, and a seed for the jitter. | [C] |
 | New crate `ductkit-ratelimit` in `crates/ratelimit`, with no Stripe dependency. | [D] |

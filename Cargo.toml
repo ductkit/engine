@@ -22,6 +22,8 @@ ductkit-agent = { path = "crates/agent" }
 ductkit-sync-mapping = { path = "crates/sync-mapping" }
 ductkit-ratelimit = { path = "crates/ratelimit" }
 ductkit-stripe-client = { path = "crates/stripe-client" }
+ductkit-observer = { path = "crates/observer" }
+ductkit-relay-pool = { path = "crates/relay-pool" }
 bytes = "1.12.2"
 futures = "0.3.34"
 getrandom = "0.4.4"

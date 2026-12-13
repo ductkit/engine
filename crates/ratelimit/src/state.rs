@@ -67,6 +67,8 @@ pub(crate) struct State {
     /// The events to send after the lock is released.
     pub events: Vec<LimiterEvent>,
     pub rng: StdRng,
+    /// `Limiter::close_and_wait` closed the limiter. No request can wait after this.
+    closed: bool,
 }
 
 fn push_unique(keys: &mut Vec<String>, key: &str) {
@@ -97,6 +99,7 @@ impl State {
             events: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
             config,
+            closed: false,
         }
     }
 
@@ -156,6 +159,9 @@ impl State {
         req: Request,
         now: Instant,
     ) -> Result<(WaiterId, oneshot::Receiver<Reply>), AcquireError> {
+        if self.closed {
+            return Err(AcquireError::Closed);
+        }
         let cfgs = self
             .tree
             .configs_on_path(&req.node)
@@ -815,6 +821,16 @@ impl State {
                     let _ = w.tx.send(Err(AcquireError::NodeRemoved(node.path.clone())));
                 }
             }
+        }
+    }
+
+    /// Closes the limiter. Each waiting request gets `AcquireError::Closed`, and each later
+    /// request too.
+    pub fn close(&mut self, now: Instant) {
+        self.closed = true;
+        let ids: Vec<WaiterId> = self.waiters.keys().copied().collect();
+        for id in ids {
+            self.fail(id, AcquireError::Closed, now);
         }
     }
 

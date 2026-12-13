@@ -3,15 +3,16 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::pg::*;
 use common::*;
 use ductkit_engine::{
-    Bytes, Config, ConfigProvider, Engine, Event, Observer, PoolConfig, RelayExt, StripeApi,
-    StripeRequest, StripeResponse, StripeTransportError, async_trait, http, watch,
+    Bytes, Config, ConfigProvider, Emitter, Engine, Event, PoolConfig, RelayEvent, RelayExt,
+    StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, http, watch,
 };
+use ductkit_observer::testing::Recorder;
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
 use ductkit_relay_proto::Token;
@@ -40,36 +41,6 @@ impl StripeApi for NoStripe {
     }
 }
 
-/// Records each event. A test can wait for a number of events.
-#[derive(Clone)]
-struct Recorder(Arc<Mutex<Vec<Event>>>, Arc<watch::Sender<usize>>);
-
-impl Recorder {
-    fn new() -> Self {
-        Recorder(Arc::default(), Arc::new(watch::Sender::new(0)))
-    }
-
-    fn events(&self) -> Vec<Event> {
-        self.0.lock().unwrap().clone()
-    }
-
-    async fn wait_for(&self, count: usize) {
-        let mut receiver = self.1.subscribe();
-        timeout(Duration::from_secs(30), receiver.wait_for(|n| *n >= count))
-            .await
-            .expect("the events arrive in time")
-            .unwrap();
-    }
-}
-
-#[async_trait]
-impl Observer for Recorder {
-    async fn observe(&self, event: Event) {
-        self.0.lock().unwrap().push(event);
-        self.1.send_modify(|n| *n += 1);
-    }
-}
-
 async fn run(pg: Pg) {
     let token = Token::generate();
     let server = RelayServer::new(Tokens::with("p", &token));
@@ -81,16 +52,17 @@ async fn run(pg: Pg) {
     let agents = server.agents(&project("p")).borrow().clone();
 
     let recorder = Recorder::new();
+    let (events, _drain) = Emitter::new(Arc::new(recorder.clone()));
     let _engine = Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        Arc::new(recorder.clone()),
+        events.clone(),
         relay.clone(),
         Arc::new(NoStripe),
     );
 
     // The pool has one session, so each `get` gives the same session.
     let pg_config = watch::Sender::new(engine_config("end-to-end"));
-    let mut pool_config = PoolConfig::new(pg_config.subscribe(), Arc::new(recorder.clone()));
+    let mut pool_config = PoolConfig::new(pg_config.subscribe(), events.map(Event::Relay));
     pool_config.max_size = 1;
     let pool = relay.clone().make_pool(pool_config);
     let client = pool
@@ -116,9 +88,9 @@ async fn run(pg: Pg) {
     recorder.wait_for(1).await;
     assert_eq!(
         recorder.events(),
-        vec![Event::RelaySessionOpened {
+        vec![Event::Relay(RelayEvent::SessionOpened {
             agent: agent.clone()
-        }]
+        })]
     );
 
     // The session goes back to the pool. The pool resets it, so the temporary table and
@@ -226,17 +198,17 @@ async fn run(pg: Pg) {
     drop(client);
     recorder.wait_for(2).await;
     match &recorder.events()[1] {
-        Event::RelaySessionClosed {
+        Event::Relay(RelayEvent::SessionClosed {
             agent: closed,
             bytes_sent,
             bytes_received,
             ..
-        } => {
+        }) => {
             assert_eq!(*closed, agent);
             assert!(*bytes_sent > 0, "bytes sent: {bytes_sent}");
             assert!(*bytes_received > 0, "bytes received: {bytes_received}");
         }
-        other => panic!("expected RelaySessionClosed, got {other:?}"),
+        other => panic!("expected SessionClosed, got {other:?}"),
     }
     let client = pool.get().await.expect("the pool opens a new session");
     let count: i64 = client
@@ -248,9 +220,9 @@ async fn run(pg: Pg) {
     let second_agent = client.agent().clone();
     assert_eq!(
         recorder.events()[2],
-        Event::RelaySessionOpened {
+        Event::Relay(RelayEvent::SessionOpened {
             agent: second_agent.clone()
-        }
+        })
     );
 
     // The close of the pool and the drop of the session end the connection.
@@ -260,7 +232,7 @@ async fn run(pg: Pg) {
     let events = recorder.events();
     assert_eq!(events.len(), 4, "{events:?}");
     assert!(
-        matches!(&events[3], Event::RelaySessionClosed { agent, .. } if *agent == second_agent),
+        matches!(&events[3], Event::Relay(RelayEvent::SessionClosed { agent, .. }) if *agent == second_agent),
         "{events:?}"
     );
 

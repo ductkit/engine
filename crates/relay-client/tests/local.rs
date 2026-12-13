@@ -3,10 +3,10 @@
 mod common;
 
 use common::*;
-use ductkit_engine::{Relay, RelayError};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
 use ductkit_relay_proto::Token;
+use ductkit_relay_proto::{AgentId, Relay, RelayError};
 use tokio::time::timeout;
 
 #[tokio::test]
@@ -46,7 +46,7 @@ async fn open_to_an_unknown_agent_is_not_connected() {
     let server = RelayServer::new(Tokens::with("p", &token));
     let (_transport, _serving) = serve(&server);
     let relay = LocalRelay::new(&server, project("p"), token.channel_key());
-    let unknown = ductkit_engine::AgentId::generate();
+    let unknown = AgentId::generate();
 
     let result = timeout(WAIT, relay.open(&unknown)).await.unwrap();
     assert!(matches!(result, Err(RelayError::NotConnected(id)) if id == unknown));

@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Behaviour, FakeRelay, Recorder, key};
-use ductkit_engine::{AgentId, Event, PoolConfig, PoolStatus, Relay, RelayExt, RelayPool, watch};
+use common::{Behaviour, FakeRelay, Recorder, emitter, key};
+use ductkit_relay_pool::{PoolConfig, PoolStatus, Relay, RelayEvent, RelayExt, RelayPool};
+use ductkit_relay_proto::AgentId;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const ROUNDS: u64 = 6;
@@ -49,16 +51,16 @@ fn pg_config(database: &str) -> tokio_postgres::Config {
     config
 }
 
-fn count(recorder: &Recorder, predicate: fn(&Event) -> bool) -> usize {
+fn count(recorder: &Recorder, predicate: fn(&RelayEvent) -> bool) -> usize {
     recorder.events().iter().filter(|e| predicate(e)).count()
 }
 
-fn opened(event: &Event) -> bool {
-    matches!(event, Event::RelaySessionOpened { .. })
+fn opened(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::SessionOpened { .. })
 }
 
-fn closed(event: &Event) -> bool {
-    matches!(event, Event::RelaySessionClosed { .. })
+fn closed(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::SessionClosed { .. })
 }
 
 /// What the consumers saw. The test reads it at the end of a round.
@@ -200,7 +202,7 @@ async fn round(number: u64) {
     }
     let recorder = Recorder::default();
     let config = Arc::new(watch::Sender::new(pg_config("app")));
-    let mut pool_config = PoolConfig::new(config.subscribe(), Arc::new(recorder.clone()));
+    let mut pool_config = PoolConfig::new(config.subscribe(), emitter(&recorder));
     pool_config.max_size = MAX_SIZE;
     pool_config.warm = WARM;
     let pool = relay.clone().make_pool(pool_config);

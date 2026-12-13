@@ -7,10 +7,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use ductkit_observer::Emitter;
+use ductkit_observer::testing::Recorder;
 use ductkit_stripe_client::http::{HeaderMap, HeaderValue, StatusCode};
 use ductkit_stripe_client::{
-    ApiVersion, Bytes, ClientConfig, ClientEvent, ClientEventSink, StripeApi, StripeClient,
-    StripeRequest, StripeResponse, StripeTransportError, async_trait,
+    ApiVersion, Bytes, ClientConfig, ClientEvent, StripeApi, StripeClient, StripeRequest,
+    StripeResponse, StripeTransportError, async_trait,
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -51,30 +53,46 @@ pub fn config() -> ClientConfig {
     c
 }
 
-/// Records each event.
-#[derive(Clone, Default)]
-pub struct Events(Arc<Mutex<Vec<ClientEvent>>>);
+/// Records each event: an emitter whose observer is a recorder. Make it inside a Tokio
+/// runtime.
+#[derive(Clone)]
+pub struct Events {
+    recorder: Recorder<ClientEvent>,
+    emitter: Emitter<ClientEvent>,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        let recorder = Recorder::new();
+        let (emitter, _drain) = Emitter::new(Arc::new(recorder.clone()));
+        Events { recorder, emitter }
+    }
+}
 
 impl Events {
-    pub fn sink(&self) -> ClientEventSink {
-        let list = self.0.clone();
-        Arc::new(move |e| list.lock().unwrap().push(e))
+    /// The emitter for a client.
+    pub fn emitter(&self) -> Emitter<ClientEvent> {
+        self.emitter.clone()
     }
 
-    pub fn all(&self) -> Vec<ClientEvent> {
-        self.0.lock().unwrap().clone()
+    /// The recorder. It does not flush.
+    pub fn recorder(&self) -> &Recorder<ClientEvent> {
+        &self.recorder
     }
 
-    /// The events that are not events of the limiter.
-    pub fn own(&self) -> Vec<ClientEvent> {
+    /// Flushes the queue, then returns each event.
+    pub async fn all(&self) -> Vec<ClientEvent> {
+        self.emitter.flush().await;
+        self.recorder.events()
+    }
+
+    /// Flushes the queue, then returns the events that are not events of the limiter.
+    pub async fn own(&self) -> Vec<ClientEvent> {
         self.all()
+            .await
             .into_iter()
             .filter(|e| !matches!(e, ClientEvent::Limiter(_)))
             .collect()
-    }
-
-    pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
     }
 }
 
@@ -233,14 +251,14 @@ pub fn query_value(path: &str, key: &str) -> Option<String> {
 
 /// A client with the test config.
 pub fn client(api: Arc<dyn StripeApi>, events: &Events) -> StripeClient {
-    StripeClient::new(api, config(), events.sink()).unwrap()
+    StripeClient::new(api, config(), events.emitter()).unwrap()
 }
 
 /// A client with the test config at a version.
 pub fn client_at(api: Arc<dyn StripeApi>, events: &Events, v: ApiVersion) -> StripeClient {
     let mut c = config();
     c.api_version = v;
-    StripeClient::new(api, c, events.sink()).unwrap()
+    StripeClient::new(api, c, events.emitter()).unwrap()
 }
 
 /// The `StripeApi` adapter for the mock: it sends each request over HTTP, with the test key,

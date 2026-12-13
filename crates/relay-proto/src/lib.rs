@@ -1,5 +1,6 @@
 //! The protocol parts of the relay: the transport traits, the in-memory
-//! transport, the frames, the token and the secure channel.
+//! transport, the frames, the token, the secure channel, and the [`Relay`] trait that the
+//! host implements.
 //!
 //! The design is in `docs/2026-12-07-relay-design.md`.
 
@@ -8,9 +9,11 @@
 mod channel;
 pub mod frame;
 pub mod memory;
+mod relay;
 mod token;
 
 pub use channel::{MAX_PLAINTEXT_LEN, MAX_RECORD_LEN, SecureStream, SessionStats};
+pub use relay::{Relay, RelayError};
 pub use token::{
     AgentAuthKey, ChannelKey, EngineAuthKey, KeyError, Token, TokenError, verify_auth_key,
 };

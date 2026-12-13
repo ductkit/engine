@@ -1,6 +1,5 @@
 //! The events of the client (design section 10).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use ductkit_ratelimit::LimiterEvent;
@@ -45,6 +44,3 @@ pub enum ClientEvent {
     /// The client kept the old configuration, because the new one is not valid.
     ConfigRejected { error: ConfigError },
 }
-
-/// Receives the events. It must not block.
-pub type ClientEventSink = Arc<dyn Fn(ClientEvent) + Send + Sync>;

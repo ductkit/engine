@@ -9,6 +9,14 @@ fn the_engine_re_exports_each_stripe_type_of_the_client() {
     use ductkit_stripe_client as c;
     assert_eq!(TypeId::of::<e::ApiError>(), TypeId::of::<c::ApiError>());
     assert_eq!(
+        TypeId::of::<e::ClientEvent>(),
+        TypeId::of::<c::ClientEvent>()
+    );
+    assert_eq!(
+        TypeId::of::<e::LimiterEvent>(),
+        TypeId::of::<c::ratelimit::LimiterEvent>()
+    );
+    assert_eq!(
         TypeId::of::<e::ApiErrorKind>(),
         TypeId::of::<c::ApiErrorKind>()
     );
@@ -40,5 +48,19 @@ fn the_engine_re_exports_each_stripe_type_of_the_client() {
     assert_eq!(
         TypeId::of::<e::StripeTransportError>(),
         TypeId::of::<c::StripeTransportError>()
+    );
+}
+
+/// The engine re-exports the items of `ductkit-observer` (observer design). Each item of the
+/// engine must be the same type as the item of `ductkit-observer`.
+#[test]
+fn the_engine_re_exports_each_item_of_the_observer() {
+    use ductkit_engine as e;
+    use ductkit_observer as o;
+    assert_eq!(TypeId::of::<e::Drain>(), TypeId::of::<o::Drain>());
+    assert_eq!(TypeId::of::<e::Ignore>(), TypeId::of::<o::Ignore>());
+    assert_eq!(
+        TypeId::of::<e::Emitter<e::Event>>(),
+        TypeId::of::<o::Emitter<e::Event>>()
     );
 }

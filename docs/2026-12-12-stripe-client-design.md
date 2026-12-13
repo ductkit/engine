@@ -48,15 +48,17 @@ The client does these things in one place. The engine gives a **scope** (which w
 
 ## 3. The crate and the move of `StripeApi`
 
+`docs/2026-12-13-observer-design.md` changed this section.
+
 `ductkit-engine` will depend on the client. So the client cannot depend on the engine, and the types that both use move into the client crate. **[D]**
 
 | Moves from `crates/engine/src/stripe.rs` to `crates/stripe-client` | Stays in `crates/engine` |
 |---|---|
 | `StripeApi`, `StripeApiExt`, `StripeRequest`, `StripeResponse`, `StripeTransportError`, `StripeError`, `ApiError`, `ApiErrorKind`, `ErrorType`, `RateLimitReason`, and their tests (`crates/engine/tests/stripe.rs`). | A re-export of each of these types, so that the public API of the engine does not change. |
 
-The client crate depends on `ductkit-ratelimit`, `ductkit-stripe-schema` (for `ApiVersion` and, in its tests, for the specs), `async-trait`, `bytes`, `http`, `serde`, `serde_json`, `thiserror`, `tokio` and `rand`. It also depends on `futures-core` and `futures-util`, for the stream of `list_all`. Its tests use `ductkit-stripe-mock`, `reqwest` and `toml`. **[C]**
+The client crate depends on `ductkit-ratelimit`, `ductkit-observer` (for the `Emitter` of its events), `ductkit-stripe-schema` (for `ApiVersion` and, in its tests, for the specs), `async-trait`, `bytes`, `http`, `serde`, `serde_json`, `thiserror`, `tokio`, `tokio-util` (for the `TaskTracker` and the `CancellationToken` of `close_and_wait`) and `rand`. It also depends on `futures-core` and `futures-util`, for the stream of `list_all`. Its tests use `ductkit-observer` with its feature `testing`, `ductkit-stripe-mock`, `reqwest` and `toml`. **[C]**
 
-In this step, the engine only moves the types and re-exports them. It does not make a client yet. `Engine::new` keeps its signature. **[C]**
+In this step, the engine only moves the types and re-exports them. It does not make a client yet. `Engine::new` keeps its signature. **[C]** (Later, `docs/2026-12-13-observer-design.md` changed the second argument of `Engine::new` to an `Emitter<Event>`. The engine re-exports `ClientEvent` and `LimiterEvent`.)
 
 | Module | Contents |
 |---|---|
@@ -66,7 +68,7 @@ In this step, the engine only moves the types and re-exports them. It does not m
 | `config` | `ClientConfig`, `RetryConfig` and the validation (section 9). |
 | `classify` | The mapping from a response to an `Outcome` and a retry decision (section 8). |
 | `client` | `StripeClient`, `ScopedClient`, the retry loop and the completion of lists (sections 5 and 7). |
-| `event` | `ClientEvent` and `ClientEventSink` (section 10). |
+| `event` | `ClientEvent` (section 10). |
 
 ## 4. Scopes
 
@@ -135,10 +137,12 @@ A limit for each account is in the key, not in the nodes, because the nodes of a
 
 ## 5. The API
 
+`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<ClientEvent>`, and the client has `close_and_wait`.
+
 ```rust
 impl StripeClient {
     /// Makes a client with a fixed configuration.
-    pub fn new(api: Arc<dyn StripeApi>, config: ClientConfig, events: ClientEventSink)
+    pub fn new(api: Arc<dyn StripeApi>, config: ClientConfig, events: Emitter<ClientEvent>)
         -> Result<StripeClient, ConfigError>;
 
     /// Makes a client that follows a watch channel. `select` takes the client's
@@ -147,7 +151,7 @@ impl StripeClient {
         api: Arc<dyn StripeApi>,
         config: watch::Receiver<T>,
         select: impl Fn(&T) -> ClientConfig + Send + 'static,
-        events: ClientEventSink,
+        events: Emitter<ClientEvent>,
     ) -> Result<StripeClient, ConfigError>;
 
     /// A handle for one scope. It is cheap.
@@ -163,6 +167,10 @@ impl StripeClient {
 
     /// The limiter's snapshot, for a status page.
     pub fn snapshot(&self) -> Snapshot;
+
+    /// Stops the task of `follow` and closes the limiter at the call. The future waits until
+    /// the task of `follow` and the limiter have stopped.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<>;
 }
 
 impl ScopedClient {
@@ -186,6 +194,13 @@ impl ScopedClient {
 ```
 
 A `StripeClient` is cheap to clone. **[C]** The `Instant` of `set_sweep_deadline` is `tokio::time::Instant`, as in the limiter. **[I]**
+
+The client gives `events.map(ClientEvent::Limiter)` to its limiter. So the events of the limiter go to the same queue as the events of the client, in one order.
+
+The client spawns its task of `follow` on a `tokio_util::task::TaskTracker`, and stops it with a `CancellationToken`. The task also stops when the last clone of the client is dropped or the channel closes. `close_and_wait` stops the task of `follow` and closes the limiter when the caller calls it, not when the caller first polls the future. This is the same for a client from `new` and a client from `follow`. The future waits until the task of `follow` and the limiter have stopped. Each call waits, also a second call. After `close_and_wait`, the client's own tasks send no event. The caller obeys these rules:
+
+- Finish each request before the close. A request that starts after the close returns `ClientError::Limiter(AcquireError::Closed)` and sends no event. A request in progress returns this error at its next permit. If it sent `Retry` before, it then sends `GaveUp`, after the close.
+- Do not call `set_sweep_deadline` or `forget_account` after the close.
 
 ```rust
 pub struct Object {
@@ -571,7 +586,19 @@ The client follows the channel itself and calls `reconfigure`. It does not use `
 
 ## 10. Events
 
-`ClientEventSink` is `Arc<dyn Fn(ClientEvent) + Send + Sync>`, as in the limiter. It must not block. **[C]**
+`docs/2026-12-13-observer-design.md` changed this section.
+
+The client sends its events to the `Emitter<ClientEvent>` of `new` or `follow` (`ductkit-observer`). In async code, it uses `send_and_wait`, so the client continues only after the observer has the event. In synchronous code, it uses `send`. The observer design (section 6.2) decided this rule.
+
+| Event | Method | Reason |
+|---|---|---|
+| `Limiter(..)` | `send` | The limiter sends it, through the mapped emitter (section 5). |
+| `Retry` | `send_and_wait` | Async code. The retry starts after the observer has the event. |
+| `GaveUp`, `Unauthorized`, `AccountInvalid` | `send_and_wait` | Async code. The caller gets the error after the observer has the event. |
+| `UnknownRoute`, `UnknownRateLimitReason` | `send` | They come from synchronous helpers. They are for logs. |
+| `ConfigApplied`, `ConfigRejected` | `send` | They come from `apply`, a synchronous function. |
+
+The events:
 
 - `Limiter(LimiterEvent)`: each event of the limiter;
 - `Retry { scope, route, attempt, delay, error }`: before each retry. `attempt` counts the retries, so the first retry has `attempt` 1. `error` is the text of the `ClientError`; **[I]**
@@ -584,7 +611,7 @@ The client follows the channel itself and calls `reconfigure`. It does not use `
 
 The client keeps the routes and the reasons that it sent an event for, at most 1,000 of each, because Stripe controls the values. After that number, it sends no more events of that kind. **[I]**
 
-The engine later forwards these events to its `Observer`.
+When the engine makes a client, it will give it `events.map(Event::StripeClient)`. Then the events of the client and of its limiter go to the host's `Observer` with the other events of the engine.
 
 ## 11. Connected accounts
 
@@ -688,7 +715,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | A 401 does not stop the other scopes; the engine decides. | [C] |
 | No defaults in the configuration; durations in milliseconds. | [C] |
 | The client follows the channel itself and calls `Limiter::reconfigure`. | [C] |
-| Events through a non-blocking callback. | [C] |
+| Events through an `Emitter<ClientEvent>`: `send_and_wait` in async code, `send` in synchronous code (it was a non-blocking callback. `docs/2026-12-13-observer-design.md` changed this row, and there this is **[D]**.) | [C] |
 | `forget_account` removes the nodes of a connected account. | [C] |
 | The engine only re-exports in this step; it does not make a client yet. | [C] |
 | The mock declares `amount_details.line_items` of a payment intent and `tax_ids` of a customer and renders them empty, as *assumed*. | [C] |

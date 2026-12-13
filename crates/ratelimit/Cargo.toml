@@ -6,11 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ductkit-observer.workspace = true
 rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+ductkit-observer = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "test-util"] }
 toml.workspace = true

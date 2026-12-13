@@ -8,18 +8,15 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-deadpool.workspace = true
-futures-util.workspace = true
+ductkit-observer.workspace = true
+ductkit-relay-pool.workspace = true
 ductkit-relay-proto.workspace = true
 ductkit-stripe-client.workspace = true
 ductkit-stripe-schema.workspace = true
 http.workspace = true
-rand.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
-tokio-postgres.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "test-util"] }
+ductkit-observer = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["sync", "macros", "rt", "time", "test-util"] }

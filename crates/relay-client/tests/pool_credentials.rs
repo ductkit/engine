@@ -11,21 +11,13 @@ use std::time::Duration;
 
 use common::pg::*;
 use common::*;
-use ductkit_engine::{
-    ConnectError, Event, Observer, PoolConfig, PoolError, RelayExt, async_trait, watch,
-};
+use ductkit_observer::{Emitter, Ignore};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
+use ductkit_relay_pool::{ConnectError, PoolConfig, PoolError, RelayExt};
 use ductkit_relay_proto::Token;
+use tokio::sync::watch;
 use tokio::time::timeout;
-
-/// An observer that ignores each event.
-struct Ignore;
-
-#[async_trait]
-impl Observer for Ignore {
-    async fn observe(&self, _event: Event) {}
-}
 
 /// The user and the password that only the agent has.
 const AGENT_USER: &str = "agent_only";
@@ -76,9 +68,10 @@ async fn run(pg: Pg) {
     assert_eq!(sqlstate(&error), "28P01");
 
     let config = watch::Sender::new(nonsense.clone());
-    let pool = relay
-        .clone()
-        .make_pool(PoolConfig::new(config.subscribe(), Arc::new(Ignore)));
+    let pool = relay.clone().make_pool(PoolConfig::new(
+        config.subscribe(),
+        Emitter::new(Arc::new(Ignore)).0,
+    ));
     let session = pool
         .get()
         .await

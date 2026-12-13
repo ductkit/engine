@@ -1,11 +1,13 @@
-//! The relay host trait and the code that connects to Postgres through it (sections 4 and 9
-//! of `docs/2026-12-07-relay-design.md`).
+//! The code that connects to Postgres through a [`Relay`] (section 9 of
+//! `docs/2026-12-07-relay-design.md`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, SecureStream, SessionStats};
+use ductkit_relay_proto::{
+    AgentId, ChannelKey, Duplex, Relay, RelayError, SecureStream, SessionStats,
+};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use rand::seq::SliceRandom;
@@ -17,17 +19,6 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::NoTlsStream;
 
 use crate::{PoolConfig, RelayPool};
-
-/// An error from a [`Relay`].
-#[derive(Debug, thiserror::Error)]
-pub enum RelayError {
-    /// The agent is not connected.
-    #[error("agent {0:?} is not connected")]
-    NotConnected(AgentId),
-    /// An I/O error.
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-}
 
 /// A Postgres session through the relay.
 pub struct RelaySession {
@@ -65,19 +56,6 @@ pub enum ConnectError {
     Postgres(#[from] tokio_postgres::Error),
 }
 
-/// The host implements this trait. It gives the engine its agents.
-#[async_trait]
-pub trait Relay: Send + Sync + 'static {
-    /// Returns a receiver that holds the agents that are connected now.
-    async fn agents(&self) -> watch::Receiver<Vec<AgentId>>;
-
-    /// Opens one new byte stream to an agent. The stream is not encrypted yet.
-    async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError>;
-
-    /// Returns the current key of the secure channel.
-    fn channel_key(&self) -> ChannelKey;
-}
-
 /// The engine calls only this trait. Each `Relay` gets it automatically.
 #[async_trait]
 pub trait RelayExt: Relay {
@@ -93,9 +71,9 @@ pub trait RelayExt: Relay {
 
     /// Makes a pool of Postgres sessions through this relay.
     ///
-    /// `config` holds the Postgres config, the observer and the settings of the pool. The
-    /// pool calls [`RelayExt::connect`] for each new session. It opens a new session when
-    /// an agent or the relay stops, and when the Postgres config changes.
+    /// `config` holds the Postgres config, the emitter of the events and the settings of the
+    /// pool. The pool calls [`RelayExt::connect`] for each new session. It opens a new
+    /// session when an agent or the relay stops, and when the Postgres config changes.
     ///
     /// Call this function one time, at the start of the engine. Call it in a Tokio
     /// runtime, because the pool spawns its tasks there.

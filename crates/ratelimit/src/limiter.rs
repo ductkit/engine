@@ -3,11 +3,14 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ductkit_observer::Emitter;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::config::{ConfigError, LimiterConfig};
-use crate::event::{EventSink, LimiterEvent};
+use crate::event::LimiterEvent;
 use crate::limit::LimitKey;
 use crate::state::{Grant, Reply, State};
 use crate::tree::{NodePath, WaiterId};
@@ -137,6 +140,8 @@ pub enum AcquireError {
     RetryBudgetExhausted(NodePath),
     #[error("the node {0} was removed")]
     NodeRemoved(NodePath),
+    #[error("the limiter is closed")]
+    Closed,
 }
 
 /// A grant. It holds the concurrency slots of the request (design section 6.2).
@@ -245,7 +250,7 @@ pub struct LimitSnapshot {
 pub(crate) struct Shared {
     state: Mutex<State>,
     notify: Notify,
-    events: EventSink,
+    events: Emitter<LimiterEvent>,
 }
 
 impl Shared {
@@ -257,18 +262,23 @@ impl Shared {
             (r, std::mem::take(&mut st.events))
         };
         for e in events {
-            (self.events)(e);
+            self.events.send(e);
         }
         r
     }
 }
 
-/// The rate limiter. It is cheap to clone. Its driver task stops when the last clone is dropped.
+/// The rate limiter. It is cheap to clone. Its driver task stops when the last clone is dropped,
+/// or when [`Limiter::close_and_wait`] closes it.
 #[derive(Clone)]
 pub struct Limiter {
     shared: Arc<Shared>,
     /// Dropped with the last clone. Then the driver task stops.
     alive: Arc<watch::Sender<()>>,
+    /// The driver task and the task of `follow`.
+    tasks: TaskTracker,
+    /// `close_and_wait` cancels it. Then the tasks stop.
+    cancel: CancellationToken,
 }
 
 impl fmt::Debug for Limiter {
@@ -278,8 +288,12 @@ impl fmt::Debug for Limiter {
 }
 
 impl Limiter {
-    /// Makes a limiter. It spawns its driver task on the current Tokio runtime.
-    pub fn new(config: LimiterConfig, events: EventSink) -> Result<Limiter, ConfigError> {
+    /// Makes a limiter. It spawns its driver task on the current Tokio runtime. It sends its
+    /// events to `events` with `Emitter::send`, outside its lock.
+    pub fn new(
+        config: LimiterConfig,
+        events: Emitter<LimiterEvent>,
+    ) -> Result<Limiter, ConfigError> {
         config.validate()?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new(config, Instant::now())),
@@ -287,10 +301,14 @@ impl Limiter {
             events,
         });
         let (alive, closed) = watch::channel(());
-        tokio::spawn(drive(shared.clone(), closed));
+        let tasks = TaskTracker::new();
+        let cancel = CancellationToken::new();
+        tasks.spawn(drive(shared.clone(), closed, cancel.clone()));
         Ok(Limiter {
             shared,
             alive: Arc::new(alive),
+            tasks,
+            cancel,
         })
     }
 
@@ -309,21 +327,25 @@ impl Limiter {
     /// configuration if it is different from the configuration that it applied last, by
     /// `follow` or by `reconfigure`. If the new configuration is not valid, it keeps the old
     /// one and sends `LimiterEvent::ConfigRejected`. Returns an error only if the first
-    /// configuration is not valid. The task stops when the channel closes or when the last
-    /// clone of the `Limiter` is dropped.
+    /// configuration is not valid. The task stops when the channel closes, when the last
+    /// clone of the `Limiter` is dropped, or when `close_and_wait` closes the limiter.
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
         select: impl Fn(&T) -> LimiterConfig + Send + 'static,
-        events: EventSink,
+        events: Emitter<LimiterEvent>,
     ) -> Result<Limiter, ConfigError> {
         let mut config = config;
         let first = select(&config.borrow_and_update());
         let limiter = Limiter::new(first, events)?;
         let shared = limiter.shared.clone();
         let mut closed = limiter.alive.subscribe();
-        tokio::spawn(async move {
+        let cancel = limiter.cancel.clone();
+        limiter.tasks.spawn(async move {
             loop {
                 tokio::select! {
+                    // Put this branch first, so that the task sends no event after a close.
+                    biased;
+                    _ = cancel.cancelled() => break,
                     r = config.changed() => {
                         if r.is_err() {
                             break;
@@ -344,7 +366,7 @@ impl Limiter {
                         shared.with(|st| st.reconfigure(next, Instant::now()));
                         shared.notify.notify_one();
                     }
-                    Err(error) => (shared.events)(LimiterEvent::ConfigRejected { error }),
+                    Err(error) => shared.events.send(LimiterEvent::ConfigRejected { error }),
                 }
             }
         });
@@ -396,6 +418,26 @@ impl Limiter {
         Ok(())
     }
 
+    /// Stops the driver task and the task of `follow`, and waits until both have stopped.
+    /// Each waiting `acquire` and each later `acquire` returns `AcquireError::Closed`.
+    ///
+    /// It closes the limiter when you call it, not when you first poll the future. Each call
+    /// waits until the tasks have stopped: also a second call, or a call from another clone.
+    ///
+    /// After it, the tasks of the limiter send no event. But a `Permit` sends events in
+    /// `finish` and when you drop it, and `reconfigure`, `set_deadline` and `remove` can send
+    /// events too. So obey these rules:
+    ///
+    /// - Finish or drop each permit before you close the limiter.
+    /// - Do not call `reconfigure`, `set_deadline` or `remove` after the close.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.shared.with(|st| st.close(Instant::now()));
+        self.cancel.cancel();
+        self.tasks.close();
+        let tasks = self.tasks.clone();
+        async move { tasks.wait().await }
+    }
+
     /// The current state, for a status page.
     pub fn snapshot(&self) -> Snapshot {
         self.shared.with(|st| st.snapshot(Instant::now()))
@@ -428,7 +470,7 @@ impl Drop for Wait<'_> {
 
 /// The driver task: grants the ready requests, then sleeps until the next time when something
 /// can change, or until a caller wakes it.
-async fn drive(shared: Arc<Shared>, mut closed: watch::Receiver<()>) {
+async fn drive(shared: Arc<Shared>, mut closed: watch::Receiver<()>, cancel: CancellationToken) {
     loop {
         let next = shared.with(|st| st.run(Instant::now()));
         let sleep = async {
@@ -438,6 +480,8 @@ async fn drive(shared: Arc<Shared>, mut closed: watch::Receiver<()>) {
             }
         };
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
             _ = shared.notify.notified() => {}
             _ = sleep => {}
             r = closed.changed() => {

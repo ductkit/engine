@@ -1,0 +1,22 @@
+[package]
+name = "ductkit-observer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# The module `testing` (design section 4.7). This crate's tests enable it through a
+# dev-dependency on the crate.
+testing = ["tokio/time"]
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+ductkit-observer = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time", "rt-multi-thread", "test-util"] }
+tracing-subscriber.workspace = true

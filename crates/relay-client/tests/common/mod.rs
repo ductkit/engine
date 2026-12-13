@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ductkit_engine::{AgentId, Duplex, Relay};
 use ductkit_relay::{ProjectId, RelayServer, TokenRecord, TokenStore};
 use ductkit_relay_proto::frame::{self, Frame, Hello, Role};
 use ductkit_relay_proto::memory::{self, MemoryConnection, MemoryTransport};
+use ductkit_relay_proto::{AgentId, Duplex, Relay};
 use ductkit_relay_proto::{Connection, Token, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::watch;

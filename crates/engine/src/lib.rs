@@ -1,14 +1,17 @@
 //! The ductkit sync engine.
 //!
-//! The engine gets its inputs from four traits that the host implements:
+//! The engine gets its inputs from three traits that the host implements, and it sends its
+//! events to an emitter:
 //!
 //! - [`ConfigProvider`] gives the current [`Config`] and each change to it.
-//! - [`Observer`] receives each [`Event`] for logging, the audit trail and billing.
 //! - [`Relay`] gives the agents that connect the engine to the customer's Postgres database,
 //!   and the key of the secure channel to them.
 //! - [`StripeApi`] sends the engine's requests to the Stripe API. The engine makes each
 //!   [`StripeRequest`]. The adapter holds the API key, and adds it and the version and
 //!   account headers.
+//! - An [`Emitter`] of [`Event`] sends each event to the host's [`Observer`], for logging,
+//!   the audit trail and billing. The host makes it with `Emitter::new`, and keeps the
+//!   [`Drain`] for its shutdown.
 //!
 //! Each `StripeApi` gets [`StripeApiExt`] automatically. `StripeApiExt::request` turns a
 //! response that is not 2xx into an [`ApiError`]: its [`ApiErrorKind`] (for example a rate
@@ -18,14 +21,15 @@
 //! The engine has no store of secrets. Each adapter holds its own secrets: the relay holds
 //! its token or the Postgres credentials, and the Stripe adapter holds the API key.
 //!
-//! The host gives implementations of these traits to [`Engine::new`], then calls
+//! The host gives these implementations and the emitter to [`Engine::new`], then calls
 //! [`Engine::start`].
 //!
-//! Each `Relay` gets [`RelayExt`] automatically. `RelayExt::connect` picks an agent, encrypts
-//! the stream with the secure channel, and logs in to Postgres. `RelayExt::make_pool` makes a
-//! [`RelayPool`] of these sessions. The pool opens a new session when an agent or the relay
-//! stops, and when the Postgres config changes. The design is in
-//! `docs/2026-12-07-relay-design.md`.
+//! Each `Relay` gets [`RelayExt`] automatically, from `ductkit-relay-pool`.
+//! `RelayExt::connect` picks an agent, encrypts the stream with the secure channel, and logs
+//! in to Postgres. `RelayExt::make_pool` makes a [`RelayPool`] of these sessions. The pool
+//! opens a new session when an agent or the relay stops, and when the Postgres config
+//! changes. Its [`PoolConfig`] holds the emitter of its [`RelayEvent`]s. The designs are in
+//! `docs/2026-12-07-relay-design.md` and `docs/2026-12-13-observer-design.md`.
 //!
 //! The traits use [`async_trait`](macro@async_trait), so each implementation must also have the
 //! `#[async_trait]` attribute. This crate re-exports the attribute. Because of
@@ -33,19 +37,21 @@
 
 mod config;
 mod engine;
-mod observer;
-mod pool;
-mod relay;
+mod event;
 
 pub use config::{Config, ConfigProvider};
+pub use ductkit_observer::{Drain, Emitter, Ignore, Observer};
+pub use ductkit_relay_pool::{
+    ConnectError, PoolConfig, PoolError, PoolStatus, PooledSession, Relay, RelayError, RelayEvent,
+    RelayExt, RelayPool, RelaySession,
+};
+pub use ductkit_stripe_client::ratelimit::LimiterEvent;
 pub use ductkit_stripe_client::{
-    ApiError, ApiErrorKind, ErrorType, RateLimitReason, StripeApi, StripeApiExt, StripeError,
-    StripeRequest, StripeResponse, StripeTransportError,
+    ApiError, ApiErrorKind, ClientEvent, ErrorType, RateLimitReason, StripeApi, StripeApiExt,
+    StripeError, StripeRequest, StripeResponse, StripeTransportError,
 };
 pub use engine::Engine;
-pub use observer::{Event, Observer};
-pub use pool::{PoolConfig, PoolError, PoolStatus, PooledSession, RelayPool};
-pub use relay::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
+pub use event::{Event, StopReason};
 
 pub use async_trait::async_trait;
 pub use bytes::Bytes;

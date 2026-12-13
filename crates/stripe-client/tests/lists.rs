@@ -154,7 +154,7 @@ async fn subscription_items_are_completed_through_their_url_with_its_query() {
     );
     assert_eq!(query_value(sub, "limit").as_deref(), Some("100"));
     // Its route is known: no UnknownRoute.
-    assert!(events.own().is_empty(), "{:?}", events.own());
+    assert!(events.own().await.is_empty(), "{:?}", events.own().await);
     // The direct list of /v1/subscription_items uses the same endpoint key.
     s.list(
         Resource::SubscriptionItem,
@@ -557,7 +557,7 @@ async fn an_unknown_sub_list_url_gets_a_fallback_route_and_an_event() {
     assert_eq!(ids(&o.json["parts"]), ["pt_1", "pt_2"]);
     assert!(api.paths()[1].starts_with("/v1/products/prod_1/parts?kind=big&limit=100"));
     assert_eq!(
-        events.own(),
+        events.own().await,
         vec![ClientEvent::UnknownRoute {
             url: "/v1/products/prod_1/parts?kind=big".into()
         }]
@@ -602,6 +602,7 @@ async fn an_unknown_route_sends_one_event_for_many_objects() {
     assert_eq!(page.objects.len(), 3);
     let unknown: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter(|e| matches!(e, ClientEvent::UnknownRoute { .. }))
         .collect();
@@ -1000,6 +1001,7 @@ async fn route_of(parent: &'static str, url: &'static str) -> (String, bool) {
     assert_eq!(keys.len(), 1, "{keys:?}");
     let unknown = events
         .own()
+        .await
         .iter()
         .any(|e| matches!(e, ClientEvent::UnknownRoute { .. }));
     (keys[0].clone(), unknown)
@@ -1206,6 +1208,7 @@ async fn the_client_sends_unknown_route_for_at_most_1000_routes() {
     }
     let unknown = events
         .own()
+        .await
         .iter()
         .filter(|e| matches!(e, ClientEvent::UnknownRoute { .. }))
         .count();

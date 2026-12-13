@@ -6,11 +6,11 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use ductkit_engine::{AgentId, RelayError};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::RelayClient;
 use ductkit_relay_proto::frame::{self, Frame, Hello, Role};
 use ductkit_relay_proto::memory::{self, MemoryConnection, MemoryListener, MemoryTransport};
+use ductkit_relay_proto::{AgentId, RelayError};
 use ductkit_relay_proto::{Connection, Listener, Token, Transport, verify_auth_key};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::time::{Instant, timeout};
@@ -443,7 +443,7 @@ async fn start_open(
     conn: &MemoryConnection,
     agent: &AgentId,
 ) -> (
-    tokio::task::JoinHandle<Result<Box<dyn ductkit_engine::Duplex>, RelayError>>,
+    tokio::task::JoinHandle<Result<Box<dyn ductkit_relay_proto::Duplex>, RelayError>>,
     DuplexStream,
 ) {
     let opening = tokio::spawn({

@@ -7,11 +7,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Behaviour, FakeRelay, Recorder, key};
-use ductkit_engine::{
-    ConnectError, Event, PoolConfig, PoolError, PoolStatus, PooledSession, Relay, RelayExt,
-    RelayPool, watch,
+use common::{Behaviour, FakeRelay, Recorder, emitter, key, slow_emitter};
+use ductkit_observer::Emitter;
+use ductkit_relay_pool::{
+    ConnectError, PoolConfig, PoolError, PoolStatus, PooledSession, Relay, RelayEvent, RelayExt,
+    RelayPool,
 };
+use tokio::sync::watch;
 use tokio_postgres::SimpleQueryMessage;
 use tokio_postgres::error::SqlState;
 
@@ -63,12 +65,19 @@ impl Default for Sizes {
 }
 
 fn fixture(relay: &Arc<FakeRelay>, sizes: Sizes) -> Fixture {
-    fixture_with(relay, sizes, Recorder::default())
+    let recorder = Recorder::default();
+    fixture_with(relay, sizes, emitter(&recorder), recorder)
 }
 
-fn fixture_with(relay: &Arc<FakeRelay>, sizes: Sizes, recorder: Recorder) -> Fixture {
+/// A pool that sends its events to `events`. `recorder` is the recorder behind `events`.
+fn fixture_with(
+    relay: &Arc<FakeRelay>,
+    sizes: Sizes,
+    events: Emitter<RelayEvent>,
+    recorder: Recorder,
+) -> Fixture {
     let config = watch::Sender::new(pg_config("app"));
-    let mut pool_config = PoolConfig::new(config.subscribe(), Arc::new(recorder.clone()));
+    let mut pool_config = PoolConfig::new(config.subscribe(), events);
     pool_config.max_size = sizes.max_size;
     pool_config.warm = sizes.warm;
     pool_config.agent_wait = sizes.agent_wait;
@@ -113,16 +122,16 @@ async fn wait_status(pool: &RelayPool, predicate: impl Fn(&PoolStatus) -> bool) 
     .await
 }
 
-fn opened(event: &Event) -> bool {
-    matches!(event, Event::RelaySessionOpened { .. })
+fn opened(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::SessionOpened { .. })
 }
 
-fn closed(event: &Event) -> bool {
-    matches!(event, Event::RelaySessionClosed { .. })
+fn closed(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::SessionClosed { .. })
 }
 
-fn failed(event: &Event) -> bool {
-    matches!(event, Event::RelayConnectFailed { .. })
+fn failed(event: &RelayEvent) -> bool {
+    matches!(event, RelayEvent::ConnectFailed { .. })
 }
 
 #[tokio::test]
@@ -136,7 +145,7 @@ async fn get_gives_a_session_that_works() {
     assert_eq!(*session.agent(), agent);
     // A transaction needs `&mut Client`.
     let _: &mut tokio_postgres::Client = &mut session;
-    assert_eq!(f.recorder.events(), [Event::RelaySessionOpened { agent }]);
+    assert_eq!(f.recorder.events(), [RelayEvent::SessionOpened { agent }]);
 }
 
 #[tokio::test]
@@ -308,7 +317,7 @@ async fn warm_sessions_open_again_after_their_agent_stops() {
     let (b, _) = relay.add_agent(key(1), serve(2));
     f.recorder
         .wait_for_matches(2, |event| {
-            *event == Event::RelaySessionOpened { agent: b.clone() }
+            *event == RelayEvent::SessionOpened { agent: b.clone() }
         })
         .await;
     wait_status(&f.pool, |status| status.size == 2 && status.idle == 2).await;
@@ -342,7 +351,7 @@ async fn warm_sessions_open_when_the_first_agent_comes_late() {
 
     let (agent, _) = relay.add_agent(key(1), serve(1));
     f.recorder.wait_for_matches(1, opened).await;
-    assert_eq!(f.recorder.events(), [Event::RelaySessionOpened { agent }]);
+    assert_eq!(f.recorder.events(), [RelayEvent::SessionOpened { agent }]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -460,7 +469,7 @@ async fn get_gives_the_no_agents_error_after_the_wait() {
     );
     assert_eq!(
         f.recorder.events(),
-        [Event::RelayConnectFailed {
+        [RelayEvent::ConnectFailed {
             error: ConnectError::NoAgents.to_string()
         }]
     );
@@ -481,7 +490,7 @@ async fn a_refused_login_fails_get_and_is_reported() {
     }
     assert_eq!(
         f.recorder.events(),
-        [Event::RelayConnectFailed {
+        [RelayEvent::ConnectFailed {
             error: error.to_string()
         }]
     );
@@ -496,16 +505,15 @@ async fn get_with_a_fault(agent_key: u8, behaviour: Behaviour) -> (PoolError, us
     let config = watch::Sender::new(pg_config("app"));
     let recorder = Recorder::default();
     // The default settings of `PoolConfig::new`, with no change.
-    let pool = relay.clone().make_pool(PoolConfig::new(
-        config.subscribe(),
-        Arc::new(recorder.clone()),
-    ));
+    let pool = relay
+        .clone()
+        .make_pool(PoolConfig::new(config.subscribe(), emitter(&recorder)));
 
     let error = within(pool.get()).await.err().expect("an error");
     // The pool reports the error that `get` returns, one time.
     assert_eq!(
         recorder.events(),
-        [Event::RelayConnectFailed {
+        [RelayEvent::ConnectFailed {
             error: error.to_string()
         }]
     );
@@ -673,7 +681,7 @@ async fn the_wait_for_an_agent_is_not_an_attempt() {
     assert_eq!(*session.agent(), good);
     assert_eq!(
         f.recorder.events(),
-        [Event::RelaySessionOpened { agent: good }]
+        [RelayEvent::SessionOpened { agent: good }]
     );
 }
 
@@ -736,7 +744,7 @@ async fn get_gives_a_session_when_a_later_attempt_works() {
     // No attempt that failed is reported, because `get` did not fail.
     assert_eq!(
         f.recorder.events(),
-        [Event::RelaySessionOpened { agent: good }]
+        [RelayEvent::SessionOpened { agent: good }]
     );
 }
 
@@ -773,7 +781,7 @@ async fn the_closed_event_has_the_byte_counts_of_the_session() {
 
     let agent_stats = log.stats.lock().unwrap()[0].clone();
     match &f.recorder.events()[1] {
-        Event::RelaySessionClosed {
+        RelayEvent::SessionClosed {
             agent: closed_agent,
             bytes_sent,
             bytes_received,
@@ -946,8 +954,9 @@ async fn the_pool_gives_an_idle_session_while_it_opens_a_warm_session() {
 async fn a_get_that_stops_during_the_opened_event_still_gives_a_closed_event() {
     let relay = FakeRelay::new(key(1));
     let (agent, log) = relay.add_agent(key(1), serve(1));
-    let recorder = Recorder::slow(Duration::from_millis(300));
-    let f = fixture_with(&relay, Sizes::default(), recorder);
+    let recorder = Recorder::default();
+    let events = slow_emitter(&recorder, Duration::from_millis(300));
+    let f = fixture_with(&relay, Sizes::default(), events, recorder);
 
     // The consumer stops `get` while the observer handles the opened event.
     let stopped = tokio::time::timeout(Duration::from_millis(100), f.pool.get()).await;
@@ -957,7 +966,7 @@ async fn a_get_that_stops_during_the_opened_event_still_gives_a_closed_event() {
     f.recorder.wait_for_matches(1, closed).await;
     let events = f.recorder.events();
     assert_eq!(events.len(), 2, "{events:?}");
-    assert_eq!(events[0], Event::RelaySessionOpened { agent });
+    assert_eq!(events[0], RelayEvent::SessionOpened { agent });
     assert!(closed(&events[1]));
 }
 
@@ -1166,7 +1175,7 @@ async fn close_fails_a_get_that_connects() {
 #[tokio::test]
 async fn pool_config_new_has_the_default_settings() {
     let config = watch::Sender::new(pg_config("app"));
-    let pool_config = PoolConfig::new(config.subscribe(), Arc::new(Recorder::default()));
+    let pool_config = PoolConfig::new(config.subscribe(), emitter(&Recorder::new()));
     assert_eq!(pool_config.max_size, 8);
     assert_eq!(pool_config.warm, 0);
     assert_eq!(pool_config.agent_wait, Duration::from_secs(10));
@@ -1180,12 +1189,9 @@ async fn make_pool_works_through_an_arc_dyn_relay() {
     let relay: Arc<dyn Relay> = fake;
     let recorder = Recorder::default();
     let config = watch::Sender::new(pg_config("app"));
-    let pool = relay.make_pool(PoolConfig::new(
-        config.subscribe(),
-        Arc::new(recorder.clone()),
-    ));
+    let pool = relay.make_pool(PoolConfig::new(config.subscribe(), emitter(&recorder)));
 
     let session = get(&pool).await;
     assert_eq!(select_one(&session).await, "1");
-    assert_eq!(recorder.events(), [Event::RelaySessionOpened { agent }]);
+    assert_eq!(recorder.events(), [RelayEvent::SessionOpened { agent }]);
 }

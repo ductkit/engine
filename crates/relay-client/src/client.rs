@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ductkit_engine::{AgentId, ChannelKey, Duplex, Relay, RelayError};
 use ductkit_relay_proto::frame::{Frame, Hello, Role, read_frame, write_frame};
-use ductkit_relay_proto::{Connection, Token, Transport};
+use ductkit_relay_proto::{
+    AgentId, ChannelKey, Connection, Duplex, Relay, RelayError, Token, Transport,
+};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;

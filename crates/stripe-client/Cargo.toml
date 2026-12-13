@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+ductkit-observer.workspace = true
 ductkit-ratelimit.workspace = true
 ductkit-stripe-schema.workspace = true
 futures-core.workspace = true
@@ -18,8 +19,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+ductkit-observer = { workspace = true, features = ["testing"] }
 # The mock checks each body that it sends against the spec of the served version.
 ductkit-stripe-mock = { workspace = true, features = ["validate-payloads"] }
 reqwest.workspace = true

@@ -5,23 +5,63 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ductkit_observer::testing::Recorder;
+use ductkit_observer::{Drain, Emitter, Ignore};
 use ductkit_ratelimit::{
-    ConcurrencyConfig, EventSink, LimitConfig, Limiter, LimiterConfig, LimiterEvent, NodeConfig,
-    Outcome, Policy, RateConfig, Request,
+    ConcurrencyConfig, LimitConfig, Limiter, LimiterConfig, LimiterEvent, NodeConfig, Outcome,
+    Policy, RateConfig, Request,
 };
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
-pub fn quiet() -> EventSink {
-    Arc::new(|_| {})
+/// An emitter whose observer ignores each event.
+pub fn quiet() -> Emitter<LimiterEvent> {
+    Emitter::new(Arc::new(Ignore)).0
 }
 
-pub type Events = Arc<Mutex<Vec<LimiterEvent>>>;
+/// The events that a limiter sent to the emitter of `recorder`.
+pub struct Events {
+    emitter: Emitter<LimiterEvent>,
+    recorder: Recorder<LimiterEvent>,
+    /// The number of events that `take` already returned.
+    taken: Mutex<usize>,
+}
 
-pub fn recorder() -> (EventSink, Events) {
-    let events: Events = Arc::default();
-    let e = events.clone();
-    (Arc::new(move |ev| e.lock().unwrap().push(ev)), events)
+impl Events {
+    /// Waits until the recorder has each event that the limiter sent before the call. Then
+    /// returns the events that arrived after the last call.
+    pub async fn take(&self) -> Vec<LimiterEvent> {
+        self.emitter.flush().await;
+        let events = self.recorder.events();
+        let mut taken = self.taken.lock().unwrap();
+        let new = events[*taken..].to_vec();
+        *taken = events.len();
+        new
+    }
+}
+
+/// An emitter for a limiter, and the events that it receives.
+pub fn recorder() -> (Emitter<LimiterEvent>, Events) {
+    let recorder = Recorder::new();
+    // The test does not wait for the queue to drain, so it drops the drain.
+    let (emitter, _drain) = Emitter::new(Arc::new(recorder.clone()));
+    let events = Events {
+        emitter: emitter.clone(),
+        recorder,
+        taken: Mutex::new(0),
+    };
+    (emitter, events)
+}
+
+/// An emitter for a limiter, and the drain of its queue. The test keeps no other handle, so
+/// the drain completes when the limiter has dropped each handle.
+pub fn drained() -> (Emitter<LimiterEvent>, Drain) {
+    Emitter::new(Arc::new(Ignore))
+}
+
+/// Returns true if the drain completes in 1 second of Tokio time.
+pub async fn drains(drain: Drain) -> bool {
+    timeout(secs(1), drain.wait()).await.is_ok()
 }
 
 /// A node with a value for each field: weighted, weight 1, no limits, no children, no

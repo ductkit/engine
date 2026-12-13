@@ -7,69 +7,60 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::pg::*;
 use common::*;
-use ductkit_engine::{
-    Event, Observer, PoolConfig, PoolStatus, RelayExt, RelayPool, async_trait, watch,
-};
+use ductkit_observer::Emitter;
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::RelayClient;
+use ductkit_relay_pool::{PoolConfig, PoolStatus, RelayEvent, RelayExt, RelayPool};
 use ductkit_relay_proto::Token;
 use ductkit_relay_transport::{TcpListener, TcpListenerConfig, TcpTransport, TcpTransportConfig};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-/// Records each event. A test can wait for a condition on the events.
-#[derive(Clone)]
-struct Recorder(Arc<Mutex<Vec<Event>>>, Arc<watch::Sender<usize>>);
+/// Records each event of the pool.
+type Recorder = ductkit_observer::testing::Recorder<RelayEvent>;
 
-impl Recorder {
-    fn new() -> Self {
-        Recorder(Arc::default(), Arc::new(watch::Sender::new(0)))
-    }
-
-    fn events(&self) -> Vec<Event> {
-        self.0.lock().unwrap().clone()
-    }
-
-    fn opened(&self) -> usize {
-        let events = self.events();
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::RelaySessionOpened { .. }))
-            .count()
-    }
-
-    fn closed(&self) -> usize {
-        let events = self.events();
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::RelaySessionClosed { .. }))
-            .count()
-    }
-
-    /// Waits until the events satisfy `check`.
-    async fn wait_until(&self, what: &str, check: impl Fn(&Recorder) -> bool) {
-        let mut receiver = self.1.subscribe();
-        let waited = timeout(Duration::from_secs(60), receiver.wait_for(|_| check(self))).await;
-        assert!(
-            waited.is_ok(),
-            "the events do not show {what} in time: {:?}",
-            self.events()
-        );
-    }
+/// The number of opened sessions in the events.
+fn opened(recorder: &Recorder) -> usize {
+    let events = recorder.events();
+    events
+        .iter()
+        .filter(|event| matches!(event, RelayEvent::SessionOpened { .. }))
+        .count()
 }
 
-#[async_trait]
-impl Observer for Recorder {
-    async fn observe(&self, event: Event) {
-        self.0.lock().unwrap().push(event);
-        self.1.send_modify(|n| *n += 1);
-    }
+/// The number of closed sessions in the events.
+fn closed(recorder: &Recorder) -> usize {
+    let events = recorder.events();
+    events
+        .iter()
+        .filter(|event| matches!(event, RelayEvent::SessionClosed { .. }))
+        .count()
+}
+
+/// Waits until the events satisfy `check`, for 60 seconds or less.
+///
+/// It polls the recorder, because `Recorder::wait_for_matches` gives up after 30 seconds. The
+/// test needs a longer limit: after a restart of the relay, the retry backoff of the pool can
+/// reach 30 seconds.
+async fn wait_until(recorder: &Recorder, what: &str, check: impl Fn(&Recorder) -> bool) {
+    let waited = timeout(Duration::from_secs(60), async {
+        while !check(recorder) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "the events do not show {what} in time: {:?}",
+        recorder.events()
+    );
 }
 
 /// A test certificate authority and a certificate for `localhost`.
@@ -157,7 +148,10 @@ async fn run(pg: Pg) {
 
     let recorder = Recorder::new();
     let pg_config = watch::Sender::new(engine_config("pool-tcp"));
-    let mut pool_config = PoolConfig::new(pg_config.subscribe(), Arc::new(recorder.clone()));
+    let mut pool_config = PoolConfig::new(
+        pg_config.subscribe(),
+        Emitter::new(Arc::new(recorder.clone())).0,
+    );
     pool_config.warm = 1;
     pool_config.agent_wait = Duration::from_secs(60);
     let pool = relay.make_pool(pool_config);
@@ -166,10 +160,8 @@ async fn run(pg: Pg) {
     let session = pool.get().await.expect("the pool gives a session");
     let agent = session.agent().clone();
     assert_eq!(read_names(&session).await, vec!["one", "two"]);
-    recorder
-        .wait_until("an opened session", |r| r.opened() >= 1)
-        .await;
-    assert!(recorder.events().contains(&Event::RelaySessionOpened {
+    wait_until(&recorder, "an opened session", |r| opened(r) >= 1).await;
+    assert!(recorder.events().contains(&RelayEvent::SessionOpened {
         agent: agent.clone()
     }));
 
@@ -184,17 +176,15 @@ async fn run(pg: Pg) {
     .expect_err("the session fails when the relay stops");
     eprintln!("the session fails with: {error}");
     drop(session);
-    recorder
-        .wait_until("a closed session", |r| r.closed() >= 1)
-        .await;
+    wait_until(&recorder, "a closed session", |r| closed(r) >= 1).await;
     assert!(
         recorder.events().iter().any(
-            |event| matches!(event, Event::RelaySessionClosed { agent: a, .. } if *a == agent)
+            |event| matches!(event, RelayEvent::SessionClosed { agent: a, .. } if *a == agent)
         )
     );
 
     // No session can open while the relay is stopped.
-    let opened_before = recorder.opened();
+    let opened_before = opened(&recorder);
 
     // A new relay server starts on the same address with the same token store.
     let listener = bind(&certs, address).await;
@@ -207,22 +197,21 @@ async fn run(pg: Pg) {
         .expect("the pool gives a session after the relay restarts");
     assert_eq!(read_names(&session).await, vec!["one", "two"]);
     drop(session);
-    recorder
-        .wait_until("a new opened session", |r| r.opened() > opened_before)
-        .await;
+    wait_until(&recorder, "a new opened session", |r| {
+        opened(r) > opened_before
+    })
+    .await;
 
     // The relay stops again. No session is in use, so each session of the pool closes.
     relay_task.stop().await;
     wait_status(&pool, "no session", |status| status.size == 0).await;
-    let opened_before = recorder.opened();
+    let opened_before = opened(&recorder);
 
     // The relay starts again. No consumer calls `get`, so only the task of the pool can
     // open a session: the pool has its warm session again.
     let listener = bind(&certs, address).await;
     let relay_task = run_relay(&RelayServer::new(tokens), listener);
-    recorder
-        .wait_until("a warm session", |r| r.opened() > opened_before)
-        .await;
+    wait_until(&recorder, "a warm session", |r| opened(r) > opened_before).await;
     wait_status(&pool, "a warm session", |status| {
         status.size >= 1 && status.idle >= 1
     })
@@ -261,7 +250,7 @@ async fn read_names(client: &tokio_postgres::Client) -> Vec<String> {
 }
 
 /// Waits until the client lists one agent.
-async fn wait_agents_listed(relay: &dyn ductkit_engine::Relay) {
+async fn wait_agents_listed(relay: &dyn ductkit_relay_pool::Relay) {
     let mut list = relay.agents().await;
     wait_list(&mut list, |list| list.len() == 1).await;
 }

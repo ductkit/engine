@@ -85,9 +85,11 @@ There are four layers. Each layer knows nothing about the layer above it.
 
 ## 4. The host trait
 
-The engine gets its relay from the host, in the same way as `ConfigProvider`, `Observer` and `StripeApi`. `Engine::new` gets an `Arc<dyn Relay>` as its third argument, after the config provider and the observer. **[C]** The engine has no store of secrets: the relay holds its own token or Postgres credentials.
+`docs/2026-12-13-observer-design.md` changed this section. Before that design, `Relay`, `RelayError`, `RelayExt`, `RelaySession`, `ConnectError` and the pool were in `ductkit-engine`, and `Engine::new` got an `Arc<dyn Observer>`.
 
-`Relay`, `RelayExt`, `RelayError`, `RelaySession` and `ConnectError` are in `ductkit-engine`. The session pool (`RelayPool`, `PooledSession`, `PoolConfig`, `PoolError`, `PoolStatus`) is there too (section 9.1). `AgentId`, `Duplex`, `ChannelKey`, `SecureStream` and `SessionStats` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again (section 13).
+The engine gets its relay from the host, in the same way as `ConfigProvider` and `StripeApi`. `Engine::new` gets an `Arc<dyn Relay>` as its third argument, after the config provider and the `Emitter<Event>` of the engine's events. **[C]** The engine has no store of secrets: the relay holds its own token or Postgres credentials.
+
+`Relay` and `RelayError` are in `ductkit-relay-proto`, with `AgentId`, `Duplex`, `ChannelKey`, `SecureStream` and `SessionStats`. `RelayExt`, its blanket implementation, `RelaySession` and `ConnectError` are in `ductkit-relay-pool`. The session pool (`RelayPool`, `PooledSession`, `PoolConfig`, `PoolError`, `PoolStatus`) is there too (section 9.1). `ductkit-relay-pool` exports `Relay` and `RelayError` again. `ductkit-engine` exports all of these types again (section 13).
 
 ```rust
 /// One connected agent. The relay gives each agent connection a new ID.
@@ -173,7 +175,7 @@ impl<R: Relay + ?Sized> RelayExt for R { /* section 9 */ }
 
 - The traits have no source ID and no address. **[D]** The host gives the engine a relay that reaches only the agents of the engine's project.
 - An implementation of `Relay` writes three methods: the agent list, the byte stream, and the key. **[D]**
-- `RelayExt` has the encryption and the Postgres connection. The only implementation is the blanket implementation in `ductkit-engine`, so no `Relay` can replace or skip the encryption. **[D]**
+- `RelayExt` has the encryption and the Postgres connection. The only implementation is the blanket implementation in `ductkit-relay-pool`, so no `Relay` can replace or skip the encryption. **[D]**
 - The host's relay object holds the `ChannelKey`. **[D]** The engine does not store the key. To rotate the key, the object returns the new key from `channel_key`.
 - `RelayExt` works on `Arc<dyn Relay>`, so the engine keeps its relay in the same way as its other host traits. `make_pool` takes the `Arc`, because the pool keeps the relay for its tasks.
 
@@ -551,7 +553,7 @@ Skip this part if version 2 replaces version 1 before the first release.
 
 1. The hello of a version 2 agent has a new field: `"channels": [1, 2]`. Old relays ignore it (section 6.7).
 2. The relay keeps the field for each agent. The `agents` frame gets a new field, `"channels"`, that maps each agent ID to its list. Old relay clients ignore it.
-3. `Relay::agents` returns agent IDs only, so the engine cannot see the lists. Change the host trait: each entry of the agent list also holds the channel versions of the agent. This is a change of the public API of `ductkit-engine` (section 4).
+3. `Relay::agents` returns agent IDs only, so the engine cannot see the lists. Change the host trait: each entry of the agent list also holds the channel versions of the agent. This is a change of the public API of `ductkit-relay-proto`, and of the re-export in `ductkit-engine` (section 4). (`docs/2026-12-13-observer-design.md` changed this item: `Relay` was in `ductkit-engine` before.)
 4. `connect` uses version 2 with an agent that lists it, and version 1 with each other agent.
 5. A stream to an agent has no frame (section 6.7), so the agent finds the version from the length of message 1. A length of 48 bytes is version 1. A length of 1232 bytes is version 2. The agent closes the stream for each other length.
 6. A relay controls these lists, so a relay can force version 1. Version 1 still needs the `channel_key`, so the only loss is post-quantum forward secrecy. Add a setting to `RelayExt` that refuses version 1. The host turns it on when all agents are upgraded.
@@ -646,7 +648,9 @@ The agent supports Postgres 14 to Postgres 18. **[D]**
 
 ## 9. `RelayExt`
 
-The engine calls only the methods of `RelayExt`: `connect`, `cancel` and `make_pool`. Their code is in `ductkit-engine`, and it uses the three methods of `Relay`. **[D]** The engine code will call `make_pool` one time, and get each session from that pool (section 9.1). The pool calls `connect`.
+`docs/2026-12-13-observer-design.md` changed this section.
+
+The engine calls only the methods of `RelayExt`: `connect`, `cancel` and `make_pool`. Their code is in `ductkit-relay-pool`, not in `ductkit-engine`, and it uses the three methods of `Relay`. **[D]** The engine code will call `make_pool` one time, and get each session from that pool (section 9.1). The pool calls `connect`.
 
 `connect` does these steps:
 
@@ -664,7 +668,7 @@ The engine cannot tell a wrong key from an agent that closes the stream during t
 
 `cancel` opens a stream to the agent of the session, does the handshake, and sends the `CancelRequest`. It has the same limit of 10 seconds.
 
-`connect` and `cancel` do not call the `Observer`. The session pool sends the events of section 12 to the observer that `make_pool` gets in its config. **[D]**
+`connect` and `cancel` send no event. The session pool sends the events of section 12 to the `Emitter` that `make_pool` gets in its config (`PoolConfig::events`). **[D]**
 
 ```rust
 let session = relay.connect(&pg_config).await?;
@@ -678,9 +682,11 @@ The engine picks the agent. The relay does not. So the relay needs no status fro
 
 ### 9.1 The session pool
 
+`docs/2026-12-13-observer-design.md` changed this section.
+
 One `connect` gives one session, and a session cannot move to a different agent (section 10). So the engine code does not keep one session. It gets each session from a pool. **[D]** The pool uses the `deadpool` crate (`deadpool::managed`) with its own manager. **[D]** The manager calls `RelayExt::connect` for each new session.
 
-`RelayExt::make_pool` makes the pool. **[D]** Its one argument holds the Postgres config, the observer and the settings of the pool. **[D]** The engine calls `make_pool` one time, at its start. **[D]** `Engine` has no method for the pool. The engine is scaffolding now, and its `Config` has no Postgres config. So `Engine::start` does not call `make_pool` yet. **[C]**
+`RelayExt::make_pool` makes the pool. **[D]** Its one argument holds the Postgres config, the emitter of the events and the settings of the pool. **[D]** The engine calls `make_pool` one time, at its start. **[D]** `Engine` has no method for the pool. The engine is scaffolding now, and its `Config` has no Postgres config. So `Engine::start` does not call `make_pool` yet. **[C]**
 
 ```rust
 pub trait RelayExt: Relay {
@@ -693,8 +699,9 @@ pub trait RelayExt: Relay {
 pub struct PoolConfig {
     /// The Postgres config of the sessions, and each change to it.
     pub postgres: watch::Receiver<tokio_postgres::Config>,
-    /// Receives the events of section 12.
-    pub observer: Arc<dyn Observer>,
+    /// The emitter of the events of section 12. The pool sends each event with
+    /// `send_and_wait`, so it waits until the observer has the event.
+    pub events: Emitter<RelayEvent>,
     /// The largest number of sessions. The minimum is 1. Default: 8.
     pub max_size: usize,
     /// The number of sessions that the pool keeps open. 0 is permitted. Default: 0.
@@ -708,7 +715,7 @@ impl PoolConfig {
     /// Makes a config with the default settings.
     pub fn new(
         postgres: watch::Receiver<tokio_postgres::Config>,
-        observer: Arc<dyn Observer>,
+        events: Emitter<RelayEvent>,
     ) -> Self;
 }
 
@@ -719,6 +726,8 @@ impl RelayPool {
     pub async fn get(&self) -> Result<PooledSession, PoolError>;
     pub fn status(&self) -> PoolStatus;
     pub fn close(&self);
+    /// Does what `close` does, then waits until each task of the pool has stopped.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<>;
 }
 
 /// Derefs to `tokio_postgres::Client`. Goes back to the pool when it drops.
@@ -752,7 +761,7 @@ pub struct PoolStatus {
 3. If the pool has `max_size` sessions, `get` waits until a consumer returns a session. `get` has no time limit for this wait. A consumer that wants one puts `get` in a timeout.
 4. If `connect` returns `ConnectError::NoAgents`, `get` waits for an agent for the time of `agent_wait`, then calls `connect` again. **[C]** The time of `agent_wait` runs only during this wait, not during an attempt of `connect`. **[D]** If one call waits more than one time, the waits have the time of `agent_wait` together. With a very long `agent_wait` (for example `Duration::MAX`), the wait has no limit. So a short restart of the relay or of the agents does not fail `get`. If the host's `Relay` drops the sender of its agent list (it made a new relay client), the pool asks `Relay::agents` for a new receiver.
 5. If a fault breaks `connect`, `get` waits 100 ms and calls `connect` again. `get` makes `connect_attempts` attempts at most (default 3), then it returns the last error as `PoolError::Connect`. **[D]** A fault gives `ConnectError::Channel`, `ConnectError::Relay`, or a `ConnectError::Postgres` with no SQLSTATE (the connection broke). So `get` does not fail when an agent or the relay stops during the connect. The wait for an agent (step 4) is not an attempt. A time limit ends the attempts: if an agent did not answer in its 10 seconds (section 9) during an attempt, `get` returns the error of that attempt and makes no new attempt. **[D]** A new attempt can use that time again.
-6. `get` returns each other error of `connect` at once, as `PoolError::Connect`: an answer of Postgres or of the agent with an SQLSTATE, for example a wrong password. A different agent gives the same answer (section 9, step 4), and attempts with a wrong password can lock an account. The pool sends one `RelayConnectFailed` event for a `get` that fails, and no event for an attempt that fails before one that works.
+6. `get` returns each other error of `connect` at once, as `PoolError::Connect`: an answer of Postgres or of the agent with an SQLSTATE, for example a wrong password. A different agent gives the same answer (section 9, step 4), and attempts with a wrong password can lock an account. The pool sends one `ConnectFailed` event for a `get` that fails, and no event for an attempt that fails before one that works.
 
 **The return of a session [D]**
 
@@ -806,8 +815,11 @@ One task for each pool does this work. It runs when the pool starts, when a sess
 
 The pool closes when the last `RelayPool` handle drops, or when a handle calls `close`. Then the idle sessions close, and `get` returns `PoolError::Closed`. A `get` that is in progress returns this error too: a `get` that waits for a session, that waits for an agent, or that connects. A session in use works until its consumer drops it.
 
+`close_and_wait` does what `close` does. Then it waits until each task of the pool has stopped: the task that keeps the warm sessions, each task that gives a session back, and each session task. The pool spawns these tasks on a `tokio_util::task::TaskTracker` for this. When the future completes, the pool has sent `SessionClosed` for each session that it opened. The pool closes when the caller calls `close_and_wait`, not when the caller first polls the future. A session in use works until its consumer drops it, so `close_and_wait` also waits for each consumer. Then each session closes in 1 second or less. A `get` in a task of the caller is not a task of the pool, and it can open a session after the close. So the caller stops each `get` before it calls `close_and_wait`.
+
 ```rust
-let mut config = PoolConfig::new(pg_config_receiver, observer);
+// `events` is an `Emitter<RelayEvent>`, for example `engine_events.map(Event::Relay)`.
+let mut config = PoolConfig::new(pg_config_receiver, events);
 config.warm = 2;
 let pool = relay.clone().make_pool(config);
 
@@ -854,13 +866,17 @@ A benchmark measures one large `COPY` through the in-memory transport and the TC
 
 ## 12. Observability
 
-The session pool sends relay events to the `Observer` of its config, for the audit trail and for billing **[C]**. The engine will give its own `Observer` to `make_pool`. A different caller can give a different observer. The events are:
+`docs/2026-12-13-observer-design.md` changed this section.
 
-- `RelaySessionOpened { agent }`
-- `RelaySessionClosed { agent, bytes_sent, bytes_received, duration }`
-- `RelayConnectFailed { error }`
+The session pool sends each `RelayEvent` to the `Emitter` of its config (`PoolConfig::events`), for the audit trail and for billing **[C]**. `RelayEvent` is in `ductkit-relay-pool`. The engine will give `events.map(Event::Relay)` to `make_pool`, so the relay events go to the host's `Observer` in one order with the other events of the engine. A different caller can give a different emitter. The events are:
 
-The code that calls `RelayExt::connect` sends these events. **[D]** This code is the session pool (section 9.1). It sends `RelaySessionOpened` after `connect` returns a session, and `RelayConnectFailed` after the last attempt of `connect` returns an error (section 9.1, steps 5 and 6), also for a warm session. An attempt that fails before a new attempt sends no event. For `ConnectError::NoAgents`, it sends the event after the wait for an agent. It sends `RelaySessionClosed` when the `connection` of the session ends, with the byte counts from `RelaySession::stats`. One task for each session sends the two events, so a `RelaySessionClosed` follows each `RelaySessionOpened`, also when the caller stops `get` during the first event. A session that goes back to the pool stays open, so it sends no event.
+- `SessionOpened { agent }`
+- `SessionClosed { agent, bytes_sent, bytes_received, duration }`
+- `ConnectFailed { error }`
+
+The pool sends each event with `Emitter::send_and_wait`, so it continues only after the observer has the event. `get` returns a session only after the observer has its `SessionOpened`, and returns an error only after the observer has its `ConnectFailed`. The observer design (section 4.6) gives the exceptions.
+
+The code that calls `RelayExt::connect` sends these events. **[D]** This code is the session pool (section 9.1). It sends `SessionOpened` after `connect` returns a session, and `ConnectFailed` after the last attempt of `connect` returns an error (section 9.1, steps 5 and 6), also for a warm session. An attempt that fails before a new attempt sends no event. For `ConnectError::NoAgents`, it sends the event after the wait for an agent. It sends `SessionClosed` when the `connection` of the session ends, with the byte counts from `RelaySession::stats`. One task for each session sends the two events, so a `SessionClosed` follows each `SessionOpened`, also when the caller stops `get` during the first event. A session that goes back to the pool stays open, so it sends no event.
 
 The relay and the agent write their own logs. The agent logs each session with the database name and the result of the login. It never logs the token, credentials or query text.
 
@@ -868,17 +884,20 @@ The relay and the agent write their own logs. The agent logs each session with t
 
 **Crates [C]**
 
+`docs/2026-12-13-observer-design.md` changed this section. It added `ductkit-relay-pool`, and moved `Relay` and `RelayError` to `ductkit-relay-proto`.
+
 | Crate                    | Package                    | Contents                                                                              |
 |--------------------------|----------------------------|---------------------------------------------------------------------------------------|
-| `crates/relay-proto`     | `ductkit-relay-proto`      | The transport traits, the in-memory transport, the frames, the token, the secure channel. |
+| `crates/relay-proto`     | `ductkit-relay-proto`      | The transport traits, the in-memory transport, the frames, the token, the secure channel, the `Relay` trait and `RelayError`. |
+| `crates/relay-pool`      | `ductkit-relay-pool`       | `RelayExt`, `RelaySession`, `ConnectError`, the session pool and `RelayEvent`. |
 | `crates/relay-transport` | `ductkit-relay-transport`  | The TCP, WebSocket and QUIC transports, each behind a feature.                        |
 | `crates/relay`           | `ductkit-relay`            | The relay: the server, the registry, `TokenStore`, `AgentEvents`. A thin binary for a relay with a config file. |
 | `crates/relay-client`    | `ductkit-relay-client`     | The `Relay` implementations: the local relay handle, its direct access mode, and `RelayClient`. |
 | `crates/agent`           | `ductkit-agent`            | The agent: config, the Postgres login, the rules, cancel. A thin binary.              |
 
-`ductkit-engine` gets the `Relay` trait, the `RelayExt` trait (section 9) and the session pool (section 9.1). It depends on `ductkit-relay-proto` for the secure channel, on `tokio-postgres`, on `deadpool` for the pool, and on `futures-util` for the staggered start of `connect`.
+`ductkit-relay-proto` has the `Relay` trait and `RelayError`, because they use only its own types (`AgentId`, `ChannelKey`, `Duplex`), a `watch` channel and `async-trait`. `ductkit-relay-pool` has the `RelayExt` trait (section 9), `RelaySession`, `ConnectError`, the session pool (section 9.1) and `RelayEvent` (section 12). It depends on `ductkit-relay-proto` for the `Relay` trait and the secure channel, and on `ductkit-observer` for the `Emitter`. It also depends on `tokio-postgres`, on `deadpool` for the pool, on `futures-util` for the staggered start of `connect`, and on `tokio-util` for the `TaskTracker` of `close_and_wait`. It exports `Relay` and `RelayError` again. `ductkit-engine` depends on `ductkit-relay-pool` and exports its public items again.
 
-`ductkit-relay` does not depend on `ductkit-engine`, so a relay service has no engine code and no Postgres code. For this, `AgentId` and `Duplex` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again. Only `ductkit-relay-client` depends on both `ductkit-relay` and `ductkit-engine`. For the direct access mode, it also depends on `ductkit-agent`, behind its feature `direct-access`. The feature is off by default. With it, a host also builds the agent and its TLS code for Postgres. **[C]**
+`ductkit-relay` does not depend on `ductkit-engine` or on `ductkit-relay-pool`, so a relay service has no engine code and no Postgres code. For this, `AgentId` and `Duplex` are in `ductkit-relay-proto`, and `ductkit-engine` exports them again. `ductkit-relay-client` depends on `ductkit-relay` and `ductkit-relay-proto`, not on `ductkit-engine`. So its normal dependencies have no `tokio-postgres` and no `deadpool`. Its tests use `ductkit-relay-pool` as a dev-dependency, and its end-to-end test also uses `ductkit-engine` as a dev-dependency. For the direct access mode, it also depends on `ductkit-agent`, behind its feature `direct-access`. The feature is off by default. With it, a host also builds the agent and its TLS code for Postgres. **[C]**
 
 A relay service with a database is a host binary. It uses `ductkit-relay` as a library, with its own `TokenStore` and `AgentEvents`. The agent uses the `postgres-protocol` crate for the Postgres messages and for SCRAM.
 
@@ -945,16 +964,20 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 1. **Relay tests**, with the in-memory transport: the list of agents, `open`, a bad token, a frame with an unknown `type` that the agent and the relay client ignore, an agent that disconnects, a removed token, a token store that fails, an agent that gives no stream in 10 seconds, two projects that cannot see each other, two tokens of one project.
 2. **Secure channel tests**: a wrong key, a wrong agent ID, a relay that changes one byte. Each one must fail.
 3. **Agent tests**, with a real Postgres server in Docker (`testcontainers`) **[D]**, on Postgres 14 and on Postgres 18: each row of the table in section 8.3, each refusal, each limit, each authentication method and a cancel. Without Docker: a config with no `sslmode`, the `08001` and `08006` errors, and a Postgres that does not answer. Also, with a fake server: a stream that the engine closes during the login (the agent closes its Postgres connection and frees the session), and bytes that the engine sends during the login.
-4. **`RelayExt` tests**: a full agent, an agent that cannot reach Postgres, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent. Also the order of the errors when no agent accepts: a wrong key, a full agent or an agent that cannot reach Postgres together with an agent that stops, is silent or closes the stream, a full agent together with an agent that cannot reach Postgres, and the count and the other error in the message of the channel error. Also the staggered start: an agent that does not answer delays `connect` by 500 ms at most, an agent that fails does not delay it, a fast agent is the only agent that `connect` uses, a slow first agent that wins while `connect` closes the stream of the other attempt, the 500 ms that start again after an agent fails, and agents that do not answer fail `connect` after their time limits.
+4. **`RelayExt` tests** (`relay.rs` in `ductkit-relay-pool`): a full agent, an agent that cannot reach Postgres, an agent that stops, no agents, an agent with a different key, and a cancel that reaches the correct agent. Also the order of the errors when no agent accepts: a wrong key, a full agent or an agent that cannot reach Postgres together with an agent that stops, is silent or closes the stream, a full agent together with an agent that cannot reach Postgres, and the count and the other error in the message of the channel error. Also the staggered start: an agent that does not answer delays `connect` by 500 ms at most, an agent that fails does not delay it, a fast agent is the only agent that `connect` uses, a slow first agent that wins while `connect` closes the stream of the other attempt, the 500 ms that start again after an agent fails, and agents that do not answer fail `connect` after their time limits.
 5. **Transport tests**: one set of tests that runs against each transport. For the TCP transport, also a connection through a test HTTP proxy, a proxy that refuses, the TLS name, the post-quantum key exchange (section 7.3), and a certificate that changes while the listener runs (with `replace` and with `watch_files`).
 6. **Tests of the relay client**, with the in-memory transport: the client uses the keys of its token, its methods work without the `Relay` trait, a bad token, a lost connection, the drop of the client (also during an update of the list), and two instances with one token store and one client for each instance.
 7. **End-to-end test**, on Postgres 14 and on Postgres 18: a session pool from `make_pool`, the local relay, two agents and Postgres in one process, with the in-memory transport. The engine does not make the pool yet (section 9.1), so the test calls `make_pool`. Also the reset with a real Postgres: a temporary table and a setting that are gone after the session goes back to the pool, a query with a new enum type after the reset, a statement from the SQL command `PREPARE` that is gone, a cancel of a query that runs on a pooled session (`57014`, and the session works again), and a session with an open transaction that the pool closes.
-8. **Pool tests**, with a fake relay and fake agents: a session that works, a pool from an `Arc<dyn Relay>`, the default settings, `max_size = 0`, a returned session that the pool gives again, the statements of the reset, a session whose reset fails, a session whose reset does not finish in 5 seconds, an agent that stops (with an idle session and with a session in use), a new Postgres config (with an idle session, with an idle session that a `get` finds first, and with a session in use), warm sessions (at the start, after an agent stops, after a new config, with a late first agent, with `warm = 0`, with `warm` more than `max_size`, with more than 128 sessions, with a `get` at the same time and no agent, with sessions in use, with sessions that close at once, with a session that closes in use, the longer wait after each refused login and its limit of 30 seconds, an idle session that a consumer gets during a slow connect, no loop when consumers have each free place), the wait for an agent (also with a new agent list, with a new config during the wait, and with the longest `agent_wait`), the `NoAgents` error after the wait, a refused login, a connect that a fault breaks and that `get` tries again (three times by default for a connection that breaks, an agent that stopped and a handshake that fails, the configured number of times, the wait of 100 ms, an agent that does not answer, an attempt that works, a wait for an agent between two attempts, the time of `agent_wait` that starts with the wait, two waits in one call, and no new attempt after a refused login), `max_size`, the events with the byte counts, a `get` that stops during the opened event, `close` (also with a `get` that waits for a session, for an agent or for a connect), and the drop of the pool (also with a second handle).
-9. **Pool cancel tests** (`pool_cancel.rs`), with fake agents: a cancel of a pooled session reaches the agent of that session with its key data, also after a reconnect to a different agent, and for a session that the pool gave again.
-10. **Pool stress test** (`pool_stress.rs`), on four threads with fake agents: 12 consumers on a pool of 4 sessions, while a task changes the config, closes streams, removes and adds agents and replaces the agent list. No `get` and no query hangs, the size stays at `max_size` or less, each `get` and each query works after the faults, the warm sessions open again with no consumer, and each opened event has its closed event. During the faults a query can fail, but no `get` fails.
+8. **Pool tests** (`pool.rs` in `ductkit-relay-pool`), with a fake relay and fake agents: a session that works, a pool from an `Arc<dyn Relay>`, the default settings, `max_size = 0`, a returned session that the pool gives again, the statements of the reset, a session whose reset fails, a session whose reset does not finish in 5 seconds, an agent that stops (with an idle session and with a session in use), a new Postgres config (with an idle session, with an idle session that a `get` finds first, and with a session in use), warm sessions (at the start, after an agent stops, after a new config, with a late first agent, with `warm = 0`, with `warm` more than `max_size`, with more than 128 sessions, with a `get` at the same time and no agent, with sessions in use, with sessions that close at once, with a session that closes in use, the longer wait after each refused login and its limit of 30 seconds, an idle session that a consumer gets during a slow connect, no loop when consumers have each free place), the wait for an agent (also with a new agent list, with a new config during the wait, and with the longest `agent_wait`), the `NoAgents` error after the wait, a refused login, a connect that a fault breaks and that `get` tries again (three times by default for a connection that breaks, an agent that stopped and a handshake that fails, the configured number of times, the wait of 100 ms, an agent that does not answer, an attempt that works, a wait for an agent between two attempts, the time of `agent_wait` that starts with the wait, two waits in one call, and no new attempt after a refused login), `max_size`, the events with the byte counts, a `get` that stops during the opened event, `close` (also with a `get` that waits for a session, for an agent or for a connect), and the drop of the pool (also with a second handle).
+9. **Pool cancel tests** (`pool_cancel.rs` in `ductkit-relay-pool`), with fake agents: a cancel of a pooled session reaches the agent of that session with its key data, also after a reconnect to a different agent, and for a session that the pool gave again.
+10. **Pool stress test** (`pool_stress.rs` in `ductkit-relay-pool`), on four threads with fake agents: 12 consumers on a pool of 4 sessions, while a task changes the config, closes streams, removes and adds agents and replaces the agent list. No `get` and no query hangs, the size stays at `max_size` or less, each `get` and each query works after the faults, the warm sessions open again with no consumer, and each opened event has its closed event. During the faults a query can fail, but no `get` fails.
 11. **Pool test over TCP** (`pool_tcp.rs` in `ductkit-relay-client`): a pool on `RelayClient` with a real relay server on the TCP transport, a real agent and Postgres. The relay server stops and a new one starts on the same address. The session in use fails, and the next `get` gives a session that works. After a second restart with no consumer, the pool has its warm session again.
 12. **Pool test with nonsense credentials** (`pool_credentials.rs` in `ductkit-relay-client`): the Postgres config of the pool has a host that does not exist, a wrong port, a user that Postgres does not have and a wrong password. Through a real agent and Postgres, the pool gives a session that reads a table, and the session has the user of the agent. A config with only a database name works also. A database that is not in the rules of the agent gives `3D000`.
 13. **Direct access tests** (`in_memory.rs` in `ductkit-relay-client`): `in_memory` returns with one agent in the list. A new value on the watch channel gives a new agent, and the new rules apply to the next login. After the host drops the sender, with and without a new value first, the agent keeps running with the last value. The drop of the relay stops the agent task. With a real Postgres: a session works with the user of the settings, a new password closes the open session and gives `28P01` to the next login, a pool from `make_pool` gives a session with the new user after new credentials, and the drop of the relay closes the Postgres connections.
+14. **Pool event tests** (`events.rs` in `ductkit-relay-pool`), with a fake relay and an observer that waits: `get` returns a session only after the observer returns from `SessionOpened`, and returns its error only after the observer returns from `ConnectFailed`. `close_and_wait` completes only after the observer returns from `SessionClosed`.
+15. **Pool close tests** (`close.rs` in `ductkit-relay-pool`): `close_and_wait` with idle sessions, with warm sessions, with a session in use, and with a session in use whose connection ended. With a session in use, it completes only after the consumer drops the session. After it, the events have a `SessionClosed` for each `SessionOpened`.
+
+Tests 4, 8, 9 and 10 moved from `ductkit-engine` to `ductkit-relay-pool`, and tests 14 and 15 are new. Tests 11 to 13 and the benchmark use `ductkit-relay-proto` and `ductkit-relay-pool`. The end-to-end test (test 7) uses `ductkit-engine`.
 
 ## 14. Open questions
 
@@ -982,14 +1005,14 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 14. The end-to-end key comes from the token.
 15. Each token belongs to one project, and a multi-tenant relay learns the project from the token.
 16. The host or the control plane makes the token.
-17. `ductkit-engine` has the encryption. An implementation writes only the transport and the agent connections. `connect` returns a `tokio-postgres` connection.
+17. `ductkit-relay-pool` has the encryption (it was `ductkit-engine`. `docs/2026-12-13-observer-design.md` changed this decision.). An implementation writes only the transport and the agent connections. `connect` returns a `tokio-postgres` connection.
 18. The host's relay object holds the channel key.
 19. `connect` and `cancel` are in a second trait, `RelayExt`, that each `Relay` gets automatically.
 20. A relay service can have more than one instance. The instances read the tokens from a database, and write to it which instance has each agent of each project.
 21. Change data capture is not necessary now. The agent refuses replication connections.
 22. The tests get Postgres from Docker.
 23. The agent supports Postgres 14 to Postgres 18. The agent tests run on the two versions.
-24. The engine sends the `Observer` events itself. `RelayExt` does not. (Decision 36 changes this: the pool from `RelayExt::make_pool` sends them.)
+24. The engine sends the `Observer` events itself. `RelayExt` does not. (Decision 36 changes this: the pool from `RelayExt::make_pool` sends them. `docs/2026-12-13-observer-design.md` changed the observer to an emitter.)
 25. `connect` gives each agent 10 seconds.
 26. The TCP transport supports an HTTP proxy.
 27. No drain protocol now. The agent and the relay client read the control stream and ignore each frame type that they do not know, so a drain can come later.
@@ -1001,7 +1024,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 33. The engine gets its sessions from a pool. A consumer checks a session out, and the session goes back to the pool when the consumer drops it. The pool uses `deadpool`.
 34. The pool resets each session that a consumer returns. The request was `DISCARD ALL`. The pool sends the statements of `DISCARD ALL` with a replacement for `DEALLOCATE ALL` and without `DISCARD PLANS`, because `DEALLOCATE ALL` breaks the type cache of `tokio-postgres` (call 36). Violet accepted this reset (decision 40).
 35. The pool keeps a configurable number of warm sessions. 0 is permitted.
-36. `RelayExt::make_pool(config)` makes the pool. `Engine` has no method for it. The config is one object with the Postgres config, the settings of the pool and the observer. The engine calls `make_pool` one time, at its start.
+36. `RelayExt::make_pool(config)` makes the pool. `Engine` has no method for it. The config is one object with the Postgres config, the settings of the pool and the emitter of the events (it was the observer. `docs/2026-12-13-observer-design.md` changed this decision.). The engine calls `make_pool` one time, at its start.
 37. `get` tries a connect again, up to a configured number of times, before it fails. The time limit of an agent ends the attempts.
 38. `connect` has a staggered start: the next agent starts when an agent is slow, and the first session wins.
 39. The time of `agent_wait` starts when the wait for an agent starts.
@@ -1025,8 +1048,8 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 11. The agent config, its time limits, and its limit of 32 streams before login.
 12. The engine picks the agent at random, and tries the next agent on `53300` (and on `08001` and `08006`, decision 30 of Violet).
 13. A larger HTTP/2 window, and the `connections` setting for throughput.
-14. Relay events go to the engine's `Observer`. (Decision 36 of Violet changes this: they go to the observer in the config of `make_pool`.)
-15. Five new crates. The `Relay` trait is in `ductkit-engine`. `ductkit-relay` does not depend on `ductkit-engine`.
+14. Relay events go to the engine's `Observer`. (Decision 36 of Violet changes this: they go to the emitter in the config of `make_pool`. `docs/2026-12-13-observer-design.md` changed the observer to an emitter.)
+15. Five new crates. The `Relay` trait is in `ductkit-engine`. `ductkit-relay` does not depend on `ductkit-engine`. (`docs/2026-12-13-observer-design.md` changed this decision: the `Relay` trait is now in `ductkit-relay-proto`, and the pool is in a sixth crate, `ductkit-relay-pool`.)
 16. The engine must be able to run each unit of sync work again.
 17. The relay calls `lookup` again every 30 seconds to find a removed token.
 18. The `AgentEvents` trait.
@@ -1046,7 +1069,7 @@ The relay binary reads a TOML file with the listen address, the paths of the cer
 32. The certificate of a running listener can change (`ServerCertificate`). The relay binary checks its certificate files every `cert_check_interval_secs` (default 300).
 33. When no agent accepts, `connect` returns the `53300` error first, then the `08001` or `08006` error, then `ConnectError::Channel`, then the last error. A timeout or a stopped agent does not hide a wrong key. The channel error tells the number of failed handshakes and the last other error, so a rotation with the right agents down is visible too.
 34. The relay gives an agent connection 10 seconds to open a stream (section 6.2).
-35. `Engine::connect_database` is gone. The pool sends the `Observer` events. The Postgres config in `PoolConfig` is a `watch::Receiver`, so the pool sees each change. `PoolConfig::new` gives the default settings.
+35. `Engine::connect_database` is gone. The pool sends the relay events (it was "the `Observer` events". `docs/2026-12-13-observer-design.md` changed this decision.). The Postgres config in `PoolConfig` is a `watch::Receiver`, so the pool sees each change. `PoolConfig::new` gives the default settings.
 36. The pool resets a session when it comes back, not at the next `get`. The reset is the list of statements in section 9.1, not `DISCARD ALL`, and its first statement fails in an open transaction. The pool closes a session whose reset fails or does not finish in 5 seconds. A closed session gets 1 second to end its connection.
 37. After a change of the Postgres config, the idle sessions close, and a session in use closes when its consumer drops it.
 38. `get` waits for an agent for `agent_wait` (default 10 seconds) when no agent is connected. The waits of one call have that time together.

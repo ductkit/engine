@@ -8,15 +8,18 @@ use std::task::Poll;
 use std::time::Duration;
 
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
-use ductkit_relay_proto::AgentId;
+use ductkit_observer::Emitter;
+use ductkit_relay_proto::{AgentId, Relay};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::unconstrained;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::relay::AGENT_TIME_LIMIT;
-use crate::{ConnectError, Event, Observer, Relay, RelayExt, RelaySession};
+use crate::{ConnectError, RelayEvent, RelayExt, RelaySession};
 
 /// The reset of a session that a consumer returns.
 ///
@@ -67,16 +70,17 @@ const AGENTS_RETRY: Duration = Duration::from_millis(100);
 /// The wait before `get` tries again to open a session, after a connect that a fault broke.
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
 
-/// The config of a [`RelayPool`]: the Postgres config, the observer, and the settings of
-/// the pool. [`PoolConfig::new`] gives the default settings.
+/// The config of a [`RelayPool`]: the Postgres config, the emitter of the events, and the
+/// settings of the pool. [`PoolConfig::new`] gives the default settings.
 #[derive(Clone)]
 pub struct PoolConfig {
     /// The Postgres config of the sessions, and each change to it. The pool uses each new
     /// value for its new sessions, and closes the sessions with an old value.
     pub postgres: watch::Receiver<tokio_postgres::Config>,
-    /// Receives [`Event::RelaySessionOpened`], [`Event::RelaySessionClosed`] and
-    /// [`Event::RelayConnectFailed`].
-    pub observer: Arc<dyn Observer>,
+    /// The emitter of [`RelayEvent::SessionOpened`], [`RelayEvent::SessionClosed`] and
+    /// [`RelayEvent::ConnectFailed`]. The pool sends each event with
+    /// `Emitter::send_and_wait`, so it waits until the observer has the event.
+    pub events: Emitter<RelayEvent>,
     /// The largest number of sessions that the pool has at one time. The minimum is 1.
     pub max_size: usize,
     /// The number of sessions that the pool keeps open. With 0, the pool opens a session
@@ -100,11 +104,11 @@ impl PoolConfig {
     /// `agent_wait` of 10 seconds, and 3 for `connect_attempts`.
     pub fn new(
         postgres: watch::Receiver<tokio_postgres::Config>,
-        observer: Arc<dyn Observer>,
+        events: Emitter<RelayEvent>,
     ) -> Self {
         PoolConfig {
             postgres,
-            observer,
+            events,
             max_size: 8,
             warm: 0,
             agent_wait: Duration::from_secs(10),
@@ -147,7 +151,7 @@ pub struct PoolStatus {
 /// Postgres config, so the consumer gets a session that works, or a clear error.
 ///
 /// A clone is a second handle to the same pool. The pool closes when the last handle
-/// drops, or when a handle calls [`RelayPool::close`].
+/// drops, or when a handle calls [`RelayPool::close`] or [`RelayPool::close_and_wait`].
 #[derive(Clone)]
 pub struct RelayPool {
     pool: managed::Pool<Manager>,
@@ -159,6 +163,9 @@ struct Shared {
     runtime: Handle,
     /// Stops the task of the pool.
     stop: CancellationToken,
+    /// Each task of the pool: the task that keeps the warm sessions, each task that gives a
+    /// session back, and each session task. `close_and_wait` waits for them.
+    tasks: TaskTracker,
 }
 
 impl Drop for Shared {
@@ -171,7 +178,7 @@ impl RelayPool {
     pub(crate) fn new(relay: Arc<dyn Relay>, config: PoolConfig) -> Self {
         let PoolConfig {
             postgres: config,
-            observer,
+            events,
             max_size,
             warm,
             agent_wait,
@@ -180,9 +187,12 @@ impl RelayPool {
         let max_size = max_size.max(1);
         let warm = warm.min(max_size);
         let closed = Arc::new(Notify::new());
+        let runtime = Handle::current();
+        let tasks = TaskTracker::new();
         let manager = Manager {
             relay,
-            observer,
+            events,
+            tasks: tasks.clone(),
             config: config.clone(),
             agent_wait,
             connect_attempts: connect_attempts.max(1),
@@ -192,12 +202,18 @@ impl RelayPool {
             .max_size(max_size)
             .build()
             .expect("a pool with no time limits needs no runtime");
-        let runtime = Handle::current();
         let stop = CancellationToken::new();
-        runtime.spawn(maintain(inner.clone(), config, warm, closed, stop.clone()));
+        tasks.spawn_on(
+            maintain(inner.clone(), config, warm, closed, stop.clone()),
+            &runtime,
+        );
         RelayPool {
             pool: inner,
-            shared: Arc::new(Shared { runtime, stop }),
+            shared: Arc::new(Shared {
+                runtime,
+                stop,
+                tasks,
+            }),
         }
     }
 
@@ -221,6 +237,8 @@ impl RelayPool {
             Ok(object) => Ok(PooledSession {
                 object: Some(object),
                 runtime: self.shared.runtime.clone(),
+                tasks: self.shared.tasks.clone(),
+                _consumer: self.shared.tasks.token(),
             }),
             Err(managed::PoolError::Backend(error)) => Err(PoolError::Connect(error)),
             // The pool has no time limits and no hooks, so the only other error is a
@@ -248,6 +266,24 @@ impl RelayPool {
         self.shared.stop.cancel();
         close(&self.pool);
     }
+
+    /// Does what [`RelayPool::close`] does. Then waits until each task of the pool has
+    /// stopped: the task that keeps the warm sessions, each task that gives a session back,
+    /// and each session task. When it returns, the pool has sent
+    /// [`RelayEvent::SessionClosed`] for each session that it opened.
+    ///
+    /// It closes the pool when you call it, not when you first poll the future. A session in
+    /// use works until its consumer drops it, so the future also waits for each consumer.
+    /// Then each session closes in 1 second or less.
+    ///
+    /// A call to `get` in a task of the caller is not a task of the pool, and it can open a
+    /// session after the close. So stop each call to `get` before you call this function.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.close();
+        let tasks = self.shared.tasks.clone();
+        tasks.close();
+        async move { tasks.wait().await }
+    }
 }
 
 /// A session from a [`RelayPool`]. Use it as a `tokio_postgres::Client`.
@@ -261,6 +297,12 @@ pub struct PooledSession {
     /// Always `Some` until the drop.
     object: Option<Object<Manager>>,
     runtime: Handle,
+    /// The tasks of the pool. The task that gives the session back is one of them.
+    tasks: TaskTracker,
+    /// Counts as a task of the pool while the consumer holds the session. So
+    /// `close_and_wait` waits for the consumer, also after the connection ended. It drops
+    /// after `Drop::drop` spawned the task that gives the session back.
+    _consumer: TaskTrackerToken,
 }
 
 impl PooledSession {
@@ -292,7 +334,7 @@ impl DerefMut for PooledSession {
 impl Drop for PooledSession {
     fn drop(&mut self) {
         if let Some(object) = self.object.take() {
-            self.runtime.spawn(give_back(object));
+            self.tasks.spawn_on(give_back(object), &self.runtime);
         }
     }
 }
@@ -341,7 +383,9 @@ impl Drop for Session {
 /// Opens the sessions of the pool and checks them.
 struct Manager {
     relay: Arc<dyn Relay>,
-    observer: Arc<dyn Observer>,
+    events: Emitter<RelayEvent>,
+    /// The tasks of the pool. Each session task is one of them.
+    tasks: TaskTracker,
     config: watch::Receiver<tokio_postgres::Config>,
     agent_wait: Duration,
     connect_attempts: usize,
@@ -432,10 +476,10 @@ impl managed::Manager for Manager {
         let (session, config) = match self.connect().await {
             Ok(session) => session,
             Err(error) => {
-                let event = Event::RelayConnectFailed {
+                let event = RelayEvent::ConnectFailed {
                     error: error.to_string(),
                 };
-                self.observer.observe(event).await;
+                self.events.send_and_wait(event).await;
                 return Err(error);
             }
         };
@@ -455,13 +499,13 @@ impl managed::Manager for Manager {
 
         // This task sends the two events of the session. So the closed event follows the
         // opened event also when the caller stops `get` during the opened event.
-        let observer = self.observer.clone();
+        let events = self.events.clone();
         let closed = self.closed.clone();
         let dropped = session.dropped.clone();
         let (opened, opened_done) = oneshot::channel();
-        tokio::spawn(async move {
-            observer
-                .observe(Event::RelaySessionOpened {
+        let task = async move {
+            events
+                .send_and_wait(RelayEvent::SessionOpened {
                     agent: agent.clone(),
                 })
                 .await;
@@ -479,15 +523,16 @@ impl managed::Manager for Manager {
             }
             // The stream closes here, before the closed event.
             drop(connection);
-            let event = Event::RelaySessionClosed {
+            let event = RelayEvent::SessionClosed {
                 agent,
                 bytes_sent: stats.bytes_sent(),
                 bytes_received: stats.bytes_received(),
                 duration: start.elapsed(),
             };
-            observer.observe(event).await;
+            events.send_and_wait(event).await;
             closed.notify_one();
-        });
+        };
+        self.tasks.spawn(task);
         // The opened event comes before `get` returns the session.
         let _ = opened_done.await;
         Ok(session)

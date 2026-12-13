@@ -765,28 +765,38 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "deadpool",
+ "ductkit-observer",
+ "ductkit-relay-pool",
  "ductkit-relay-proto",
  "ductkit-stripe-client",
  "ductkit-stripe-schema",
- "futures-util",
  "http",
- "rand",
- "thiserror",
  "tokio",
- "tokio-postgres",
  "tokio-util",
+]
+
+[[package]]
+name = "ductkit-observer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ductkit-observer",
+ "futures-util",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "ductkit-ratelimit"
 version = "0.1.0"
 dependencies = [
+ "ductkit-observer",
  "rand",
  "serde",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
 ]
 
@@ -817,8 +827,10 @@ dependencies = [
  "bytes",
  "ductkit-agent",
  "ductkit-engine",
+ "ductkit-observer",
  "ductkit-relay",
  "ductkit-relay-client",
+ "ductkit-relay-pool",
  "ductkit-relay-proto",
  "ductkit-relay-transport",
  "futures",
@@ -827,6 +839,24 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-postgres",
+ "tracing",
+]
+
+[[package]]
+name = "ductkit-relay-pool"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "deadpool",
+ "ductkit-observer",
+ "ductkit-relay-proto",
+ "futures-util",
+ "rand",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tokio-util",
  "tracing",
 ]
 
@@ -872,6 +902,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "ductkit-observer",
  "ductkit-ratelimit",
  "ductkit-stripe-mock",
  "ductkit-stripe-schema",
@@ -884,6 +915,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
 ]
 
@@ -3200,6 +3232,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

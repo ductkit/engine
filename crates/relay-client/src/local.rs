@@ -6,10 +6,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 #[cfg(feature = "direct-access")]
 use ductkit_agent::{Agent, AgentConfig, PostgresConfig, Rules};
-use ductkit_engine::{AgentId, ChannelKey, Duplex, Relay, RelayError};
 use ductkit_relay::{OpenError, ProjectId, RelayServer};
 #[cfg(feature = "direct-access")]
 use ductkit_relay::{StaticTokens, TokenRecord};
+use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, Relay, RelayError};
 #[cfg(feature = "direct-access")]
 use ductkit_relay_proto::{Token, memory};
 use tokio::sync::watch;

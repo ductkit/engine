@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use ductkit_observer::Emitter;
 use ductkit_ratelimit::{
     AcquireError, ConfigProblem, Limiter, NodePath, Request, Snapshot, full_jitter,
 };
@@ -16,17 +17,19 @@ use rand::rngs::StdRng;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::api::{ApiErrorKind, RateLimitReason, StripeApi, StripeRequest};
 use crate::classify::{Attempt, Call, Ctx, End, Failure, classify};
 use crate::config::{ClientConfig, ConfigError};
-use crate::event::{ClientEvent, ClientEventSink};
+use crate::event::ClientEvent;
 use crate::resource::{ListMode, Resource, ResourceSpec, base_name, encode, match_url, route_path};
 use crate::scope::{Account, AccountId, Scope, Work};
 use crate::types::{ClientError, Cursor, Fetched, ListParams, Object, Page};
 
 /// The Stripe client. It is cheap to clone. The task of [`StripeClient::follow`] stops when
-/// the last clone is dropped.
+/// the last clone is dropped, or when [`StripeClient::close_and_wait`] closes the client.
 #[derive(Clone)]
 pub struct StripeClient {
     inner: Arc<Inner>,
@@ -39,10 +42,18 @@ struct Inner {
     config: RwLock<Arc<ClientConfig>>,
     /// The random numbers of the delays of the retries.
     rng: Mutex<StdRng>,
-    events: ClientEventSink,
+    events: Emitter<ClientEvent>,
     /// Dropped with the last clone. Then the task of `follow` stops.
     alive: watch::Sender<()>,
-    /// The unknown sub-list routes that an `UnknownRoute` event named.
+    /// The task of `follow`.
+    tasks: TaskTracker,
+    /// `close_and_wait` cancels it. Then the task of `follow` stops.
+    cancel: CancellationToken,
+    /// The task of `follow` holds it while it checks `cancel` and applies a configuration.
+    /// `close_and_wait` holds it while it cancels `cancel` and closes the limiter. So the
+    /// task never applies a configuration to a closed limiter. Nobody holds it across an
+    /// `.await`.
+    close_lock: Mutex<()>,
     /// The unknown routes that the client sent an event for, at most `MAX_SEEN`.
     unknown_routes: Mutex<HashSet<String>>,
     /// The values of `Stripe-Rate-Limited-Reason` that the client does not know and has
@@ -93,8 +104,15 @@ impl Inner {
             .clone()
     }
 
+    /// Sends an event and does not wait. The synchronous code of the client uses it.
     fn emit(&self, event: ClientEvent) {
-        (self.events)(event);
+        self.events.send(event);
+    }
+
+    /// Sends an event and waits until the observer has it. The async code of the client uses
+    /// it.
+    async fn emit_and_wait(&self, event: ClientEvent) {
+        self.events.send_and_wait(event).await;
     }
 
     /// Sends `UnknownRoute` for the first `url` of each unknown route.
@@ -142,15 +160,11 @@ impl StripeClient {
     pub fn new(
         api: Arc<dyn StripeApi>,
         config: ClientConfig,
-        events: ClientEventSink,
+        events: Emitter<ClientEvent>,
     ) -> Result<StripeClient, ConfigError> {
         config.validate()?;
-        let sink = events.clone();
-        let limiter = Limiter::new(
-            config.limiter.clone(),
-            Arc::new(move |e| sink(ClientEvent::Limiter(e))),
-        )
-        .map_err(limiter_problems)?;
+        let limiter = Limiter::new(config.limiter.clone(), events.map(ClientEvent::Limiter))
+            .map_err(limiter_problems)?;
         let seed = config.seed.unwrap_or_else(rand::random);
         let (alive, _) = watch::channel(());
         Ok(StripeClient {
@@ -161,6 +175,9 @@ impl StripeClient {
                 rng: Mutex::new(StdRng::seed_from_u64(seed)),
                 events,
                 alive,
+                tasks: TaskTracker::new(),
+                cancel: CancellationToken::new(),
+                close_lock: Mutex::new(()),
                 unknown_routes: Mutex::new(HashSet::new()),
                 unknown_reasons: Mutex::new(HashSet::new()),
             }),
@@ -174,22 +191,26 @@ impl StripeClient {
     /// from the configuration that it applied last. If the new configuration is not valid, the
     /// client keeps the old one and sends [`ClientEvent::ConfigRejected`]. A request in
     /// progress keeps its settings. Returns an error only if the first configuration is not
-    /// valid. The task stops when the channel closes or when the last clone of the client is
-    /// dropped.
+    /// valid. The task stops when the channel closes, when the last clone of the client is
+    /// dropped, or when `close_and_wait` closes the client.
     pub fn follow<T: Send + Sync + 'static>(
         api: Arc<dyn StripeApi>,
         config: watch::Receiver<T>,
         select: impl Fn(&T) -> ClientConfig + Send + 'static,
-        events: ClientEventSink,
+        events: Emitter<ClientEvent>,
     ) -> Result<StripeClient, ConfigError> {
         let mut config = config;
         let first = select(&config.borrow_and_update());
         let client = StripeClient::new(api, first, events)?;
         let weak = Arc::downgrade(&client.inner);
         let mut closed = client.inner.alive.subscribe();
-        tokio::spawn(async move {
+        let cancel = client.inner.cancel.clone();
+        client.inner.tasks.spawn(async move {
             loop {
                 tokio::select! {
+                    // Put this branch first, so that the task sends no event after a close.
+                    biased;
+                    _ = cancel.cancelled() => break,
                     r = config.changed() => {
                         if r.is_err() {
                             break;
@@ -202,6 +223,15 @@ impl StripeClient {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
+                // Check the close and apply under one lock, so that the task never applies
+                // a configuration after `close_and_wait` closed the limiter.
+                let _closing = inner
+                    .close_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if inner.cancel.is_cancelled() {
+                    break;
+                }
                 inner.apply(next);
             }
         });
@@ -245,6 +275,39 @@ impl StripeClient {
     /// The limiter's snapshot, for a status page.
     pub fn snapshot(&self) -> Snapshot {
         self.inner.limiter.snapshot()
+    }
+
+    /// Stops the task of `follow` and closes the limiter with `Limiter::close_and_wait`. The
+    /// future waits until the task of `follow` and the tasks of the limiter have stopped.
+    ///
+    /// It stops the task of `follow` and closes the limiter when you call it, not when you first
+    /// poll the future. This is the same for a client from `new` and a client from `follow`.
+    /// Each call waits: also a second call, or a call from another clone.
+    ///
+    /// After it, the tasks of the client send no event. A request that starts after the close
+    /// returns `ClientError::Limiter(AcquireError::Closed)` and sends no event. So obey these
+    /// rules:
+    ///
+    /// - Finish each request before you close the client. If a request is in progress, it
+    ///   returns `ClientError::Limiter(AcquireError::Closed)` at its next permit. If it sent
+    ///   [`ClientEvent::Retry`] before, it then sends [`ClientEvent::GaveUp`], after the close.
+    /// - Do not call `set_sweep_deadline` or `forget_account` after the close.
+    pub fn close_and_wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        let close = {
+            let _closing = self
+                .inner
+                .close_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.inner.cancel.cancel();
+            self.inner.limiter.close_and_wait()
+        };
+        self.inner.tasks.close();
+        let tasks = self.inner.tasks.clone();
+        async move {
+            tasks.wait().await;
+            close.await;
+        }
     }
 }
 
@@ -751,12 +814,14 @@ impl ScopedClient {
                     let Some(last) = last.take() else {
                         return Err(ClientError::Limiter(e));
                     };
-                    inner.emit(ClientEvent::GaveUp {
-                        scope: scope.clone(),
-                        route: route.to_owned(),
-                        attempts: attempt,
-                        error: last.to_string(),
-                    });
+                    inner
+                        .emit_and_wait(ClientEvent::GaveUp {
+                            scope: scope.clone(),
+                            route: route.to_owned(),
+                            attempts: attempt,
+                            error: last.to_string(),
+                        })
+                        .await;
                     return Err(match e {
                         AcquireError::RetryBudgetExhausted(node) => {
                             ClientError::RetryBudgetExhausted {
@@ -795,23 +860,31 @@ impl ScopedClient {
             let error = failure.into_error(attempts);
             if !verdict.retry || attempts >= retry.max_attempts {
                 match &error {
-                    ClientError::Unauthorized(_) => inner.emit(ClientEvent::Unauthorized {
-                        scope: scope.clone(),
-                    }),
+                    ClientError::Unauthorized(_) => {
+                        inner
+                            .emit_and_wait(ClientEvent::Unauthorized {
+                                scope: scope.clone(),
+                            })
+                            .await
+                    }
                     ClientError::AccountInvalid { account, .. } => {
-                        inner.emit(ClientEvent::AccountInvalid {
-                            account: account.clone(),
-                        })
+                        inner
+                            .emit_and_wait(ClientEvent::AccountInvalid {
+                                account: account.clone(),
+                            })
+                            .await
                     }
                     _ => {}
                 }
                 if attempts > 1 {
-                    inner.emit(ClientEvent::GaveUp {
-                        scope: scope.clone(),
-                        route: route.to_owned(),
-                        attempts,
-                        error: error.to_string(),
-                    });
+                    inner
+                        .emit_and_wait(ClientEvent::GaveUp {
+                            scope: scope.clone(),
+                            route: route.to_owned(),
+                            attempts,
+                            error: error.to_string(),
+                        })
+                        .await;
                 }
                 return Err(error);
             }
@@ -824,13 +897,15 @@ impl ScopedClient {
                 let mut rng = inner.rng.lock().unwrap_or_else(PoisonError::into_inner);
                 full_jitter(ms(base), ms(retry.cap_ms), attempt, &mut *rng)
             };
-            inner.emit(ClientEvent::Retry {
-                scope: scope.clone(),
-                route: route.to_owned(),
-                attempt: attempts,
-                delay,
-                error: error.to_string(),
-            });
+            inner
+                .emit_and_wait(ClientEvent::Retry {
+                    scope: scope.clone(),
+                    route: route.to_owned(),
+                    attempt: attempts,
+                    delay,
+                    error: error.to_string(),
+                })
+                .await;
             last = Some(error);
             attempt = attempts;
             not_before = Some(Instant::now() + delay);

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Behaviour, FakeRelay, key};
-use ductkit_engine::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
+use ductkit_relay_pool::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
+use ductkit_relay_proto::AgentId;
 use tokio_postgres::SimpleQueryMessage;
 use tokio_postgres::error::SqlState;
 
@@ -34,7 +35,7 @@ async fn within<F: Future>(future: F) -> F::Output {
         .expect("the test did not finish in time")
 }
 
-fn spawn_connection(session: RelaySession) -> (tokio_postgres::Client, ductkit_engine::AgentId) {
+fn spawn_connection(session: RelaySession) -> (tokio_postgres::Client, AgentId) {
     tokio::spawn(session.connection);
     (session.client, session.agent)
 }
@@ -526,7 +527,7 @@ async fn a_cancel_to_an_agent_that_is_not_connected_fails() {
     let session = within(relay.connect(&pg_config())).await.unwrap();
     let token = session.client.cancel_token();
 
-    let error = within(relay.cancel(&ductkit_engine::AgentId::generate(), token))
+    let error = within(relay.cancel(&AgentId::generate(), token))
         .await
         .unwrap_err();
     assert!(

@@ -851,7 +851,7 @@ async fn a_disconnected_account_gives_account_invalid() {
         matches!(&e, ClientError::AccountInvalid { account, .. } if *account == id),
         "{e:?}"
     );
-    assert!(events.own().contains(&ClientEvent::AccountInvalid {
+    assert!(events.own().await.contains(&ClientEvent::AccountInvalid {
         account: id.clone()
     }));
     let snap = client.snapshot();
@@ -896,7 +896,7 @@ async fn a_backfill_of_each_resource_finishes_under_the_rate_limit_fault() {
     config.retry.backfill.base_ms = 50;
     config.retry.backfill.cap_ms = 500;
     let events = Events::default();
-    let client = StripeClient::new(Http::new(m.api_url()), config, events.sink()).unwrap();
+    let client = StripeClient::new(Http::new(m.api_url()), config, events.emitter()).unwrap();
     for (r, want) in Resource::ALL.into_iter().zip(want) {
         let s = client.scope(Scope::new(Work::Backfill(r)));
         let objects: Vec<Object> = s
@@ -914,6 +914,7 @@ async fn a_backfill_of_each_resource_finishes_under_the_rate_limit_fault() {
     }
     let retries = events
         .own()
+        .await
         .iter()
         .filter(|e| matches!(e, ClientEvent::Retry { .. }))
         .count();

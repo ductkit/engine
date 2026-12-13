@@ -114,7 +114,7 @@ fn contended() -> ClientConfig {
 #[tokio::test(start_paused = true)]
 async fn with_the_connected_accounts_always_waiting_the_platform_gets_its_share() {
     let api = echo();
-    let client = StripeClient::new(api.clone(), contended(), Events::default().sink()).unwrap();
+    let client = StripeClient::new(api.clone(), contended(), Events::default().emitter()).unwrap();
     let mut tasks = Vec::new();
     for account in [Account::Platform, connected("acct_1"), connected("acct_2")] {
         for _ in 0..60 {
@@ -146,12 +146,12 @@ async fn with_the_connected_accounts_always_waiting_the_platform_gets_its_share(
 async fn a_config_that_is_not_valid_is_refused_at_the_start() {
     let mut c = config();
     c.retry.sweep.max_attempts = 0;
-    let e = StripeClient::new(echo(), c.clone(), Events::default().sink())
+    let e = StripeClient::new(echo(), c.clone(), Events::default().emitter())
         .err()
         .unwrap();
     assert_eq!(e.problems[0].path, "retry.sweep.max_attempts");
     let (_tx, rx) = watch::channel(c);
-    assert!(StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().sink()).is_err());
+    assert!(StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().emitter()).is_err());
 }
 
 /// A larger value, as the engine's `Config`.
@@ -170,7 +170,7 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
         other: 0,
     });
     let client =
-        StripeClient::follow(api.clone(), rx, |o| o.client.clone(), events.sink()).unwrap();
+        StripeClient::follow(api.clone(), rx, |o| o.client.clone(), events.emitter()).unwrap();
     let s = client.scope(fetch());
     s.retrieve(Resource::Customer, "cus_1").await.unwrap();
     assert_eq!(api.sent()[0].request.version, ApiVersion::Endive);
@@ -183,6 +183,7 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
     tokio::time::sleep(Duration::from_millis(10)).await;
     let rejected: Vec<_> = events
         .own()
+        .await
         .into_iter()
         .filter_map(|e| match e {
             ClientEvent::ConfigRejected { error } => Some(error),
@@ -202,28 +203,27 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
     good.api_version = ApiVersion::Dahlia;
     tx.send_modify(|o| o.client = good);
     tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(events.own().last(), Some(&ClientEvent::ConfigApplied));
+    assert_eq!(events.own().await.last(), Some(&ClientEvent::ConfigApplied));
     s.retrieve(Resource::Customer, "cus_1").await.unwrap();
     assert_eq!(api.sent()[2].request.version, ApiVersion::Dahlia);
 
     // A change to another part of the value applies nothing.
-    let applied = |e: &Events| {
-        e.own()
-            .iter()
+    let applied = |own: Vec<ClientEvent>| {
+        own.iter()
             .filter(|e| **e == ClientEvent::ConfigApplied)
             .count()
     };
-    let before = applied(&events);
+    let before = applied(events.own().await);
     tx.send_modify(|o| o.other += 1);
     tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(applied(&events), before);
+    assert_eq!(applied(events.own().await), before);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_changed_limiter_config_reaches_the_limiter() {
     let events = Events::default();
     let (tx, rx) = watch::channel(config());
-    let client = StripeClient::follow(echo(), rx, |c| c.clone(), events.sink()).unwrap();
+    let client = StripeClient::follow(echo(), rx, |c| c.clone(), events.emitter()).unwrap();
     client
         .scope(fetch())
         .retrieve(Resource::Customer, "cus_1")
@@ -259,7 +259,8 @@ async fn the_watch_task_stops_when_the_channel_closes_and_when_the_last_client_i
     let metrics = tokio::runtime::Handle::current().metrics();
     // When the last client is dropped, the task drops its receiver.
     let (tx, rx) = watch::channel(config());
-    let client = StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().sink()).unwrap();
+    let client =
+        StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().emitter()).unwrap();
     let clone = client.clone();
     drop(client);
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -271,7 +272,8 @@ async fn the_watch_task_stops_when_the_channel_closes_and_when_the_last_client_i
     // When the channel closes, the task stops, and the client still works.
     let base = metrics.num_alive_tasks();
     let (tx, rx) = watch::channel(config());
-    let client = StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().sink()).unwrap();
+    let client =
+        StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().emitter()).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let with_task = metrics.num_alive_tasks();
     assert!(with_task > base);
@@ -325,7 +327,7 @@ async fn forget_account_removes_its_nodes_and_fails_its_waiting_requests() {
 #[tokio::test(start_paused = true)]
 async fn set_sweep_deadline_changes_the_order_of_the_sweeps() {
     let api = echo();
-    let client = StripeClient::new(api.clone(), contended(), Events::default().sink()).unwrap();
+    let client = StripeClient::new(api.clone(), contended(), Events::default().emitter()).unwrap();
     // The first request takes the only token.
     client
         .scope(fetch())
@@ -862,14 +864,14 @@ async fn a_request_in_progress_keeps_its_settings_and_the_next_one_gets_the_new_
         error(500, None, None)
     });
     let events = Events::default();
-    let client = StripeClient::follow(api.clone(), rx, |c| c.clone(), events.sink()).unwrap();
+    let client = StripeClient::follow(api.clone(), rx, |c| c.clone(), events.emitter()).unwrap();
     let s = client.scope(fetch());
     let r = s.retrieve(Resource::Customer, "cus_1").await;
     assert!(
         matches!(r, Err(ClientError::Api { attempts: 3, .. })),
         "{r:?}"
     );
-    assert!(events.own().contains(&ClientEvent::ConfigApplied));
+    assert!(events.own().await.contains(&ClientEvent::ConfigApplied));
     let sent = api.sent();
     assert_eq!(sent.len(), 3);
     assert!(sent.iter().all(|s| s.request.version == ApiVersion::Endive));
@@ -888,10 +890,10 @@ async fn a_change_of_the_seed_after_the_start_has_no_effect() {
     let (tx, rx) = watch::channel(config());
     let api = Scripted::new(|_| error(500, None, None));
     let events = Events::default();
-    let client = StripeClient::follow(api.clone(), rx, |c| c.clone(), events.sink()).unwrap();
+    let client = StripeClient::follow(api.clone(), rx, |c| c.clone(), events.emitter()).unwrap();
     tx.send_modify(|c| c.seed = Some(7));
     tokio::time::sleep(Duration::from_millis(1)).await;
-    assert!(events.own().contains(&ClientEvent::ConfigApplied));
+    assert!(events.own().await.contains(&ClientEvent::ConfigApplied));
     let _ = client
         .scope(fetch())
         .retrieve(Resource::Customer, "cus_1")
