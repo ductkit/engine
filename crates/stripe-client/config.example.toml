@@ -1,0 +1,180 @@
+# An example configuration of the Stripe client (design section 9.2). The values are not
+# tuned. No field has a default.
+
+api_version = "2026-11-18.endive"
+seed = 7
+
+[retry.event_poll]
+max_attempts = 5
+base_ms = 500
+cap_ms = 30000
+lock_base_ms = 100
+attempt_timeout_ms = 30000
+
+[retry.entity_fetch]
+max_attempts = 5
+base_ms = 500
+cap_ms = 30000
+lock_base_ms = 100
+attempt_timeout_ms = 30000
+
+[retry.backfill]
+max_attempts = 8
+base_ms = 1000
+cap_ms = 60000
+lock_base_ms = 200
+attempt_timeout_ms = 60000
+
+[retry.sweep]
+max_attempts = 8
+base_ms = 1000
+cap_ms = 60000
+lock_base_ms = 200
+attempt_timeout_ms = 60000
+
+[limiter]
+seed = 7
+limits = {}
+
+# All requests for one account: `account:platform`, `account:acct_...`.
+[limiter.limit_templates."account:"]
+rate = { rate = 50.0, burst = 10.0, adapt = { decrease = 0.5, increase = 1.0, increase_interval_ms = 1000, min = 1.0 } }
+concurrency = { max = 20, adapt = { decrease = 0.5, increase = 1.0, increase_interval_ms = 1000, min = 2.0 } }
+idle_ttl_ms = 600000
+
+# All requests for one account to one route: `endpoint:<a>:<route>`.
+[limiter.limit_templates."endpoint:"]
+rate = { rate = 20.0, burst = 5.0, adapt = { decrease = 0.5, increase = 0.5, increase_interval_ms = 1000, min = 0.5 } }
+idle_ttl_ms = 600000
+
+[limiter.root]
+name = ""
+policy = "weighted"
+weight = 1
+limits = []
+retry_budget = { ratio = 0.1, min_per_second = 1.0, max = 50.0 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+# The platform's own work.
+[[limiter.root.children]]
+name = "platform"
+policy = "weighted"
+weight = 80
+limits = []
+breaker = { window = 20, min_failures = 5, failure_ratio = 0.5, base_ms = 1000, cap_ms = 300000, restart_limits = [], restart_fraction = 1.0 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.children]]
+name = "events"
+policy = "weighted"
+weight = 90
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.children]]
+name = "bulk"
+policy = "weighted"
+weight = 10
+limits = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.children.children]]
+name = "fetch"
+policy = "weighted"
+weight = 6
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.children.children]]
+name = "backfill"
+policy = "weighted"
+weight = 3
+limits = []
+children = []
+dynamic = { name = "", policy = "weighted", weight = 1, limits = [], children = [], backoff = { base_ms = 60000, cap_ms = 3600000 }, idle_ttl_ms = 600000, default_deadline_ms = 3600000 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.children.children]]
+name = "sweep"
+policy = "deadline"
+weight = 1
+limits = []
+children = []
+dynamic = { name = "", policy = "weighted", weight = 1, limits = [], children = [], backoff = { base_ms = 60000, cap_ms = 3600000 }, idle_ttl_ms = 600000, default_deadline_ms = 3600000 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+
+# The connected accounts. Each account gets an equal share of the 20.
+[[limiter.root.children]]
+name = "connect"
+policy = "weighted"
+weight = 20
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[limiter.root.children.dynamic]
+name = ""
+policy = "weighted"
+weight = 1
+limits = []
+breaker = { window = 20, min_failures = 5, failure_ratio = 0.5, base_ms = 1000, cap_ms = 300000, restart_limits = [], restart_fraction = 1.0 }
+backoff = { base_ms = 60000, cap_ms = 3600000 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.dynamic.children]]
+name = "events"
+policy = "weighted"
+weight = 90
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.dynamic.children]]
+name = "bulk"
+policy = "weighted"
+weight = 10
+limits = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.dynamic.children.children]]
+name = "fetch"
+policy = "weighted"
+weight = 6
+limits = []
+children = []
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.dynamic.children.children]]
+name = "backfill"
+policy = "weighted"
+weight = 3
+limits = []
+children = []
+dynamic = { name = "", policy = "weighted", weight = 1, limits = [], children = [], backoff = { base_ms = 60000, cap_ms = 3600000 }, idle_ttl_ms = 600000, default_deadline_ms = 3600000 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000
+
+[[limiter.root.children.dynamic.children.children]]
+name = "sweep"
+policy = "deadline"
+weight = 1
+limits = []
+children = []
+dynamic = { name = "", policy = "weighted", weight = 1, limits = [], children = [], backoff = { base_ms = 60000, cap_ms = 3600000 }, idle_ttl_ms = 600000, default_deadline_ms = 3600000 }
+idle_ttl_ms = 600000
+default_deadline_ms = 3600000

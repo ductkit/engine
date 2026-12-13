@@ -1,4 +1,4 @@
-//! The trait that sends requests to the Stripe API.
+//! The trait that sends requests to the Stripe API, and its types (design section 3).
 
 use std::fmt;
 
@@ -99,8 +99,8 @@ impl StripeTransportError {
 /// returns an error only when it got no response. The engine calls
 /// [`StripeApiExt::request`], which turns a response that is not 2xx into an [`ApiError`].
 ///
-/// Neither the adapter nor [`StripeApiExt::request`] retries. The engine's internal Stripe
-/// query client, which is built on top of this trait, will do the retries.
+/// Neither the adapter nor [`StripeApiExt::request`] retries. The [`StripeClient`](crate::StripeClient),
+/// which is built on top of this trait, does the retries.
 #[async_trait::async_trait]
 pub trait StripeApi: Send + Sync + 'static {
     /// Sends one request and returns its response.
@@ -361,7 +361,9 @@ impl ApiError {
             (Some(ErrorType::Idempotency), _) => ApiErrorKind::Idempotency,
             (_, 429) if code.as_deref() == Some("lock_timeout") => ApiErrorKind::LockTimeout,
             (_, 429) => ApiErrorKind::RateLimited(
-                header("stripe-rate-limited-reason").map(RateLimitReason::parse),
+                header("stripe-rate-limited-reason")
+                    .filter(|value| !value.is_empty())
+                    .map(RateLimitReason::parse),
             ),
             (_, 400) => ApiErrorKind::InvalidRequest,
             (_, 401) => ApiErrorKind::Authentication,

@@ -1,15 +1,16 @@
 # Stripe client: design
 
-Date: 2026-12-12. Status: draft 1, not yet approved.
+Date: 2026-12-12. Status: approved on 2026-12-12.
 
 The sync engine reads Stripe in four kinds of work: it polls the events, fetches single objects, backfills and sweeps. It does this for the platform account and for connected accounts. The **Stripe client** is the layer between this work and the host's `StripeApi` adapter. It sends each request through the rate limiter (`docs/2026-12-12-rate-limiter-design.md`), retries it when this is safe, and returns each object with all of its lists complete.
 
 Every decision here is marked as one of:
 
 - **[D]** decided by Violet in the design conversation;
-- **[C]** a call made while writing, to be reviewed with this document.
+- **[C]** a call made while writing. Violet approved all of them with this document on 2026-12-12;
+- **[I]** a change or an addition made during the implementation. Violet has not approved these yet.
 
-Section 13 lists all of them in one place.
+Section 13 lists all of them in one place. Section 13.1 lists the [I] items.
 
 ## 1. Purpose
 
@@ -53,7 +54,7 @@ The client does these things in one place. The engine gives a **scope** (which w
 |---|---|
 | `StripeApi`, `StripeApiExt`, `StripeRequest`, `StripeResponse`, `StripeTransportError`, `StripeError`, `ApiError`, `ApiErrorKind`, `ErrorType`, `RateLimitReason`, and their tests (`crates/engine/tests/stripe.rs`). | A re-export of each of these types, so that the public API of the engine does not change. |
 
-The client crate depends on `ductkit-ratelimit`, `ductkit-stripe-schema` (for `ApiVersion` and, in its tests, for the specs), `async-trait`, `bytes`, `http`, `serde`, `serde_json`, `thiserror`, `tokio`, `rand` and `tracing`. Its tests use `ductkit-stripe-mock`. **[C]**
+The client crate depends on `ductkit-ratelimit`, `ductkit-stripe-schema` (for `ApiVersion` and, in its tests, for the specs), `async-trait`, `bytes`, `http`, `serde`, `serde_json`, `thiserror`, `tokio` and `rand`. It also depends on `futures-core` and `futures-util`, for the stream of `list_all`. Its tests use `ductkit-stripe-mock`, `reqwest` and `toml`. **[C]**
 
 In this step, the engine only moves the types and re-exports them. It does not make a client yet. `Engine::new` keeps its signature. **[C]**
 
@@ -91,7 +92,7 @@ pub enum Work {
 }
 ```
 
-`Scope::new(work)` gives a scope for the platform. `scope.on(Account::Connected(id))` gives the same work for a connected account. **[C]** `AccountId` checks that the value starts with `acct_` and contains no `/` and no `:`, because it goes into a limiter path and into limit keys. **[C]**
+`Scope::new(work)` gives a scope for the platform. `scope.on(Account::Connected(id))` gives the same work for a connected account. **[C]** `AccountId` checks that the value starts with `acct_` and contains no `/` and no `:`, because it goes into a limiter path and into limit keys. **[C]** After `acct_`, it also requires one or more ASCII letters, digits or `_`, because the value goes into the `Stripe-Account` header. **[I]**
 
 ### 4.2 Limiter paths
 
@@ -128,7 +129,7 @@ Each request also names two limits of its own. **[C]**
 | `account:<a>` | All requests for one account. `<a>` is `platform` or the `acct_` ID. |
 | `endpoint:<a>:<route>` | All requests for one account to one route, for example `endpoint:platform:/v1/invoices/{id}/lines`. |
 
-`<route>` in the key is the path of the route only, with each ID replaced by a name in braces, and with no query (section 6.3). So a direct list of `/v1/subscription_items` and the completion of `subscription.items` use the same key, and the number of keys stays bounded. The configuration must have a fixed limit or a limit template that matches each key. The check of section 9.3 requires a limit template with the prefix `account:` and a limit template with the prefix `endpoint:`. A longer template, for example `endpoint:platform:`, is allowed beside them. A fixed limit can replace a template for one key, for example `account:platform`. **[C]**
+`<route>` in the key is the path of the route only, with each ID replaced by a name in braces, and with no query (section 6.3). So a direct list of `/v1/subscription_items` and the completion of `subscription.items` use the same key, and the number of keys stays bounded. **[I]** This is true for the known routes and for an unknown route whose IDs are the IDs of the objects above the list. If an unknown `url` has another ID, that ID stays in the route, so each object gets its own key. The limiter removes each key after its idle time, and `UnknownRoute` shows the route. The configuration must have a fixed limit or a limit template that matches each key. The check of section 9.3 requires a limit template with the prefix `account:` and a limit template with the prefix `endpoint:`. A longer template, for example `endpoint:platform:`, is allowed beside them. A fixed limit can replace a template for one key, for example `account:platform`. **[C]**
 
 A limit for each account is in the key, not in the nodes, because the nodes of a template all name the same keys. If Stripe counts the requests for connected accounts against the platform, put a fixed limit on the node `connect` in the configuration. If Stripe counts them against each connected account, the template `account:` does this. The client works with both. Which one is true is *assumed* to be "each connected account has its own limits", and is not calibrated yet. **[C]**
 
@@ -156,7 +157,8 @@ impl StripeClient {
     pub fn set_sweep_deadline(&self, account: &Account, resource: Resource, deadline: Option<Instant>)
         -> Result<(), ClientError>;
 
-    /// Removes the nodes of a connected account (section 11).
+    /// Removes the nodes of a connected account (section 11). An account with no nodes
+    /// has nothing to remove: this returns `Ok`. [I]
     pub fn forget_account(&self, account: &AccountId) -> Result<(), ClientError>;
 
     /// The limiter's snapshot, for a status page.
@@ -174,13 +176,16 @@ impl ScopedClient {
     /// account (`/v1/account`).
     pub async fn own_account(&self) -> Result<Object, ClientError>;
 
-    /// Lists each page, from `params`, as a stream.
+    /// Lists each page, from `params`, as a stream. An error ends the stream with that error.
     pub fn list_all(&self, resource: Resource, params: ListParams)
-        -> impl Stream<Item = Result<Object, ClientError>>;
+        -> impl Stream<Item = Result<Object, ClientError>> + Send + 'static;
+
+    /// The scope of this handle. [I]
+    pub fn scope(&self) -> &Scope;
 }
 ```
 
-A `StripeClient` is cheap to clone. **[C]**
+A `StripeClient` is cheap to clone. **[C]** The `Instant` of `set_sweep_deadline` is `tokio::time::Instant`, as in the limiter. **[I]**
 
 ```rust
 pub struct Object {
@@ -214,9 +219,11 @@ pub struct Page {
 
 `ListParams` holds `limit`, one optional `cursor` (`Cursor::After(id)` for `starting_after`, `Cursor::Before(id)` for `ending_before`, so a request cannot have both), the `parent` ID for a list route with a parent, the `created` range (`gt`, `gte`, `lt`, `lte`) and other filters by name. The client rejects a filter that the resource's table entry does not list at the version of the request, and a missing required filter, before it sends the request (`ClientError::UnsupportedFilter`). For example, `subscription_items` needs the filter `subscription`. **[C]**
 
+A filter name can have parts in brackets, for example `payment[payment_intent]` or `lookup_keys[]`. The client checks the name before the first `[` against the table, and sends the whole name, percent-encoded. Only the exact name satisfies a required filter. A name with other characters than lower-case letters, digits, `_` and well-formed brackets gives `UnsupportedFilter`. **[I]** A `limit` outside 1 to 100 also gives `UnsupportedFilter`, with the filter `limit`, and no request. **[I]**
+
 The client percent-encodes each ID that it puts in a path segment or a cursor, and each filter value in the query. Only letters, digits, `-`, `.`, `_` and `~` stay as they are. So an ID from an unverified source, for example a webhook, cannot change the route of a request, and a custom ID, for example the product ID `gold-plan`, still works. The client rejects only an empty ID and the IDs `.` and `..`, with `ClientError::InvalidId`, and sends no request. A URL parser removes the segments `.` and `..` from a path, also in the encoded forms such as `%2e%2e`, so encoding does not protect them. **[C]**
 
-The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]**
+The engine controls the pagination of a list with `list` and its cursor, so that it can save the cursor of a backfill. `list_all` is a convenience. **[C]** `list_all` requests a page only when the caller polls the stream and the objects of the last page are used up. It does not fetch ahead, and it runs no task of its own. So between pages it holds no permit of the limiter, and a stream that the caller drops sends no more requests. **[I]**
 
 ## 6. Resources
 
@@ -271,6 +278,9 @@ pub struct ListField {
     pub mode: ListMode,
     /// The versions that have it.
     pub versions: &'static [ApiVersion],
+    /// The route of the list's `url`, for example `/v1/invoices/{id}/lines`. The table of
+    /// the known sub-list routes (section 6.3) is made from these. [I]
+    pub route: Option<&'static str>,
 }
 
 pub enum ListMode {
@@ -324,7 +334,7 @@ The completion of these two lists is tested with the scripted adapter only (sect
 
 A route has names in braces for the IDs, for example `/v1/invoices/{id}/lines`. The client fills them in. The table always writes `{id}`, also where the spec has another name (`{invoice}`, `{intent}`). The limit key uses the route, not the path.
 
-The `url` of a sub-list can have a query, for example `/v1/subscription_items?subscription=sub_123` for `subscription.items` and `/v1/invoice_payments?invoice=in_123` for `invoice.payments`. So a route has a path and the names of its query keys, for example `/v1/subscription_items?subscription={id}`. **[C]** For the URL of a sub-list (section 7.1), the client parses the path and the query, and finds the route in a table of the known sub-list routes by the path and the names of the query keys. If the URL matches no known route, the client replaces each path segment that looks like a Stripe ID (letters, `_`, then letters and digits) with `{id}`, replaces each query value with `{value}`, and sends a `ClientEvent::UnknownRoute`. **[C]** The query keys of a route are only for this match. The limit key uses the path only (section 4.4).
+The `url` of a sub-list can have a query, for example `/v1/subscription_items?subscription=sub_123` for `subscription.items` and `/v1/invoice_payments?invoice=in_123` for `invoice.payments`. So a route has a path and the names of its query keys, for example `/v1/subscription_items?subscription={id}`. **[C]** For the URL of a sub-list (section 7.1), the client parses the path and the query, and finds the route in a table of the known sub-list routes by the path and the names of the query keys. If the URL matches no known route, the client replaces each path segment that is a Stripe ID with `{id}`, replaces each query value with `{value}`, and sends a `ClientEvent::UnknownRoute`. **[C]** The client does not guess which segments are IDs. A segment is an ID only if it is equal to the `id` of an object above the list: the object that the client completes, or a nested object that holds the list. The client keeps each other segment as it is. So for the customer `cus_abc`, `/v1/customers/cus_abc/widgets` gives `/v1/customers/{id}/widgets`, and `/v1/widgets/wd_1A/parts` stays as it is. **[I]** The client sends `UnknownRoute` once for each unknown route, not once for each object. **[I]** A `url` that does not start with `/v1/` gives `InvalidResponse`, with no request. **[I]** The query keys of a route are only for this match. The limit key uses the path only (section 4.4).
 
 When the client lists a sub-list, it keeps the query of the `url` and adds `limit` and `starting_after` to it. **[C]**
 
@@ -340,7 +350,7 @@ For each resource and each version in `versions`, a test checks against the vend
 - in these checks, each name in braces matches each name in braces of the spec path, so `{id}` matches `{invoice}`;
 - for each version that is not in `versions`, the routes do not exist.
 
-The test also walks each object schema of the table, nested objects included, and lists each field that is a list object. Each such field must have a `ListField` for that version. So a new version that adds a list fails the test until someone gives it a mode.
+The test also walks each object schema of the table, nested objects included, and lists each field that is a list object. Each such field must have a `ListField` for that version. So a new version that adds a list fails the test until someone gives it a mode. The walk does not go into an embedded object of another resource (a schema with its own `x-resourceId`), because the entry of that resource covers its lists. **[I]** For a route with a parent, the name in braces of the spec path must be the `list_parent` of the entry; a route with no `list_parent` must have no name in braces. **[I]**
 
 ## 7. Complete lists
 
@@ -364,6 +374,14 @@ For each `Expand` list of the resource at the version of the request, the client
 
 The requests for a sub-list use the same scope, so the same leaf, and their own endpoint limit. Each has its own retries. If one request for a sub-list fails after its retries, the whole `retrieve` or `list` fails. The client never returns an object with a list that is not complete. **[C]**
 
+These responses give `InvalidResponse`, because the client cannot complete the list from them: **[I]**
+
+- a page (of a list or a sub-list) with `has_more: true` and no objects;
+- a page of a list with `has_more: true` whose next cursor is the cursor of the request, and a page of a sub-list or of `list_all` with `has_more: true` whose cursor the listing used before, so the listing does not move forward (`list_all` ends its stream with this error);
+- a retrieve body whose `object` is not the `object` of the resource, and a list item with no string `id` or `object`.
+
+For an error of a sub-list, the `route` of `InvalidResponse` is the known sub-list route, or the route of the parent if the sub-list route is unknown. The `reason` holds the `url` of the sub-list. **[I]**
+
 A list page of 100 invoices, each with more than 10 lines, makes 101 requests or more. This is the cost of requirement 7. The engine can use a smaller `limit` on such lists.
 
 ### 7.4 Events
@@ -379,7 +397,7 @@ The client gives each attempt one `Outcome` and a decision. `<a>` is the account
 | Response | `Health` | Effects | Retry |
 |---|---|---|---|
 | 2xx | `Success` | none | no |
-| 429, `global-rate` or no reason | `Neutral` | `RateExceeded("account:<a>")` | yes |
+| 429, `global-rate`, no reason, or a reason that the client does not know **[I]** | `Neutral` | `RateExceeded("account:<a>")`; for a reason that the client does not know, also `ClientEvent::UnknownRateLimitReason` **[I]** | yes |
 | 429, `global-concurrency` | `Neutral` | `ConcurrencyExceeded("account:<a>")` | yes |
 | 429, `endpoint-rate` | `Neutral` | `RateExceeded("endpoint:<a>:<route>")` | yes |
 | 429, `endpoint-concurrency` | `Neutral` | `ConcurrencyExceeded("endpoint:<a>:<route>")` | yes |
@@ -462,8 +480,8 @@ pub enum ClientError {
     TimedOut { attempts: u32 },
     /// 401.
     Unauthorized(Box<ApiError>),
-    /// A retry budget had no room. Holds the last error.
-    RetryBudgetExhausted { last: Box<ClientError> },
+    /// A retry budget had no room. `node` is the node of the budget. Holds the last error.
+    RetryBudgetExhausted { node: NodePath, last: Box<ClientError> },
     /// The limiter refused the request, for example because its node was removed.
     Limiter(AcquireError),
     /// The resource is not at this version, or it is platform only.
@@ -506,7 +524,8 @@ pub struct ClientConfig {
     /// The retries of each kind of work.
     pub retry: RetryConfigs,
     /// The seed of the random numbers for the delays of the retries. None: a random seed.
-    /// The limiter has its own seed in `limiter.seed`.
+    /// The limiter has its own seed in `limiter.seed`. A change of the seed after the start
+    /// has no effect, as for the seed of the limiter. [I]
     pub seed: Option<u64>,
 }
 
@@ -555,12 +574,15 @@ The client follows the channel itself and calls `reconfigure`. It does not use `
 `ClientEventSink` is `Arc<dyn Fn(ClientEvent) + Send + Sync>`, as in the limiter. It must not block. **[C]**
 
 - `Limiter(LimiterEvent)`: each event of the limiter;
-- `Retry { scope, route, attempt, delay, error }`: before each retry;
-- `GaveUp { scope, route, attempts, error }`: a request that failed after a retry;
+- `Retry { scope, route, attempt, delay, error }`: before each retry. `attempt` counts the retries, so the first retry has `attempt` 1. `error` is the text of the `ClientError`; **[I]**
+- `GaveUp { scope, route, attempts, error }`: a request that failed after a retry, or after a `Retry` event whose retry the limiter then refused (for example, the retry budget had no room, or `forget_account` removed the node); **[I]**
 - `Unauthorized { scope }`: a 401 that is not `account_invalid`;
 - `AccountInvalid { account }`: section 8.1;
-- `UnknownRoute { url }`: section 6.3;
+- `UnknownRoute { url }`: section 6.3, once for each unknown route; **[I]**
+- `UnknownRateLimitReason { reason }`: a 429 with a `Stripe-Rate-Limited-Reason` that the client does not know (section 8.1), once for each value. An empty value is no reason; **[I]**
 - `ConfigApplied` and `ConfigRejected { error }`.
+
+The client keeps the routes and the reasons that it sent an event for, at most 1,000 of each, because Stripe controls the values. After that number, it sends no more events of that kind. **[I]**
 
 The engine later forwards these events to its `Observer`.
 
@@ -574,7 +596,7 @@ The engine later forwards these events to its `Observer`.
 
 ## 12. Tests
 
-The tests check the behaviour that a caller of the client sees. They use the Stripe mock (with its rate limit and error faults) for the HTTP behaviour, and a scripted `StripeApi` with the paused Tokio time for the exact retry times. **[C]** The scripted adapter is not a mock of the client's own code: it stands for Stripe, and it has no side effects.
+The tests check the behaviour that a caller of the client sees. They use the Stripe mock (with its rate limit and error faults) for the HTTP behaviour, and a scripted `StripeApi` with the paused Tokio time for the exact retry times. **[C]** The scripted adapter is not a mock of the client's own code: it stands for Stripe, and it has no side effects. The tests reach the mock through a small HTTP adapter (`reqwest`) in `tests/common`. It is not a part of the public API, because the host gives the real adapter.
 
 **Scopes and configuration**
 
@@ -587,7 +609,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - A configuration without `deadline` on a `sweep`, without a `backoff` on the template of `connect`, or without a limit template `account:` or `endpoint:` is rejected. A configuration with only a fixed limit `account:acct_` is rejected.
 - `forget_account` removes the nodes of the account; a request that waits there fails with `ClientError::Limiter(NodeRemoved)`, and the next request of the account makes the nodes again.
 - `set_sweep_deadline` changes the order of the grants among the sweeps: the sweep with the earlier deadline goes first.
-- `list_all` gives each object of a list with more than one page, in order, and stops after the last page. An error in a page ends the stream with that error.
+- `list_all` gives each object of a list with more than one page, in order, and stops after the last page. An error in a page ends the stream with that error. It requests the next page only when the caller polls it after the last object of a page. **[I]**
 
 **Resources**
 
@@ -619,7 +641,7 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - `fetched_at` of an object whose lists needed more requests is the time of the first response.
 - A failed request for a sub-list, after its retries, fails the whole request.
 - An event whose `data.object` is an invoice with `lines.has_more: true` is returned as Stripe sent it, with no request for the lines and no `InvalidResponse`.
-- An unknown sub-list URL gets a route with `{id}` and `{value}` and sends `UnknownRoute`.
+- An unknown sub-list URL gets a route with `{id}` and `{value}` and sends `UnknownRoute`. A segment that is equal to the ID of an object above the list, raw or percent-encoded, becomes `{id}`; the other segments stay as they are. **[I]** The client sends `UnknownRoute` for at most 1,000 routes. **[I]**
 - A direct list of `/v1/subscription_items` and the completion of `subscription.items` use the same endpoint limit key.
 - A customer's `tax_ids` with `has_more: true` (scripted adapter) is complete through `/v1/customers/{id}/tax_ids`. Against the mock, a customer retrieves and lists with `expand[]=tax_ids`, and has an empty list.
 - A 404 on a request for a sub-list fails the call with no backoff. So does a 400 for a missing parent in the query (`invoice.payments` of an invoice deleted between the requests), and a 400 whose `param` is the cursor (a line removed from a draft invoice between two pages). Each uses the scripted adapter.
@@ -630,7 +652,8 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 - `Stripe-Should-Retry: false` stops a retry of a 5xx; `true` allows a retry.
 - The delays follow `full_jitter` with the seed; a lock time-out uses `lock_base_ms`.
 - A request stops after `max_attempts`, with the last error and the count.
-- A retry with no budget gives `RetryBudgetExhausted`.
+- A retry with no budget gives `RetryBudgetExhausted`, also for the first retry of a request when another request used the budget. **[I]**
+- A 429 with a reason that the client does not know sends `UnknownRateLimitReason` once for each value. A known reason, no reason, or an empty value sends no such event. **[I]**
 - An attempt that does not finish in `attempt_timeout_ms` is a fault and is retried.
 - Against the mock with its rate-limit fault on, a backfill of each resource finishes with all objects, and the limiter's rate decreases.
 
@@ -677,3 +700,37 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 | On a list, an error for the parent or for a filter gives `ParentNotFound`, and an error for the cursor gives `CursorNotFound`, each with no backoff. The first row of section 8.1 that matches wins. (Stripe answers most of these errors with 400, not 404: calibration T.25.) | [D] |
 | The limit key uses the path of the route only; the fallback route replaces each query value. | [D] |
 | A seed for the jitter of the retries; one cursor direction for each request; events skip the completion. | [D] |
+
+### 13.1 Changes made during the implementation
+
+These items are not in the approved design. They came up during the implementation or its reviews. Each one is marked **[I]** in its section.
+
+| Change | Section |
+|---|---|
+| `AccountId` requires one or more ASCII letters, digits or `_` after `acct_`, because the value goes into a header. | 4.1 |
+| `forget_account` for an account with no nodes returns `Ok`. | 5 |
+| `ScopedClient::scope()` gives the scope of the handle. `list_all` gives a stream that is `Send + 'static`. | 5 |
+| `set_sweep_deadline` takes a `tokio::time::Instant`. | 5 |
+| `list_all` requests a page only when the caller needs it. It does not fetch ahead (Violet decided this on 2026-12-13). | 5 |
+| A filter name can have parts in brackets; the client checks the name before the first `[`. | 5 |
+| A `limit` outside 1 to 100 gives `UnsupportedFilter` (filter `limit`), with no request. | 5 |
+| `ListField` has a `route`. The table of the known sub-list routes is made from these routes. | 6.1, 6.3 |
+| In the route of an unknown sub-list `url`, a path segment is `{id}` only if it is equal to the `id` of an object above the list, raw or percent-encoded. The client does not guess IDs from their letters. Other IDs stay in the route, so the number of keys is bounded only for these routes. | 4.4, 6.3 |
+| `UnknownRoute` and `UnknownRateLimitReason` go out for at most 1,000 values each. | 10 |
+| An empty `Stripe-Rate-Limited-Reason` is no reason: `ApiErrorKind::RateLimited(None)`, with no `UnknownRateLimitReason`. | 8.1, 10 |
+| `UnknownRoute` goes out once for each unknown route. | 6.3, 10 |
+| A page of a list with `has_more: true` whose next cursor is the cursor of the request gives `InvalidResponse`. A sub-list listing, or a `list_all` stream, that gets a cursor that it used before ends with `InvalidResponse`. Each keeps a set of its cursors, one short string for each page. | 7.3 |
+| `GaveUp` also goes out when the limiter refuses a retry after a `Retry` event. A limiter error during a retry returns `ClientError::Limiter`. | 10 |
+| Only the exact name satisfies a required filter: `subscription[x]` does not satisfy `subscription`. | 5 |
+| A sub-list `url` that does not start with `/v1/` gives `InvalidResponse`. | 6.3 |
+| The test of the table does not walk into an embedded object of another resource, and checks the `list_parent` against the name in braces of the spec path. | 6.4 |
+| A page with `has_more: true` and no objects, a sub-list page that does not move forward, a body with the wrong `object`, and a list item with no `id` or `object` give `InvalidResponse`. The `reason` of a sub-list error holds its `url`. | 7.3 |
+| A 429 with a `Stripe-Rate-Limited-Reason` that the client does not know is a 429 with no reason. The client also sends `ClientEvent::UnknownRateLimitReason`, once for each value. | 8.1, 10 |
+| A change of the client's `seed` after the start has no effect. | 9.1 |
+| `Retry.attempt` counts the retries (1 for the first retry). The `error` of `Retry` and `GaveUp` is the text of the `ClientError`. | 10 |
+| The mock serves `line_items` of a checkout session: `expand[]=line_items`, `expand[]=data.line_items`, and the route `/v1/checkout/sessions/{id}/line_items`. The tests of section 12 need them. The shapes, the order and the errors are calibrated against a Stripe sandbox (mock calibration T.28); the cut at 10 items stays *assumed*. | 12 |
+| The tests of the client against the mock turn on the mock's feature `validate-payloads`. | 12 |
+
+Violet approved these changes on 2026-12-13, except three that later reviews added: the limit of 1,000 values, the match of a percent-encoded ID, and an empty reason as no reason.
+
+**A known gap in the tests.** No HTTP test makes the client page through more than one checkout line item from the mock, because the mock's `Flow::Checkout` always makes one line. The world tests and the mock's unit tests page through more lines on the route `/v1/checkout/sessions/{id}/line_items`. An HTTP test with `nested_list_page_size` 1 pages through the other sub-lists, with the same client code. Violet accepted this gap on 2026-12-13.

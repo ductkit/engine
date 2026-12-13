@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use ductkit_engine::{
+use ductkit_stripe_client::{
     ApiErrorKind, ApiVersion, Bytes, ErrorType, RateLimitReason, StripeApi, StripeApiExt,
     StripeError, StripeRequest, StripeResponse, StripeTransportError, async_trait, http,
 };
@@ -43,7 +43,7 @@ async fn request(
 }
 
 /// Sends one request that gets `response`, and returns the API error.
-async fn api_error(response: StripeResponse) -> ductkit_engine::ApiError {
+async fn api_error(response: StripeResponse) -> ductkit_stripe_client::ApiError {
     match request(Ok(response)).await {
         Err(StripeError::Api(error)) => *error,
         other => panic!("expected an API error, got {other:?}"),
@@ -129,6 +129,22 @@ async fn a_429_with_no_reason_header_is_a_rate_limit_with_no_reason() {
     .await;
     assert_eq!(error.kind, ApiErrorKind::RateLimited(None));
     assert!(error.is_retryable());
+}
+
+#[tokio::test]
+async fn a_429_with_an_empty_reason_header_is_a_rate_limit_with_no_reason() {
+    for value in ["", "  "] {
+        let mut r = response(429, &[], "{}");
+        r.headers.insert(
+            "stripe-rate-limited-reason",
+            HeaderValue::from_static(value),
+        );
+        assert_eq!(
+            api_error(r).await.kind,
+            ApiErrorKind::RateLimited(None),
+            "{value:?}"
+        );
+    }
 }
 
 #[tokio::test]

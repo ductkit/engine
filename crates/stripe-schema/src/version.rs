@@ -31,3 +31,21 @@ impl ApiVersion {
         }
     }
 }
+
+/// Serializes as the version string, for example `"2026-11-18.endive"`.
+impl serde::Serialize for ApiVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Deserializes from the version string. A version that this crate does not support is an
+/// error.
+impl<'de> serde::Deserialize<'de> for ApiVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        ApiVersion::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!("{s:?} is not a supported Stripe API version"))
+        })
+    }
+}

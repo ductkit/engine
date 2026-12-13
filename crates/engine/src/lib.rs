@@ -36,17 +36,16 @@ mod engine;
 mod observer;
 mod pool;
 mod relay;
-mod stripe;
 
 pub use config::{Config, ConfigProvider};
+pub use ductkit_stripe_client::{
+    ApiError, ApiErrorKind, ErrorType, RateLimitReason, StripeApi, StripeApiExt, StripeError,
+    StripeRequest, StripeResponse, StripeTransportError,
+};
 pub use engine::Engine;
 pub use observer::{Event, Observer};
 pub use pool::{PoolConfig, PoolError, PoolStatus, PooledSession, RelayPool};
 pub use relay::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
-pub use stripe::{
-    ApiError, ApiErrorKind, ErrorType, RateLimitReason, StripeApi, StripeApiExt, StripeError,
-    StripeRequest, StripeResponse, StripeTransportError,
-};
 
 pub use async_trait::async_trait;
 pub use bytes::Bytes;
