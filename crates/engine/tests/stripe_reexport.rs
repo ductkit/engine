@@ -1,5 +1,6 @@
 //! The engine re-exports the Stripe types of `ductkit-stripe-client` (client design, section 3).
 //! Each type of the engine must be the same type as the client's.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::any::TypeId;
 

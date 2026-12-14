@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

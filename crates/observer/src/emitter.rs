@@ -93,6 +93,10 @@ impl<E: Clone + fmt::Debug + Send + 'static> Emitter<E> {
         let (sender, receiver) = mpsc::unbounded_channel::<Item<E>>();
         let queue = QueueId::next();
         let max_batch = observer.max_batch().max(1);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Drain owns the queue task; Engine::start awaits Drain::wait"
+        )]
         let task = tokio::spawn(run(observer, receiver, max_batch, queue));
         let push: Push<E> = Arc::new(move |item| {
             sender.send(item).map_err(|error| {

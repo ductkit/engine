@@ -3,6 +3,7 @@
 //!
 //! With `DUCTKIT_REGEN=1` `assumption_report_is_fresh` writes the report instead of
 //! comparing it.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::BTreeMap;
 use std::path::Path;

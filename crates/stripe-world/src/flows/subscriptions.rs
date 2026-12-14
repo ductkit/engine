@@ -1410,6 +1410,8 @@ pub(crate) fn end_with_customer(st: &mut Step, sub: &Subscription) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn at(y: i32, m: u32, d: u32) -> SimTime {

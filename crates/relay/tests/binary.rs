@@ -1,4 +1,5 @@
 //! Tests for the relay with a config file on the TCP transport, and for the binary `ductkit-relay`.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

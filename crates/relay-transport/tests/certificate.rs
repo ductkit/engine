@@ -1,5 +1,5 @@
 //! Tests for `ServerCertificate`: the certificate of the listener can change while it runs.
-
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 #![cfg(feature = "tcp")]
 
 mod suite;

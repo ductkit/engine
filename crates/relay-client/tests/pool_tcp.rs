@@ -3,6 +3,7 @@
 //! One real agent and one relay client connect to a relay server over the TCP transport (TLS).
 //! The test stops the relay server. Then it starts a new relay server on the same address with
 //! the same token store, and checks that the pool works again.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -1,5 +1,6 @@
 //! Tests for the parts of the agent binary: the `[relay]` table, the proxy
 //! address from the environment, and the agent on the TCP transport.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

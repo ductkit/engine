@@ -356,6 +356,8 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::time::Duration;
 
     use super::*;

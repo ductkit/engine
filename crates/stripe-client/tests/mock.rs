@@ -1,6 +1,7 @@
 //! The client against the Stripe mock, over HTTP (design section 12): each resource at each
 //! version, complete lists, the list errors of section 8.1 as the mock calibrated them,
 //! connected accounts, and a backfill under the mock's rate-limit fault.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

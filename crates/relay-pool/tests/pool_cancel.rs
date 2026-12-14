@@ -1,5 +1,6 @@
 //! Tests of the cancel of a pooled session (section 9.1 and section 10 of the relay design)
 //! with a fake relay and fake agents.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

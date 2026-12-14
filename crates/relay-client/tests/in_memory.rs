@@ -4,6 +4,7 @@
 //! The tests without a Postgres server use a Postgres address with no server (port 1). The
 //! agent refuses most of their logins before it connects. A login that the agent permits
 //! fails to connect, with `08001`. The test with Postgres needs Docker.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -205,6 +205,10 @@ impl StripeClient {
         let weak = Arc::downgrade(&client.inner);
         let mut closed = client.inner.alive.subscribe();
         let cancel = client.inner.cancel.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a resource: StripeClient::close_and_wait stops this task"
+        )]
         client.inner.tasks.spawn(async move {
             loop {
                 tokio::select! {

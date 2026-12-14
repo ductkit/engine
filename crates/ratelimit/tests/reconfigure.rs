@@ -1,4 +1,5 @@
 //! The reconfiguration at run time (design section 10), with the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

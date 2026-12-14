@@ -4,6 +4,7 @@
 //! fails this test until its scenario is added here. A connected account runs the
 //! scenarios' flows too, and its events are read under its scope and delivered to the
 //! destinations that take connected accounts' events.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

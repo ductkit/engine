@@ -1,5 +1,6 @@
 //! Tests for the relay server (section 13, test item 1), with the in-memory
 //! transport. The agent side and the engine side are raw-frame test clients.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::HashMap;
 use std::io;

@@ -1,6 +1,6 @@
 //! Tests of an honest connection through a network that stalls for a short time:
 //! streams that are cancelled during a stall, and bursts of streams that are opened and dropped.
-
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 #![cfg(feature = "tcp")]
 
 mod suite;

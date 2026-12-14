@@ -1,5 +1,6 @@
 //! Stage 2: one test for each finding code, with the full text of the message, the behaviour
 //! of check_database on catalogs built by hand, and the DDL.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

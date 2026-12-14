@@ -359,6 +359,8 @@ impl Drop for Interrupted<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     const T: i64 = 1_767_225_600_000;

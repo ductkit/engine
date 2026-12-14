@@ -1,4 +1,5 @@
 //! Tests for the agent's connections to the relay, with the in-memory transport and paused time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

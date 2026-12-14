@@ -1,5 +1,6 @@
 //! The billing types: subscription, subscription item, invoice, invoice line item and invoice
 //! item, rendered at every API version (spec 6.1, 7.3, 13.2).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::{BTreeMap, BTreeSet};
 

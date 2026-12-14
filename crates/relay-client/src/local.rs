@@ -52,9 +52,17 @@ impl LocalRelay {
         let mut relay = Self::new(&server, project.clone(), token.channel_key());
         let mut agents = server.agents(&project);
         let (transport, listener) = memory::pair();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet (docs/2026-12-14-supervisor-design.md, section 2)"
+        )]
         relay
             .tasks
             .spawn(async move { server.serve(listener).await });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet (docs/2026-12-14-supervisor-design.md, section 2)"
+        )]
         relay.tasks.spawn(async move {
             loop {
                 let (postgres, rules) = config.borrow_and_update().clone();

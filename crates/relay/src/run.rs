@@ -49,6 +49,10 @@ pub async fn bind(config: &RelayConfig) -> io::Result<(RelayServer, TcpListener)
             format!("cannot listen on {}: {error}", config.listen),
         )
     })?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: this crate runs in a separate process"
+    )]
     tokio::spawn(certificate.watch_files(
         config.cert_path.clone(),
         config.key_path.clone(),

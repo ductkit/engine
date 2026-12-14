@@ -286,6 +286,7 @@ async fn validate(_: &Shared, _: ApiVersion, _: &str, response: Response) -> Res
 
 #[cfg(all(test, feature = "validate-payloads"))]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
     use super::*;
     use crate::Config;
 

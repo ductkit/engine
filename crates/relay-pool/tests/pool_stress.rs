@@ -1,5 +1,6 @@
 //! A stress test of the session pool (section 9.1 of the relay design): many consumers on
 //! several threads, while a task makes faults.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -1,4 +1,5 @@
 //! `expand[]` on retrieve and on lists (spec 9.2).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

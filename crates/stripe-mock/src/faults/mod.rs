@@ -477,6 +477,8 @@ impl Faults {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn platform() -> AccountId {

@@ -31,6 +31,8 @@ The parts of the system that send events have different needs:
 
 ## 2. Requirements
 
+`docs/2026-12-14-supervisor-design.md` changed this section. It added `AgentsLost` and `AgentsBack` to `RelayEvent` (requirement 10).
+
 1. The observer is in its own crate, `crates/observer` (package `ductkit-observer`). The Stripe client, the limiter and the pool depend on it. **[D]**
 2. The events are divided by their source. The engine's event has variants such as `Started`, `Stopped`, `Relay(RelayEvent)` and `StripeClient(ClientEvent)`. **[D]**
 3. The host implements an async trait, `Observer<E>`. **[D]**
@@ -40,7 +42,7 @@ The parts of the system that send events have different needs:
 7. The limiter takes an `Emitter<LimiterEvent>` instead of `EventSink`. **[D]**
 8. The Stripe client takes an `Emitter<ClientEvent>` instead of `ClientEventSink`. **[D]**
 9. The relay pool is in its own crate, `crates/relay-pool` (package `ductkit-relay-pool`). **[D]**
-10. The relay events are `RelayEvent::{SessionOpened, SessionClosed, ConnectFailed}`. **[D]**
+10. The relay events are `RelayEvent::{SessionOpened, SessionClosed, ConnectFailed}`. **[D]** (`docs/2026-12-14-supervisor-design.md` added `AgentsLost` and `AgentsBack`. The pool sends only the first three.)
 11. The engine drains the events at a routine shutdown and at a fatal error. **[D]** Section 7 gives the mechanism. **[D]**
 12. The host can receive each event at once, or the events in batches (section 4.8). **[D]**
 
@@ -285,6 +287,8 @@ Each crate keeps its own event type. The engine's event holds them. **[D]**
 
 ### 5.1 The engine: `Event`
 
+`docs/2026-12-14-supervisor-design.md` changed this section. It added `Supervisor(SupervisorEvent)`.
+
 ```rust
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -298,6 +302,8 @@ pub enum Event {
     Relay(RelayEvent),
     /// An event of the Stripe client, with the events of its rate limiter.
     StripeClient(ClientEvent),
+    /// An event of the supervision tree of the engine.
+    Supervisor(SupervisorEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,14 +311,16 @@ pub enum Event {
 pub enum StopReason {
     /// The cancellation token was cancelled.
     Cancelled,
-    /// A fatal error stopped the engine.
+    /// A failure escalated to the root of the supervision tree, and stopped the engine.
     Failed { error: String },
 }
 ```
 
-`Event` stays in `ductkit-engine`. It loses `Eq`, because `LimiterEvent` holds an `f64`. **[D]** `Stopped` gets a reason. **[D]** The engine has no fatal error yet, so the engine does not send `StopReason::Failed` yet (section 7.2).
+`Event` stays in `ductkit-engine`. It loses `Eq`, because `LimiterEvent` holds an `f64`. **[D]** `Stopped` gets a reason. **[D]** The engine sends `StopReason::Failed` when a failure escalates to the root of its supervision tree (section 7.2). Its `error` is the text of the `Escalation`.
 
 ### 5.2 The relay pool: `RelayEvent` **[D]**
+
+`docs/2026-12-14-supervisor-design.md` changed this section. It added `AgentsLost` and `AgentsBack { agents }`.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,10 +329,14 @@ pub enum RelayEvent {
     SessionOpened { agent: AgentId },
     SessionClosed { agent: AgentId, bytes_sent: u64, bytes_received: u64, duration: Duration },
     ConnectFailed { error: String },
+    AgentsLost,
+    AgentsBack { agents: usize },
 }
 ```
 
 The fields and their meaning do not change. Only the names change: `RelaySessionOpened` becomes `SessionOpened`, `RelaySessionClosed` becomes `SessionClosed`, and `RelayConnectFailed` becomes `ConnectFailed`.
+
+The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, and `AgentsBack` tells that an agent connected again. Nothing sends them yet.
 
 ### 5.3 The Stripe client and the limiter
 
@@ -402,7 +414,9 @@ The pool spawns each of its tasks on a `tokio_util::task::TaskTracker`, so that 
 
 ### 6.4 The engine
 
-`Engine::new` takes an `Emitter<Event>` instead of an `Arc<dyn Observer>`. **[D]** The host makes the emitter with `Emitter::new`, and keeps the `Drain` for its shutdown (section 7). The engine sends `Started` and `Stopped` with `send_and_wait`. **[D]**
+`docs/2026-12-14-supervisor-design.md` changed this section. This design had decided that `Engine::new` takes an `Emitter<Event>`, and that the host keeps the `Drain`. The supervisor design replaced that decision.
+
+`Engine::new` takes the host's `Arc<dyn Observer<Event>>`. **[D]** `Engine::start(self, cancel)` makes the queue with `Emitter::new`, sends `Started` and `Stopped`, drains the queue with no time limit, and returns `Result<(), Escalation>` (section 7). The host does not hold a handle of the queue. The engine sends `Started` and `Stopped` with `send_and_wait`. **[D]**
 
 When the engine later makes a pool and a Stripe client, it gives them `events.map(Event::Relay)` and `events.map(Event::StripeClient)`. **[D]**
 
@@ -412,6 +426,8 @@ When the engine later makes a pool and a Stripe client, it gives them `events.ma
 
 ### 7.1 A routine shutdown
 
+`docs/2026-12-14-supervisor-design.md` changed this section. It removed the step where the host drops the handles and awaits `Drain::wait`, and the host's time limit on `Drain::wait`.
+
 1. The host cancels the `CancellationToken` of `Engine::start`, for example after a `SIGTERM`.
 2. The engine stops its parts in this order, and waits for each step:
    1. The work. Each task of the work stops. So each request to Stripe and each `get` of the pool stops. The work finishes or drops each permit, and each session returns to the pool.
@@ -419,38 +435,43 @@ When the engine later makes a pool and a Stripe client, it gives them `events.ma
 
    The pool and the client do not depend on each other, so the order between them is not important. The shutdown takes the longer of their two times, not the sum. In the queue, the last events of the pool and of the client can come in either order. The events of each part keep their own order.
 3. The engine calls `send_and_wait(Event::Stopped { reason: StopReason::Cancelled })`.
-4. `Engine::start` returns. The observer has each event that the engine and its parts sent.
-5. The host drops each object that holds the queue open. These are the `Engine`, and each `Emitter`, `PoolConfig`, `RelayPool`, `PooledSession`, `StripeClient`, `ScopedClient`, `Limiter` and `Permit` that the host keeps. Then it awaits `Drain::wait`. It must do this before `main` returns, because the runtime cancels the queue task when it stops.
+4. `Engine::start` drops its `Emitter`, and awaits `Drain::wait` with no time limit. Then it returns. The observer has each event that the engine and its parts sent.
 
-Today the engine has no work, pool or client to stop, so it does only step 3. Step 2 is a rule for the engine when these parts exist.
+Today the engine has no work, pool or client to stop, so it does only steps 3 and 4. Step 2 is a rule for the engine when these parts exist.
 
-`Drain::wait` completes only after each handle is dropped. A task that holds a handle holds the queue open until it stops. Step 2 stops these tasks. The host can put a time limit on `Drain::wait`. If the time limit expires, the process loses the events that are still in the queue (section 7.3).
+`Drain::wait` completes only after each handle is dropped. A task that holds a handle holds the queue open until it stops. Step 2 stops these tasks. `start` makes the queue, so the host holds no handle of it. The drain has no time limit: the host's observer decides how long it retries a write, and what to do with an event that it cannot write (section 7.2).
 
 ### 7.2 A fatal error
 
+`docs/2026-12-14-supervisor-design.md` changed this section.
+
 | Case | What happens |
 |---|---|
-| A fatal error in the engine | The engine does steps 2 to 4 of section 7.1. In step 3 the reason is `StopReason::Failed { error }`. Then `start` returns the error. |
-| A panic in a task of the engine | The engine sees the panic in the `JoinHandle` of the task, and continues as for a fatal error. |
+| A fatal error in the engine | A fatal error of a child gets to the root of the supervision tree as an `Escalation`. The engine does steps 2 to 4 of section 7.1. In step 3 the reason is `StopReason::Failed { error }`. Then `start` returns `Err(Escalation)`. |
+| A panic in a task of the engine | The supervisor of the task sees the panic (supervisor design, section 6.7), and applies the rule of the child. If the panic escalates to the root, the engine continues as for a fatal error. |
 | A panic in the host's `observe_batch` (or `observe`) | The queue task catches it, logs it with the events of the batch, and continues (section 4.4, item 5). |
-| The database is not available at shutdown | The host's observer retries, so step 3 waits. The host decides how long. It also decides what to do with the events after that time, for example to write them to a local file. The emitter does not drop events. |
+| The database is not available at shutdown | The host's observer retries, so steps 3 and 4 wait. The host's observer decides how long it retries. It also decides what to do with the events after that time, for example to write them to a local file. The emitter does not drop events. |
 
-The engine has no fatal error yet. So `Engine::start` keeps its return type `()` for now. When the engine gets its first fatal error, `start` returns a `Result`, and the engine sends `StopReason::Failed`. **[D]**
+`Engine::start` returns `Result<(), Escalation>`. A fatal error of a child gets to the engine as an `Escalation`, and the engine sends `StopReason::Failed`. **[D]**
 
 ### 7.3 What the process can lose
+
+`docs/2026-12-14-supervisor-design.md` changed this section.
 
 The observer does not get an event in these cases:
 
 | Case | Which events | Where the event is |
 |---|---|---|
 | Something kills the process (`SIGKILL`, out of memory, power loss). | Each event in the queue. | Nowhere. No design inside the process can prevent this. |
-| The runtime stops before `Drain::wait` completes, for example because the host's time limit expired. | Each event in the queue. | Nowhere. |
+| The host drops the future of `Engine::start`, so `start` does not drain the queue. The host has no time limit on the drain now. | Each event in the queue, and `Stopped`. | Nowhere. |
 | `observe_batch` panics. | The events of that batch. | In the log (section 4.4, item 5). |
 | A part sends an event after the queue is closed. | That event. | In the log (section 4.4, item 6). |
 
 Usually, the caller of `send_and_wait` waits until the observer has the event. The caller does not wait if it dropped the future (section 4.4, item 4). The caller of `send` never waits. These are the events of the limiter, `UnknownRoute`, `UnknownRateLimitReason`, `ConfigApplied` and `ConfigRejected`. They are events for logs. The relay billing events come from `send_and_wait`. So when the pool continues, the observer has finished them, except in the cases of section 4.6.
 
 ## 8. The host (an example)
+
+`docs/2026-12-14-supervisor-design.md` changed this section. The host now gives its observer to `Engine::new`. `start` makes the queue and drains it, so the host does one call.
 
 ```rust
 struct DbObserver { pool: PgPool }
@@ -463,11 +484,8 @@ impl Observer<Event> for DbObserver {
     }
 }
 
-let (events, drain) = Emitter::new(Arc::new(DbObserver { pool }));
-let engine = Engine::new(config, events, relay, stripe);
-engine.start(cancel).await;
-drop(engine);
-tokio::time::timeout(Duration::from_secs(30), drain.wait()).await?;
+let engine = Engine::new(config, Arc::new(DbObserver { pool }), relay, stripe);
+let result = engine.start(cancel).await;   // on SIGTERM: cancel.cancel()
 ```
 
 A host that writes batches overrides two more methods:
@@ -493,20 +511,19 @@ impl Observer<Event> for DbObserver {
 The rest is the same:
 
 ```rust
-let (events, drain) = Emitter::new(Arc::new(DbObserver { pool }));
-let engine = Engine::new(config, events, relay, stripe);
-engine.start(cancel).await;
-drop(engine);
-tokio::time::timeout(Duration::from_secs(30), drain.wait()).await?;
+let engine = Engine::new(config, Arc::new(DbObserver { pool }), relay, stripe);
+let result = engine.start(cancel).await;   // on SIGTERM: cancel.cancel()
 ```
 
 ## 9. Changes to other documents
+
+`docs/2026-12-14-supervisor-design.md` changed this section. It changed the row for section 4 of the relay design.
 
 The implementation updates these documents, so that they agree with this design: **[D]**
 
 | Document | Sections | Change |
 |---|---|---|
-| `docs/2026-12-07-relay-design.md` | 4 | The second argument of `Engine::new` is an `Emitter<Event>`. The `Relay` trait and `RelayError` are in `ductkit-relay-proto`. `RelayExt`, `RelaySession`, `ConnectError`, the pool and the blanket implementation of `RelayExt` are in `ductkit-relay-pool`. |
+| `docs/2026-12-07-relay-design.md` | 4 | The second argument of `Engine::new` is an `Emitter<Event>` (replaced by `docs/2026-12-14-supervisor-design.md`: `Engine::new` takes the observer). The `Relay` trait and `RelayError` are in `ductkit-relay-proto`. `RelayExt`, `RelaySession`, `ConnectError`, the pool and the blanket implementation of `RelayExt` are in `ductkit-relay-pool`. |
 | | 7.3 | A change of `Relay::agents` is a change of the public API of `ductkit-relay-proto`, and of the re-export in `ductkit-engine`. |
 | | 9 | The code of `RelayExt` is in `ductkit-relay-pool`, not in `ductkit-engine`. The pool sends events to the `Emitter` of its config. |
 | | 9.1 | `PoolConfig::events`; `RelayPool::close_and_wait`. |
@@ -518,7 +535,7 @@ The implementation updates these documents, so that they agree with this design:
 | `docs/2026-12-12-rate-limiter-design.md` | 10.1 | `Emitter<LimiterEvent>` in `new` and `follow`; `close_and_wait`; `AcquireError::Closed`. |
 | | 11 | The engine gives the limiter a mapped emitter, through the Stripe client. |
 | | 12.1 | The dependency on `ductkit-observer`; the module `event` holds only `LimiterEvent`; the events go to the `Emitter` with `send`, not through a channel and a forward task; `Ignore` for a user that does not want the events. |
-| `CLAUDE.md` | Project | Fifteen crates. A paragraph for each new crate. The bullet of the engine: `Engine::new` takes an `Emitter<Event>`, the pool and `RelayExt` are in `ductkit-relay-pool`, and `PoolConfig` holds the emitter. The bullet of `ductkit-relay-proto`: it has `Relay` and `RelayError`. The bullets of the relay client, the Stripe client and the limiter: their new dependencies and `close_and_wait`. |
+| `CLAUDE.md` | Project | Fifteen crates. A paragraph for each new crate. The bullet of the engine: `Engine::new` takes an `Emitter<Event>` (replaced by `docs/2026-12-14-supervisor-design.md`: `Engine::new` takes the observer), the pool and `RelayExt` are in `ductkit-relay-pool`, and `PoolConfig` holds the emitter. The bullet of `ductkit-relay-proto`: it has `Relay` and `RelayError`. The bullets of the relay client, the Stripe client and the limiter: their new dependencies and `close_and_wait`. |
 | | Design docs | Add this design. |
 
 Each changed section says that this design changed it.
@@ -591,6 +608,8 @@ All the tests of the moved code keep their checks. They change only where the ty
 
 ## 11. Decisions
 
+`docs/2026-12-14-supervisor-design.md` changed this section. It replaced the decisions that are marked "replaced".
+
 | Decision | Mark |
 |---|---|
 | The observer is in its own crate, `ductkit-observer`. | [D] |
@@ -603,7 +622,7 @@ All the tests of the moved code keep their checks. They change only where the ty
 | The limiter uses `Emitter<LimiterEvent>` instead of `EventSink`. | [D] |
 | The Stripe client uses `Emitter<ClientEvent>` instead of `ClientEventSink`. | [D] |
 | The relay pool is in `ductkit-relay-pool`. | [D] |
-| `RelayEvent::{SessionOpened, SessionClosed, ConnectFailed}`. | [D] |
+| `RelayEvent::{SessionOpened, SessionClosed, ConnectFailed}`. (`docs/2026-12-14-supervisor-design.md` added `AgentsLost` and `AgentsBack`. The pool sends only the first three.) | [D] |
 | The engine drains the events at a routine shutdown and at a fatal error. | [D] |
 | The trait is generic over the event type, because of the dependency direction. | [D] |
 | `max_batch` is a method of the trait, with a default of 1, read one time at the start. The documentation of `observe_batch` and `max_batch` tells the implementer to raise it when they override `observe_batch`. | [D] |
@@ -624,10 +643,10 @@ All the tests of the moved code keep their checks. They change only where the ty
 | The client uses `send_and_wait` in async code and `send` in synchronous code (table of section 6.2). | [D] |
 | The pool uses `send_and_wait` for each event. | [D] |
 | `close_and_wait` on the pool, the client and the limiter, each with a `TaskTracker`; `AcquireError::Closed`; rules for the caller after a close. | [D] |
-| `PoolConfig::events` and `Engine::new` take an `Emitter`. | [D] |
+| `PoolConfig::events` and `Engine::new` take an `Emitter`. (The `Engine::new` part is replaced by `docs/2026-12-14-supervisor-design.md`: `Engine::new` takes the observer.) | [D] |
 | The engine sends `Started` and `Stopped` with `send_and_wait`. | [D] |
-| The mechanism of the drain: the work first, then the pool and the client at the same time, then `Stopped` as a barrier; the host awaits `Drain::wait`. | [D] |
-| `Engine::start` keeps `()` until the engine has a fatal error. | [D] |
+| The mechanism of the drain: the work first, then the pool and the client at the same time, then `Stopped` as a barrier; the host awaits `Drain::wait`. (The part "the host awaits `Drain::wait`" is replaced by `docs/2026-12-14-supervisor-design.md`: `Engine::start` awaits it. The order of the drain stays.) | [D] |
+| `Engine::start` keeps `()` until the engine has a fatal error. (Replaced by `docs/2026-12-14-supervisor-design.md`: `start` returns `Result<(), Escalation>`.) | [D] |
 | The implementation updates the relay, Stripe client and rate limiter designs and `CLAUDE.md`. | [D] |
 | `ductkit-relay-pool` also re-exports `Relay` and `RelayError`. | [D] |
 | A check with `cargo tree` that the relay client has no `tokio-postgres` and no `deadpool`, as a step of the review of the implementation, not as a test. | [D] |

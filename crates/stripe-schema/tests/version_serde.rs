@@ -1,4 +1,5 @@
 //! `ApiVersion` serializes as its version string (Stripe client design, section 9.1).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use ductkit_stripe_schema::ApiVersion;
 

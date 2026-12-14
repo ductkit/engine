@@ -1,4 +1,5 @@
 //! The tests of `StripeApiExt::request`: how it turns a Stripe response into a result.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::sync::Mutex;
 

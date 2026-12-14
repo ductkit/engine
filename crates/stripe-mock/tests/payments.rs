@@ -2,6 +2,7 @@
 //! validation at every version, list filters and order, cursor confinement, embedded
 //! refunds, the customer's payment methods, expansion, and payment events on both event
 //! APIs and in webhooks.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

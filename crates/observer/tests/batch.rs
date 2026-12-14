@@ -1,4 +1,5 @@
 //! The tests of the batches (design section 10, tests 15 to 24).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

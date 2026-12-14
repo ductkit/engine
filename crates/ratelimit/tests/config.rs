@@ -1,4 +1,5 @@
 //! The configuration: the serde form and the validation (design section 9).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

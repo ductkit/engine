@@ -1,5 +1,6 @@
 //! Invoices, invoice items, their lines and invoice payments over HTTP, made by the invoice
 //! flows: sub-lists and embedded lists, filters, expansion, deletion, and what acacia lacks.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

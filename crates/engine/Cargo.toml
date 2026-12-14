@@ -13,6 +13,7 @@ ductkit-relay-pool.workspace = true
 ductkit-relay-proto.workspace = true
 ductkit-stripe-client.workspace = true
 ductkit-stripe-schema.workspace = true
+ductkit-supervisor.workspace = true
 http.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true

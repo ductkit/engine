@@ -1,5 +1,6 @@
 //! Tests of the session pool (section 9.1 of the relay design) with a fake relay and fake
 //! agents.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

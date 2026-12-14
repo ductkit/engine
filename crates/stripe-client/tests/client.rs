@@ -1,5 +1,6 @@
 //! The client as a caller sees it: scopes, the configuration at run time, connected accounts,
 //! the parameters of a list, and the encoding of IDs (design sections 4, 5, 9 and 11).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

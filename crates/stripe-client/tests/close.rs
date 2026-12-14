@@ -1,5 +1,6 @@
 //! The close of the client (observer design section 6.2). These tests use the scripted adapter
 //! and the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

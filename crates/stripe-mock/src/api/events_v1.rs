@@ -282,6 +282,8 @@ fn respond(shared: &Shared, body: Result<Value, ApiError>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     #[test]

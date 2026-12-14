@@ -297,6 +297,10 @@ impl MockStripe {
         // Each connection carries a `Conn`, through which a transport fault drops it.
         let listener = transport::Listener(listener);
         let app = crate::api::router(shared.clone()).into_make_service_with_connect_info::<Conn>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet: a test fixture"
+        )]
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
@@ -663,6 +667,8 @@ impl Drop for MockStripe {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;

@@ -1,5 +1,6 @@
 //! The pool waits until the observer has each of its events (section 6.3 of the observer
 //! design).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 
@@ -92,4 +93,20 @@ async fn close_and_wait_completes_only_after_the_observer_returns_from_the_close
 
     gate.open();
     within(close).await.unwrap();
+}
+
+/// `RelayEvent` has the events of the health of the relay
+/// (`docs/2026-12-14-supervisor-design.md`, section 7.1). `AgentsBack` holds the number of
+/// the connected agents.
+#[test]
+fn relay_event_has_agents_lost_and_agents_back_with_the_agent_count() {
+    let lost = ductkit_relay_pool::RelayEvent::AgentsLost;
+    let back = ductkit_relay_pool::RelayEvent::AgentsBack { agents: 3 };
+    assert_ne!(lost, back);
+    assert_eq!(format!("{lost:?}"), "AgentsLost");
+    assert_eq!(format!("{back:?}"), "AgentsBack { agents: 3 }");
+    match back {
+        ductkit_relay_pool::RelayEvent::AgentsBack { agents } => assert_eq!(agents, 3),
+        other => panic!("expected AgentsBack, got {other:?}"),
+    }
 }

@@ -303,6 +303,10 @@ impl Limiter {
         let (alive, closed) = watch::channel(());
         let tasks = TaskTracker::new();
         let cancel = CancellationToken::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a resource: Limiter::close_and_wait stops this task"
+        )]
         tasks.spawn(drive(shared.clone(), closed, cancel.clone()));
         Ok(Limiter {
             shared,
@@ -340,6 +344,10 @@ impl Limiter {
         let shared = limiter.shared.clone();
         let mut closed = limiter.alive.subscribe();
         let cancel = limiter.cancel.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a resource: Limiter::close_and_wait stops this task"
+        )]
         limiter.tasks.spawn(async move {
             loop {
                 tokio::select! {

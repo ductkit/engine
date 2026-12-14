@@ -792,6 +792,8 @@ fn config_error(key: &str, message: String) -> MockError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
     use crate::handle::Shared;
 

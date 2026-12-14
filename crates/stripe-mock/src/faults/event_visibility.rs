@@ -527,6 +527,8 @@ impl<'a> Listing<'a> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use ductkit_stripe_world::Flow;
 
     use super::*;

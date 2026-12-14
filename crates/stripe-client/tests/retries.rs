@@ -1,5 +1,6 @@
 //! The classification of each response and the retry loop (design section 8). These tests use
 //! the scripted adapter and the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

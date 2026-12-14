@@ -1,5 +1,6 @@
 //! Stage 1: one test for each finding code, with the full text of the message, and the
 //! behaviour of the resolved mapping.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

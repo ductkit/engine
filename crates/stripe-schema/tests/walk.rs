@@ -1,4 +1,5 @@
 //! The walk over the vendored specs, with real fields.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::walk::{self, Kind};

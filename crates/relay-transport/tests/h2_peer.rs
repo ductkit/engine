@@ -1,6 +1,6 @@
 //! Tests of the listening side against a raw HTTP/2 client: the spare requests
 //! that let the listening side open streams, and a hostile client.
-
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 #![cfg(feature = "tcp")]
 
 mod suite;

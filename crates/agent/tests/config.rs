@@ -1,4 +1,5 @@
 //! Tests for the TOML config of the agent (section 8.2 of the design).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -1,6 +1,7 @@
 //! The events of the client and the observer (observer design, section 6.2). The client sends
 //! `Retry`, `GaveUp`, `Unauthorized` and `AccountInvalid` with `send_and_wait`, so it waits
 //! for the observer. These tests use the scripted adapter and the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -1,4 +1,5 @@
 //! Webhook destinations: config, the handle's operations and their views (spec 9.5, 12.3).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -1,4 +1,5 @@
 //! The scheduling tree and the limits (design sections 3, 4 and 5), with the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

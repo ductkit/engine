@@ -1,4 +1,5 @@
 //! The configuration and its validation (design sections 4.3, 4.4 and 9).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use ductkit_stripe_client::ratelimit::{NodeConfig, Policy};
 use ductkit_stripe_client::{ApiVersion, ClientConfig, ConfigError};

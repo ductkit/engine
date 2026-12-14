@@ -131,6 +131,10 @@ impl<T: Transport> RelayClient<T> {
             token_id: token.id().to_string(),
             auth_key: token.engine_auth_key().to_hex(),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet (docs/2026-12-14-supervisor-design.md, section 2)"
+        )]
         let task = tokio::spawn(keep_connection(transport, hello, shared.clone()));
         RelayClient {
             shared,

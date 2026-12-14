@@ -534,6 +534,8 @@ fn lower(bound: &mut Option<i64>, t: i64) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn pairs(q: &str) -> Vec<(String, String)> {

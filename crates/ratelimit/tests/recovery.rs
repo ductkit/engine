@@ -1,5 +1,6 @@
 //! The error recovery (design sections 5.1, 5.2 and 7), the events and the snapshot, with the
 //! paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

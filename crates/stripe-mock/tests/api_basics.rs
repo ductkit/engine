@@ -1,4 +1,5 @@
 //! The request gate, retrieve and list, driven by the world's type registry.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

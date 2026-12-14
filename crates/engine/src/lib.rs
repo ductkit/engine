@@ -9,9 +9,9 @@
 //! - [`StripeApi`] sends the engine's requests to the Stripe API. The engine makes each
 //!   [`StripeRequest`]. The adapter holds the API key, and adds it and the version and
 //!   account headers.
-//! - An [`Emitter`] of [`Event`] sends each event to the host's [`Observer`], for logging,
-//!   the audit trail and billing. The host makes it with `Emitter::new`, and keeps the
-//!   [`Drain`] for its shutdown.
+//! - An [`Observer`] of [`Event`] gets each event, for logging, the audit trail and
+//!   billing. [`Engine::start`] makes the queue of the events (an [`Emitter`] and its
+//!   [`Drain`]), and drains it before it returns.
 //!
 //! Each `StripeApi` gets [`StripeApiExt`] automatically. `StripeApiExt::request` turns a
 //! response that is not 2xx into an [`ApiError`]: its [`ApiErrorKind`] (for example a rate
@@ -21,8 +21,16 @@
 //! The engine has no store of secrets. Each adapter holds its own secrets: the relay holds
 //! its token or the Postgres credentials, and the Stripe adapter holds the API key.
 //!
-//! The host gives these implementations and the emitter to [`Engine::new`], then calls
-//! [`Engine::start`].
+//! The host gives these implementations and the observer to [`Engine::new`], then calls
+//! [`Engine::start`]. `start` consumes the engine, and runs it until the cancel or until a
+//! failure escalates to the root of its supervision tree. Then it returns
+//! `Result<(), Escalation>`.
+//!
+//! The engine runs its tasks in a supervision tree, from `ductkit-supervisor`: a
+//! [`Supervisor`] restarts or escalates each failure of a child, and sends a
+//! [`SupervisorEvent`] as [`Event::Supervisor`]. This crate re-exports the public items of
+//! `ductkit-supervisor`. The design is `docs/2026-12-14-supervisor-design.md`. The root has no
+//! children yet.
 //!
 //! Each `Relay` gets [`RelayExt`] automatically, from `ductkit-relay-pool`.
 //! `RelayExt::connect` picks an agent, encrypts the stream with the secure channel, and logs
@@ -49,6 +57,12 @@ pub use ductkit_stripe_client::ratelimit::LimiterEvent;
 pub use ductkit_stripe_client::{
     ApiError, ApiErrorKind, ClientEvent, ErrorType, RateLimitReason, StripeApi, StripeApiExt,
     StripeError, StripeRequest, StripeResponse, StripeTransportError,
+};
+pub use ductkit_supervisor::{
+    Action, Backoff, ChildContext, ChildFailure, ChildPath, ChildSpec, ChildTemplate, Classify,
+    DynamicSupervisor, Escalation, FailureKind, FailureSummary, Key, KeySet, Lifetime,
+    RestartLimit, Severity, ShutdownOrder, Stability, Supervisor, SupervisorConfig,
+    SupervisorEvent,
 };
 pub use engine::Engine;
 pub use event::{Event, StopReason};

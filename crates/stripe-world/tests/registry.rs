@@ -1,4 +1,5 @@
 //! Registry checks over every type descriptor.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use ductkit_stripe_world::{REGISTRY, descriptor};
 

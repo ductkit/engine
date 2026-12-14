@@ -2,6 +2,7 @@
 //! simulated time forward until every pending fill-in has run, every event is listed, every
 //! read is current and every webhook delivery has been delivered or abandoned; resume turns
 //! the activity back on.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

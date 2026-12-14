@@ -1,4 +1,5 @@
 //! Tests for `LocalRelay`, with the in-memory transport and raw agents.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

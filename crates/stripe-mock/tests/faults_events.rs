@@ -1,5 +1,6 @@
 //! Event faults (spec 10): visibility lag, late tail, same-second shuffle and retention, on
 //! `/v1/events` and `/v2/core/events`.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

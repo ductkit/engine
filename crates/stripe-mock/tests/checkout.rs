@@ -1,6 +1,7 @@
 //! Checkout sessions over HTTP, made by the checkout flows: list and retrieve at every
 //! version, the list's filters, expansion of the session's links, and when an open session
 //! first appears in each switch position.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

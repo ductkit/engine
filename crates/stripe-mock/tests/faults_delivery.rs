@@ -1,5 +1,6 @@
 //! Webhook faults (spec 10): duplicates, the reorder window, outages, automatic disabling,
 //! signature skew and invalid signatures.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

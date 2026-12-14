@@ -97,6 +97,8 @@ fn connection(world: &World, scope: &AccountId, version: ApiVersion, latest: u64
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::time::Duration;
 
     use ductkit_stripe_world::{Flow, SimTime};

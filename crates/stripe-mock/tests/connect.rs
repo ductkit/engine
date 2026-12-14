@@ -2,6 +2,7 @@
 //! objects and events, selected by `Stripe-Account` or `Stripe-Context`; the platform
 //! lists and retrieves the accounts; `account.application.*` announce connects and
 //! disconnects; webhook destinations take connected accounts' events when asked to.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

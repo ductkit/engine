@@ -8,6 +8,7 @@
 //!
 //! A debug build is several times slower and proves nothing about the target, so the test
 //! fails there, saying it must be run with `--release`.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::time::{Duration, Instant};
 

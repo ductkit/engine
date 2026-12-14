@@ -1,4 +1,5 @@
 //! Truth reads and the latest-state subscription, rendered per API version (spec 12.1).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

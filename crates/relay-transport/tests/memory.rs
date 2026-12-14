@@ -1,4 +1,5 @@
 //! The transport suite against the in-memory transport of `ductkit-relay-proto`.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod suite;
 

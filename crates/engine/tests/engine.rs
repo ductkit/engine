@@ -1,40 +1,45 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{FakeRelay, FakeStripe, Recorder, StaticConfig, engine_with_relay, key};
+use common::{
+    FakeRelay, FakeStripe, Recorder, StaticConfig, engine_with_observer, engine_with_relay, key,
+};
 use ductkit_engine::{
     ApiVersion, CancellationToken, Config, ConfigProvider, Engine, Event, Observer, StopReason,
-    StripeApi, StripeRequest, StripeResponse, watch,
+    StripeApi, StripeRequest, StripeResponse, async_trait, watch,
 };
-use ductkit_engine::{Emitter, Relay, RelayEvent, async_trait};
 
 fn engine(recorder: Recorder) -> Engine {
     engine_with_relay(recorder, FakeRelay::new(key(1)))
 }
 
-#[tokio::test]
-async fn start_runs_until_cancelled_and_reports_start_and_stop() {
+/// Design section 8.3, engine test 1: `start` sends `Started`, then
+/// `Stopped { reason: Cancelled }`, and returns `Ok(())` after a cancel.
+#[tokio::test(start_paused = true)]
+async fn start_sends_started_then_stopped_and_returns_ok_after_a_cancel() {
     let recorder = Recorder::default();
-    let engine = Arc::new(engine(recorder.clone()));
+    let engine = engine(recorder.clone());
     let cancel = CancellationToken::new();
 
     let task = tokio::spawn({
-        let engine = engine.clone();
         let cancel = cancel.clone();
         async move { engine.start(cancel).await }
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!task.is_finished(), "start returned before cancellation");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!task.is_finished(), "start returned before the cancel");
     assert_eq!(recorder.events(), [Event::Started]);
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .expect("start did not return after cancellation")
+        .expect("start did not return after the cancel")
         .unwrap();
+    assert!(result.is_ok(), "start returned {result:?}");
     assert_eq!(
         recorder.events(),
         [
@@ -46,17 +51,131 @@ async fn start_runs_until_cancelled_and_reports_start_and_stop() {
     );
 }
 
-#[tokio::test]
-async fn start_returns_after_the_observer_has_started_and_stopped_with_no_flush() {
+/// An observer that waits `delay` before it records each event.
+struct Slow {
+    recorder: Recorder,
+    delay: Duration,
+}
+
+#[async_trait]
+impl Observer<Event> for Slow {
+    async fn observe(&self, event: Event) {
+        tokio::time::sleep(self.delay).await;
+        self.recorder.observe(event).await;
+    }
+}
+
+/// Design section 8.3, engine test 2: when `start` returns, the observer has each event,
+/// with no step of the host (no flush, no drain).
+///
+/// Both events use `send_and_wait`, so the order of the events cannot show a missing
+/// `drain.wait()`. The test checks the drain in another way: the queue task holds a clone
+/// of the observer, and `Drain::wait` waits until that task has ended. So when `start`
+/// returns, the test holds the only clone.
+#[tokio::test(start_paused = true)]
+async fn when_start_returns_the_observer_has_each_event_with_no_step_of_the_host() {
+    let recorder = Recorder::default();
+    let observer = Arc::new(Slow {
+        recorder: recorder.clone(),
+        delay: Duration::from_secs(1),
+    });
+    let engine = engine_with_observer(observer.clone(), FakeRelay::new(key(1)));
+    let cancel = CancellationToken::new();
+    let canceller = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            cancel.cancel();
+        }
+    });
+
+    engine.start(cancel).await.expect("start failed");
+    assert_eq!(
+        Arc::strong_count(&observer),
+        1,
+        "the queue task still runs after start returned"
+    );
+    assert_eq!(
+        recorder.events(),
+        [
+            Event::Started,
+            Event::Stopped {
+                reason: StopReason::Cancelled
+            }
+        ]
+    );
+    canceller.await.unwrap();
+}
+
+/// An observer that records each event, and waits `delay` before it records `Stopped`.
+struct SlowStopped {
+    recorder: Recorder,
+    delay: Duration,
+}
+
+#[async_trait]
+impl Observer<Event> for SlowStopped {
+    async fn observe(&self, event: Event) {
+        if matches!(event, Event::Stopped { .. }) {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.recorder.observe(event).await;
+    }
+}
+
+/// Design section 8.3, engine test 3: with an observer that is slow to write `Stopped`,
+/// `start` returns only after the write.
+#[tokio::test(start_paused = true)]
+async fn start_returns_only_after_a_slow_observer_writes_stopped() {
+    let recorder = Recorder::default();
+    let delay = Duration::from_secs(300);
+    let observer = Arc::new(SlowStopped {
+        recorder: recorder.clone(),
+        delay,
+    });
+    let engine = engine_with_observer(observer, FakeRelay::new(key(1)));
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.start(cancel).await }
+    });
+    recorder.wait_for(1).await;
+
+    let before = tokio::time::Instant::now();
+    cancel.cancel();
+    tokio::time::sleep(delay - Duration::from_secs(1)).await;
+    assert!(
+        !task.is_finished(),
+        "start returned before the observer wrote Stopped"
+    );
+    assert_eq!(recorder.events(), [Event::Started]);
+
+    task.await.unwrap().expect("start failed");
+    assert!(before.elapsed() >= delay);
+    assert_eq!(
+        recorder.events(),
+        [
+            Event::Started,
+            Event::Stopped {
+                reason: StopReason::Cancelled
+            }
+        ]
+    );
+}
+
+/// Design section 8.3, engine test 4: a token that is already cancelled still gives
+/// `Started` and `Stopped`.
+#[tokio::test(start_paused = true)]
+async fn a_token_that_is_already_cancelled_still_gives_started_and_stopped() {
     let recorder = Recorder::default();
     let engine = engine(recorder.clone());
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    // The token is already cancelled, so `start` sends both events and returns.
     tokio::time::timeout(Duration::from_secs(5), engine.start(cancel))
         .await
-        .expect("start did not return");
+        .expect("start did not return")
+        .expect("start failed");
     assert_eq!(
         recorder.events(),
         [
@@ -159,18 +278,7 @@ async fn start_does_not_continue_until_the_observer_returns_from_started() {
         recorder: recorder.clone(),
         open: watch::Sender::new(false),
     });
-    let (events, _drain) = Emitter::new(observer.clone() as Arc<dyn Observer<Event>>);
-    let relay: Arc<dyn Relay> = FakeRelay::new(key(1));
-    let engine = Engine::new(
-        Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        events.clone(),
-        relay,
-        Arc::new(FakeStripe::new(StripeResponse {
-            status: http::StatusCode::OK,
-            headers: http::HeaderMap::new(),
-            body: bytes::Bytes::new(),
-        })),
-    );
+    let engine = engine_with_observer(observer.clone(), FakeRelay::new(key(1)));
     let cancel = CancellationToken::new();
     let task = tokio::spawn({
         let cancel = cancel.clone();
@@ -185,23 +293,17 @@ async fn start_does_not_continue_until_the_observer_returns_from_started() {
         "start returned before the observer returned from Started"
     );
     assert_eq!(recorder.events(), [Event::Started]);
-    // While `start` waits for Started, it does not put Stopped in the queue. So this marker
-    // goes to the observer before Stopped.
-    let marker = Event::Relay(RelayEvent::ConnectFailed {
-        error: "marker".to_owned(),
-    });
-    events.send(marker.clone());
 
     observer.open.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("start did not return")
-        .unwrap();
+        .unwrap()
+        .expect("start failed");
     assert_eq!(
         recorder.events(),
         [
             Event::Started,
-            marker,
             Event::Stopped {
                 reason: StopReason::Cancelled
             }

@@ -1,5 +1,6 @@
 //! The fault framework and the transport faults (spec 10): drawn errors by request ordinal,
 //! rate limits, timeouts, resets, latency and the fault log.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

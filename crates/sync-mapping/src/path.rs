@@ -404,6 +404,8 @@ fn step(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
     use ductkit_stripe_schema::ApiVersion;
     use ductkit_stripe_schema::walk::object_shape;

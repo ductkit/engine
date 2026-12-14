@@ -3,6 +3,7 @@
 //!
 //! The test starts one container and runs all cases against it at the same time. Each case
 //! has its own time limit. The test names each case that fails.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

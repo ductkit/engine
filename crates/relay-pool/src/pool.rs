@@ -203,6 +203,10 @@ impl RelayPool {
             .build()
             .expect("a pool with no time limits needs no runtime");
         let stop = CancellationToken::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a resource: RelayPool::close_and_wait stops the tasks of the pool"
+        )]
         tasks.spawn_on(
             maintain(inner.clone(), config, warm, closed, stop.clone()),
             &runtime,
@@ -334,6 +338,10 @@ impl DerefMut for PooledSession {
 impl Drop for PooledSession {
     fn drop(&mut self) {
         if let Some(object) = self.object.take() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a resource: RelayPool::close_and_wait stops the tasks of the pool"
+            )]
             self.tasks.spawn_on(give_back(object), &self.runtime);
         }
     }
@@ -532,6 +540,10 @@ impl managed::Manager for Manager {
             events.send_and_wait(event).await;
             closed.notify_one();
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a resource: RelayPool::close_and_wait stops the tasks of the pool"
+        )]
         self.tasks.spawn(task);
         // The opened event comes before `get` returns the session.
         let _ = opened_done.await;

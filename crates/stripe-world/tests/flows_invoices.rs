@@ -1,6 +1,7 @@
 //! The invoice and invoice item flows (spec 8.4): a one-off invoice and each of its outcomes,
 //! pending invoice items and their joining, metadata updates, and the
 //! `webhooks_delivered_at` fill-in.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::BTreeMap;
 use std::time::Duration;

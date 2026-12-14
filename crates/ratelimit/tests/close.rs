@@ -1,4 +1,5 @@
 //! The close of the limiter (observer design section 6.1), with the paused Tokio time.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

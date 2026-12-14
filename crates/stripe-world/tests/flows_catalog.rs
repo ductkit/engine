@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use std::collections::BTreeSet;
 
 use ductkit_stripe_schema::ApiVersion;

@@ -1,4 +1,5 @@
 //! `RelayPool::close_and_wait` (section 6.3 of the observer design).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

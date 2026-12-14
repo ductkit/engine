@@ -881,6 +881,8 @@ fn update_price(p: &mut Pick<'_>) -> Option<Flow> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::collections::BTreeSet;
 
     use super::*;

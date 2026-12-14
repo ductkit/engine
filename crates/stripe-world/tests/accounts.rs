@@ -2,6 +2,7 @@
 //! objects, events, generator and tasks; its account object lives in the platform's scope,
 //! announced by the `account.application.*` event of its own scope; a disconnect drops its
 //! generator and tasks and keeps its objects.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

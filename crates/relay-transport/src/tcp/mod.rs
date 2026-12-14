@@ -270,6 +270,10 @@ impl TcpListener {
         let local_addr = socket.local_addr()?;
         let stop = CancellationToken::new();
         let (sender, connections) = mpsc::channel(ACCEPT_QUEUE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet: a connection or a listener of the transport owns this task"
+        )]
         tokio::spawn(accept_loop(
             socket,
             acceptor,
@@ -319,6 +323,10 @@ async fn accept_loop(
                 let acceptor = acceptor.clone();
                 let sender = sender.clone();
                 let stop = stop.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "not in the supervision tree yet: a connection or a listener of the transport owns this task"
+                )]
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = stop.cancelled() => {}

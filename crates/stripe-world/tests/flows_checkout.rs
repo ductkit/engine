@@ -1,5 +1,6 @@
 //! Checkout sessions (calibration A.15, B.12, K.10, L.5): opened silently, then completed in
 //! payment or subscription mode, or expired.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::BTreeSet;
 use std::time::Duration;

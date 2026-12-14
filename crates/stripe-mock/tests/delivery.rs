@@ -1,5 +1,6 @@
 //! Webhook delivery (spec 9.5): signed POSTs sent when the simulated clock reaches them,
 //! retried on a simulated schedule.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

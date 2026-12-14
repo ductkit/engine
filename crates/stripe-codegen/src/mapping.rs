@@ -940,6 +940,8 @@ fn union_variant_name(t: &TypeRef) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     #[test]

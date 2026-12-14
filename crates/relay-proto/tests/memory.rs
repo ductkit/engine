@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use std::time::Duration;
 
 use ductkit_relay_proto::memory::{self, MemoryConnection};

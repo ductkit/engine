@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use std::time::Duration;
 
 use ductkit_stripe_world::testing::{Charge, Customer, Product, queue, queue_from_one_step, state};

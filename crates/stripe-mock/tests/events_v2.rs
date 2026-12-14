@@ -1,4 +1,5 @@
 //! Thin events (API v2): `GET /v2/core/events` and `GET /v2/core/events/{id}` (spec 9.4).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

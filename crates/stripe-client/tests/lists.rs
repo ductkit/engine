@@ -1,4 +1,5 @@
 //! The completion of lists (design section 7), with the scripted adapter.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

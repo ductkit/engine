@@ -78,6 +78,8 @@ pub fn verify_signature(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     const FIVE_MINUTES: Duration = Duration::from_secs(300);

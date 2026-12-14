@@ -1,5 +1,6 @@
 //! Tests for the cancel map (section 8.5 of the design) and for the session limits,
 //! with a fake Postgres server that accepts each login.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

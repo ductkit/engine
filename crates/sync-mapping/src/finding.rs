@@ -460,6 +460,8 @@ pub(crate) fn did_you_mean(name: &str, known: &[String], what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     #[test]

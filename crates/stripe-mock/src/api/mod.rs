@@ -253,6 +253,8 @@ async fn unrecognized(req: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use axum::body::Body;
     use axum::http::StatusCode;
     use ductkit_stripe_schema::ApiVersion;

@@ -1,8 +1,10 @@
 use ductkit_relay_pool::RelayEvent;
 use ductkit_stripe_client::ClientEvent;
+use ductkit_supervisor::SupervisorEvent;
 
 /// An event of the engine or of one of its parts. The host receives it through the
-/// [`Emitter`](ductkit_observer::Emitter) that it gives to [`Engine::new`](crate::Engine::new).
+/// [`Observer`](ductkit_observer::Observer) that it gives to
+/// [`Engine::new`](crate::Engine::new).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
@@ -17,6 +19,8 @@ pub enum Event {
     Relay(RelayEvent),
     /// An event of the Stripe client, with the events of its rate limiter.
     StripeClient(ClientEvent),
+    /// An event of the supervision tree of the engine.
+    Supervisor(SupervisorEvent),
 }
 
 /// Why the engine stopped.
@@ -25,9 +29,9 @@ pub enum Event {
 pub enum StopReason {
     /// The cancellation token was cancelled.
     Cancelled,
-    /// A fatal error stopped the engine.
+    /// A failure escalated to the root of the supervision tree, and stopped the engine.
     Failed {
-        /// The text of the error.
+        /// The text of the [`Escalation`](ductkit_supervisor::Escalation).
         error: String,
     },
 }

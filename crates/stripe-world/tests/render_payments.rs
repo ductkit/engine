@@ -1,5 +1,6 @@
 //! The payment types: payment intent, charge, refund, payment method and invoice payment,
 //! rendered at every API version that has them (spec 5.1, 6.1, 7.3, 13.2).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::{BTreeMap, BTreeSet};
 

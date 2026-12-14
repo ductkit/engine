@@ -180,7 +180,15 @@ impl Drop for OutAttempt<'_> {
 /// message in `Shared::driver_failure`: from then on `step` and `advance_to` return
 /// `MockError::Driver` rather than run as if attempts still went out in the background.
 pub(crate) fn spawn_wall_driver(shared: Arc<Shared>, speed: f64, stop: oneshot::Receiver<()>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: a test fixture"
+    )]
     let driver = tokio::spawn(drive(shared.clone(), speed, stop));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: a test fixture"
+    )]
     tokio::spawn(async move {
         if let Err(e) = driver.await
             && e.is_panic()
@@ -282,6 +290,8 @@ fn validate(_: &Shared, _: &Attempt) {}
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use ductkit_stripe_schema::ApiVersion;

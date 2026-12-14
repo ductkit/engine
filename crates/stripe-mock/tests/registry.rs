@@ -4,6 +4,7 @@
 //! lookups, expansions or events, so those tests pass vacuously for it; its list takes
 //! `created` and its schema has `created`, both checked; it has a retrieve path, so thin
 //! URLs could resolve to it, though it has no thin events.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

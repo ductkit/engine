@@ -1,6 +1,6 @@
 //! The transport suite against the TCP transport, and the tests of TLS, the
 //! HTTP proxy and the keep-alive (design sections 5.1 and 13).
-
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 #![cfg(feature = "tcp")]
 
 mod suite;

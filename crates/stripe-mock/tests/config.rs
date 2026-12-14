@@ -1,4 +1,5 @@
 //! Loading and validating the configuration.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::time::Duration;
 

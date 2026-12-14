@@ -1,5 +1,6 @@
 //! Tests for `RelayClient`, with the in-memory transport, the real `RelayServer`,
 //! raw agents, and a raw test relay where a test needs exact frames.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

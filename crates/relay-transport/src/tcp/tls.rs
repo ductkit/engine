@@ -87,6 +87,8 @@ pub(crate) fn check_alpn(protocol: Option<&[u8]>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use rustls::pki_types::ServerName;
     use rustls::{ClientConnection, NamedGroup, ServerConnection};
 

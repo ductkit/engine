@@ -298,6 +298,8 @@ pub fn write_dir(dir: &Path, files: &BTreeMap<String, String>) -> std::io::Resul
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::collections::BTreeMap;
 
     use serde_json::{Value, json};

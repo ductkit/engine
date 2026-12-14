@@ -58,7 +58,7 @@ The client does these things in one place. The engine gives a **scope** (which w
 
 The client crate depends on `ductkit-ratelimit`, `ductkit-observer` (for the `Emitter` of its events), `ductkit-stripe-schema` (for `ApiVersion` and, in its tests, for the specs), `async-trait`, `bytes`, `http`, `serde`, `serde_json`, `thiserror`, `tokio`, `tokio-util` (for the `TaskTracker` and the `CancellationToken` of `close_and_wait`) and `rand`. It also depends on `futures-core` and `futures-util`, for the stream of `list_all`. Its tests use `ductkit-observer` with its feature `testing`, `ductkit-stripe-mock`, `reqwest` and `toml`. **[C]**
 
-In this step, the engine only moves the types and re-exports them. It does not make a client yet. `Engine::new` keeps its signature. **[C]** (Later, `docs/2026-12-13-observer-design.md` changed the second argument of `Engine::new` to an `Emitter<Event>`. The engine re-exports `ClientEvent` and `LimiterEvent`.)
+In this step, the engine only moves the types and re-exports them. It does not make a client yet. `Engine::new` keeps its signature. **[C]** (Later, `docs/2026-12-13-observer-design.md` changed the second argument of `Engine::new` to an `Emitter<Event>`. The engine re-exports `ClientEvent` and `LimiterEvent`. Later still, `docs/2026-12-14-supervisor-design.md` changed it to the host's `Arc<dyn Observer<Event>>`.)
 
 | Module | Contents |
 |---|---|

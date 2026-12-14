@@ -415,6 +415,8 @@ pub fn field_presence(ty: ObjectType, version: ApiVersion) -> &'static [(&'stati
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn parse(paths: &[&str], list: bool) -> Result<ExpandTree, ExpandError> {

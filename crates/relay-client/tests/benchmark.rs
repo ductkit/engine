@@ -7,6 +7,7 @@
 //! ```sh
 //! cargo test -p ductkit-relay-client --release --test benchmark -- --ignored --nocapture
 //! ```
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -1,5 +1,6 @@
 //! The end-to-end test (section 13, test item 7): the engine, the local relay, two real
 //! agents and Postgres in one process, with the in-memory transport.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 
@@ -9,8 +10,9 @@ use std::time::Duration;
 use common::pg::*;
 use common::*;
 use ductkit_engine::{
-    Bytes, Config, ConfigProvider, Emitter, Engine, Event, PoolConfig, RelayEvent, RelayExt,
-    StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, http, watch,
+    Bytes, Config, ConfigProvider, Emitter, Engine, Event, Ignore, PoolConfig, RelayEvent,
+    RelayExt, StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, http,
+    watch,
 };
 use ductkit_observer::testing::Recorder;
 use ductkit_relay::RelayServer;
@@ -55,7 +57,7 @@ async fn run(pg: Pg) {
     let (events, _drain) = Emitter::new(Arc::new(recorder.clone()));
     let _engine = Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        events.clone(),
+        Arc::new(Ignore),
         relay.clone(),
         Arc::new(NoStripe),
     );

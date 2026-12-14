@@ -206,6 +206,8 @@ pub(crate) fn next_retry(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn key(ordinal: u64, rank: u64) -> JobKey {

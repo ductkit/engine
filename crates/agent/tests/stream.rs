@@ -1,6 +1,7 @@
 //! Tests for the handling of a stream that need no real Postgres server:
 //! the first message, the refusals before the login, the limits, and `sslmode`
 //! against a fake server.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

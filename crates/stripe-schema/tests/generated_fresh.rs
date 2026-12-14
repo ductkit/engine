@@ -1,6 +1,7 @@
 //! The committed `src/generated/` equals what the generator makes from the vendored specs.
 //!
 //! With `DUCTKIT_REGEN=1` the test writes the files instead of comparing them.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::path::Path;
 

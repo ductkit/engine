@@ -1,6 +1,6 @@
 # Supervisor: design
 
-Date: 2026-12-14. Status: draft 3. Violet decided each open point on 2026-12-14. The few **[C]** marks that stay need her approval.
+Date: 2026-12-14. Status: approved. Violet decided each open point on 2026-12-14, and approved the last calls of draft 3 on the same day.
 
 The engine will run many tasks: the event poll, the sweep, and one task for each connected account. Today nothing decides what happens when one of these tasks fails. Nothing makes sure that the tasks stop in a known order. This design adds a supervision tree, as in Erlang/OTP, in a new crate `ductkit-supervisor`.
 
@@ -10,8 +10,7 @@ The design also changes the API of the engine. `Engine::new` takes the host's ob
 
 Every decision here is marked as one of:
 
-- **[D]** decided by Violet on 2026-12-14, in the design conversation or in the walk-through of the open decisions;
-- **[C]** a call made while writing draft 3, to put a decision into words. Each one needs the approval of Violet.
+- **[D]** decided or approved by Violet on 2026-12-14, in the design conversation, in the walk-through of the open decisions, or after the implementation.
 
 Section 12 lists all of them in one place.
 
@@ -61,7 +60,7 @@ The observer design (`docs/2026-12-13-observer-design.md`, section 7) gives the 
 |---|---|---|
 | `crates/supervisor` | `ductkit-supervisor` | `Supervisor`, `DynamicSupervisor`, `SupervisorConfig`, `RestartLimit`, `Stability`, `Backoff`, `ShutdownOrder`, `ChildSpec`, `ChildTemplate`, `KeySet`, `Key`, `ChildContext`, `ChildPath`, `Lifetime`, `Classify`, `Severity`, `ChildFailure`, `Action`, `Escalation`, `SupervisorEvent`, `FailureSummary`, `FailureKind`. |
 
-It depends on `ductkit-observer`, `tokio` (`rt`, `sync`, `time`, `macros`), `tokio-util` (`rt`, for `CancellationToken` and `TaskTracker`), `rand` (for the jitter of the backoff), `thiserror` and `tracing`. It does not depend on another crate of the workspace. It knows nothing about Stripe or the relay. **[D]**
+It depends on `ductkit-observer`, `tokio` (`rt`, `sync`, `time`, `macros`), `tokio-util` (`rt`, for `CancellationToken` and `TaskTracker`), `rand` (for the jitter of the backoff) and `tracing`. Its tests also use `thiserror` (section 12.1). It does not depend on another crate of the workspace. It knows nothing about Stripe or the relay. **[D]**
 
 ```
 ductkit-observer      (no workspace dependencies)
@@ -269,7 +268,7 @@ A child spec can replace this rule with `on_failure`. A rule that changes only s
 
 No default gives `RestartAfter`. A rule chooses it, for example for a part that must never stop the tree, such as an exporter of metrics. **[D]**
 
-For `TooManyRestarts`, a rule can give only `Escalate` or `RestartAfter`. If a rule gives `Restart`, the supervisor uses `Escalate` instead and logs `tracing::warn!`. Otherwise the limit has no effect. **[C]**
+For `TooManyRestarts`, a rule can give only `Escalate` or `RestartAfter`. If a rule gives `Restart`, the supervisor uses `Escalate` instead and logs `tracing::warn!`. Otherwise the limit has no effect. **[D]**
 
 A rule cannot remove a child. To stop a child of a dynamic supervisor for good, code removes its key from the key set (section 5.6). **[D]**
 
@@ -433,13 +432,13 @@ The key set is the only source of truth for the children of a dynamic supervisor
 
 Code that holds a clone of the `KeySet` changes the set. The owner of the set is outside the dynamic supervisor, usually a node higher in the tree. So when the dynamic supervisor restarts, the new one reads the set and starts a child for each key again, and a restart loses no child. **[D]**
 
-When code finds that the thing of a key no longer exists, for example an account that the platform lost, it calls `discard` on the key. The code can be another child, for example `event-poll`, or the child of the key itself. A child that discards its own key then waits for its cancel and returns `Ok(())`. The supervisor sees the change of the set and stops the child as a removed key, with `ChildStopped`. **[C]**
+When code finds that the thing of a key no longer exists, for example an account that the platform lost, it calls `discard` on the key. The code can be another child, for example `event-poll`, or the child of the key itself. A child that discards its own key then waits for its cancel and returns `Ok(())`. The supervisor sees the change of the set and stops the child as a removed key, with `ChildStopped`. **[D]**
 
-`KeySet` holds a `watch::Sender` of a map from each key to its generation. The supervisor subscribes to it. A `watch` channel holds the whole set, not the changes one by one. So a supervisor that reads late still gets the correct set. **[C]**
+`KeySet` holds a `watch::Sender` of a map from each key to its generation. The supervisor subscribes to it. A `watch` channel holds the whole set, not the changes one by one. So a supervisor that reads late still gets the correct set. **[D]**
 
-Each `insert` of a key that is not in the set gives the key a new generation, from a counter of the `KeySet`. All clones share the sender and the counter, so no two inserts give the same generation. The supervisor compares the keys and their generations with its children. A key with a new generation is a removed key and a new key. So a `discard` and an `insert` of the same key with no read between them still stop the old child and start a new one. Without the generation, the supervisor sees no change, and a child that discarded its own key waits for its cancel with no end. **[C]**
+Each `insert` of a key that is not in the set gives the key a new generation, from a counter of the `KeySet`. All clones share the sender and the counter, so no two inserts give the same generation. The supervisor compares the keys and their generations with its children. A key with a new generation is a removed key and a new key. So a `discard` and an `insert` of the same key with no read between them still stop the old child and start a new one. Without the generation, the supervisor sees no change, and a child that discarded its own key waits for its cancel with no end. **[D]**
 
-All methods change the set with `send_if_modified`, which changes the value also when no receiver exists. `watch::Sender::send` does not change the value when no receiver exists: it keeps the old value. `send_if_modified` also notifies the receivers only when the set changed. So a key that code inserts while `accounts` restarts is not lost. **[C]**
+All methods change the set with `send_if_modified`, which changes the value also when no receiver exists. `watch::Sender::send` does not change the value when no receiver exists: it keeps the old value. `send_if_modified` also notifies the receivers only when the set changed. So a key that code inserts while `accounts` restarts is not lost. **[D]**
 
 When the set changes, the supervisor compares the new set with its children:
 
@@ -473,8 +472,8 @@ Erlang's `simple_one_for_one` gets each new child through a call of `start_child
 
 ```rust
 /// The error that a supervisor returns to its parent.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{path}: {failure}")]
+/// `Display` ("{path}: {failure}") and `Error` are written by hand (section 12.1).
+#[derive(Debug, Clone)]
 pub struct Escalation {
     /// The child that failed first, at the bottom of the tree.
     pub path: ChildPath,
@@ -487,7 +486,7 @@ impl Classify for Escalation {
 }
 ```
 
-`Escalation::source` gives the error inside `ChildFailure::Error`, if there is one. So a reader of the error chain gets the error of the child.
+`Escalation::source` gives the error inside `ChildFailure::Error`, if there is one. So a reader of the error chain gets the error of the child. The derive of `thiserror` cannot give this `source()`, so the crate writes `Display` and `Error` by hand.
 
 An escalation does not wrap another escalation. When a supervisor escalates a `ChildFailure::Error`, it looks for an `Escalation` in the error and in its `source()` chain, with `downcast_ref`. If it finds one, it returns that `Escalation` as it is. So at the root, `path` and `failure` name the child at the bottom, and the text holds the path one time. **[D]**
 
@@ -505,7 +504,7 @@ When the supervisor finds an `Escalation` in the chain, it builds the `FailureSu
 
 ### 6.1 The loop of `run` **[D]**
 
-1. `run` starts each child, in the order of `child` (or of the keys). For each child, it makes a new `CancellationToken` and a `ChildContext`. It spawns a task on a `tokio::task::JoinSet`. The task calls the function of the spec, and awaits its future. So a panic in the function is a panic of the task, not of `run`. The supervisor sends `ChildStarted`.
+1. `run` starts each child, in the order of `child` (or of the keys). For each child, it makes a new `CancellationToken` and a `ChildContext`. The supervisor sends `ChildStarted`. Then it spawns a task on a `tokio::task::JoinSet`, so `ChildStarted` comes before each event of a nested supervisor of the child. The task calls the function of the spec, and awaits its future. So a panic in the function is a panic of the task, not of `run`.
 2. It waits with a `tokio::select!` with `biased;`, for these branches, in this order:
    1. `cancel` is cancelled. It goes to step 4.
    2. A task ends (`JoinSet::join_next_with_id`). This branch is off while the `JoinSet` is empty, because `join_next` on an empty set completes at once. It goes to step 3.
@@ -528,7 +527,7 @@ The `biased;` order makes the result certain when a cancel and a failure are bot
 
 The loop keeps each stop, each time limit, each restart time and each `stable_after` time as state in the supervisor, with a deadline. It never awaits one child or one timer in a branch. So no branch blocks the others, and `select!` can drop a branch with no loss.
 
-The first call of `progress` sets a flag of the start, and sends the number of the start on an unbounded channel of the supervisor. Later calls read the flag and do nothing more, so they cost little. The supervisor ignores the number of an old start. A channel keeps each message when `select!` drops its branch. The supervisor reads only the starts that changed. A nested supervisor tells its context in the same way. **[C]**
+The first call of `progress` sets a flag of the start, and sends the number of the start on an unbounded channel of the supervisor. Later calls read the flag and do nothing more, so they cost little. The supervisor ignores the number of an old start. A channel keeps each message when `select!` drops its branch. The supervisor reads only the starts that changed. A nested supervisor tells its context in the same way. **[D]**
 
 ### 6.2 Restarts **[D]**
 
@@ -563,13 +562,13 @@ When a start becomes stable, the count of the child becomes 0, and the superviso
 
 A start never becomes stable after its cancel. **[D]**
 
-When the task of a start that the supervisor did not cancel ends, the supervisor first reads the progress flag of that start. If the flag is set, and the start is not stable yet, the start became stable before its end. The supervisor then sends `ChildStable` before it applies the failure. The supervisor marks each start that is stable, cancelled or ended. It ignores a later message or `stable_after` deadline for that start. So each start gets at most one `ChildStable`. When the `stable_after` deadline and the end of the same start are both ready, the end wins. **[C]**
+When the task of a start that the supervisor did not cancel ends, the supervisor first reads the progress flag of that start. If the flag is set, and the start is not stable yet, the start became stable before its end. The supervisor then sends `ChildStable` before it applies the failure. The supervisor marks each start that is stable, cancelled or ended. It ignores a later message or `stable_after` deadline for that start. So each start gets at most one `ChildStable`. When the `stable_after` deadline and the end of the same start are both ready, the end wins. **[D]**
 
 So a nested supervisor is stable only when each child that it needs is stable. This applies decision 1 of the walk-through to each level: a supervisor that cannot revive a child is not stable, and its parent does not set its count to 0. A child that the engine needs, but that takes hours for one complete round, must call `progress` after each smaller step of progress that lasts, for example each saved page. Otherwise it keeps its supervisor unstable for hours, and failures of that supervisor many hours apart add up. **[D]**
 
 **The count**
 
-Each limit keeps a count for each of its children: the restarts of that child since its last stable start. **[C]**
+Each limit keeps a count for each of its children: the restarts of that child since its last stable start. **[D]**
 
 - The limit of the supervisor counts the restarts of each child that has no limit of its own. Its count is the sum of the counts of these children.
 - A child with its own limit counts only in that limit.
@@ -582,7 +581,7 @@ When the rule gives `Restart`:
 
 With the defaults (5 restarts, `stable_after` 10 minutes), the first five failures with no stable run restart the child. The sixth failure exceeds the limit. The number 5 is the number of decision 6, with the new meaning. **[D]**
 
-When the rule gives `RestartAfter(delay)`, the supervisor sends `ChildRestarting { delay, attempt }`, and starts the child again after the delay. The delay is at least `backoff.initial`, so `RestartAfter(Duration::ZERO)` does not make a tight loop. `ChildRestarting` holds the real delay. The limit does not count this restart, and the count of the child becomes 0. A child that fails again and again then restarts in a cycle: a few fast restarts, then a cool-down. In a shared limit, a child in a cool-down counts its restarts alone, with the same `max_restarts`. Its restarts are not in the sum, so they do not make another child exceed the limit. **[C]**
+When the rule gives `RestartAfter(delay)`, the supervisor sends `ChildRestarting { delay, attempt }`, and starts the child again after the delay. The delay is at least `backoff.initial`, so `RestartAfter(Duration::ZERO)` does not make a tight loop. `ChildRestarting` holds the real delay. The limit does not count this restart, and the count of the child becomes 0. A child that fails again and again then restarts in a cycle: a few fast restarts, then a cool-down. In a shared limit, a child in a cool-down counts its restarts alone, with the same `max_restarts`. Its restarts are not in the sum, so they do not make another child exceed the limit. **[D]**
 
 The backoff of a child is `min(max, initial * 2^n)`. The supervisor waits a random time between half of the backoff and the backoff. With the defaults, the longest delay before the limit is 1.6 seconds, for a child with no stable start.
 
@@ -728,11 +727,11 @@ fn relay_health(relay: Arc<dyn Relay>, events: Emitter<RelayEvent>) -> ChildSpec
 
 `Relay::agents` is the list of the agents that are connected now (`ductkit-relay-proto`). The child sends one `AgentsLost` when the list becomes empty, and one `AgentsBack` when it is not empty again. Its error type is `Infallible`, so it cannot fail. **[D]**
 
-If the list is empty at the start of the child, it sends `AgentsLost` at once. The child is a child of the root, next to `stack` (section 8.1). So it starts one time for each run of the engine, and a restart of `stack` does not send `AgentsLost` again. Each call of `relay.agents()` is in a `select!` with the cancel, so a slow relay does not delay the shutdown. **[C]**
+If the list is empty at the start of the child, it sends `AgentsLost` at once. The child is a child of the root, next to `stack` (section 8.1). So it starts one time for each run of the engine, and a restart of `stack` does not send `AgentsLost` again. Each call of `relay.agents()` is in a `select!` with the cancel, so a slow relay does not delay the shutdown. **[D]**
 
 `RelayEvent` gets the variants `AgentsLost` and `AgentsBack { agents: usize }`. The pool does not send them. The engine gives the health child `events.map(Event::Relay)`, as it does for the pool. So the host reads all facts about the relay as `Event::Relay(..)`. **[D]**
 
-The health child sends with `send`, as the supervisor does: these events are for the host's decisions and logs, not for billing. **[C]**
+The health child sends with `send`, as the supervisor does: these events are for the host's decisions and logs, not for billing. **[D]**
 
 When the sender of the list is dropped, the child asks the relay for the list again after 1 second, as the pool does. A dropped sender is normal when the host changes its `RelayClient`, for example after a new secret.
 
@@ -841,8 +840,8 @@ let result = engine.start(cancel).await;   // on SIGTERM: cancel.cancel()
 - `start` drains the queue before it returns, with no time limit. The host's observer decides how long it retries a write, and what to do with an event that it cannot write. This is the rule of section 7.2 of the observer design. **[D]**
 - `start` takes `self`, so one engine runs one time. To run again, the host makes a new engine from the same parts. **[D]**
 - `start` makes no resource itself. Each error, also a configuration that is not valid, comes from a child of the tree, as an `Escalation`. So `start` returns `Result<(), Escalation>`. **[D]**
-- `start` sees the cancel only while the root runs. After a cancel that comes before, the root starts its children, then stops them at once. `Started`, `Stopped` and the drain wait for the observer, also after a cancel. **[C]**
-- A host that drops the future of `start` gets no `Stopped` and no drain. The tree is then aborted with no order (section 6.6). **[C]**
+- `start` sees the cancel only while the root runs. After a cancel that comes before, the root starts its children, then stops them at once. `Started`, `Stopped` and the drain wait for the observer, also after a cancel. **[D]**
+- A host that drops the future of `start` gets no `Stopped` and no drain. The tree is then aborted with no order (section 6.6). **[D]**
 - `Event` gets the variant `Supervisor(SupervisorEvent)`. The supervisor events of the whole tree go through the same queue as the other events, so they are before `Stopped`.
 
 The host is the parent of the root. It decides what to do with the error. For example, it stops the process with an error code, so that `systemd` or Kubernetes starts it again.
@@ -1262,7 +1261,7 @@ This is different from the rule of the Stripe client (observer design, section 6
 
 ## 11. Tests
 
-All tests use the paused Tokio time and `ductkit_observer::testing::Recorder`, with `flush` before each read of the events. **[D]**
+All tests use `ductkit_observer::testing::Recorder`, with `flush` before each read of the events. All tests use the paused Tokio time, except the abort tests of section 12.1, which use a multi-thread runtime and real time. **[D]**
 
 **Start and cancel**
 
@@ -1301,7 +1300,7 @@ All tests use the paused Tokio time and `ductkit_observer::testing::Recorder`, w
 30. A child that calls `progress` after its cancel sends no `ChildStable`.
 31. A dynamic supervisor with one stable child and one failing child is not stable. When code discards the key of the failing child, the dynamic supervisor becomes stable, and its parent sets its count to 0. The same occurs when the failing child is done, or enters a cool-down.
 32. In a shared limit, the restarts of a child in a cool-down do not make another child exceed the limit.
-33. A tree of three levels, with a child at the bottom that always fails at once: the root returns `Err` after (5 + 1)^3 failures at the bottom, with the path of that child.
+33. A tree of three levels, with a child at the bottom that always fails at once: the root returns `Err` after (5 + 1)^3 failures at the bottom. The `Escalation` is a `TooManyRestarts` with the path of the nested supervisor of the first level (section 5.7). Its text holds the path of the child at the bottom.
 34. `progress` on the context of a child that runs a nested supervisor, and the `Stability` of its spec, have no effect.
 35. A child with its own limit counts only in its own limit. Its restarts do not use the limit of the supervisor.
 36. A restart that exceeds a limit sends a second `ChildFailed` with `TooManyRestarts`. With the default rule, `run` returns `Err` with that failure. With a rule that gives `RestartAfter(d)`, the child starts again after `d`, the limit does not count that restart, and the count of the child becomes 0. A child in a cool-down does not keep its supervisor unstable. With a rule that gives `Restart`, the supervisor escalates and logs a warning. `RestartAfter(Duration::ZERO)` waits at least `backoff.initial`.
@@ -1358,14 +1357,14 @@ All tests use the paused Tokio time and `ductkit_observer::testing::Recorder`, w
 
 ## 12. Decisions
 
-Violet decided each row marked **[D]** on 2026-12-14. On the same day, she approved three details of the stable-run limit. These are the rule for a nested supervisor, the meaning of progress, and the defaults. The effect of the rule is that one account with a failure that stays stops the engine. Later that day, she approved the rules for cursors and for an account child with more than one resource. The rows marked **[C]** are calls made while writing draft 3, to put her decisions into words. They need her approval.
+Violet decided each row marked **[D]** on 2026-12-14. On the same day, she approved three details of the stable-run limit. These are the rule for a nested supervisor, the meaning of progress, and the defaults. The effect of the rule is that one account with a failure that stays stops the engine. Later that day, she approved the rules for cursors and for an account child with more than one resource. Some rows are calls made while writing draft 3, to put her decisions into words. She approved them on 2026-12-14 too.
 
 | Decision | Mark |
 |---|---|
 | A supervision tree, as in Erlang; the parent sees if an error is recoverable; a fatal error fails the parent, and so on up. | [D] |
 | The parent chooses and controls the order of the shutdown of its children. | [D] |
 | The structure is enforced. | [D] |
-| A crate of its own, `ductkit-supervisor`, which depends only on `ductkit-observer` in the workspace, and on `tokio`, `tokio-util`, `rand`, `thiserror` and `tracing`. | [D] |
+| A crate of its own, `ductkit-supervisor`, which depends only on `ductkit-observer` in the workspace, and on `tokio`, `tokio-util`, `rand` and `tracing`. Its tests also use `thiserror`. | [D] |
 | A dynamic supervisor for identical copies of a child, which code adds and removes. | [D] |
 | A child is a function, called for each start, inside the new task; a clean state at each start. | [D] |
 | `Classify` and `Severity { Recoverable, Fatal }`; `Severity` is exhaustive; the bound `E: Classify`; `Classify` for `Infallible`. | [D] |
@@ -1384,11 +1383,11 @@ Violet decided each row marked **[D]** on 2026-12-14. On the same day, she appro
 | In the engine, `event-poll`, `sweep` and the account template use `Stability::OnProgress`, and call `progress` when the saved cursor moves past the start point, or when a request from the saved cursor gives no data after it; in a child of `work` with more than one resource, each resource child does this. | [D] |
 | A `Supervisor` has one limit for its children, and an optional limit for each child; each child of a `DynamicSupervisor` has its own limit; a dynamic supervisor has no limit of its own, and its behaviour does not depend on the number of its children. | [D] |
 | Over a limit, the rule decides again on `TooManyRestarts`, and can give only `Escalate` (the default) or `RestartAfter`. | [D] |
-| A `Restart` over a limit becomes `Escalate`, with a warning. | [C] |
+| A `Restart` over a limit becomes `Escalate`, with a warning. | [D] |
 | A child that calls `progress` keeps one cursor and does only its work; other work goes in another child; a child with no cursor can call `progress` after a full round, if a failure that stays fails the first round; an account child with more than one resource runs a nested supervisor with one child for each resource. | [D] |
-| The channel of start numbers for `progress`; the progress flag read at the end of a start that the supervisor did not cancel, with `ChildStable` before the failure; each start marked stable, cancelled or ended, and later messages or deadlines for it ignored. | [C] |
-| Each limit keeps a count for each child; a shared limit uses the sum. | [C] |
-| A `RestartAfter` restart is not counted in the limit; it sets the count of the child to 0; its delay is at least `backoff.initial`. | [C] |
+| The channel of start numbers for `progress`; the progress flag read at the end of a start that the supervisor did not cancel, with `ChildStable` before the failure; each start marked stable, cancelled or ended, and later messages or deadlines for it ignored. | [D] |
+| Each limit keeps a count for each child; a shared limit uses the sum. | [D] |
+| A `RestartAfter` restart is not counted in the limit; it sets the count of the child to 0; its delay is at least `backoff.initial`. | [D] |
 | Escalation stops the other children first, in the shutdown order. | [D] |
 | `ShutdownOrder::Reverse` (default for `Supervisor`), `Parallel` (default for `DynamicSupervisor`) and `Stages`; `shutdown_order` is an `Option`; `exit_when_done` only for `Supervisor`. | [D] |
 | A time limit for each child (default 10 seconds), then an abort; the supervisor waits for the end of an aborted task with no limit, and logs. | [D] |
@@ -1398,7 +1397,7 @@ Violet decided each row marked **[D]** on 2026-12-14. On the same day, she appro
 | The severity of an `Escalation` comes from the failure at the bottom (section 6.3); an escalation does not wrap another escalation; the supervisor finds an `Escalation` in the `source()` chain; a `TooManyRestarts` of a nested supervisor has the path of the nested supervisor. | [D] |
 | The supervisor builds the message of the `FailureSummary` from an `Escalation` that it finds in the chain. | [D] |
 | The `KeySet` is the only source of truth for the children of a dynamic supervisor; code calls `insert` and `discard`; no call such as `start_child`; the table of section 5.6. | [D] |
-| `KeySet` holds a `watch::Sender` of keys and generations, and changes it with `send_if_modified`; all clones share one counter; a key inserted again gets a new generation; a child can discard its own key, then waits for its cancel; `KeySet` implements `Default`. | [C] |
+| `KeySet` holds a `watch::Sender` of keys and generations, and changes it with `send_if_modified`; all clones share one counter; a key inserted again gets a new generation; a child can discard its own key, then waits for its cancel; `KeySet` implements `Default`. | [D] |
 | `run` takes `self`; the children start in `run`; the loop uses `biased;`, and the cancel wins; a failure during the shutdown does not change the result. | [D] |
 | A dropped `run` future aborts the children and logs. | [D] |
 | `SupervisorEvent` to an `Emitter`, with `send`; one end event for each start, with three exceptions; `KeyRejected`; `Escalated` names the supervisor; `FailureSummary` in the events. | [D] |
@@ -1408,18 +1407,40 @@ Violet decided each row marked **[D]** on 2026-12-14. On the same day, she appro
 | A health child reports the state of a resource in events, and never fails; the engine has one for the relay; the Stripe client has none. | [D] |
 | A missing agent is never fatal; the work does not escalate `NoAgents`; the host decides from the events. | [D] |
 | `RelayEvent` gets `AgentsLost` and `AgentsBack { agents: usize }`; the health child sends them through `events.map(Event::Relay)`. | [D] |
-| The health child sends with `send`; it is a child of the root, next to `stack`; it sends `AgentsLost` at its start with no agent; each `relay.agents()` call watches the cancel. | [C] |
+| The health child sends with `send`; it is a child of the root, next to `stack`; it sends `AgentsLost` at its start with no agent; each `relay.agents()` call watches the cancel. | [D] |
 | An exhausted retry budget is an error of a resource only when its last error is `Transport` or `TimedOut`. | [D] |
 | One account with a failure that stays stops the engine, unless code discards its key or a template rule sets a cool-down; that rule is a choice of the engine design (section 8.1). | [D] |
-| `start` sees the cancel only while the root runs; a dropped `start` future gives no `Stopped` and no drain. | [C] |
+| `start` sees the cancel only while the root runs; a dropped `start` future gives no `Stopped` and no drain. | [D] |
 | `Engine::new(config, observer, relay, stripe)`; `start(self, cancel) -> Result<(), Escalation>` makes the queue, runs the tree, sends `Started` and `Stopped`, and drains with no time limit. | [D] |
 | The engine's API changes now, with a root that has no children; `stack` and the work come later (section 8.3). | [D] |
 | The example of section 8.4 stays in the design, updated to the decisions. | [D] |
 | One `clippy.toml` for the whole workspace, `Supervisor::root` included; `#[expect]` with a reason on each existing statement; `#[allow]` at the root of each test target. | [D] |
 | `compile_error!` for `panic = "abort"`. | [D] |
 | A rule in `CLAUDE.md`. | [D] |
-| Paused Tokio time in all tests; a check of the `clippy` ban by hand, as a step of the review. | [D] |
+| Paused Tokio time in all tests, except the abort tests of section 12.1; a check of the `clippy` ban by hand, as a step of the review. | [D] |
 | The documents of the first table of section 13 change in the first step; the documents of the second table change with the first work. | [D] |
+
+### 12.1 Choices made in the implementation
+
+The implementation (2026-12-14) made these choices where the design did not say enough. Violet approved all these rows on 2026-12-14. The first two rows changed a row above, and the rows above now agree with them.
+
+| Choice | Mark |
+|---|---|
+| Tests 7 and 51, test 56 and the abort part of test 12 use a multi-thread runtime and real time. On the paused runtime, which has one thread, a `Drop` that blocks also blocks `run`, so these tests cannot fail. All other tests use the paused time. The row about the paused time in section 12 says this too. | [D] |
+| `Escalation` implements `Display` and `Error` by hand, with the same text as in section 5.7. The derive of `thiserror` cannot give the `source()` of section 5.7. So the crate does not depend on `thiserror`; its tests do. Sections 3 and 5.7 and the row about the dependencies of the crate say this too. | [D] |
+| When the `stable_after` deadline and the end of the same start are both ready, the end wins: the deadline branch yields one time, and skips a start whose task has ended (test 28). The backoff count goes back to 0 only after a run longer than `stable_after`. | [D] |
+| A `RestartAfter` restart adds 1 to the backoff count `n`, as each restart does. | [D] |
+| At `ChildDone`, the count of the child goes back to 0, so a done child leaves a shared limit. | [D] |
+| The text of a `ChildFailure::Error` that holds an `Escalation` is the text of that `Escalation`, also inside `TooManyRestarts { last }`. `Escalation::source` goes through `TooManyRestarts` to the error at the bottom. | [D] |
+| When a context runs a nested supervisor, the parent takes the stability of that start only from the nested supervisor. The nested supervisor takes the stability at the start of its `run`. A start can become stable before that: by a `progress` call, or by its run time (a slow setup under `AfterRun`). Then the parent sends `ChildStable`. If the nested supervisor does not report, the end of the start puts back the count from before, so the limit is still correct. | [D] |
+| A start that ends on its own during the shutdown, before its cancel, still reads its progress flag, and gets `ChildStable` before its end event. | [D] |
+| A child that stops does not keep its supervisor unstable. So the `ChildStable` of a dynamic supervisor can come before the `ChildStopped` of the child of a removed key. | [D] |
+| A done child keeps its name while its key stays in the set. A new key whose name a stopping child still uses waits for the end of that child, and is not rejected. A dynamic supervisor is not stable while a key waits. | [D] |
+| `KeyRejected` comes one time for each key and generation. A rejected key that waits keeps its rejection and its place. | [D] |
+| `exit_when_done` with no children returns `Ok(())` at once. | [D] |
+| `ChildRestarting` has the `attempt` of the next start. The text of `ExitedEarly` is "exited before its cancel". | [D] |
+| A `Duration` that does not fit in an `Instant` (`stable_after`, a restart delay, `shutdown_timeout`) gives a deadline 30 years later, not a panic. | [D] |
+| The reasons of the `#[expect]` for the crates that are not in the tree yet: the relay and the agent run in a separate process; the Stripe mock is a test fixture; a connection or a listener of the transport owns its task; the relay client cites section 2. `clippy` 0.1.97 says nothing about a path that does not resolve, so `clippy.toml` has no `allow-invalid`. | [D] |
 
 ## 13. Changes to other documents **[D]**
 

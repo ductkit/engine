@@ -1,4 +1,5 @@
 //! The tests of the queue (design section 10, tests 1 to 14).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

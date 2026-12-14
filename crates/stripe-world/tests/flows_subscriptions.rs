@@ -1,5 +1,6 @@
 //! The subscription flows (spec 8.4): starting, renewing, collecting, dunning, canceling and
 //! updating a subscription, and the customer-delete cascade.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::BTreeSet;
 use std::time::Duration;

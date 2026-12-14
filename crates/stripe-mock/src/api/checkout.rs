@@ -98,6 +98,8 @@ fn page(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn items(n: usize) -> Vec<Value> {

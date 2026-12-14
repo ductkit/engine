@@ -6,6 +6,7 @@
 //!
 //! The summary each scenario test prints (`--nocapture`) is the same in every run: the run
 //! is deterministic (`scenario.rs`).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod careful;
 mod client;

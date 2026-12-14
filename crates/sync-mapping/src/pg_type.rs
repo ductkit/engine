@@ -550,6 +550,8 @@ pub(crate) fn judge(kind: &SourceKind, ty: &PgType) -> Verdict {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
 
     fn p(s: &str) -> PgType {

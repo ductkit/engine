@@ -12,6 +12,7 @@
 //! disconnect. The generated world has one connected account, connected at the start, which
 //! runs every lane of its own generator. Together they take a step of every declared flow.
 //! A third world, driven by hand with a page of 2, runs embedded lists past the page.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

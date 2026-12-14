@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use ductkit_relay_proto::{
     AgentAuthKey, ChannelKey, EngineAuthKey, Token, TokenError, verify_auth_key,
 };

@@ -1,4 +1,5 @@
 //! Scopes, their limiter paths and their limit keys (design section 4).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use ductkit_stripe_client::{Account, AccountId, Resource, Scope, Work};
 

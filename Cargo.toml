@@ -24,6 +24,7 @@ ductkit-ratelimit = { path = "crates/ratelimit" }
 ductkit-stripe-client = { path = "crates/stripe-client" }
 ductkit-observer = { path = "crates/observer" }
 ductkit-relay-pool = { path = "crates/relay-pool" }
+ductkit-supervisor = { path = "crates/supervisor" }
 bytes = "1.12.2"
 futures = "0.3.34"
 getrandom = "0.4.4"

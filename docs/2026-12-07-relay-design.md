@@ -85,9 +85,9 @@ There are four layers. Each layer knows nothing about the layer above it.
 
 ## 4. The host trait
 
-`docs/2026-12-13-observer-design.md` changed this section. Before that design, `Relay`, `RelayError`, `RelayExt`, `RelaySession`, `ConnectError` and the pool were in `ductkit-engine`, and `Engine::new` got an `Arc<dyn Observer>`.
+`docs/2026-12-13-observer-design.md` changed this section. Before that design, `Relay`, `RelayError`, `RelayExt`, `RelaySession`, `ConnectError` and the pool were in `ductkit-engine`, and `Engine::new` got an `Arc<dyn Observer>`. `docs/2026-12-14-supervisor-design.md` changed this section too: the second argument of `Engine::new` is the host's `Arc<dyn Observer<Event>>` again, not an `Emitter<Event>`.
 
-The engine gets its relay from the host, in the same way as `ConfigProvider` and `StripeApi`. `Engine::new` gets an `Arc<dyn Relay>` as its third argument, after the config provider and the `Emitter<Event>` of the engine's events. **[C]** The engine has no store of secrets: the relay holds its own token or Postgres credentials.
+The engine gets its relay from the host, in the same way as `ConfigProvider` and `StripeApi`. `Engine::new` gets an `Arc<dyn Relay>` as its third argument, after the config provider and the host's `Arc<dyn Observer<Event>>` of the engine's events. **[C]** The engine has no store of secrets: the relay holds its own token or Postgres credentials.
 
 `Relay` and `RelayError` are in `ductkit-relay-proto`, with `AgentId`, `Duplex`, `ChannelKey`, `SecureStream` and `SessionStats`. `RelayExt`, its blanket implementation, `RelaySession` and `ConnectError` are in `ductkit-relay-pool`. The session pool (`RelayPool`, `PooledSession`, `PoolConfig`, `PoolError`, `PoolStatus`) is there too (section 9.1). `ductkit-relay-pool` exports `Relay` and `RelayError` again. `ductkit-engine` exports all of these types again (section 13).
 
@@ -866,13 +866,17 @@ A benchmark measures one large `COPY` through the in-memory transport and the TC
 
 ## 12. Observability
 
-`docs/2026-12-13-observer-design.md` changed this section.
+`docs/2026-12-13-observer-design.md` changed this section. `docs/2026-12-14-supervisor-design.md` changed it too: it added `AgentsLost` and `AgentsBack`.
 
 The session pool sends each `RelayEvent` to the `Emitter` of its config (`PoolConfig::events`), for the audit trail and for billing **[C]**. `RelayEvent` is in `ductkit-relay-pool`. The engine will give `events.map(Event::Relay)` to `make_pool`, so the relay events go to the host's `Observer` in one order with the other events of the engine. A different caller can give a different emitter. The events are:
 
 - `SessionOpened { agent }`
 - `SessionClosed { agent, bytes_sent, bytes_received, duration }`
 - `ConnectFailed { error }`
+- `AgentsLost`
+- `AgentsBack { agents }`
+
+The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, or was empty at the start. `AgentsBack` tells that an agent connected again, with the number of the connected agents. Nothing sends them yet. The rest of this section is about the three events of the pool.
 
 The pool sends each event with `Emitter::send_and_wait`, so it continues only after the observer has the event. `get` returns a session only after the observer has its `SessionOpened`, and returns an error only after the observer has its `ConnectFailed`. The observer design (section 4.6) gives the exceptions.
 

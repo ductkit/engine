@@ -1,6 +1,7 @@
 //! Subscriptions over HTTP, with real objects made by the subscription flows: the list's
 //! default and `status` filters, the item list and its cursors, the embedded items, the
 //! period fields per version, expansion, and the `invoice.upcoming` payload.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

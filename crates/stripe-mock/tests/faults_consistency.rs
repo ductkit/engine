@@ -1,5 +1,6 @@
 //! Read-consistency faults (spec 10): stale reads, served from an older truth `seq`, and
 //! pagination writes, a flow of the listed type run before a cursor page.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

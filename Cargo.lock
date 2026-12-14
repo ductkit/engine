@@ -770,6 +770,7 @@ dependencies = [
  "ductkit-relay-proto",
  "ductkit-stripe-client",
  "ductkit-stripe-schema",
+ "ductkit-supervisor",
  "http",
  "tokio",
  "tokio-util",
@@ -977,6 +978,19 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2",
+]
+
+[[package]]
+name = "ductkit-supervisor"
+version = "0.1.0"
+dependencies = [
+ "ductkit-observer",
+ "rand",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

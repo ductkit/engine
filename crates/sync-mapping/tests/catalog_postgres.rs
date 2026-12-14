@@ -1,5 +1,6 @@
 //! The catalog query on a real Postgres (design section 10): postgres:14 and postgres:18 in
 //! Docker. It also applies the generated DDL and the SQL of some fixes.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

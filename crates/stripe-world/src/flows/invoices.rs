@@ -1349,6 +1349,8 @@ pub(crate) fn webhooks_delivered(run: &mut Run, invoice: &str) -> Result<(), Flo
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use super::*;
     use crate::config::{AccountsConfig, Rates, WorldConfig};
     use crate::id::AccountId;

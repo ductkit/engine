@@ -379,6 +379,10 @@ where
         context: context.clone(),
     };
     spawn_driver(driver, shared, lingering, tokens.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: a connection or a listener of the transport owns this task"
+    )]
     tokio::spawn(run_keep_alive(ping_pong, keep_alive, tokens.clone()));
     Ok(TcpConnection {
         role: Role::Dialer {
@@ -440,6 +444,10 @@ where
         closing: false,
     };
     spawn_driver(driver, shared, lingering, tokens.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: a connection or a listener of the transport owns this task"
+    )]
     tokio::spawn(run_keep_alive(ping_pong, keep_alive, tokens.clone()));
     Ok(TcpConnection {
         role: Role::Listener { spares },
@@ -489,6 +497,10 @@ fn spawn_driver<D: Drive, S>(
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "not in the supervision tree yet: a connection or a listener of the transport owns this task"
+    )]
     tokio::spawn(async move {
         // Dropped streams that wait for their answer, or until `h2` has written their last frames.
         // The flag is true when `h2` has written their last frames.

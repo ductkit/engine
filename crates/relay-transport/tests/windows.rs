@@ -2,7 +2,7 @@
 //!
 //! These tests fill up to 224 MiB of windows. They are in their own test binary, so they
 //! do not run at the same time as the tests with short time limits in `tests/tcp.rs`.
-
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 #![cfg(feature = "tcp")]
 
 mod suite;

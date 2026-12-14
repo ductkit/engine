@@ -1,4 +1,5 @@
 //! Tests of `RelayExt` (section 9 of the relay design) with a fake relay and fake agents.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

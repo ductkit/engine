@@ -6,8 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use ductkit_engine::{
-    AgentId, ChannelKey, Config, ConfigProvider, Duplex, Emitter, Engine, Event, Relay, RelayError,
-    StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, watch,
+    AgentId, ChannelKey, Config, ConfigProvider, Duplex, Engine, Event, Observer, Relay,
+    RelayError, StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, watch,
 };
 
 /// The recorder of the events of an engine.
@@ -90,15 +90,19 @@ impl StripeApi for FakeStripe {
 
 /// Makes an engine that sends its events to `recorder` and uses `relay`.
 pub fn engine_with_relay(recorder: Recorder, relay: Arc<dyn Relay>) -> Engine {
+    engine_with_observer(Arc::new(recorder), relay)
+}
+
+/// Makes an engine that sends its events to `observer` and uses `relay`.
+pub fn engine_with_observer(observer: Arc<dyn Observer<Event>>, relay: Arc<dyn Relay>) -> Engine {
     let stripe = FakeStripe::new(StripeResponse {
         status: http::StatusCode::OK,
         headers: http::HeaderMap::new(),
         body: bytes::Bytes::from_static(b"{}"),
     });
-    let (events, _drain) = Emitter::new(Arc::new(recorder));
     Engine::new(
         Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
-        events,
+        observer,
         relay,
         Arc::new(stripe),
     )

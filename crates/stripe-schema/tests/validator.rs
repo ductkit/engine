@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use ductkit_stripe_schema::ApiVersion;
 use ductkit_stripe_schema::generated::endive;
 use ductkit_stripe_schema::spec::{event_types, has_path, newest_with};

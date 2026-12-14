@@ -20,6 +20,7 @@
 //! The `Debug` of each session holds the two new fields, so the hash changed. The counts of
 //! entries, events and steps stayed equal: the item IDs come from a stream of their own and
 //! move no other draw.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::time::Duration;
 

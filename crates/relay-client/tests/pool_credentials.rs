@@ -3,6 +3,7 @@
 //!
 //! A pool with nonsense values for these settings gets a session through a real agent, and
 //! reads a real Postgres database.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

@@ -71,6 +71,10 @@ impl<T: Transport> Agent<T> {
     pub async fn start(&self) {
         let mut connections = JoinSet::new();
         for _ in 0..self.shared.config.connections.max(1) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "not in the supervision tree yet: this crate runs in a separate process"
+            )]
             connections.spawn(keep_connection(self.transport.clone(), self.shared.clone()));
         }
         while connections.join_next().await.is_some() {}
@@ -188,6 +192,10 @@ async fn accept_streams<C: Connection>(
             );
             continue;
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet: this crate runs in a separate process"
+        )]
         tasks.spawn(session::handle_stream(
             shared.clone(),
             agent_id.clone(),

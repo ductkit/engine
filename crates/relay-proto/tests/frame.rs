@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
 use ductkit_relay_proto::AgentId;
 use ductkit_relay_proto::frame::{
     Frame, Hello, HelloError, MAX_FRAME_LEN, RefuseReason, Role, read_frame, write_frame,

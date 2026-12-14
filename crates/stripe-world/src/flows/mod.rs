@@ -961,6 +961,8 @@ fn slots_of(declared: &[Ev], emitted: &[EventRecord]) -> Result<Vec<usize>, (Vec
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
+
     use std::collections::BTreeMap;
 
     use super::*;

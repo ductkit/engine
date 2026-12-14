@@ -1,4 +1,5 @@
 //! Snapshot events, rendered when served, and `GET /v1/events` (spec 8.2, 9.3).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
 

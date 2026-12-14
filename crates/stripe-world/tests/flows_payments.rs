@@ -1,5 +1,6 @@
 //! The payment flows (spec 8.4): one-off payment, refund, detaching a payment method, and
 //! the fill-ins they queue.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::time::Duration;
 

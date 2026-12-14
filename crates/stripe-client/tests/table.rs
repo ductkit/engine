@@ -1,5 +1,6 @@
 //! The test of the resource table against the vendored spec of each version (design section
 //! 6.4).
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

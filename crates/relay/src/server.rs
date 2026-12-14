@@ -157,6 +157,10 @@ impl RelayServer {
                 Ok(conn) => {
                     let inner = self.inner.clone();
                     let stop = stop.clone();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "not in the supervision tree yet: this crate runs in a separate process"
+                    )]
                     tokio::spawn(async move { inner.handle(conn, stop).await });
                 }
                 Err(error) => {
@@ -187,6 +191,10 @@ impl RelayServer {
             .ok_or(OpenError::NotConnected)?;
         let agent_end = handle.open_stream().await?;
         let (engine_end, relay_end) = tokio::io::duplex(PIPE_BUFFER);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet: this crate runs in a separate process"
+        )]
         tokio::spawn(copy_both(
             Box::new(relay_end),
             agent_end,
@@ -284,6 +292,10 @@ impl Inner {
         };
         let (closed, generation) = self.register_token(&accepted.token_id);
         // When the listener stops, close this connection.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "not in the supervision tree yet: this crate runs in a separate process"
+        )]
         tokio::spawn({
             let closed = closed.clone();
             async move {
@@ -362,6 +374,10 @@ impl Inner {
             .is_some_and(|entry| !entry.revoked.is_cancelled());
         if !current {
             let revoked = CancellationToken::new();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "not in the supervision tree yet: this crate runs in a separate process"
+            )]
             tokio::spawn(check_token(
                 Arc::downgrade(self),
                 token_id.to_string(),
@@ -489,6 +505,10 @@ impl Inner {
             let inner = self.clone();
             let project = project.clone();
             let closed = closed.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "not in the supervision tree yet: this crate runs in a separate process"
+            )]
             tokio::spawn(async move {
                 let canceled = closed.clone();
                 tokio::select! {

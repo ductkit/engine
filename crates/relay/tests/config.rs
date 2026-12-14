@@ -1,4 +1,5 @@
 //! Tests for the config of the relay binary.
+#![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
