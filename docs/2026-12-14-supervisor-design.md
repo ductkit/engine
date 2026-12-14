@@ -705,7 +705,7 @@ fn relay_health(relay: Arc<dyn Relay>, events: Emitter<RelayEvent>) -> ChildSpec
                     changed = agents.changed() => {
                         if changed.is_err() {
                             // The host changed its relay, for example after a new secret.
-                            // Ask again, as the pool does.
+                            // Ask again after 1 second.
                             tokio::select! {
                                 biased;
                                 _ = ctx.cancelled() => return Ok(()),
@@ -733,7 +733,7 @@ If the list is empty at the start of the child, it sends `AgentsLost` at once. T
 
 The health child sends with `send`, as the supervisor does: these events are for the host's decisions and logs, not for billing. **[D]**
 
-When the sender of the list is dropped, the child asks the relay for the list again after 1 second, as the pool does. A dropped sender is normal when the host changes its `RelayClient`, for example after a new secret.
+When the sender of the list is dropped, the child asks the relay for the list again after 1 second. A dropped sender is normal when the host changes its `RelayClient`, for example after a new secret.
 
 A missing agent is never fatal. A new pool cannot bring back an agent that the customer stopped, and the agent often comes back by itself, for example after maintenance. So the engine waits, and the host decides from the events, for example to tell the customer after some time. **[D]**
 
@@ -865,12 +865,13 @@ The implementation of this design changes the engine now, together with the new 
 When the engine gets its first work, that change does the rest:
 
 - `stack`, with the pool and the client.
-- The `work` supervisor, the `KeySet` of the accounts, and `relay-health` as a child of the root.
-- Tests of `relay-health`: one `AgentsLost` when the list becomes empty, one `AgentsBack` when an agent comes back, `AgentsLost` at the start with no agent, and a new subscription after the sender is dropped.
+- The `work` supervisor and the `KeySet` of the accounts.
 - A test of a fatal failure: `start` sends `Stopped { reason: Failed }` and returns `Err(Escalation)`.
 - A test with a fake child that holds a permit and a session. After a cancel, the events come in this order: the end of each child, each `SessionClosed`, `Stopped`.
 - Tests for the rows of the table of section 8.4, with a fake relay and a scripted Stripe adapter.
 - The documents in the second table of section 13.
+
+The engine got `relay-health` before its first work (section 12.1).
 
 ### 8.4 An example: toy work with the real emitter, pool and client **[D]**
 
@@ -1412,7 +1413,7 @@ Violet decided each row marked **[D]** on 2026-12-14. On the same day, she appro
 | One account with a failure that stays stops the engine, unless code discards its key or a template rule sets a cool-down; that rule is a choice of the engine design (section 8.1). | [D] |
 | `start` sees the cancel only while the root runs; a dropped `start` future gives no `Stopped` and no drain. | [D] |
 | `Engine::new(config, observer, relay, stripe)`; `start(self, cancel) -> Result<(), Escalation>` makes the queue, runs the tree, sends `Started` and `Stopped`, and drains with no time limit. | [D] |
-| The engine's API changes now, with a root that has no children; `stack` and the work come later (section 8.3). | [D] |
+| The engine's API changes now, with a root that has no children; `stack` and the work come later (section 8.3). `relay-health` came first (section 12.1). | [D] |
 | The example of section 8.4 stays in the design, updated to the decisions. | [D] |
 | One `clippy.toml` for the whole workspace, `Supervisor::root` included; `#[expect]` with a reason on each existing statement; `#[allow]` at the root of each test target. | [D] |
 | `compile_error!` for `panic = "abort"`. | [D] |
@@ -1441,6 +1442,7 @@ The implementation (2026-12-14) made these choices where the design did not say 
 | `ChildRestarting` has the `attempt` of the next start. The text of `ExitedEarly` is "exited before its cancel". | [D] |
 | A `Duration` that does not fit in an `Instant` (`stable_after`, a restart delay, `shutdown_timeout`) gives a deadline 30 years later, not a panic. | [D] |
 | The reasons of the `#[expect]` for the crates that are not in the tree yet: the relay and the agent run in a separate process; the Stripe mock is a test fixture; a connection or a listener of the transport owns its task; the relay client cites section 2. `clippy` 0.1.97 says nothing about a path that does not resolve, so `clippy.toml` has no `allow-invalid`. | [D] |
+| Violet asked for `relay-health` before the first work of the engine. So the root has `relay-health` as its only child until `stack` comes. Its tests (`crates/engine/tests/relay_health.rs`) check one `AgentsLost` when the list becomes empty, one `AgentsBack` when an agent comes back, `AgentsLost` at the start with no agent, and a new subscription after the sender is dropped. They also check no event while an agent is connected, a cancel during the wait of 1 second, a relay whose `agents` never returns, and an observer that is slow (the child uses `send`). The tests of `start` in `crates/engine/tests/engine.rs` read only `Started` and `Stopped`. | [D] |
 
 ## 13. Changes to other documents **[D]**
 
@@ -1467,7 +1469,7 @@ The change that gives the engine its first work updates these documents:
 | Document | Section | Change |
 |---|---|---|
 | `docs/2026-12-13-observer-design.md` | 7.1 | Step 2.1 is `Supervisor::run`, and step 2.2 is in `stack`, before the root returns. |
-| `CLAUDE.md` | Project | The bullet of the engine: `stack`, the `work` supervisor, the health child of the relay, and the `KeySet` of the accounts. |
+| `CLAUDE.md` | Project | The bullet of the engine: `stack`, the `work` supervisor, and the `KeySet` of the accounts. |
 | `crates/relay-pool/src/relay.rs` | The doc of `RelayExt::make_pool` | Remove "Call this function one time, at the start of the engine": `stack` makes a pool at each start. |
 | `crates/engine/src/event.rs` | The doc of `Event::Stopped` | Say that a `SessionClosed` can come after `Stopped` when the root aborts `stack` (section 9.3). |
 

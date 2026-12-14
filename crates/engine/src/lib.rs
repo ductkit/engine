@@ -29,8 +29,10 @@
 //! The engine runs its tasks in a supervision tree, from `ductkit-supervisor`: a
 //! [`Supervisor`] restarts or escalates each failure of a child, and sends a
 //! [`SupervisorEvent`] as [`Event::Supervisor`]. This crate re-exports the public items of
-//! `ductkit-supervisor`. The design is `docs/2026-12-14-supervisor-design.md`. The root has no
-//! children yet.
+//! `ductkit-supervisor`. The design is `docs/2026-12-14-supervisor-design.md`. The root has one
+//! child, `relay-health`. It sends one [`RelayEvent::AgentsLost`] when the list of the agents
+//! becomes empty, or is empty at the start, and one [`RelayEvent::AgentsBack`] when an agent
+//! comes back.
 //!
 //! Each `Relay` gets [`RelayExt`] automatically, from `ductkit-relay-pool`.
 //! `RelayExt::connect` picks an agent, encrypts the stream with the secure channel, and logs
@@ -46,6 +48,7 @@
 mod config;
 mod engine;
 mod event;
+mod health;
 
 pub use config::{Config, ConfigProvider};
 pub use ductkit_observer::{Drain, Emitter, Ignore, Observer};

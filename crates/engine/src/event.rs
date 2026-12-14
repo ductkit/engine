@@ -15,7 +15,8 @@ pub enum Event {
         /// Why the engine stopped.
         reason: StopReason,
     },
-    /// An event of the relay pool.
+    /// An event of the relay: from the relay pool, or from the health child of the relay
+    /// (`AgentsLost`, `AgentsBack`).
     Relay(RelayEvent),
     /// An event of the Stripe client, with the events of its rate limiter.
     StripeClient(ClientEvent),

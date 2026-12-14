@@ -8,7 +8,7 @@ use ductkit_relay_proto::AgentId;
 /// `ConnectFailed` to the emitter of its [`PoolConfig`](crate::PoolConfig), and waits until
 /// the observer has each one. The pool does not send `AgentsLost` and `AgentsBack`. The
 /// health child of the relay in the engine sends them, with `send`
-/// (`docs/2026-12-14-supervisor-design.md`, section 7.1). Nothing sends them yet.
+/// (`docs/2026-12-14-supervisor-design.md`, section 7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RelayEvent {

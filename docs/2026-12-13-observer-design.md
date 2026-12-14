@@ -336,7 +336,7 @@ pub enum RelayEvent {
 
 The fields and their meaning do not change. Only the names change: `RelaySessionOpened` becomes `SessionOpened`, `RelaySessionClosed` becomes `SessionClosed`, and `RelayConnectFailed` becomes `ConnectFailed`.
 
-The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, and `AgentsBack` tells that an agent connected again. Nothing sends them yet.
+The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, and `AgentsBack` tells that an agent connected again.
 
 ### 5.3 The Stripe client and the limiter
 

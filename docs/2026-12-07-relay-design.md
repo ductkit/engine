@@ -876,7 +876,7 @@ The session pool sends each `RelayEvent` to the `Emitter` of its config (`PoolCo
 - `AgentsLost`
 - `AgentsBack { agents }`
 
-The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, or was empty at the start. `AgentsBack` tells that an agent connected again, with the number of the connected agents. Nothing sends them yet. The rest of this section is about the three events of the pool.
+The pool does not send `AgentsLost` and `AgentsBack`. The health child of the relay in the engine sends them with `send` (supervisor design, section 7.1). `AgentsLost` tells that the list of the connected agents became empty, or was empty at the start. `AgentsBack` tells that an agent connected again, with the number of the connected agents. The rest of this section is about the three events of the pool.
 
 The pool sends each event with `Emitter::send_and_wait`, so it continues only after the observer has the event. `get` returns a session only after the observer has its `SessionOpened`, and returns an error only after the observer has its `ConnectFailed`. The observer design (section 4.6) gives the exceptions.
 

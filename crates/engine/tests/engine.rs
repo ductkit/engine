@@ -13,6 +13,16 @@ use ductkit_engine::{
     StripeApi, StripeRequest, StripeResponse, async_trait, watch,
 };
 
+/// The `Started` and `Stopped` events that the recorder holds, oldest first. The other events
+/// (of the supervisor and of the health child of the relay) have tests of their own.
+fn lifecycle(recorder: &Recorder) -> Vec<Event> {
+    recorder
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, Event::Started | Event::Stopped { .. }))
+        .collect()
+}
+
 fn engine(recorder: Recorder) -> Engine {
     engine_with_relay(recorder, FakeRelay::new(key(1)))
 }
@@ -32,7 +42,7 @@ async fn start_sends_started_then_stopped_and_returns_ok_after_a_cancel() {
 
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(!task.is_finished(), "start returned before the cancel");
-    assert_eq!(recorder.events(), [Event::Started]);
+    assert_eq!(lifecycle(&recorder), [Event::Started]);
 
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(5), task)
@@ -41,7 +51,7 @@ async fn start_sends_started_then_stopped_and_returns_ok_after_a_cancel() {
         .unwrap();
     assert!(result.is_ok(), "start returned {result:?}");
     assert_eq!(
-        recorder.events(),
+        lifecycle(&recorder),
         [
             Event::Started,
             Event::Stopped {
@@ -96,7 +106,7 @@ async fn when_start_returns_the_observer_has_each_event_with_no_step_of_the_host
         "the queue task still runs after start returned"
     );
     assert_eq!(
-        recorder.events(),
+        lifecycle(&recorder),
         [
             Event::Started,
             Event::Stopped {
@@ -148,12 +158,12 @@ async fn start_returns_only_after_a_slow_observer_writes_stopped() {
         !task.is_finished(),
         "start returned before the observer wrote Stopped"
     );
-    assert_eq!(recorder.events(), [Event::Started]);
+    assert_eq!(lifecycle(&recorder), [Event::Started]);
 
     task.await.unwrap().expect("start failed");
     assert!(before.elapsed() >= delay);
     assert_eq!(
-        recorder.events(),
+        lifecycle(&recorder),
         [
             Event::Started,
             Event::Stopped {
@@ -177,7 +187,7 @@ async fn a_token_that_is_already_cancelled_still_gives_started_and_stopped() {
         .expect("start did not return")
         .expect("start failed");
     assert_eq!(
-        recorder.events(),
+        lifecycle(&recorder),
         [
             Event::Started,
             Event::Stopped {
@@ -292,7 +302,7 @@ async fn start_does_not_continue_until_the_observer_returns_from_started() {
         !task.is_finished(),
         "start returned before the observer returned from Started"
     );
-    assert_eq!(recorder.events(), [Event::Started]);
+    assert_eq!(lifecycle(&recorder), [Event::Started]);
 
     observer.open.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), task)
@@ -301,7 +311,7 @@ async fn start_does_not_continue_until_the_observer_returns_from_started() {
         .unwrap()
         .expect("start failed");
     assert_eq!(
-        recorder.events(),
+        lifecycle(&recorder),
         [
             Event::Started,
             Event::Stopped {

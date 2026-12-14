@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ductkit_engine::{
@@ -18,9 +19,10 @@ pub fn key(byte: u8) -> ChannelKey {
     ChannelKey::from_bytes([byte; 32])
 }
 
-/// A fake `Relay` with no agents.
+/// A fake `Relay`. It has no agents at the start. Its agents never open a stream.
 pub struct FakeRelay {
-    agents: watch::Sender<Vec<AgentId>>,
+    agents: Mutex<watch::Sender<Vec<AgentId>>>,
+    calls: AtomicUsize,
     key: ChannelKey,
 }
 
@@ -28,16 +30,43 @@ impl FakeRelay {
     /// Makes a relay with no agents. The engine uses `key`.
     pub fn new(key: ChannelKey) -> Arc<Self> {
         Arc::new(FakeRelay {
-            agents: watch::Sender::new(Vec::new()),
+            agents: Mutex::new(watch::Sender::new(Vec::new())),
+            calls: AtomicUsize::new(0),
             key,
         })
+    }
+
+    /// Makes a relay with `count` agents. The engine uses `key`.
+    pub fn with_agents(key: ChannelKey, count: usize) -> Arc<Self> {
+        let relay = Self::new(key);
+        relay.set_agents(count);
+        relay
+    }
+
+    /// Replaces the list of the agents with `count` new agents.
+    pub fn set_agents(&self, count: usize) {
+        let agents = (0..count).map(|_| AgentId::generate()).collect();
+        self.agents.lock().unwrap().send_replace(agents);
+    }
+
+    /// Drops the sender of the list, as a host does when it changes its relay. The new
+    /// sender holds `count` agents.
+    pub fn replace_sender(&self, count: usize) {
+        let agents = (0..count).map(|_| AgentId::generate()).collect();
+        *self.agents.lock().unwrap() = watch::Sender::new(agents);
+    }
+
+    /// The number of the calls of `Relay::agents`.
+    pub fn agents_calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl Relay for FakeRelay {
     async fn agents(&self) -> watch::Receiver<Vec<AgentId>> {
-        self.agents.subscribe()
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.agents.lock().unwrap().subscribe()
     }
 
     async fn open(&self, agent: &AgentId) -> Result<Box<dyn Duplex>, RelayError> {
