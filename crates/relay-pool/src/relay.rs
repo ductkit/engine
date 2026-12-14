@@ -75,8 +75,9 @@ pub trait RelayExt: Relay {
     /// pool. The pool calls [`RelayExt::connect`] for each new session. It opens a new
     /// session when an agent or the relay stops, and when the Postgres config changes.
     ///
-    /// Call this function one time, at the start of the engine. Call it in a Tokio
-    /// runtime, because the pool spawns its tasks there.
+    /// The engine makes a new pool at each start of its child `stack`, and closes it with
+    /// [`RelayPool::close_and_wait`]. Call this function in a Tokio runtime, because the pool
+    /// spawns its tasks there.
     fn make_pool(self: Arc<Self>, config: PoolConfig) -> RelayPool;
 }
 

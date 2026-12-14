@@ -56,7 +56,10 @@ async fn run(pg: Pg) {
     let recorder = Recorder::new();
     let (events, _drain) = Emitter::new(Arc::new(recorder.clone()));
     let _engine = Engine::new(
-        Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
+        Arc::new(StaticConfig(watch::Sender::new(Config::new(
+            toml::from_str(include_str!("../../stripe-client/config.example.toml")).unwrap(),
+            engine_config("end-to-end"),
+        )))),
         Arc::new(Ignore),
         relay.clone(),
         Arc::new(NoStripe),

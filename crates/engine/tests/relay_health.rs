@@ -230,7 +230,8 @@ async fn a_relay_that_never_gives_its_agents_does_not_delay_the_shutdown() {
     )));
 }
 
-/// The health child is a child of the root, and the engine sends its supervisor events.
+/// The health child is the first child of the root, before `stack` (design section 8.1), and
+/// the engine sends its supervisor events.
 #[tokio::test(start_paused = true)]
 async fn the_health_child_is_a_child_of_the_root() {
     let relay = FakeRelay::with_agents(key(1), 1);
@@ -245,7 +246,7 @@ async fn the_health_child_is_a_child_of_the_root() {
             _ => None,
         })
         .collect();
-    assert_eq!(started, ["engine/relay-health"]);
+    assert_eq!(started, ["engine/relay-health", "engine/stack"]);
     stop(&recorder, cancel, task).await;
 }
 

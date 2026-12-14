@@ -32,3 +32,4 @@ rcgen.workspace = true
 testcontainers.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time", "macros", "test-util"] }
 tokio-postgres.workspace = true
+toml.workspace = true

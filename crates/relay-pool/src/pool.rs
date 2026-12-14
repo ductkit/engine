@@ -3,6 +3,7 @@
 
 use std::future::{Future, poll_fn};
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -76,7 +77,8 @@ const CONNECT_RETRY: Duration = Duration::from_millis(100);
 pub struct PoolConfig {
     /// The Postgres config of the sessions, and each change to it. The pool uses each new
     /// value for its new sessions, and closes the sessions with an old value.
-    pub postgres: watch::Receiver<tokio_postgres::Config>,
+    /// [`PoolConfig::new`] and [`PoolConfig::follow`] set it.
+    postgres: PostgresWatch,
     /// The emitter of [`RelayEvent::SessionOpened`], [`RelayEvent::SessionClosed`] and
     /// [`RelayEvent::ConnectFailed`]. The pool sends each event with
     /// `Emitter::send_and_wait`, so it waits until the observer has the event.
@@ -106,14 +108,114 @@ impl PoolConfig {
         postgres: watch::Receiver<tokio_postgres::Config>,
         events: Emitter<RelayEvent>,
     ) -> Self {
+        Self::follow(postgres, |config| config, events)
+    }
+
+    /// Makes a config that follows a watch channel, with the default settings of
+    /// [`PoolConfig::new`]. `select` takes the Postgres config out of a larger value, for
+    /// example the engine's `Config`.
+    ///
+    /// The pool reads the channel in its own task, so this needs no task to copy the values.
+    /// When the value changes, the pool closes the idle sessions whose Postgres config is
+    /// different from the new one. A change of another part of the value has no effect.
+    ///
+    /// `select` gives a reference into the value, so the pool makes no copy to compare a
+    /// session with the config. The pool calls `select` while it holds the read lock of the
+    /// channel, so `select` must not use the same channel.
+    pub fn follow<T: Send + Sync + 'static>(
+        config: watch::Receiver<T>,
+        select: impl Fn(&T) -> &tokio_postgres::Config + Send + Sync + 'static,
+        events: Emitter<RelayEvent>,
+    ) -> Self {
         PoolConfig {
-            postgres,
+            postgres: PostgresWatch(Box::new(Selected {
+                config,
+                select: Arc::new(select),
+            })),
             events,
             max_size: 8,
             warm: 0,
             agent_wait: Duration::from_secs(10),
             connect_attempts: 3,
         }
+    }
+}
+
+/// The Postgres config of the sessions, read from a watch channel through a selector.
+struct PostgresWatch(Box<dyn Source>);
+
+impl Clone for PostgresWatch {
+    fn clone(&self) -> Self {
+        PostgresWatch(self.0.clone_box())
+    }
+}
+
+impl PostgresWatch {
+    /// The Postgres config now.
+    fn current(&self) -> tokio_postgres::Config {
+        self.0.current()
+    }
+
+    /// Returns true if `config` is the Postgres config now. It makes no copy.
+    fn matches(&self, config: &tokio_postgres::Config) -> bool {
+        self.0.matches(config)
+    }
+
+    /// Marks the value now as seen, for `changed`.
+    fn mark_seen(&mut self) {
+        self.0.mark_seen();
+    }
+
+    /// Waits for a value that is not seen. Fails when the sender is dropped.
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.0.changed().await
+    }
+}
+
+/// A watch channel of any type, with its selector.
+trait Source: Send + Sync {
+    fn current(&self) -> tokio_postgres::Config;
+    fn matches(&self, config: &tokio_postgres::Config) -> bool;
+    fn mark_seen(&mut self);
+    fn changed(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + '_>>;
+    fn clone_box(&self) -> Box<dyn Source>;
+}
+
+struct Selected<T, F> {
+    config: watch::Receiver<T>,
+    select: Arc<F>,
+}
+
+impl<T, F> Source for Selected<T, F>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&T) -> &tokio_postgres::Config + Send + Sync + 'static,
+{
+    fn current(&self) -> tokio_postgres::Config {
+        (self.select)(&self.config.borrow()).clone()
+    }
+
+    fn matches(&self, config: &tokio_postgres::Config) -> bool {
+        (self.select)(&self.config.borrow()) == config
+    }
+
+    fn mark_seen(&mut self) {
+        self.config.borrow_and_update();
+    }
+
+    fn changed(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + '_>> {
+        Box::pin(self.config.changed())
+    }
+
+    fn clone_box(&self) -> Box<dyn Source> {
+        Box::new(Selected {
+            config: self.config.clone(),
+            select: self.select.clone(),
+        })
     }
 }
 
@@ -394,7 +496,7 @@ struct Manager {
     events: Emitter<RelayEvent>,
     /// The tasks of the pool. Each session task is one of them.
     tasks: TaskTracker,
-    config: watch::Receiver<tokio_postgres::Config>,
+    config: PostgresWatch,
     agent_wait: Duration,
     connect_attempts: usize,
     /// The task of the pool waits on this. Each session that closes wakes it, and each
@@ -405,7 +507,7 @@ struct Manager {
 impl Manager {
     /// Returns true if the pool can give this session to a consumer.
     fn usable(&self, session: &Session) -> bool {
-        !session.client.is_closed() && *session.config == *self.config.borrow()
+        !session.client.is_closed() && self.config.matches(&session.config)
     }
 
     /// Opens a session, and returns it with its Postgres config. If no agent is connected,
@@ -416,7 +518,7 @@ impl Manager {
         let mut failures = 0;
         loop {
             // The config can change during the wait for an agent.
-            let config = Arc::new(self.config.borrow().clone());
+            let config = Arc::new(self.config.current());
             let started = Instant::now();
             match self.relay.connect(&config).await {
                 Ok(session) => return Ok((session, config)),
@@ -565,7 +667,7 @@ impl managed::Manager for Manager {
 /// `warm` sessions open. It runs until `stop` is cancelled.
 async fn maintain(
     pool: managed::Pool<Manager>,
-    mut config: watch::Receiver<tokio_postgres::Config>,
+    mut config: PostgresWatch,
     warm: usize,
     closed: Arc<Notify>,
     stop: CancellationToken,
@@ -580,7 +682,7 @@ async fn maintain(
                 _ = sleep(SETTLE) => {}
             }
         }
-        config.borrow_and_update();
+        config.mark_seen();
         // The drop of the removed sessions closes them.
         drop(pool.retain(|session, _| pool.manager().usable(session)));
 

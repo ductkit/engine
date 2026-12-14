@@ -48,7 +48,7 @@ The parts of the system that send events have different needs:
 
 **Not in this design**
 
-- The work of the sync engine itself. The engine is still scaffolding. It does not make a pool or a Stripe client yet.
+- The work of the sync engine itself. The engine has no work yet. Its child `stack` makes the pool and the Stripe client (`docs/2026-12-14-supervisor-design.md`, section 12.1).
 - A store of events on disk inside the engine. If the process is killed, the process loses the events that are still in memory (section 7.3).
 
 ## 3. The crates
@@ -418,7 +418,7 @@ The pool spawns each of its tasks on a `tokio_util::task::TaskTracker`, so that 
 
 `Engine::new` takes the host's `Arc<dyn Observer<Event>>`. **[D]** `Engine::start(self, cancel)` makes the queue with `Emitter::new`, sends `Started` and `Stopped`, drains the queue with no time limit, and returns `Result<(), Escalation>` (section 7). The host does not hold a handle of the queue. The engine sends `Started` and `Stopped` with `send_and_wait`. **[D]**
 
-When the engine later makes a pool and a Stripe client, it gives them `events.map(Event::Relay)` and `events.map(Event::StripeClient)`. **[D]**
+The child `stack` of the engine makes a pool and a Stripe client at each start. It gives them `events.map(Event::Relay)` and `events.map(Event::StripeClient)`. **[D]**
 
 ## 7. Shutdown and draining **[D]**
 
@@ -426,7 +426,7 @@ When the engine later makes a pool and a Stripe client, it gives them `events.ma
 
 ### 7.1 A routine shutdown
 
-`docs/2026-12-14-supervisor-design.md` changed this section. It removed the step where the host drops the handles and awaits `Drain::wait`, and the host's time limit on `Drain::wait`.
+`docs/2026-12-14-supervisor-design.md` changed this section. It removed the step where the host drops the handles and awaits `Drain::wait`, and the host's time limit on `Drain::wait`. Step 2.1 is the `run` of the supervisor `work`, and step 2.2 is in the child `stack`, before the root returns.
 
 1. The host cancels the `CancellationToken` of `Engine::start`, for example after a `SIGTERM`.
 2. The engine stops its parts in this order, and waits for each step:
@@ -437,7 +437,7 @@ When the engine later makes a pool and a Stripe client, it gives them `events.ma
 3. The engine calls `send_and_wait(Event::Stopped { reason: StopReason::Cancelled })`.
 4. `Engine::start` drops its `Emitter`, and awaits `Drain::wait` with no time limit. Then it returns. The observer has each event that the engine and its parts sent.
 
-Today the engine has no work, pool or client to stop, so it does only steps 3 and 4. Step 2 is a rule for the engine when these parts exist.
+The child `stack` of the engine owns the pool and the client, and does step 2 (supervisor design, sections 7 and 8.1). The engine has no work yet, so step 2.1 stops an empty `work` supervisor.
 
 `Drain::wait` completes only after each handle is dropped. A task that holds a handle holds the queue open until it stops. Step 2 stops these tasks. `start` makes the queue, so the host holds no handle of it. The drain has no time limit: the host's observer decides how long it retries a write, and what to do with an event that it cannot write (section 7.2).
 

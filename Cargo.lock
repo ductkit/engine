@@ -772,8 +772,11 @@ dependencies = [
  "ductkit-stripe-schema",
  "ductkit-supervisor",
  "http",
+ "thiserror",
  "tokio",
+ "tokio-postgres",
  "tokio-util",
+ "toml",
 ]
 
 [[package]]
@@ -840,6 +843,7 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-postgres",
+ "toml",
  "tracing",
 ]
 

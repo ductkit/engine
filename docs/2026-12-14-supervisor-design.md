@@ -669,7 +669,7 @@ The order is plain code in the node. It is the same for a cancel and for an esca
 
 To restart a resource, put the node that owns it in a child. The function of the child spec makes the resources, runs a nested supervisor, and closes the resources. A restart of the child then gives new resources. In the engine, this child is `stack` (section 8). **[D]**
 
-The crate has no trait for resources, and the supervisor does not close resources. The orders between resources differ (the pool and the client close at the same time), and plain code shows them best. **[D]** The compiler does not check that a node closes each resource. When the engine gets its first work, its tests check the order of the events (section 8.3).
+The crate has no trait for resources, and the supervisor does not close resources. The orders between resources differ (the pool and the client close at the same time), and plain code shows them best. **[D]** The compiler does not check that a node closes each resource. The tests of `stack` check the order of the events (section 12.1).
 
 ### 7.1 The health of a resource **[D]**
 
@@ -779,7 +779,7 @@ Some causes are not errors of a resource, for example a storm of 429 answers. Su
 1. The account child fails and restarts five times. The five backoffs take between 1.55 and 3.1 seconds in total, plus the run time of each attempt.
 2. At its sixth failure, the child is over its own limit. So `accounts` escalates with `TooManyRestarts`. Its severity is recoverable (section 6.3), so `work` restarts `accounts`. `accounts` is not stable, so `work` does not set its count to 0. The limit of `work` is shared, so it counts this restart together with the restarts of `event-poll` and `sweep`.
 3. At the sixth escalation of `accounts`, `work` is over its limit and escalates. Such a cycle of `stack` takes between about 11 and 22 seconds, plus the run times. The root then restarts `stack`, with a new pool and a new client.
-4. `stack` is not stable either. At its sixth failure, the root is over its limit and escalates. `start` returns `Err(Escalation)` with the path `engine/stack` and `TooManyRestarts` (section 5.7). The chain of `last` holds the escalation of `engine/stack/work/accounts`, and below it the error of the account.
+4. `stack` is not stable either. At its sixth failure, the root is over its limit and escalates. `start` returns `Err(Escalation)` with the path `engine/stack` and `TooManyRestarts` (section 5.7). The chain of `last` holds the escalation of `engine/stack/accounts` (a nested supervisor has the path of its parent, section 5.5), and below it the error of the account.
 
 With the defaults, and an account child with one resource, the engine stops about 67 to 133 seconds after the first failure. The average is about 100 seconds, plus the run times. **[D]**
 
@@ -871,7 +871,7 @@ When the engine gets its first work, that change does the rest:
 - Tests for the rows of the table of section 8.4, with a fake relay and a scripted Stripe adapter.
 - The documents in the second table of section 13.
 
-The engine got `relay-health` before its first work (section 12.1).
+The engine got `relay-health`, and then `stack` with an empty `work` supervisor, before its first work (section 12.1).
 
 ### 8.4 An example: toy work with the real emitter, pool and client **[D]**
 
@@ -879,9 +879,9 @@ This example uses the real APIs of `ductkit-observer`, `ductkit-relay-pool` and 
 
 The example assumes things that the engine does not have yet. The engine design decides them:
 
-- `Config` has the fields `stripe` (a `ClientConfig`) and `postgres`. Today `Config` is empty.
-- `Deps::new` reads `ConfigProvider::subscribe` (async) and gives a `Deps`.
-- `Deps::postgres` is a `watch::Receiver<tokio_postgres::Config>`. To make it from the `Config` channel, the engine needs a forward of the values. Section 9.2 does not allow a forward task. So the engine design must choose: `PoolConfig` takes a selector, as `StripeClient::follow` does, or the forward runs as a child of `work`.
+- `Config` has the fields `stripe` (a `ClientConfig`) and `postgres`. (Done: section 12.1.)
+- `Deps::new` reads `ConfigProvider::subscribe` (async) and gives a `Deps`. (The engine builds `Deps` in `start`.)
+- `Deps::postgres` is a `watch::Receiver<tokio_postgres::Config>`. To make it from the `Config` channel, the engine needs a forward of the values. Section 9.2 does not allow a forward task. So the engine design must choose: `PoolConfig` takes a selector, as `StripeClient::follow` does, or the forward runs as a child of `work`. (Violet chose the selector: `PoolConfig::follow`, section 12.1. `Deps` holds the `Config` channel, not a `postgres` channel.)
 
 ```
 Engine::start                          the queue, Started and Stopped, the drain
@@ -935,7 +935,6 @@ struct Deps {
     relay: Arc<dyn Relay>,
     stripe: Arc<dyn StripeApi>,
     config: watch::Receiver<Config>,
-    postgres: watch::Receiver<tokio_postgres::Config>,
     events: Emitter<Event>,
     accounts: KeySet<AccountId>,   // for the accounts of section 8.1; the toy work does not use it
 }
@@ -945,8 +944,9 @@ fn stack(deps: Deps) -> ChildSpec {
         let deps = deps.clone();                       // the supervisor calls this at each start
         async move {
             // New resources at each start.
-            let pool = deps.relay.clone().make_pool(PoolConfig::new(
-                deps.postgres.clone(),
+            let pool = deps.relay.clone().make_pool(PoolConfig::follow(
+                deps.config.clone(),
+                |c: &Config| &c.postgres,
                 deps.events.map(Event::Relay),
             ));
             let client = match StripeClient::follow(
@@ -979,7 +979,7 @@ fn stack(deps: Deps) -> ChildSpec {
 
 #[derive(Debug, thiserror::Error)]
 enum StackError {
-    #[error(transparent)]
+    #[error("the Stripe configuration is not valid: {0}")]
     Config(ConfigError),
     // Not `transparent`: the supervisor finds the `Escalation` in the source chain, and uses
     // its text in the events (section 5.7).
@@ -1190,8 +1190,8 @@ The rule applies to each crate of the workspace, not only to the crates of the e
 
 ### 9.3 What nothing checks
 
-- That a node closes each resource after `run` (section 7). The tests of the engine check the order of the events, when the engine gets its work.
-- That a node closes its resources when its parent aborts it. After an abort, nothing awaits the `close_and_wait` of the node. The tasks of a resource are not in the tracker of the tree. So a `SessionClosed` can come after `Stopped`. The time limit of a node that owns resources must cover its children and the close of its resources (section 8.4).
+- That a node closes each resource after `run` (section 7). The tests of `stack` (`crates/engine/src/stack_tests.rs`) check the order of the events.
+- That a node closes its resources when its parent aborts it. After an abort, nothing awaits the `close_and_wait` of the node. The tasks of a resource are not in the tracker of the tree. So a `SessionClosed`, or an event of the client or the limiter, can come after `Stopped`. The time limit of a node that owns resources must cover its children and the close of its resources (section 8.4).
 - That a child ends soon after its cancel. The time limit and the abort of section 6.4 limit the damage. The event `ChildAborted` shows it.
 - That a child returns `Ok` after its cancel, and not an error. A child that returns an error after the cancel gets `ChildFailed` with `action: None`, and no restart (section 6.1).
 - An `#[expect]` on an item also allows a new call in the same item. The rule to put it on the statement makes this rare. A reviewer checks each new `#[expect]`.
@@ -1443,6 +1443,9 @@ The implementation (2026-12-14) made these choices where the design did not say 
 | A `Duration` that does not fit in an `Instant` (`stable_after`, a restart delay, `shutdown_timeout`) gives a deadline 30 years later, not a panic. | [D] |
 | The reasons of the `#[expect]` for the crates that are not in the tree yet: the relay and the agent run in a separate process; the Stripe mock is a test fixture; a connection or a listener of the transport owns its task; the relay client cites section 2. `clippy` 0.1.97 says nothing about a path that does not resolve, so `clippy.toml` has no `allow-invalid`. | [D] |
 | Violet asked for `relay-health` before the first work of the engine. So the root has `relay-health` as its only child until `stack` comes. Its tests (`crates/engine/tests/relay_health.rs`) check one `AgentsLost` when the list becomes empty, one `AgentsBack` when an agent comes back, `AgentsLost` at the start with no agent, and a new subscription after the sender is dropped. They also check no event while an agent is connected, a cancel during the wait of 1 second, a relay whose `agents` never returns, and an observer that is slow (the child uses `send`). The tests of `start` in `crates/engine/tests/engine.rs` read only `Started` and `Stopped`. | [D] |
+| Violet asked for `stack` before the first work of the engine, and approved three choices on 2026-12-14. (1) `Config` has `stripe: ClientConfig` and `postgres: tokio_postgres::Config`, with `Config::new`; it has no `Default`. (2) `PoolConfig::follow(config, select, events)` takes a channel of a larger value and a selector that gives a reference to the Postgres config, as `StripeClient::follow` does. The pool reads the channel in its own task, so no task copies the values. The field `PoolConfig::postgres` is private. (3) `stack` takes its work children from a crate-private function of the resources of each start; `Engine::start` gives none. | [D] |
+| `stack` is as in section 8.4, with `StackError`, the shutdown time limit of 30 seconds, and `ShutdownOrder::Stages` for `work` (section 8.1). The root is `relay-health`, then `stack`. The unit tests of `stack` (`crates/engine/src/stack_tests.rs`) give it fake work children, and use the fake relay of the tests of the pool. They check: the order of the events after a cancel (the end of the work, `SessionClosed`, the end of `stack`, `Stopped`); a restart of `stack` after an error of a resource, with a new pool and a new client and the old ones closed; a fatal error; a Stripe configuration that is not valid, at the start and at a restart of `stack`; the changes of `Config`; the limit of the root; and the return of `start` after the root aborts `stack` (section 9.3). | [D] |
+| A pool or a client holds a handle of the queue of the events. So `Engine::start` returns only after each pool and each client is dropped. Code that keeps a clone of a pool or a client after the end of `stack` blocks the drain. | [D] |
 
 ## 13. Changes to other documents **[D]**
 
@@ -1468,9 +1471,11 @@ The change that gives the engine its first work updates these documents:
 
 | Document | Section | Change |
 |---|---|---|
-| `docs/2026-12-13-observer-design.md` | 7.1 | Step 2.1 is `Supervisor::run`, and step 2.2 is in `stack`, before the root returns. |
+| `docs/2026-12-13-observer-design.md` | 7.1 | Step 2.1 is `Supervisor::run`, and step 2.2 is in `stack`, before the root returns. (Done with `stack`.) |
 | `CLAUDE.md` | Project | The bullet of the engine: `stack`, the `work` supervisor, and the `KeySet` of the accounts. |
-| `crates/relay-pool/src/relay.rs` | The doc of `RelayExt::make_pool` | Remove "Call this function one time, at the start of the engine": `stack` makes a pool at each start. |
-| `crates/engine/src/event.rs` | The doc of `Event::Stopped` | Say that a `SessionClosed` can come after `Stopped` when the root aborts `stack` (section 9.3). |
+| `crates/relay-pool/src/relay.rs` | The doc of `RelayExt::make_pool` | Remove "Call this function one time, at the start of the engine": `stack` makes a pool at each start. (Done with `stack`, section 12.1.) |
+| `crates/engine/src/event.rs` | The doc of `Event::Stopped` | Say that a `SessionClosed` can come after `Stopped` when the root aborts `stack` (section 9.3). (Done with `stack`.) |
+
+The change that added `stack` (section 12.1) also did the row of the observer design above, and updated these documents: `docs/2026-12-07-relay-design.md` (section 9.1, `PoolConfig::follow`, and decision 35) and the bullets of the engine, the relay pool and the Stripe client in `CLAUDE.md`.
 
 Each changed section says that this design changed it.

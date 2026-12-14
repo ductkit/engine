@@ -682,11 +682,11 @@ The engine picks the agent. The relay does not. So the relay needs no status fro
 
 ### 9.1 The session pool
 
-`docs/2026-12-13-observer-design.md` changed this section.
+`docs/2026-12-13-observer-design.md` changed this section. `docs/2026-12-14-supervisor-design.md` changed it too (section 12.1): `PoolConfig::follow`, and the pool of the child `stack`.
 
 One `connect` gives one session, and a session cannot move to a different agent (section 10). So the engine code does not keep one session. It gets each session from a pool. **[D]** The pool uses the `deadpool` crate (`deadpool::managed`) with its own manager. **[D]** The manager calls `RelayExt::connect` for each new session.
 
-`RelayExt::make_pool` makes the pool. **[D]** Its one argument holds the Postgres config, the emitter of the events and the settings of the pool. **[D]** The engine calls `make_pool` one time, at its start. **[D]** `Engine` has no method for the pool. The engine is scaffolding now, and its `Config` has no Postgres config. So `Engine::start` does not call `make_pool` yet. **[C]**
+`RelayExt::make_pool` makes the pool. **[D]** Its one argument holds the Postgres config, the emitter of the events and the settings of the pool. **[D]** The child `stack` of the engine calls `make_pool` at each of its starts, with `PoolConfig::follow` on the `Config` channel (`Config::postgres`). It closes the pool with `close_and_wait` before it returns, so a restart of `stack` gives a new pool (supervisor design, sections 7 and 8.1). **[D]** `Engine` has no method for the pool.
 
 ```rust
 pub trait RelayExt: Relay {
@@ -697,8 +697,9 @@ pub trait RelayExt: Relay {
 
 #[derive(Clone)]
 pub struct PoolConfig {
-    /// The Postgres config of the sessions, and each change to it.
-    pub postgres: watch::Receiver<tokio_postgres::Config>,
+    /// The Postgres config of the sessions, and each change to it. `new` and `follow` set
+    /// it. (`docs/2026-12-14-supervisor-design.md` made this field private, section 12.1.)
+    postgres: /* a watch channel and a selector */,
     /// The emitter of the events of section 12. The pool sends each event with
     /// `send_and_wait`, so it waits until the observer has the event.
     pub events: Emitter<RelayEvent>,
@@ -715,6 +716,15 @@ impl PoolConfig {
     /// Makes a config with the default settings.
     pub fn new(
         postgres: watch::Receiver<tokio_postgres::Config>,
+        events: Emitter<RelayEvent>,
+    ) -> Self;
+    /// Makes a config with the default settings. `select` takes the Postgres config out of
+    /// a larger value, for example the engine's `Config`, as a reference. The pool reads the
+    /// channel in its own task, so no task copies the values. A change of another part of the value has
+    /// no effect. (Added by `docs/2026-12-14-supervisor-design.md`, section 12.1.)
+    pub fn follow<T: Send + Sync + 'static>(
+        config: watch::Receiver<T>,
+        select: impl Fn(&T) -> &tokio_postgres::Config + Send + Sync + 'static,
         events: Emitter<RelayEvent>,
     ) -> Self;
 }
@@ -1028,7 +1038,7 @@ Tests 4, 8, 9 and 10 moved from `ductkit-engine` to `ductkit-relay-pool`, and te
 33. The engine gets its sessions from a pool. A consumer checks a session out, and the session goes back to the pool when the consumer drops it. The pool uses `deadpool`.
 34. The pool resets each session that a consumer returns. The request was `DISCARD ALL`. The pool sends the statements of `DISCARD ALL` with a replacement for `DEALLOCATE ALL` and without `DISCARD PLANS`, because `DEALLOCATE ALL` breaks the type cache of `tokio-postgres` (call 36). Violet accepted this reset (decision 40).
 35. The pool keeps a configurable number of warm sessions. 0 is permitted.
-36. `RelayExt::make_pool(config)` makes the pool. `Engine` has no method for it. The config is one object with the Postgres config, the settings of the pool and the emitter of the events (it was the observer. `docs/2026-12-13-observer-design.md` changed this decision.). The engine calls `make_pool` one time, at its start.
+36. `RelayExt::make_pool(config)` makes the pool. `Engine` has no method for it. The config is one object with the Postgres config, the settings of the pool and the emitter of the events (it was the observer. `docs/2026-12-13-observer-design.md` changed this decision.). The child `stack` of the engine calls `make_pool` at each of its starts, with `PoolConfig::follow` (`docs/2026-12-14-supervisor-design.md` changed this decision, section 12.1).
 37. `get` tries a connect again, up to a configured number of times, before it fails. The time limit of an agent ends the attempts.
 38. `connect` has a staggered start: the next agent starts when an agent is slow, and the first session wins.
 39. The time of `agent_wait` starts when the wait for an agent starts.
@@ -1073,7 +1083,7 @@ Tests 4, 8, 9 and 10 moved from `ductkit-engine` to `ductkit-relay-pool`, and te
 32. The certificate of a running listener can change (`ServerCertificate`). The relay binary checks its certificate files every `cert_check_interval_secs` (default 300).
 33. When no agent accepts, `connect` returns the `53300` error first, then the `08001` or `08006` error, then `ConnectError::Channel`, then the last error. A timeout or a stopped agent does not hide a wrong key. The channel error tells the number of failed handshakes and the last other error, so a rotation with the right agents down is visible too.
 34. The relay gives an agent connection 10 seconds to open a stream (section 6.2).
-35. `Engine::connect_database` is gone. The pool sends the relay events (it was "the `Observer` events". `docs/2026-12-13-observer-design.md` changed this decision.). The Postgres config in `PoolConfig` is a `watch::Receiver`, so the pool sees each change. `PoolConfig::new` gives the default settings.
+35. `Engine::connect_database` is gone. The pool sends the relay events (it was "the `Observer` events". `docs/2026-12-13-observer-design.md` changed this decision.). The Postgres config in `PoolConfig` is a `watch::Receiver`, so the pool sees each change. (`PoolConfig::follow` takes a channel of a larger value and a selector; `docs/2026-12-14-supervisor-design.md` changed this, section 12.1.) `PoolConfig::new` gives the default settings.
 36. The pool resets a session when it comes back, not at the next `get`. The reset is the list of statements in section 9.1, not `DISCARD ALL`, and its first statement fails in an open transaction. The pool closes a session whose reset fails or does not finish in 5 seconds. A closed session gets 1 second to end its connection.
 37. After a change of the Postgres config, the idle sessions close, and a session in use closes when its consumer drops it.
 38. `get` waits for an agent for `agent_wait` (default 10 seconds) when no agent is connected. The waits of one call have that time together.

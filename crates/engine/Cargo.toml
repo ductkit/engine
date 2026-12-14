@@ -15,9 +15,12 @@ ductkit-stripe-client.workspace = true
 ductkit-stripe-schema.workspace = true
 ductkit-supervisor.workspace = true
 http.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tokio-postgres.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 ductkit-observer = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["sync", "macros", "rt", "time", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "sync", "macros", "rt", "time", "test-util"] }
+toml.workspace = true

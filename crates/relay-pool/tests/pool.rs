@@ -1174,13 +1174,21 @@ async fn close_fails_a_get_that_connects() {
 }
 
 #[tokio::test]
-async fn pool_config_new_has_the_default_settings() {
+async fn pool_config_new_and_follow_have_the_default_settings() {
     let config = watch::Sender::new(pg_config("app"));
-    let pool_config = PoolConfig::new(config.subscribe(), emitter(&Recorder::new()));
-    assert_eq!(pool_config.max_size, 8);
-    assert_eq!(pool_config.warm, 0);
-    assert_eq!(pool_config.agent_wait, Duration::from_secs(10));
-    assert_eq!(pool_config.connect_attempts, 3);
+    for pool_config in [
+        PoolConfig::new(config.subscribe(), emitter(&Recorder::new())),
+        PoolConfig::follow(
+            config.subscribe(),
+            |config| config,
+            emitter(&Recorder::new()),
+        ),
+    ] {
+        assert_eq!(pool_config.max_size, 8);
+        assert_eq!(pool_config.warm, 0);
+        assert_eq!(pool_config.agent_wait, Duration::from_secs(10));
+        assert_eq!(pool_config.connect_attempts, 3);
+    }
 }
 
 #[tokio::test]
@@ -1195,4 +1203,85 @@ async fn make_pool_works_through_an_arc_dyn_relay() {
     let session = get(&pool).await;
     assert_eq!(select_one(&session).await, "1");
     assert_eq!(recorder.events(), [RelayEvent::SessionOpened { agent }]);
+}
+
+/// A larger config, as the engine has: the pool follows only its `postgres` part.
+#[derive(Clone)]
+struct Larger {
+    postgres: tokio_postgres::Config,
+    other: u32,
+}
+
+/// A pool made with `PoolConfig::follow` on a channel of `Larger`.
+fn follow_fixture(relay: &Arc<FakeRelay>) -> (RelayPool, Recorder, watch::Sender<Larger>) {
+    let recorder = Recorder::default();
+    let config = watch::Sender::new(Larger {
+        postgres: pg_config("app"),
+        other: 0,
+    });
+    let pool = relay.clone().make_pool(PoolConfig::follow(
+        config.subscribe(),
+        |larger: &Larger| &larger.postgres,
+        emitter(&recorder),
+    ));
+    (pool, recorder, config)
+}
+
+#[tokio::test]
+async fn follow_uses_the_selected_config_and_each_change_to_it() {
+    let relay = FakeRelay::new(key(1));
+    let (_, log) = relay.add_agent(key(1), serve(1));
+    let (pool, recorder, config) = follow_fixture(&relay);
+
+    drop(get(&pool).await);
+    wait_status(&pool, |status| status.idle == 1).await;
+    assert_eq!(log.startups.lock().unwrap()[0]["database"], "app");
+
+    config.send_modify(|larger| larger.postgres = pg_config("other"));
+    recorder.wait_for_matches(1, closed).await;
+    assert_eq!(pool.status().size, 0);
+
+    let session = get(&pool).await;
+    assert_eq!(select_one(&session).await, "1");
+    assert_eq!(log.startups(), 2);
+    assert_eq!(log.startups.lock().unwrap()[1]["database"], "other");
+}
+
+// The paused clock advances only when each task waits, so the sleep below ends only after
+// the task of the pool has handled the change.
+#[tokio::test(start_paused = true)]
+async fn follow_keeps_the_idle_sessions_when_another_part_changes() {
+    let relay = FakeRelay::new(key(1));
+    let (_, log) = relay.add_agent(key(1), serve(1));
+    let (pool, recorder, config) = follow_fixture(&relay);
+
+    drop(get(&pool).await);
+    wait_status(&pool, |status| status.idle == 1).await;
+
+    config.send_modify(|larger| larger.other = 1);
+    // The task of the pool wakes at each change (the test above shows it), and checks the idle
+    // session. The sleep is longer than the settle time of the pool.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let session = get(&pool).await;
+    assert_eq!(select_one(&session).await, "1");
+    assert_eq!(log.startups(), 1, "the pool opened a new session");
+    assert!(recorder.events().iter().all(|event| !closed(event)));
+}
+
+#[tokio::test]
+async fn follow_keeps_working_after_the_sender_is_dropped() {
+    let relay = FakeRelay::new(key(1));
+    let (_, log) = relay.add_agent(key(1), serve(1));
+    let (pool, _recorder, config) = follow_fixture(&relay);
+
+    drop(config);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(get(&pool).await);
+    wait_status(&pool, |status| status.idle == 1).await;
+    let session = get(&pool).await;
+    assert_eq!(select_one(&session).await, "1");
+    assert_eq!(log.startups(), 1, "the pool opened a new session");
+    drop(session);
+
+    within(pool.close_and_wait()).await;
 }

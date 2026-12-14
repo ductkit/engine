@@ -10,7 +10,10 @@ use ductkit_supervisor::SupervisorEvent;
 pub enum Event {
     /// The engine started.
     Started,
-    /// The engine stopped. Neither the engine nor its parts send an event after this one.
+    /// The engine stopped. Neither the engine nor its parts send an event after this one,
+    /// with one exception: if the root aborts `stack` after its shutdown time limit, the
+    /// pool, the client or the limiter can send an event after `Stopped`
+    /// (`docs/2026-12-14-supervisor-design.md`, section 9.3).
     Stopped {
         /// Why the engine stopped.
         reason: StopReason,

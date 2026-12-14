@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    FakeRelay, FakeStripe, Recorder, StaticConfig, engine_with_observer, engine_with_relay, key,
+    FakeRelay, FakeStripe, Recorder, StaticConfig, config, engine_with_observer, engine_with_relay,
+    key,
 };
 use ductkit_engine::{
-    ApiVersion, CancellationToken, Config, ConfigProvider, Engine, Event, Observer, StopReason,
-    StripeApi, StripeRequest, StripeResponse, async_trait, watch,
+    ApiVersion, CancellationToken, ConfigProvider, Engine, Event, Observer, StopReason, StripeApi,
+    StripeRequest, StripeResponse, async_trait, watch,
 };
 
 /// The `Started` and `Stopped` events that the recorder holds, oldest first. The other events
@@ -199,8 +200,7 @@ async fn a_token_that_is_already_cancelled_still_gives_started_and_stopped() {
 
 #[tokio::test]
 async fn the_traits_can_be_used_as_trait_objects_in_spawned_tasks() {
-    let config: Arc<dyn ConfigProvider> =
-        Arc::new(StaticConfig(watch::Sender::new(Config::default())));
+    let config: Arc<dyn ConfigProvider> = Arc::new(StaticConfig(watch::Sender::new(config())));
     let fake = FakeStripe::new(StripeResponse {
         status: http::StatusCode::OK,
         headers: http::HeaderMap::new(),
@@ -211,7 +211,7 @@ async fn the_traits_can_be_used_as_trait_objects_in_spawned_tasks() {
     let observer: Arc<dyn Observer<Event>> = Arc::new(recorder.clone());
 
     tokio::spawn(async move {
-        assert_eq!(*config.subscribe().await.borrow(), Config::default());
+        assert_eq!(*config.subscribe().await.borrow(), common::config());
         let response = stripe
             .send(StripeRequest::new(
                 http::Method::GET,

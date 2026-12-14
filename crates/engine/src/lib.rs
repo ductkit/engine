@@ -29,10 +29,12 @@
 //! The engine runs its tasks in a supervision tree, from `ductkit-supervisor`: a
 //! [`Supervisor`] restarts or escalates each failure of a child, and sends a
 //! [`SupervisorEvent`] as [`Event::Supervisor`]. This crate re-exports the public items of
-//! `ductkit-supervisor`. The design is `docs/2026-12-14-supervisor-design.md`. The root has one
-//! child, `relay-health`. It sends one [`RelayEvent::AgentsLost`] when the list of the agents
+//! `ductkit-supervisor`. The design is `docs/2026-12-14-supervisor-design.md`. The root has two
+//! children. `relay-health` sends one [`RelayEvent::AgentsLost`] when the list of the agents
 //! becomes empty, or is empty at the start, and one [`RelayEvent::AgentsBack`] when an agent
-//! comes back.
+//! comes back. `stack` makes a new [`RelayPool`] and a new Stripe client at each start, from
+//! the [`Config`] channel, runs the supervisor `work` (no children yet), and then closes the
+//! pool and the client.
 //!
 //! Each `Relay` gets [`RelayExt`] automatically, from `ductkit-relay-pool`.
 //! `RelayExt::connect` picks an agent, encrypts the stream with the secure channel, and logs
@@ -49,6 +51,7 @@ mod config;
 mod engine;
 mod event;
 mod health;
+mod stack;
 
 pub use config::{Config, ConfigProvider};
 pub use ductkit_observer::{Drain, Emitter, Ignore, Observer};
@@ -58,8 +61,8 @@ pub use ductkit_relay_pool::{
 };
 pub use ductkit_stripe_client::ratelimit::LimiterEvent;
 pub use ductkit_stripe_client::{
-    ApiError, ApiErrorKind, ClientEvent, ErrorType, RateLimitReason, StripeApi, StripeApiExt,
-    StripeError, StripeRequest, StripeResponse, StripeTransportError,
+    ApiError, ApiErrorKind, ClientConfig, ClientEvent, ErrorType, RateLimitReason, StripeApi,
+    StripeApiExt, StripeError, StripeRequest, StripeResponse, StripeTransportError,
 };
 pub use ductkit_supervisor::{
     Action, Backoff, ChildContext, ChildFailure, ChildPath, ChildSpec, ChildTemplate, Classify,
@@ -76,4 +79,5 @@ pub use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, SecureStream, Session
 pub use ductkit_stripe_schema::ApiVersion;
 pub use http;
 pub use tokio::sync::watch;
+pub use tokio_postgres;
 pub use tokio_util::sync::CancellationToken;

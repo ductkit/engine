@@ -3,6 +3,9 @@
 //!
 //! The fake relay gives each stream to a fake agent task. The fake agent does the real
 //! secure channel, then answers as a very small Postgres server.
+//!
+//! The unit tests of `stack` in the engine include this file too
+//! (`crates/engine/src/stack_tests.rs`, with `#[path]`). Keep it free of other test files.
 
 #![allow(dead_code)]
 

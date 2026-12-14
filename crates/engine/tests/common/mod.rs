@@ -14,6 +14,16 @@ use ductkit_engine::{
 /// The recorder of the events of an engine.
 pub type Recorder = ductkit_observer::testing::Recorder<Event>;
 
+/// A valid configuration: the example configuration of the Stripe client, and a Postgres
+/// config with the database `app`.
+pub fn config() -> Config {
+    let stripe =
+        toml::from_str(include_str!("../../../stripe-client/config.example.toml")).unwrap();
+    let mut postgres = ductkit_engine::tokio_postgres::Config::new();
+    postgres.dbname("app");
+    Config::new(stripe, postgres)
+}
+
 /// Returns a channel key made from one byte.
 pub fn key(byte: u8) -> ChannelKey {
     ChannelKey::from_bytes([byte; 32])
@@ -130,7 +140,7 @@ pub fn engine_with_observer(observer: Arc<dyn Observer<Event>>, relay: Arc<dyn R
         body: bytes::Bytes::from_static(b"{}"),
     });
     Engine::new(
-        Arc::new(StaticConfig(watch::Sender::new(Config::default()))),
+        Arc::new(StaticConfig(watch::Sender::new(config()))),
         observer,
         relay,
         Arc::new(stripe),
