@@ -726,14 +726,8 @@ fn unmapped_columns_with_a_default_null_or_generated_value_are_ok() {
 
 #[test]
 fn a_unique_index_on_the_key_in_any_order_counts() {
-    let m = customers(r#"{ column = "acct", system = "account" }"#);
-    let r = check_mapping(
-        &m,
-        &CheckOptions {
-            connected_accounts: true,
-        },
-    )
-    .resolved;
+    let m = connected(customers(r#"{ column = "acct", system = "account" }"#));
+    let r = check(&m).resolved;
     let mut cat = perfect_catalog(&r);
     let i = &mut cat.tables[0].indexes[0];
     i.primary = false;
@@ -744,6 +738,29 @@ fn a_unique_index_on_the_key_in_any_order_counts() {
     assert_eq!(
         only_in(&r.check_database(&cat), Code::D301).code,
         Code::D301
+    );
+}
+
+#[test]
+fn d301_on_a_connected_table_names_the_account_and_the_id() {
+    let m = connected(customers(r#"{ column = "account", system = "account" }"#));
+    let r = check(&m).resolved;
+    let mut cat = perfect_catalog(&r);
+    cat.tables[0].indexes.clear();
+    let f = only_in(&r.check_database(&cat), Code::D301);
+    assert!(
+        f.title.ends_with("has no unique index on (account, id)"),
+        "{f}"
+    );
+    assert!(
+        f.facts[0]
+            .1
+            .contains("(Stripe object: customer, connected accounts)"),
+        "{f}"
+    );
+    assert_eq!(
+        f.fixes[0].code.as_ref().map(|c| c.text()),
+        Some("CREATE UNIQUE INDEX customers_account_id_key ON billing.customers (account, id);")
     );
 }
 
@@ -916,13 +933,7 @@ fn the_ddl_quotes_names_and_uses_the_upsert_key() {
         "Billing.order",
         r#"{ column = "ID", system = "id" }, { column = "acct", system = "account" }, { column = "seq", system = "seq" }, { column = "it's", field = "name" }"#,
     );
-    let r = check_mapping(
-        &m,
-        &CheckOptions {
-            connected_accounts: true,
-        },
-    )
-    .resolved;
+    let r = check(&connected(m)).resolved;
     let ddl = r.ddl();
     assert!(
         ddl.contains("CREATE TABLE \"Billing\".\"order\" (\n    \"ID\" text NOT NULL,"),

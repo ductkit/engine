@@ -11,11 +11,67 @@ use crate::mapping::{ColumnMapping, Mapping, TableMapping};
 use crate::path::{self, NullReason, ResolvedPath, Segment, WalkError};
 use crate::pg_type::{self, PgType, SourceKind, Verdict};
 
-/// The options of stage 1.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CheckOptions {
-    /// The engine syncs connected accounts, so each table must map the system column `account`.
-    pub connected_accounts: bool,
+/// The kind of account of a table: the account of the objects that it holds (design section
+/// 4.6). Stage 1 parses `TableMapping::accounts` into it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accounts {
+    /// The objects of the platform account. The upsert key is (id).
+    #[default]
+    Platform,
+    /// The objects of all the connected accounts. The upsert key is (account, id).
+    Connected,
+}
+
+impl Accounts {
+    /// All the kinds of account.
+    pub const ALL: [Accounts; 2] = [Accounts::Platform, Accounts::Connected];
+
+    /// The name in the mapping.
+    pub fn name(self) -> &'static str {
+        match self {
+            Accounts::Platform => "platform",
+            Accounts::Connected => "connected",
+        }
+    }
+
+    /// The kind of account with this name in the mapping, or None.
+    pub fn parse(name: &str) -> Option<Accounts> {
+        Accounts::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    /// The kind of account, in words, for the messages.
+    fn words(self) -> &'static str {
+        match self {
+            Accounts::Platform => "the platform account",
+            Accounts::Connected => "the connected accounts",
+        }
+    }
+
+    fn other(self) -> Accounts {
+        match self {
+            Accounts::Platform => Accounts::Connected,
+            Accounts::Connected => Accounts::Platform,
+        }
+    }
+}
+
+/// The kind of account of a table of the mapping: platform if it is absent, None if the value is
+/// not known.
+fn table_accounts(table: &TableMapping) -> Option<Accounts> {
+    match &table.accounts {
+        None => Some(Accounts::Platform),
+        Some(raw) => Accounts::parse(raw),
+    }
+}
+
+/// The note of the fact of a table: "(Stripe object: customer)", with ", connected accounts" for
+/// a table of the connected accounts.
+pub(crate) fn object_note(object: &str, accounts: Option<Accounts>) -> String {
+    match accounts {
+        Some(Accounts::Connected) => format!("(Stripe object: {object}, connected accounts)"),
+        _ => format!("(Stripe object: {object})"),
+    }
 }
 
 /// A system column of the engine (design section 4.2).
@@ -105,19 +161,20 @@ impl SystemColumn {
                  that an old state of an object never replaces a newer state."
             }
             SystemColumn::Account => {
-                "The engine syncs connected accounts. The key of each row includes the account, so \
-                 the table must map the system column \"account\"."
+                "The table holds the objects of the connected accounts. The key of each row \
+                 includes the account, so the table must map the system column \"account\"."
             }
             _ => "The engine needs this system column.",
         }
     }
 }
 
-/// The system columns that each table must map. This is the only list of them: if the engine
-/// stops supporting hard deletes, add SystemColumn::DeletedAt here and to the text of M008.
-pub(crate) fn required_system_columns(options: &CheckOptions) -> Vec<SystemColumn> {
+/// The system columns that a table of this kind of account must map. This is the only list of
+/// them: if the engine stops supporting hard deletes, add SystemColumn::DeletedAt here and to the
+/// text of M008.
+pub(crate) fn required_system_columns(accounts: Accounts) -> Vec<SystemColumn> {
     let mut required = vec![SystemColumn::Id, SystemColumn::Seq];
-    if options.connected_accounts {
+    if accounts == Accounts::Connected {
         required.push(SystemColumn::Account);
     }
     required
@@ -179,6 +236,8 @@ impl ResolvedColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTable {
     pub object: String,
+    /// The kind of account of the objects in the table.
+    pub accounts: Accounts,
     pub schema: String,
     pub name: String,
     pub columns: Vec<ResolvedColumn>,
@@ -196,10 +255,14 @@ impl ResolvedTable {
         self.columns.iter().find(|c| c.source == Source::System(s))
     }
 
-    /// The columns of the upsert key: (account, id), or (id).
+    /// The columns of the upsert key: (account, id) on a connected table, (id) on a platform table.
     pub fn upsert_key(&self) -> Vec<&str> {
-        [SystemColumn::Account, SystemColumn::Id]
-            .into_iter()
+        let key: &[SystemColumn] = match self.accounts {
+            Accounts::Connected => &[SystemColumn::Account, SystemColumn::Id],
+            Accounts::Platform => &[SystemColumn::Id],
+        };
+        key.iter()
+            .copied()
             .filter_map(|s| self.system(s).map(|c| c.name.as_str()))
             .collect()
     }
@@ -227,7 +290,7 @@ pub struct MappingCheck {
 }
 
 /// Checks the mapping against the Stripe spec of its API version.
-pub fn check_mapping(mapping: &Mapping, options: &CheckOptions) -> MappingCheck {
+pub fn check_mapping(mapping: &Mapping) -> MappingCheck {
     let version = ApiVersion::parse(&mapping.api_version);
     let mut report = Report::default();
     match version {
@@ -243,7 +306,7 @@ pub fn check_mapping(mapping: &Mapping, options: &CheckOptions) -> MappingCheck 
         }
     }
     let mut seen_tables: HashMap<String, usize> = HashMap::new();
-    let mut seen_objects: HashMap<&str, usize> = HashMap::new();
+    let mut seen_objects: HashMap<(&str, Accounts), usize> = HashMap::new();
     let mut resolved = ResolvedMapping {
         api_version: version,
         tables: Vec::new(),
@@ -257,12 +320,16 @@ pub fn check_mapping(mapping: &Mapping, options: &CheckOptions) -> MappingCheck 
         } else {
             seen_tables.insert(qualified.clone(), position);
         }
-        if let Some(first) = seen_objects.get(table.object.as_str()) {
-            findings.push(m003_object(table, *first));
-        } else {
-            seen_objects.insert(&table.object, position);
+        // With an unknown kind of account (M010), the check cannot know which pair to compare.
+        if let Some(accounts) = table_accounts(table) {
+            let key = (table.object.as_str(), accounts);
+            if let Some(first) = seen_objects.get(&key) {
+                findings.push(m003_object(table, *first, accounts));
+            } else {
+                seen_objects.insert(key, position);
+            }
         }
-        let result = check_table(table, version, options, &mut findings);
+        let result = check_table(table, version, &mut findings);
         let has_errors = findings.iter().any(|f| f.level == crate::Level::Error);
         for mut f in findings {
             f.table = Some(qualified.clone());
@@ -328,7 +395,7 @@ fn table_fact(table: &TableMapping) -> (String, String) {
         "table".to_string(),
         with_note(
             &display_table_name(&table.table),
-            &format!("(Stripe object: {})", table.object),
+            &object_note(&table.object, table_accounts(table)),
         ),
     )
 }
@@ -424,22 +491,90 @@ fn m003_table(table: &TableMapping, first: usize) -> Finding {
     ))
 }
 
-fn m003_object(table: &TableMapping, first: usize) -> Finding {
+fn m003_object(table: &TableMapping, first: usize, accounts: Accounts) -> Finding {
+    let other = accounts.other();
     with_table(
         Finding::error(
             Code::M003,
             format!(
-                "the Stripe object type \"{}\" is in the mapping twice",
-                table.object
+                "the Stripe object type \"{}\" has two tables for {}",
+                table.object,
+                accounts.words()
             ),
         ),
         table,
     )
     .explain(format!(
-        "Table number {first} of the mapping has the same Stripe object type. Each object type \
-         goes into one table."
+        "Table number {first} of the mapping has the same Stripe object type and the same kind \
+         of account. Each object type has at most one table for the platform account and one \
+         table for the connected accounts."
     ))
     .fix(Fix::text("Remove one of the two tables from the mapping."))
+    .fix(Fix::mapping(
+        format!(
+            "If one of the tables holds the objects of {}, set this in that table, and {}:",
+            other.words(),
+            match other {
+                Accounts::Connected => "map the system column \"account\"",
+                Accounts::Platform => "remove its column for the system column \"account\"",
+            }
+        ),
+        format!("accounts = {}", toml_string(other.name())),
+    ))
+}
+
+fn m010(table: &TableMapping, raw: &str) -> Finding {
+    let known: Vec<String> = Accounts::ALL.iter().map(|a| a.name().to_string()).collect();
+    let close = similar(raw, &known);
+    let mut f = with_table(
+        Finding::error(
+            Code::M010,
+            format!("the kind of account \"{raw}\" is not known"),
+        ),
+        table,
+    )
+    .fact("accounts", raw)
+    .explain(
+        "The key \"accounts\" of a table chooses the account of the objects in the table: \
+         \"platform\" (the default) or \"connected\".",
+    )
+    .explain(did_you_mean(raw, &known, "the kinds of account"));
+    if let Some(best) = close.first() {
+        f = f.fix(Fix::mapping(
+            "Change the kind of account of the table in the mapping:",
+            format!("accounts = {}", toml_string(best)),
+        ));
+    }
+    f
+}
+
+fn m011(table: &TableMapping, column: &str) -> Finding {
+    with_table(
+        Finding::error(
+            Code::M011,
+            format!(
+                "the platform table \"{}\" maps the system column \"account\"",
+                display_table_name(&table.table)
+            ),
+        ),
+        table,
+    )
+    .fact("column", column)
+    .explain(if table.accounts.is_some() {
+        "The key \"accounts\" of the table is \"platform\", so the table holds the objects of the \
+         platform account. These objects have no connected account, so the engine has no value \
+         to write to the column."
+    } else {
+        "The table has no key \"accounts\", so it holds the objects of the platform account. These \
+         objects have no connected account, so the engine has no value to write to the column."
+    })
+    .fix(Fix::text(format!(
+        "Remove the column \"{column}\" from the mapping."
+    )))
+    .fix(Fix::mapping(
+        "If the table holds the objects of the connected accounts, set this in the table:",
+        format!("accounts = {}", toml_string(Accounts::Connected.name())),
+    ))
 }
 
 /// Checks one table. Pushes its findings; gives the resolved table if the walk could resolve
@@ -447,9 +582,12 @@ fn m003_object(table: &TableMapping, first: usize) -> Finding {
 fn check_table(
     table: &TableMapping,
     version: Option<ApiVersion>,
-    options: &CheckOptions,
     findings: &mut Vec<Finding>,
 ) -> Option<ResolvedTable> {
+    let accounts = table_accounts(table);
+    if let (None, Some(raw)) = (accounts, &table.accounts) {
+        findings.push(m010(table, raw));
+    }
     let names = split_table_name(&table.table);
     if let Err(problem) = &names {
         findings.push(
@@ -536,10 +674,26 @@ fn check_table(
             findings.push(f);
         }
     }
-    for s in required_system_columns(options) {
-        if !source_unknown && !seen_systems.contains_key(&s) {
-            findings.push(m008(table, s));
+    // With an unknown kind of account (M010), the check cannot know if "account" is required.
+    if let Some(a) = accounts {
+        for s in required_system_columns(a) {
+            if !source_unknown && !seen_systems.contains_key(&s) {
+                findings.push(m008(table, s));
+            }
         }
+    }
+    if let (Some(Accounts::Platform), Some(column)) =
+        (accounts, seen_systems.get(&SystemColumn::Account))
+    {
+        let ci = table
+            .columns
+            .iter()
+            .position(|c| c.column == *column)
+            .unwrap_or(0);
+        let mut f = m011(table, column);
+        f.column = Some(column.to_string());
+        f.order.1 = ci + 1;
+        findings.push(f);
     }
     if let (Some(v), Some(column)) = (version, seen_systems.get(&SystemColumn::DeletedAt))
         && shape.is_some()
@@ -556,8 +710,10 @@ fn check_table(
         findings.push(f);
     }
     let (schema, name) = names.ok()?;
+    let accounts = accounts?;
     complete.then(|| ResolvedTable {
         object: table.object.clone(),
+        accounts,
         schema,
         name,
         columns,

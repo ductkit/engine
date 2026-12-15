@@ -417,7 +417,10 @@ fn same_type(mapping: &PgType, value_type: &PgType, db_name: &str) -> bool {
 }
 
 fn table_fact(t: &ResolvedTable) -> String {
-    with_note(&t.qualified(), &format!("(Stripe object: {})", t.object))
+    with_note(
+        &t.qualified(),
+        &crate::check::object_note(&t.object, Some(t.accounts)),
+    )
 }
 
 fn base(code: Code, level_error: bool, title: String, t: &ResolvedTable) -> Finding {

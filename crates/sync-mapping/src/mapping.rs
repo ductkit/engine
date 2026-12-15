@@ -20,6 +20,10 @@ pub struct TableMapping {
     pub object: String,
     /// "schema.table", or "table" for the schema `public`.
     pub table: String,
+    /// "platform" or "connected": the account of the objects in the table (design section 4.6).
+    /// If it is absent, the table holds the objects of the platform account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<String>,
     pub columns: Vec<ColumnMapping>,
 }
 

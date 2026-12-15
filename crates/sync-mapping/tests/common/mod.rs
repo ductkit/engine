@@ -4,8 +4,8 @@
 use ductkit_sync_mapping::pg_type::PgType;
 
 use ductkit_sync_mapping::{
-    Catalog, CatalogColumn, CatalogIndex, CatalogTable, CheckOptions, Code, Finding, Mapping,
-    MappingCheck, Privileges, Report, ResolvedMapping, check_mapping,
+    Catalog, CatalogColumn, CatalogIndex, CatalogTable, Code, Finding, Mapping, MappingCheck,
+    Privileges, Report, ResolvedMapping, check_mapping,
 };
 
 /// The columns of a valid customer table, in TOML.
@@ -38,8 +38,16 @@ pub fn customers(extra: &str) -> Mapping {
     )
 }
 
+/// The mapping with each table for the connected accounts.
+pub fn connected(mut mapping: Mapping) -> Mapping {
+    for t in &mut mapping.tables {
+        t.accounts = Some("connected".into());
+    }
+    mapping
+}
+
 pub fn check(mapping: &Mapping) -> MappingCheck {
-    check_mapping(mapping, &CheckOptions::default())
+    check_mapping(mapping)
 }
 
 /// The only finding with the code; panics with the full report otherwise.

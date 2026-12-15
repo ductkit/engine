@@ -62,7 +62,8 @@ async fn read_catalog(client: &Client, tables: &[String]) -> Catalog {
     Catalog::from_json(&json).expect("the result parses")
 }
 
-/// A mapping with two tables: customers (soft deletes) and invoices (hard deletes).
+/// A mapping with two tables: customers (soft deletes, connected accounts) and invoices (hard
+/// deletes, platform account).
 fn two_tables() -> Mapping {
     let mut m = customers(
         r#"{ column = "acct", system = "account" }, { column = "balance", field = "balance" }"#,
@@ -71,7 +72,6 @@ fn two_tables() -> Mapping {
         "invoice",
         "billing.invoices",
         r#"{ column = "id", system = "id" },
-           { column = "acct", system = "account" },
            { column = "seq", system = "seq" },
            { column = "synced_at", system = "synced_at" },
            { column = "api_version", system = "api_version" },
@@ -82,6 +82,7 @@ fn two_tables() -> Mapping {
            { column = "currency", field = "currency" },
            { column = "customer", field = "customer" }"#,
     );
+    m.tables[0].accounts = Some("connected".into());
     m.tables.extend(inv.tables);
     m
 }
@@ -89,12 +90,7 @@ fn two_tables() -> Mapping {
 async fn run(version: &str) {
     let (_container, admin) = start(version).await;
     let mapping = two_tables();
-    let checked = check_mapping(
-        &mapping,
-        &CheckOptions {
-            connected_accounts: true,
-        },
-    );
+    let checked = check_mapping(&mapping);
     assert!(checked.report.findings.is_empty(), "{}", checked.report);
     let resolved = checked.resolved;
     let tables = resolved.catalog_tables();
@@ -137,6 +133,12 @@ async fn run(version: &str) {
     let pkey = &customers.indexes[0];
     assert!(pkey.unique && pkey.primary && pkey.immediate && !pkey.partial && !pkey.expression);
     assert_eq!(pkey.columns, vec!["acct".to_string(), "id".to_string()]);
+    let invoices = catalog
+        .tables
+        .iter()
+        .find(|t| t.name == "invoices")
+        .unwrap();
+    assert_eq!(invoices.indexes[0].columns, vec!["id".to_string()]);
     assert!(customers.privileges.select && customers.privileges.delete);
 
     // The features of section 8, on a table of their own.

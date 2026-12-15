@@ -15,8 +15,8 @@ pub use catalog::{
     OtherTable, Privileges,
 };
 pub use check::{
-    CheckOptions, MappingCheck, ResolvedColumn, ResolvedMapping, ResolvedTable, Source,
-    SystemColumn, check_mapping,
+    Accounts, MappingCheck, ResolvedColumn, ResolvedMapping, ResolvedTable, Source, SystemColumn,
+    check_mapping,
 };
 pub use finding::{Code, Finding, Fix, FixCode, Level, Report};
 pub use mapping::{ColumnMapping, Mapping, TableMapping};

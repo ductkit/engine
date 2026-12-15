@@ -84,14 +84,84 @@ fn m003_an_object_type_is_mapped_twice() {
     };
     assert_text(
         &only(&c, Code::M003),
-        r##"error[M003]: the Stripe object type "customer" is in the mapping twice
+        r##"error[M003]: the Stripe object type "customer" has two tables for the platform account
 
   table    billing.other            (Stripe object: customer)
 
-  Table number 1 of the mapping has the same Stripe object type. Each object type goes into one
-  table.
+  Table number 1 of the mapping has the same Stripe object type and the same kind of account. Each
+  object type has at most one table for the platform account and one table for the connected
+  accounts.
 
-  To fix this, remove one of the two tables from the mapping."##,
+  To fix this, do one of these:
+    1. Remove one of the two tables from the mapping.
+    2. If one of the tables holds the objects of the connected accounts, set this in that table, and
+       map the system column "account":
+         accounts = "connected""##,
+    );
+}
+
+#[test]
+fn m003_a_platform_table_and_a_connected_table_cannot_share_a_postgres_table() {
+    let c = {
+        let mut m = customers("");
+        let mut t = m.tables[0].clone();
+        t.accounts = Some("connected".into());
+        t.columns.push(ColumnMapping {
+            column: "account".into(),
+            system: Some("account".into()),
+            ..ColumnMapping::default()
+        });
+        m.tables.push(t);
+        check(&m)
+    };
+    assert_eq!(
+        only(&c, Code::M003).title,
+        "the table \"billing.customers\" is in the mapping twice"
+    );
+}
+
+#[test]
+fn m003_an_object_type_has_two_tables_for_the_connected_accounts() {
+    let c = {
+        let mut m = connected(customers(r#"{ column = "account", system = "account" }"#));
+        let mut t = m.tables[0].clone();
+        t.table = "billing.other".into();
+        m.tables.push(t);
+        check(&m)
+    };
+    let f = only(&c, Code::M003);
+    assert_eq!(
+        f.title,
+        "the Stripe object type \"customer\" has two tables for the connected accounts"
+    );
+    assert_eq!(
+        f.fixes[1].code.as_ref().map(|c| c.text()),
+        Some("accounts = \"platform\"")
+    );
+}
+
+#[test]
+fn one_object_type_can_have_a_platform_table_and_a_connected_table() {
+    let mut m = customers("");
+    let mut t = m.tables[0].clone();
+    t.table = "billing.connect_customers".into();
+    t.accounts = Some("connected".into());
+    t.columns.push(ColumnMapping {
+        column: "account".into(),
+        system: Some("account".into()),
+        ..ColumnMapping::default()
+    });
+    m.tables.push(t);
+    let c = check(&m);
+    assert!(c.report.findings.is_empty(), "{}", c.report);
+    let r = &c.resolved.tables;
+    assert_eq!(
+        (r[0].accounts, r[0].upsert_key()),
+        (Accounts::Platform, vec!["id"])
+    );
+    assert_eq!(
+        (r[1].accounts, r[1].upsert_key()),
+        (Accounts::Connected, vec!["account", "id"])
     );
 }
 
@@ -231,25 +301,139 @@ fn m008_seq_is_required() {
 }
 
 #[test]
-fn m008_account_is_required_for_connected_accounts() {
-    let c = check_mapping(
-        &customers(""),
-        &CheckOptions {
-            connected_accounts: true,
-        },
-    );
+fn m008_account_is_required_on_a_connected_table() {
+    let c = check(&connected(customers("")));
     assert_text(
         &only(&c, Code::M008),
         r##"error[M008]: the table "billing.customers" does not map the system column "account"
 
-  table    billing.customers        (Stripe object: customer)
+  table    billing.customers        (Stripe object: customer, connected accounts)
 
-  The engine syncs connected accounts. The key of each row includes the account, so the table must
-  map the system column "account".
+  The table holds the objects of the connected accounts. The key of each row includes the account,
+  so the table must map the system column "account".
 
   To fix this, add this column to the table in the mapping:
     { column = "account", system = "account" }"##,
     );
+}
+
+#[test]
+fn m010_unknown_kind_of_account() {
+    let c = {
+        let mut m = customers("");
+        m.tables[0].accounts = Some("conected".into());
+        check(&m)
+    };
+    assert_text(
+        &only(&c, Code::M010),
+        r##"error[M010]: the kind of account "conected" is not known
+
+  table    billing.customers        (Stripe object: customer)
+  accounts conected
+
+  The key "accounts" of a table chooses the account of the objects in the table: "platform" (the
+  default) or "connected".
+
+  Did you mean "connected"?
+
+  To fix this, change the kind of account of the table in the mapping:
+    accounts = "connected""##,
+    );
+    assert!(c.resolved.tables.is_empty());
+}
+
+#[test]
+fn an_unknown_kind_of_account_gives_no_m003_m008_or_m011() {
+    for with_account in [false, true] {
+        let mut m = customers("");
+        let mut t = m.tables[0].clone();
+        t.table = "billing.other".into();
+        t.accounts = Some("both".into());
+        if with_account {
+            t.columns.push(ColumnMapping {
+                column: "account".into(),
+                system: Some("account".into()),
+                ..ColumnMapping::default()
+            });
+        }
+        m.tables.push(t);
+        let c = check(&m);
+        let codes: Vec<Code> = c.report.findings.iter().map(|f| f.code).collect();
+        assert_eq!(codes, vec![Code::M010], "{}", c.report);
+        // No kind of account is close to "both": the message lists them all, with no fix.
+        let f = only(&c, Code::M010);
+        assert!(
+            f.explanation
+                .ends_with("These are the kinds of account: platform, connected."),
+            "{f}"
+        );
+        assert!(f.fixes.is_empty());
+    }
+}
+
+#[test]
+fn m011_a_platform_table_maps_the_account() {
+    let c = check(&customers(r#"{ column = "acct", system = "account" }"#));
+    assert_text(
+        &only(&c, Code::M011),
+        r##"error[M011]: the platform table "billing.customers" maps the system column "account"
+
+  table    billing.customers        (Stripe object: customer)
+  column   acct
+
+  The table has no key "accounts", so it holds the objects of the platform account. These objects
+  have no connected account, so the engine has no value to write to the column.
+
+  To fix this, do one of these:
+    1. Remove the column "acct" from the mapping.
+    2. If the table holds the objects of the connected accounts, set this in the table:
+         accounts = "connected""##,
+    );
+    assert_eq!(only(&c, Code::M011).column.as_deref(), Some("acct"));
+    assert!(c.resolved.tables.is_empty());
+}
+
+#[test]
+fn m011_names_the_kind_of_account_that_the_mapping_states() {
+    let mut m = customers(r#"{ column = "acct", system = "account" }"#);
+    m.tables[0].accounts = Some("platform".into());
+    let f = only(&check(&m), Code::M011);
+    assert!(
+        f.explanation
+            .starts_with("The key \"accounts\" of the table is \"platform\""),
+        "{f}"
+    );
+}
+
+#[test]
+fn m302_the_account_must_be_not_null() {
+    let c = check(&connected(customers(
+        r#"{ column = "account", system = "account", nullable = true }"#,
+    )));
+    assert_eq!(only(&c, Code::M302).column.as_deref(), Some("account"));
+}
+
+#[test]
+fn the_mapping_reads_the_kind_of_account() {
+    let m: Mapping = toml::from_str(
+        r#"api_version = "2026-11-18.endive"
+[[tables]]
+object = "customer"
+table = "a"
+accounts = "connected"
+columns = []
+[[tables]]
+object = "customer"
+table = "b"
+columns = []
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.tables[0].accounts.as_deref(), Some("connected"));
+    assert_eq!(m.tables[1].accounts, None);
+    // An absent kind of account stays absent when the mapping is written.
+    let text = toml::to_string(&m.tables[1]).unwrap();
+    assert!(!text.contains("accounts"), "{text}");
 }
 
 #[test]
@@ -853,6 +1037,7 @@ fn a_valid_mapping_has_no_findings_and_resolves() {
         ("billing", "customers", "customer")
     );
     assert_eq!(t.qualified(), "billing.customers");
+    assert_eq!(t.accounts, Accounts::Platform);
     assert_eq!(t.upsert_key(), vec!["id"]);
     assert!(t.soft_deletes());
     let col = |name: &str| t.columns.iter().find(|c| c.name == name).unwrap();
@@ -942,15 +1127,11 @@ fn hard_deletes_when_deleted_at_is_not_mapped() {
 }
 
 #[test]
-fn connected_accounts_put_the_account_in_the_upsert_key() {
-    let m = customers(r#"{ column = "acct", system = "account" }"#);
-    let c = check_mapping(
-        &m,
-        &CheckOptions {
-            connected_accounts: true,
-        },
-    );
+fn a_connected_table_puts_the_account_in_the_upsert_key() {
+    let m = connected(customers(r#"{ column = "acct", system = "account" }"#));
+    let c = check(&m);
     assert!(c.report.findings.is_empty(), "{}", c.report);
+    assert_eq!(c.resolved.tables[0].accounts, Accounts::Connected);
     assert_eq!(c.resolved.tables[0].upsert_key(), vec!["acct", "id"]);
 }
 

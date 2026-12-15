@@ -15,11 +15,11 @@ The user writes the mapping, for example: "put the JSON snapshot of the customer
 1. The mapping does not agree with Stripe. For example, a field does not exist, a Unix time goes into a `text` column, or a field that can be null goes into a `NOT NULL` column.
 2. The database does not agree with the mapping. For example, a column is missing, a type is different, or there is no unique index for the upsert.
 
-The new crate finds both kinds of problems. It explains each problem in a message that contains all the information to fix it. The crate only parses and checks the mapping, and generates DDL. It does not decide what the engine syncs: the caller reads the report and decides. **[D]** Later, the crate can also generate the queries that the engine uses to write rows.
+The new crate finds both kinds of problems. It explains each problem in a message that contains all the information to fix it. The crate only parses and checks the mapping, and generates DDL. It does not decide what the engine syncs: the user chooses the tables in the mapping (section 4.6), and the caller reads the report and decides what to do. **[D]** Later, the crate can also generate the queries that the engine uses to write rows.
 
 ## 2. Requirements
 
-1. The mapping puts each Stripe object type into one table, and each column gets one source: a Stripe field or a system column. **[D]**
+1. The mapping puts each Stripe object type into at most two tables (section 4.6). One table is for the objects of the platform account. The other is for the objects of the connected accounts. Each table holds one object type, and each column gets one source: a Stripe field or a system column. **[D]**
 2. The engine has system columns, for example `fetched_at`, `deleted_at` and the JSON snapshot of the object. **[D]**
 3. `deleted_at` is optional. If the table has it, deletes are soft: the engine sets `deleted_at` and keeps the row. If the table does not have it, deletes are hard: the engine removes the row. **[D]**
 4. The engine does not map arrays to child tables. Before it writes an object, the engine fetches all the items of each list in it (for example the lines of an invoice or the items of a subscription). Each list in the snapshot is then complete. **[D]**
@@ -37,6 +37,8 @@ The new crate finds both kinds of problems. It explains each problem in a messag
 - Child tables for arrays.
 - Running DDL, and migrations.
 - More than one Stripe object type in one table.
+- One table for the objects of both the platform and the connected accounts. A user who wants one table can make a view with `UNION ALL`. **[D]**
+- A choice of which connected accounts to sync. That is a filter in the config of the engine, not in the mapping. **[D]**
 - Columns with a constant value (for example a tenant ID).
 - Expanding references: a reference field gives the ID only (section 4.3).
 - How the engine reads Stripe and orders writes. That belongs to the design of the sync engine, which is not written yet.
@@ -82,6 +84,9 @@ pub struct TableMapping {
     pub object: String,
     /// "schema.table", or "table" for the schema `public`.
     pub table: String,
+    /// "platform" or "connected": the account of the objects in the table (section 4.6).
+    /// If it is absent, the table holds the objects of the platform account.
+    pub accounts: Option<String>,
     pub columns: Vec<ColumnMapping>,
 }
 
@@ -100,7 +105,7 @@ pub struct ColumnMapping {
 }
 ```
 
-The mapping keeps the raw strings that the user wrote. Stage 1 parses them, so a bad value (an unknown version, an unknown system column, both `field` and `system`) becomes a finding with a friendly message, not a serde error. The host reads the mapping from TOML or JSON; the crate does not read files.
+The mapping keeps the raw strings that the user wrote. Stage 1 parses them, so a bad value (an unknown version, an unknown system column, both `field` and `system`, an unknown value of `accounts`) becomes a finding with a friendly message, not a serde error. The host reads the mapping from TOML or JSON; the crate does not read files.
 
 Example in TOML:
 
@@ -121,6 +126,17 @@ columns = [
   { column = "order_id",   field = "metadata[\"order_id\"]" },
   { column = "default_pm", field = "invoice_settings.default_payment_method" },
 ]
+
+[[tables]]
+object   = "customer"
+table    = "billing.connect_customers"
+accounts = "connected"
+columns = [
+  { column = "account",    system = "account" },
+  { column = "id",         system = "id" },
+  { column = "data",       system = "snapshot" },
+  { column = "cus_seq",    system = "seq" },
+]
 ```
 
 ### 4.2 System columns
@@ -128,7 +144,7 @@ columns = [
 | `system`    | Required                  | Nullability           | Allowed types (recommended first)        | Value |
 |-------------|---------------------------|-----------------------|------------------------------------------|-------|
 | `id`        | yes                       | must be NOT NULL      | `text`, `varchar(n ≥ 255)`               | The ID of the object. |
-| `account`   | yes, if the engine syncs connected accounts | must be NOT NULL | `text`, `varchar(n ≥ 255)` | The connected account (`acct_…`). |
+| `account`   | yes on a `connected` table; not allowed on a `platform` table (section 4.6) | must be NOT NULL | `text`, `varchar(n ≥ 255)` | The connected account (`acct_…`). |
 | `snapshot`  | no                        | must be NOT NULL      | `jsonb`, `json`                          | The full object, with all lists complete. |
 | `fetched_at`| no **[D]**                | must be NOT NULL      | `timestamptz`; `timestamp` gives a warning | The time when the engine read the object from Stripe. |
 | `synced_at` | no                        | must be NOT NULL      | as `fetched_at`                          | The time when the engine wrote the row. |
@@ -136,9 +152,7 @@ columns = [
 | `seq`       | yes **[D]**               | must be NOT NULL      | `bigint`, `numeric` (scale 0, precision ≥ 19 or none) **[D]** | An opaque ordering number. The mapping does not know what it means; it only checks the column. |
 | `api_version` | no                      | must be NOT NULL      | `text`, `varchar(n ≥ 32)`                | The API version of the snapshot. |
 
-The **upsert key** is (`account`, `id`) if the table maps `account`, else (`id`). The database must have a unique index or primary key on exactly these columns (finding D301).
-
-`CheckOptions { connected_accounts: bool }` tells stage 1 if `account` is required. **[C]**
+The **upsert key** is (`account`, `id`) on a `connected` table, and (`id`) on a `platform` table. The database must have a unique index or primary key on exactly these columns (finding D301).
 
 ### 4.3 Field paths **[C]**
 
@@ -198,6 +212,26 @@ The engine writes the value with no transform (requirement 5). So the column typ
 The **length limit** of text is 255 for IDs and references, because Stripe documents IDs as at most 255 characters. For other text it is the `maxLength` of the spec (5000 for most fields, 500 for metadata values).
 
 In stage 1, the check does not know a type that is not built in (an enum or a domain). It gives no finding, and stage 2 checks the type when it reads the database. A Postgres enum is always an error (D302).
+
+### 4.6 Platform and connected accounts **[D]**
+
+Users of the engine seldom want the objects of their own account and the objects of their connected accounts in one table. So each table holds the objects of one kind of account. The key `accounts` of a table chooses the kind:
+
+| `accounts` | The table holds | `account` column | Upsert key |
+|---|---|---|---|
+| `"platform"` (the default) | the objects of the platform account | not allowed (M011) | (`id`) |
+| `"connected"` | the objects of all the connected accounts | required, NOT NULL (M008, M302) | (`account`, `id`) |
+
+These rules apply:
+
+1. Each object type has at most one `platform` table and at most one `connected` table (M003). A type can have one of them, both, or neither.
+2. The tables of the mapping are the choice of what the engine syncs. The engine syncs an object type from the platform account only if the type has a `platform` table. It syncs the type from the connected accounts only if the type has a `connected` table. The design of the sync engine gives the details.
+3. No table holds the objects of both kinds of account. Such a table needs a column `account` that accepts null. A unique index on that column then needs `NULLS NOT DISTINCT`. Postgres 14 does not have it.
+4. The key of a `connected` table includes the account. Stripe makes most IDs unique, but some object types accept an ID from the user. For example, two connected accounts can each have a coupon with the ID `SUMMER`.
+5. The mapping does not choose which connected accounts the engine syncs. That is a filter in the config of the engine.
+6. A value of `accounts` that is not known is an error (M010), with "did you mean". Then the check gives no M003 for the object type of the table, and no M008 or M011 for `account`.
+
+In the messages, the fact of a `connected` table says "(Stripe object: customer, connected accounts)". The fact of a `platform` table does not change: "(Stripe object: customer)". **[C]**
 
 ## 5. Deletes
 
@@ -268,13 +302,15 @@ The crate gives both forms. **[D]** The host builds its own view from the struct
 |------|---------|---------|
 | M001 | error   | The API version is not known. The message lists the supported versions. |
 | M002 | error   | The Stripe object type is not known in this version. "Did you mean". |
-| M003 | error   | Two tables map the same Postgres table, or the same object type. |
+| M003 | error   | Two tables map the same Postgres table, or the same object type for the same kind of account (section 4.6). |
 | M004 | error   | A name is not valid: empty, longer than 63 bytes (Postgres cuts it silently), or a table name with more than one dot. |
 | M005 | error   | Two columns of a table have the same name. |
 | M006 | error   | A column has both `field` and `system`, or neither. |
 | M007 | error   | The system column is not known. "Did you mean". |
-| M008 | error   | A required system column is not mapped (`id`, `seq`, and `account` for connected accounts). |
+| M008 | error   | A required system column is not mapped (`id`, `seq`, and `account` on a `connected` table). |
 | M009 | error   | A system column is mapped twice in a table. |
+| M010 | error   | The value of `accounts` is not known. "Did you mean". The table then gets no M003 for its object type, and no M008 or M011 for `account`. |
+| M011 | error   | A `platform` table maps the system column `account`. |
 | M101 | error   | A segment of the path is not a field. "Did you mean". The message marks the segment with `^^^`. |
 | M102 | error   | The path goes into an array. The fix maps the whole array to `jsonb`. |
 | M103 | error   | The path goes through a reference. The fix maps the reference, which gives the ID. |
@@ -403,8 +439,10 @@ For M301, the explanation comes from the spec where it can: the `description` of
 ## 7. Stage 1: `check_mapping`
 
 ```rust
-pub struct CheckOptions {
-    pub connected_accounts: bool,
+/// The kind of account of a table (section 4.6). Stage 1 parses `TableMapping::accounts` into it.
+pub enum Accounts {
+    Platform,
+    Connected,
 }
 
 pub struct MappingCheck {
@@ -412,10 +450,10 @@ pub struct MappingCheck {
     pub resolved: ResolvedMapping,  // only the tables with no error
 }
 
-pub fn check_mapping(mapping: &Mapping, options: &CheckOptions) -> MappingCheck;
+pub fn check_mapping(mapping: &Mapping) -> MappingCheck;
 ```
 
-`ResolvedMapping` holds, for each table that passed: the parsed table name, the `ApiVersion`, and for each column its parsed type, its nullability and its resolved source (the system column, or the path with the kind and nullability of each segment). The engine later uses it to extract values from objects and to write rows. A table with an error is not in `ResolvedMapping`, because the crate cannot resolve it. The caller decides what to do with the report. **[D]**
+`ResolvedMapping` holds, for each table that passed: the parsed table name, the kind of account (`Accounts`), the `ApiVersion`, and for each column its parsed type, its nullability and its resolved source (the system column, or the path with the kind and nullability of each segment). The engine later uses it to extract values from objects and to write rows. A table with an error is not in `ResolvedMapping`, because the crate cannot resolve it. The caller decides what to do with the report. **[D]**
 
 The check reads the spec through `ductkit-stripe-schema`. That crate needs a public API to walk a schema (section 10).
 
@@ -467,12 +505,13 @@ For each table, it gives `CREATE TABLE` with the columns in mapping order, the t
 | `ddl`      | The DDL generator and the quoting of identifiers (section 9). |
 | `finding`  | `Finding`, `Fix`, `Report`, their text form, and the edit distance for "did you mean" (no new dependency). |
 
-**`crates/engine`** later adds `Mapping` to `Config`. At start and at each config change, the engine runs stage 1, reads the catalog through the pool, runs stage 2, and sends each report to the `Observer` as an `Event`. This waits for the design of the sync engine.
+**`crates/engine`** later adds `Mapping` and the filter of connected accounts (section 4.6, rule 5) to `Config`. At start and at each config change, the engine runs stage 1, reads the catalog through the pool, runs stage 2, and sends each report to the `Observer` as an `Event`. This waits for the design of the sync engine.
 
 **Tests**
 
 - `stripe-schema`: the walk, with real fields of the vendored specs (`customer.created`, `customer.email`, `invoice.lines`, `customer.metadata`, `payment_method.card`).
 - One test for each finding code. The test compares the full rendered message with an expected text, so a change to a message is always visible in review.
+- The kinds of account (section 4.6): a table without `accounts` is a `platform` table; one object type with a `platform` and a `connected` table gives no M003; a `connected` table has the upsert key (`account`, `id`) in the DDL and in D301.
 - One test for each row of the type table (section 4.5), and for each rule of the paths (section 4.3), also a path through a field with several shapes and a map key with a dot.
 - The DDL: the full generated text.
 - Stage 2: unit tests build `Catalog` values by hand, with no Docker.
@@ -483,6 +522,9 @@ For each table, it gives `CREATE TABLE` with the columns in mapping order, the t
 | Decision | Mark |
 |---|---|
 | One object type per table; each column has one source. | [D] |
+| Each object type has at most one table for the platform and one for the connected accounts (`accounts`, default `platform`). | [D] |
+| No table holds the objects of both kinds of account. | [D] |
+| The mapping does not filter the connected accounts; the config of the engine does. | [D] |
 | System columns, including `fetched_at`, `deleted_at` and the snapshot. | [D] |
 | `deleted_at` optional; its presence chooses soft or hard deletes. | [D] |
 | No child tables; lists are complete before the write. | [D] |
@@ -493,7 +535,7 @@ For each table, it gives `CREATE TABLE` with the columns in mapping order, the t
 | The mapping states the type and nullability; both are optional, with defaults from the source. | [C] |
 | `field` and `system` as two optional keys, not one string. | [C] |
 | The other system columns and their rules (section 4.2). | [C] |
-| The upsert key is (`account`, `id`) or (`id`). | [C] |
+| The upsert key is (`account`, `id`) on a `connected` table, (`id`) on a `platform` table. | [D] |
 | A path can end at a reference, but cannot go through it. | [D] |
 | The path syntax, and no paths into arrays. | [C] |
 | 255 as the length limit for IDs. | [D] |
