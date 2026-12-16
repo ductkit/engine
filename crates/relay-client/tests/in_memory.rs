@@ -16,7 +16,7 @@ use common::*;
 use ductkit_agent::{PostgresConfig, Rules, SslMode};
 use ductkit_observer::{Emitter, Ignore};
 use ductkit_relay_client::LocalRelay;
-use ductkit_relay_pool::{ConnectError, PoolConfig, Relay, RelayExt, RelaySession};
+use ductkit_relay_pool::{ConnectError, PoolConfig, Relay, RelayExt, RelaySession, SessionConfig};
 use ductkit_relay_proto::AgentId;
 use ductkit_relay_proto::Token;
 use tokio::sync::watch;
@@ -38,6 +38,7 @@ fn unreachable_postgres(databases: &[&str]) -> (PostgresConfig, Rules) {
     let rules = Rules {
         databases: databases.iter().map(|d| d.to_string()).collect(),
         max_sessions: 1,
+        ..Default::default()
     };
     (postgres, rules)
 }
@@ -51,8 +52,7 @@ fn real_postgres(pg: Pg) -> (PostgresConfig, Rules) {
 /// Connects to `database` and returns the SQLSTATE of the error, or a description of an
 /// error without a SQLSTATE. Panics if the connect gives a session.
 async fn connect_error(relay: &LocalRelay, database: &str) -> String {
-    let mut config = engine_config("in-memory");
-    config.dbname(database);
+    let config = engine_config_for(database, "in-memory");
     match timeout(WAIT, relay.connect(&config)).await.unwrap() {
         Ok(_) => panic!("expected an error for the database {database:?}, got a session"),
         Err(ConnectError::Postgres(error)) => sqlstate(&error),
@@ -208,9 +208,7 @@ async fn a_pool_follows_a_change_of_the_credentials(pg: Pg) {
     let (settings, config) = watch::channel(real_postgres(pg));
     let relay = Arc::new(LocalRelay::in_memory(config).await);
     let first = relay.agents().await.borrow()[0].clone();
-    let mut engine = tokio_postgres::Config::new();
-    engine.dbname("postgres");
-    let engine = watch::Sender::new(engine);
+    let engine = watch::Sender::new(SessionConfig::new("postgres").unwrap());
     let pool = relay.clone().make_pool(PoolConfig::new(
         engine.subscribe(),
         Emitter::new(Arc::new(Ignore)).0,

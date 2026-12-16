@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Behaviour, FakeRelay, Recorder, emitter, key};
-use ductkit_relay_pool::{PoolConfig, PoolStatus, Relay, RelayEvent, RelayExt, RelayPool};
+use ductkit_relay_pool::{
+    PoolConfig, PoolStatus, Relay, RelayEvent, RelayExt, RelayPool, SessionConfig,
+};
 use ductkit_relay_proto::AgentId;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -46,10 +48,8 @@ fn serve(process_id: i32) -> Behaviour {
     }
 }
 
-fn pg_config(database: &str) -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname(database);
-    config
+fn pg_config(database: &str) -> SessionConfig {
+    SessionConfig::new(database).unwrap()
 }
 
 fn count(recorder: &Recorder, predicate: fn(&RelayEvent) -> bool) -> usize {
@@ -132,7 +132,7 @@ async fn consume(
 /// Makes faults for `FAULT_TIME`. At least one agent stays connected.
 async fn make_faults(
     relay: Arc<FakeRelay>,
-    config: Arc<watch::Sender<tokio_postgres::Config>>,
+    config: Arc<watch::Sender<SessionConfig>>,
     mut agents: Vec<AgentId>,
     mut next_process: i32,
     seed: u64,

@@ -8,20 +8,19 @@ use std::sync::{Arc, Mutex};
 
 use ductkit_engine::{
     AgentId, ChannelKey, Config, ConfigProvider, Duplex, Engine, Event, Observer, Relay,
-    RelayError, StripeApi, StripeRequest, StripeResponse, StripeTransportError, async_trait, watch,
+    RelayError, SessionConfig, StripeApi, StripeRequest, StripeResponse, StripeTransportError,
+    async_trait, watch,
 };
 
 /// The recorder of the events of an engine.
 pub type Recorder = ductkit_observer::testing::Recorder<Event>;
 
-/// A valid configuration: the example configuration of the Stripe client, and a Postgres
+/// A valid configuration: the example configuration of the Stripe client, and a session
 /// config with the database `app`.
 pub fn config() -> Config {
     let stripe =
         toml::from_str(include_str!("../../../stripe-client/config.example.toml")).unwrap();
-    let mut postgres = ductkit_engine::tokio_postgres::Config::new();
-    postgres.dbname("app");
-    Config::new(stripe, postgres)
+    Config::new(stripe, SessionConfig::new("app").unwrap())
 }
 
 /// Returns a channel key made from one byte.

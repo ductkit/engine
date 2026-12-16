@@ -1,5 +1,6 @@
 //! The config of the agent (section 8.2 of the design).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -69,12 +70,38 @@ pub enum SslMode {
 }
 
 /// The rules that the agent enforces.
+///
+/// [`Default`] gives no database, the `max_sessions` of the config file (10), and no
+/// run-time parameters.
 #[derive(Debug, Clone)]
 pub struct Rules {
     /// The databases that the engine can open.
     pub databases: Vec<String>,
     /// The largest number of sessions at the same time, for the agent process.
     pub max_sessions: usize,
+    /// The run-time parameters of Postgres that the agent sets at each login. Each value
+    /// overrides a value from the engine for the same parameter. The names are not case
+    /// sensitive.
+    pub parameters: BTreeMap<String, String>,
+    /// The run-time parameters that the engine can set. The agent refuses a login that sets
+    /// another parameter, except `application_name`, `client_encoding` and the parameters
+    /// in `parameters`. The names are not case sensitive.
+    ///
+    /// `AgentConfig::from_toml` checks both lists and puts each name in lowercase. The agent
+    /// checks them again at each login, for rules that a host gives in code: if they are not
+    /// valid, it refuses each login with SQLSTATE `F0000`.
+    pub allowed_parameters: BTreeSet<String>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules {
+            databases: Vec::new(),
+            max_sessions: default_max_sessions(),
+            parameters: BTreeMap::new(),
+            allowed_parameters: BTreeSet::new(),
+        }
+    }
 }
 
 /// The error for a config that the agent cannot use.
@@ -195,6 +222,10 @@ impl AgentConfig {
                 "`max_sessions` must be at most {MAX_SESSIONS}"
             )));
         }
+        let ParameterRules {
+            parameters,
+            allowed: allowed_parameters,
+        } = parameter_rules(&file.rules.parameters, &file.rules.allowed_parameters)?;
         if file.connections == 0 {
             return Err(ConfigError::Invalid(
                 "`connections` must be at least 1".into(),
@@ -214,6 +245,8 @@ impl AgentConfig {
             rules: Rules {
                 databases: file.rules.databases,
                 max_sessions: file.rules.max_sessions,
+                parameters,
+                allowed_parameters,
             },
         })
     }
@@ -255,6 +288,90 @@ struct FileRules {
     databases: Vec<String>,
     #[serde(default = "default_max_sessions")]
     max_sessions: usize,
+    #[serde(default)]
+    parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    allowed_parameters: Vec<String>,
+}
+
+/// The names of the startup message that are not run-time parameters. The agent handles
+/// them itself, so the rules cannot name them. Postgres compares them with their case.
+pub(crate) const LOGIN_NAMES: [&str; 4] = ["user", "database", "options", "replication"];
+
+/// Returns true if `name` is a valid parameter name: one or more parts with a `.` between
+/// them. Each part starts with an ASCII letter or `_`, and has only ASCII letters, digits
+/// and `_`.
+pub(crate) fn is_parameter_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        part.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// The rules of the run-time parameters, checked, with each name in lowercase.
+#[derive(Debug)]
+pub(crate) struct ParameterRules {
+    /// The parameters that the agent sets.
+    pub(crate) parameters: BTreeMap<String, String>,
+    /// The parameters that the engine can set.
+    pub(crate) allowed: BTreeSet<String>,
+}
+
+/// Checks the `parameters` and the `allowed_parameters` of the rules, and returns them
+/// with each name in lowercase.
+///
+/// The agent calls it for the config file, and at each login for the rules that a host
+/// gives in code. The error does not show a value, because an operator can write a secret
+/// into the wrong field.
+pub(crate) fn parameter_rules<'a>(
+    parameters: impl IntoIterator<Item = (&'a String, &'a String)>,
+    allowed: impl IntoIterator<Item = &'a String>,
+) -> Result<ParameterRules, ConfigError> {
+    let mut checked = BTreeMap::new();
+    for (name, value) in parameters {
+        let name = parameter_name(name, "parameters")?;
+        if name == "client_encoding" {
+            return Err(ConfigError::Invalid(
+                "`parameters` cannot set `client_encoding`: the engine needs UTF8".into(),
+            ));
+        }
+        if value.contains('\0') {
+            return Err(ConfigError::Invalid(format!(
+                "the value of {name:?} in `parameters` contains a zero byte"
+            )));
+        }
+        if checked.insert(name.clone(), value.clone()).is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "`parameters` has {name:?} more than one time"
+            )));
+        }
+    }
+    let allowed = allowed
+        .into_iter()
+        .map(|name| parameter_name(name, "allowed_parameters"))
+        .collect::<Result<_, _>>()?;
+    Ok(ParameterRules {
+        parameters: checked,
+        allowed,
+    })
+}
+
+/// Checks a parameter name of the rules, and returns it in lowercase.
+fn parameter_name(name: &str, field: &str) -> Result<String, ConfigError> {
+    if !is_parameter_name(name) {
+        return Err(ConfigError::Invalid(format!(
+            "`{field}` has {name:?}, which is not a valid parameter name"
+        )));
+    }
+    let name = name.to_ascii_lowercase();
+    if LOGIN_NAMES.contains(&name.as_str()) || name.starts_with("_pq_") {
+        return Err(ConfigError::Invalid(format!(
+            "`{field}` has {name:?}, which the agent handles itself"
+        )));
+    }
+    Ok(name)
 }
 
 /// Returns true if `name` looks like an environment variable name.

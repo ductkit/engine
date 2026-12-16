@@ -39,7 +39,7 @@
 //! Each `Relay` gets [`RelayExt`] automatically, from `ductkit-relay-pool`.
 //! `RelayExt::connect` picks an agent, encrypts the stream with the secure channel, and logs
 //! in to Postgres. `RelayExt::make_pool` makes a [`RelayPool`] of these sessions. The pool
-//! opens a new session when an agent or the relay stops, and when the Postgres config
+//! opens a new session when an agent or the relay stops, and when the [`SessionConfig`]
 //! changes. Its [`PoolConfig`] holds the emitter of its [`RelayEvent`]s. The designs are in
 //! `docs/2026-12-07-relay-design.md` and `docs/2026-12-13-observer-design.md`.
 //!
@@ -57,7 +57,7 @@ pub use config::{Config, ConfigProvider};
 pub use ductkit_observer::{Drain, Emitter, Ignore, Observer};
 pub use ductkit_relay_pool::{
     ConnectError, PoolConfig, PoolError, PoolStatus, PooledSession, Relay, RelayError, RelayEvent,
-    RelayExt, RelayPool, RelaySession,
+    RelayExt, RelayPool, RelaySession, SessionConfig, SessionConfigError,
 };
 pub use ductkit_stripe_client::ratelimit::LimiterEvent;
 pub use ductkit_stripe_client::{

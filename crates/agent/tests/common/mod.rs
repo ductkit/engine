@@ -33,6 +33,7 @@ pub fn config(token: &Token, host: &str, port: u16) -> AgentConfig {
         rules: Rules {
             databases: vec!["app".to_string()],
             max_sessions: 10,
+            ..Default::default()
         },
     }
 }
@@ -303,6 +304,21 @@ pub const FAKE_SECRET: [u8; 32] = [0xab; 32];
 /// [`FAKE_PID`] and [`FAKE_SECRET`], and `ReadyForQuery`. Then it reads until the end.
 /// For a `CancelRequest`, it sends the process ID and the key on the channel.
 pub async fn fake_login_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (port, cancels, _startups) = recording_login_server().await;
+    (port, cancels)
+}
+
+/// The parameters of one `StartupMessage`, in their order.
+pub type Startup = Vec<(String, String)>;
+
+/// As [`fake_login_server`], and also sends the parameters of each `StartupMessage` on the
+/// third value.
+pub async fn recording_login_server() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<Startup>,
+) {
+    let (startups, recorded) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (cancels, received) = tokio::sync::mpsc::unbounded_channel();
@@ -312,6 +328,7 @@ pub async fn fake_login_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<V
                 return;
             };
             let cancels = cancels.clone();
+            let startups = startups.clone();
             tokio::spawn(async move {
                 let len = socket.read_u32().await.unwrap() as usize;
                 let mut body = vec![0u8; len - 4];
@@ -321,6 +338,7 @@ pub async fn fake_login_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<V
                     return;
                 }
                 assert_eq!(&body[..4], &196608u32.to_be_bytes());
+                startups.send(startup_parameters(&body[4..])).ok();
                 let mut out = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
                 out.push(b'K');
                 out.extend_from_slice(&((8 + FAKE_SECRET.len()) as u32).to_be_bytes());
@@ -333,7 +351,53 @@ pub async fn fake_login_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<V
             });
         }
     });
-    (port, received)
+    (port, received, recorded)
+}
+
+/// Reads the parameters of a `StartupMessage` body after the protocol code.
+fn startup_parameters(body: &[u8]) -> Startup {
+    let mut texts = body
+        .split(|b| *b == 0)
+        .map(|text| String::from_utf8(text.to_vec()).unwrap());
+    let mut parameters = Vec::new();
+    while let Some(name) = texts.next() {
+        if name.is_empty() {
+            break;
+        }
+        parameters.push((name, texts.next().unwrap()));
+    }
+    parameters
+}
+
+/// Logs in through the agent with raw messages and returns the `SQLSTATE` of the
+/// `ErrorResponse` that the agent sends, or `"ok"` if the login works.
+pub async fn login_result(relay: &TestRelay, params: &[(&str, &str)]) -> String {
+    login_answer(relay, params).await.0
+}
+
+/// As [`login_result`], and also returns the whole `ErrorResponse` as text, or an empty
+/// text if the login works.
+pub async fn login_answer(relay: &TestRelay, params: &[(&str, &str)]) -> (String, String) {
+    let mut stream = relay.open_secure().await;
+    send(&mut stream, &startup_message(params)).await;
+    loop {
+        let (kind, body) = timeout(STEP, read_message(&mut stream))
+            .await
+            .expect("the login finishes in time");
+        match kind {
+            b'Z' => return ("ok".to_string(), String::new()),
+            b'E' => {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                for field in body.split(|b| *b == 0) {
+                    if let Some((b'C', code)) = field.split_first() {
+                        return (String::from_utf8(code.to_vec()).unwrap(), text);
+                    }
+                }
+                panic!("the ErrorResponse has no SQLSTATE");
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Logs in through the agent with raw messages, up to `ReadyForQuery`.

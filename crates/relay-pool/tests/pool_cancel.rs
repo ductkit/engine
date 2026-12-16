@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{AgentLog, Behaviour, FakeRelay, Recorder, emitter, key};
-use ductkit_relay_pool::{PoolConfig, PoolStatus, PooledSession, RelayEvent, RelayExt, RelayPool};
+use ductkit_relay_pool::{
+    PoolConfig, PoolStatus, PooledSession, RelayEvent, RelayExt, RelayPool, SessionConfig,
+};
 use ductkit_relay_proto::AgentId;
 use tokio::sync::watch;
 
@@ -26,10 +28,8 @@ fn key_data(process_id: i32) -> (i32, i32) {
     (process_id, process_id * 1000 + 7)
 }
 
-fn pg_config() -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname("app");
-    config
+fn pg_config() -> SessionConfig {
+    SessionConfig::new("app").unwrap()
 }
 
 /// Fails the test if `future` does not finish in 30 seconds.
@@ -43,8 +43,8 @@ async fn within<F: Future>(future: F) -> F::Output {
 struct Fixture {
     pool: RelayPool,
     recorder: Recorder,
-    /// Keeps the Postgres config alive, so that the pool does not see a closed channel.
-    _config: watch::Sender<tokio_postgres::Config>,
+    /// Keeps the session config alive, so that the pool does not see a closed channel.
+    _config: watch::Sender<SessionConfig>,
 }
 
 fn fixture(relay: &Arc<FakeRelay>, max_size: usize) -> Fixture {

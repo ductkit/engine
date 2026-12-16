@@ -14,6 +14,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::agent::Shared;
+use crate::parameters::{Refusal, login_parameters};
 use crate::tls::{self, SSL_REQUEST_CODE};
 
 /// The time for the handshake and the first Postgres message.
@@ -214,6 +215,20 @@ async fn serve_session(
         .await;
         return;
     }
+    let parameters = match login_parameters(&params, &shared.config.rules) {
+        Ok(parameters) => parameters,
+        Err(refusal) => {
+            let code = refusal.sqlstate();
+            if matches!(refusal, Refusal::Rules(_)) {
+                // A fault of the host or the operator: the agent refuses each login.
+                tracing::error!(%database, result = %format!("refused: {code}"), reason = refusal.reason(), "the rules of the agent are not valid");
+            } else {
+                tracing::info!(%database, result = %format!("refused: {code}"), reason = refusal.reason(), "a login is refused");
+            }
+            send_error(&mut engine, code, refusal.message()).await;
+            return;
+        }
+    };
     let Ok(session) = shared.sessions.clone().try_acquire_owned() else {
         tracing::info!(%database, result = "refused: 53300", "a login is refused");
         send_error(&mut engine, "53300", "the agent has no free session").await;
@@ -229,7 +244,7 @@ async fn serve_session(
     let (mut engine_read, mut engine_write) = tokio::io::split(engine);
     let mut early = BytesMut::new();
     let result = tokio::select! {
-        result = timeout_at(deadline, login(shared, &mut engine_write, &database, &params)) => {
+        result = timeout_at(deadline, login(shared, &mut engine_write, &database, &parameters)) => {
             Some(result)
         }
         () = engine_closed(&mut engine_read, &mut early) => None,
@@ -286,16 +301,16 @@ enum LoginFailure {
     Engine(io::Error),
 }
 
-/// Does steps 4 to 8 of the login. Returns the Postgres connection and the cancel key of the session.
+/// Does steps 5 to 9 of the login. Returns the Postgres connection and the cancel key of the session.
 ///
 /// On a failure, it sends an `ErrorResponse` to the engine and closes the stream.
 async fn login<W: AsyncWrite + Unpin>(
     shared: &Arc<Shared>,
     engine: &mut W,
     database: &str,
-    params: &[(String, String)],
+    parameters: &[(String, String)],
 ) -> Result<(Box<dyn Duplex>, CancelKeyEntry), LoginFailure> {
-    let result = try_login(shared, engine, database, params).await;
+    let result = try_login(shared, engine, database, parameters).await;
     if let Err(failure) = &result {
         match failure {
             LoginFailure::Unreachable(error) => {
@@ -329,26 +344,26 @@ async fn try_login<W: AsyncWrite + Unpin>(
     shared: &Arc<Shared>,
     engine: &mut W,
     database: &str,
-    params: &[(String, String)],
+    parameters: &[(String, String)],
 ) -> Result<(Box<dyn Duplex>, CancelKeyEntry), LoginFailure> {
     let config = &shared.config.postgres;
     let mut server = tls::connect(config, &shared.tls)
         .await
         .map_err(LoginFailure::Unreachable)?;
 
-    // Step 5: the configured user, the requested database, and the other parameters of the engine.
+    // Step 6: the configured user, the requested database, and the run-time parameters:
+    // those of the engine that the rules permit, and those of the rules.
     let mut startup: Vec<(&str, &str)> = vec![("user", &config.user), ("database", database)];
     startup.extend(
-        params
+        parameters
             .iter()
-            .filter(|(name, _)| name != "user" && name != "database")
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     let mut buf = BytesMut::new();
     frontend::startup_message(startup, &mut buf)?;
     write_flush(&mut server, &buf).await?;
 
-    // Step 6: the authentication that the server asks for.
+    // Step 7: the authentication that the server asks for.
     if let Auth::ServerError(message) =
         authenticate(&mut server, &config.user, &config.password).await?
     {
@@ -360,12 +375,12 @@ async fn try_login<W: AsyncWrite + Unpin>(
         return Err(LoginFailure::Server(sqlstate_of(&message)));
     }
 
-    // Step 7.
+    // Step 8.
     write_flush(engine, &[b'R', 0, 0, 0, 8, 0, 0, 0, 0])
         .await
         .map_err(LoginFailure::Engine)?;
 
-    // Step 8: copy each message until `ReadyForQuery`, and replace the `BackendKeyData`.
+    // Step 9: copy each message until `ReadyForQuery`, and replace the `BackendKeyData`.
     let mut cancel_key = None;
     loop {
         let message = read_message(&mut server).await?;

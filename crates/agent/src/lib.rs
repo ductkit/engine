@@ -9,6 +9,7 @@ mod config;
 
 pub use config::{AgentConfig, ConfigError, PostgresConfig, Rules, SslMode, TomlError};
 mod agent;
+mod parameters;
 mod relay_settings;
 mod session;
 mod tls;

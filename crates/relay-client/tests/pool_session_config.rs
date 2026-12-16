@@ -1,8 +1,9 @@
-//! The Postgres config of the engine side does not hold the credentials: the agent has the
-//! host, the port, the user and the password of Postgres (section 8.3 of the relay design).
+//! The session config of the engine side through a real agent and a real Postgres database
+//! (sections 8.2, 8.3 and 9 of the relay design).
 //!
-//! A pool with nonsense values for these settings gets a session through a real agent, and
-//! reads a real Postgres database.
+//! The session config holds no credentials: the agent has the host, the port, the user and
+//! the password of Postgres. The application name and the run-time parameters reach
+//! Postgres, as the rules of the agent permit and override them.
 #![allow(clippy::disallowed_methods, reason = "tests start their own tasks")]
 
 mod common;
@@ -15,7 +16,7 @@ use common::*;
 use ductkit_observer::{Emitter, Ignore};
 use ductkit_relay::RelayServer;
 use ductkit_relay_client::LocalRelay;
-use ductkit_relay_pool::{ConnectError, PoolConfig, PoolError, RelayExt};
+use ductkit_relay_pool::{ConnectError, PoolConfig, PoolError, RelayExt, SessionConfig};
 use ductkit_relay_proto::Token;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -23,6 +24,9 @@ use tokio::time::timeout;
 /// The user and the password that only the agent has.
 const AGENT_USER: &str = "agent_only";
 const AGENT_PASSWORD: &str = "the-agent-has-this";
+
+/// The `statement_timeout` that the rules of the agent set.
+const RULE_TIMEOUT: &str = "4321ms";
 
 async fn run(pg: Pg) {
     // A role for the agent, and a table that this role can read.
@@ -43,47 +47,30 @@ async fn run(pg: Pg) {
     let mut agent = agent_config(&token, pg, 10);
     agent.postgres.user = AGENT_USER.to_string();
     agent.postgres.password = AGENT_PASSWORD.to_string();
+    agent.rules.parameters = [("statement_timeout".to_string(), RULE_TIMEOUT.to_string())].into();
+    agent.rules.allowed_parameters = ["search_path".to_string()].into();
     let _agent = start_agent(agent, transport);
     let relay = Arc::new(LocalRelay::new(&server, project("p"), token.channel_key()));
     wait_list(&mut server.agents(&project("p")), |list| list.len() == 1).await;
 
-    // Nonsense for each setting that the agent has: a host that does not exist, a port
-    // with no server, a user that Postgres does not have, and a wrong password. Only the
-    // database name is real.
-    let mut nonsense = tokio_postgres::Config::new();
-    nonsense
-        .host("no-such-host.invalid")
-        .port(1)
-        .user("no_such_user")
-        .password("a-wrong-password")
-        .dbname("postgres");
-    // A direct connection with the user and the password of this config fails. So the
-    // session below does not get its login from them.
-    let mut direct_login = nonsense.clone();
-    direct_login.host("127.0.0.1").port(pg.port);
-    let error = direct_login
-        .connect(tokio_postgres::NoTls)
-        .await
-        .err()
-        .expect("Postgres refuses the nonsense user");
-    assert_eq!(sqlstate(&error), "28P01");
-
-    let config = watch::Sender::new(nonsense.clone());
+    let config = watch::Sender::new(SessionConfig::new("postgres").unwrap());
     let pool = relay.clone().make_pool(PoolConfig::new(
         config.subscribe(),
         Emitter::new(Arc::new(Ignore)).0,
     ));
+
+    // The session config has no host, port, user or password. The session is the login of
+    // the agent, on the server of the agent.
     let session = pool
         .get()
         .await
-        .expect("the pool gives a session with nonsense credentials");
+        .expect("the pool gives a session with no credentials");
     let rows = session
         .query("SELECT name FROM credentials_test ORDER BY id", &[])
         .await
         .expect("the session reads the table");
     let names: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
     assert_eq!(names, ["one", "two"]);
-    // The session is the login of the agent, on the server of the agent.
     let row = session
         .query_one("SELECT current_user::text, session_user::text", &[])
         .await
@@ -92,26 +79,54 @@ async fn run(pg: Pg) {
     assert_eq!(row.get::<_, String>(1), AGENT_USER);
     drop(session);
 
-    // A config with no host, port, user or password works also.
-    let mut bare = tokio_postgres::Config::new();
-    bare.dbname("postgres");
-    config.send_replace(bare);
-    let session = pool
-        .get()
-        .await
-        .expect("the pool gives a session with no credentials");
+    // The application name and the parameters reach Postgres through the pool and the agent.
+    // The values have a space, a backslash, a tab, a line feed, a carriage return and
+    // characters that are not ASCII. The value of
+    // the rules wins over the value of the engine.
+    let search_path = "\"a b\", \"c\\d\", \"\te\", \"g\nh\rk\", \"\u{e9}\u{a0}f\", public";
+    config.send_replace(
+        SessionConfig::new("postgres")
+            .unwrap()
+            .with_application_name("pool session config")
+            .unwrap()
+            .with_parameter("search_path", search_path)
+            .unwrap()
+            .with_parameter("statement_timeout", "0")
+            .unwrap(),
+    );
+    let session = pool.get().await.expect("the pool gives a session");
     let row = session
-        .query_one("SELECT current_user::text", &[])
+        .query_one(
+            "SELECT current_setting('application_name'), current_setting('search_path'), \
+             current_setting('statement_timeout')",
+            &[],
+        )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>(0), AGENT_USER);
+    assert_eq!(row.get::<_, String>(0), "pool session config");
+    assert_eq!(row.get::<_, String>(1), search_path);
+    assert_eq!(row.get::<_, String>(2), RULE_TIMEOUT);
     drop(session);
 
-    // The database name is the setting that matters: the agent refuses a database that
-    // is not in its rules.
-    let mut other_database = nonsense;
-    other_database.dbname("no_such_database");
-    config.send_replace(other_database);
+    // The agent refuses a parameter that its rules do not permit.
+    config.send_replace(
+        SessionConfig::new("postgres")
+            .unwrap()
+            .with_parameter("lock_timeout", "0")
+            .unwrap(),
+    );
+    let error = pool
+        .get()
+        .await
+        .err()
+        .expect("the agent refuses the parameter");
+    match &error {
+        PoolError::Connect(ConnectError::Postgres(error)) => assert_eq!(sqlstate(error), "42501"),
+        other => panic!("{other:?}"),
+    }
+
+    // The database name matters: the agent refuses a database that is not in its rules.
+    config.send_replace(SessionConfig::new("no_such_database").unwrap());
     let error = pool
         .get()
         .await
@@ -125,7 +140,7 @@ async fn run(pg: Pg) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pool_with_nonsense_credentials_reads_postgres_through_an_agent() {
+async fn a_pool_reads_postgres_through_an_agent_with_the_session_config() {
     let (container, pg) = start_postgres().await;
     let result = tokio::spawn(timeout(Duration::from_secs(120), run(pg))).await;
     container.rm().await.ok();

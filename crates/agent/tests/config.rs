@@ -351,3 +351,132 @@ fn a_value_of_the_wrong_type_is_not_in_the_error() {
         assert!(texts.contains("expected"), "{texts}");
     }
 }
+
+/// Returns the config text with `rules` as the `[rules]` table.
+fn with_rules(rules: &str) -> String {
+    format!(
+        "token_env = \"T\"\n[postgres]\nhost = \"db\"\nuser = \"u\"\npassword_env = \"P\"\nsslmode = \"disable\"\n[rules]\ndatabases = [\"app\"]\n{rules}"
+    )
+}
+
+fn read_rules(rules: &str) -> Result<AgentConfig, ConfigError> {
+    let token = Token::generate().to_string();
+    AgentConfig::from_toml(&with_rules(rules), env(&[("T", &token), ("P", "pw")]))
+}
+
+#[test]
+fn reads_the_parameters_and_the_allowed_parameters() {
+    let config = read_rules(
+        r#"allowed_parameters = ["statement_timeout", "Search_Path", "ductkit.run_id"]
+[rules.parameters]
+Default_Transaction_Read_Only = "on"
+lock_timeout = "5s"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.rules.parameters.iter().collect::<Vec<_>>(),
+        [
+            (
+                &"default_transaction_read_only".to_string(),
+                &"on".to_string()
+            ),
+            (&"lock_timeout".to_string(), &"5s".to_string()),
+        ]
+    );
+    assert_eq!(
+        config.rules.allowed_parameters.iter().collect::<Vec<_>>(),
+        ["ductkit.run_id", "search_path", "statement_timeout"]
+    );
+}
+
+#[test]
+fn the_parameters_and_the_allowed_parameters_are_empty_by_default() {
+    let config = read_rules("").unwrap();
+    assert!(config.rules.parameters.is_empty());
+    assert!(config.rules.allowed_parameters.is_empty());
+}
+
+#[test]
+fn refuses_a_parameter_name_that_is_not_valid() {
+    for rules in [
+        "allowed_parameters = [\"statement timeout\"]",
+        "allowed_parameters = [\"\"]",
+        "allowed_parameters = [\"a=b\"]",
+        "allowed_parameters = [\"1a\"]",
+        "allowed_parameters = [\"a..b\"]",
+        "allowed_parameters = [\"a.\"]",
+        "allowed_parameters = [\".a\"]",
+        "[rules.parameters]\n\"a-b\" = \"1\"",
+        "[rules.parameters]\n\"\" = \"1\"",
+    ] {
+        let error = read_rules(rules).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::Invalid(_)),
+            "{rules}: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("is not a valid parameter name"),
+            "{error}"
+        );
+    }
+}
+
+/// These names are not run-time parameters of Postgres: the agent handles them itself.
+#[test]
+fn refuses_the_names_of_the_login() {
+    for name in [
+        "user",
+        "database",
+        "options",
+        "replication",
+        "_pq_.anything",
+    ] {
+        for rules in [
+            format!("allowed_parameters = [\"{name}\"]"),
+            format!("[rules.parameters]\n\"{name}\" = \"x\""),
+        ] {
+            let error = read_rules(&rules).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid(_)),
+                "{rules}: {error:?}"
+            );
+            assert!(error.to_string().contains("the agent handles"), "{error}");
+        }
+    }
+}
+
+/// The engine needs UTF-8, so the rules cannot change `client_encoding`.
+#[test]
+fn refuses_client_encoding_in_the_parameters() {
+    let error = read_rules("[rules.parameters]\nclient_encoding = \"LATIN1\"").unwrap_err();
+    assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+    assert!(error.to_string().contains("client_encoding"), "{error}");
+}
+
+#[test]
+fn refuses_a_parameter_value_with_a_zero_byte_and_does_not_show_it() {
+    let error = read_rules("[rules.parameters]\nsearch_path = \"secret\\u0000value\"").unwrap_err();
+    assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+    assert!(error.to_string().contains("search_path"), "{error}");
+    assert!(!error.to_string().contains("secret"), "{error}");
+}
+
+#[test]
+fn refuses_a_parameter_that_is_in_the_parameters_two_times() {
+    let error =
+        read_rules("[rules.parameters]\nLock_Timeout = \"1s\"\nlock_timeout = \"2s\"").unwrap_err();
+    assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+    assert!(error.to_string().contains("more than one time"), "{error}");
+    assert!(!error.to_string().contains("1s"), "{error}");
+}
+
+#[test]
+fn the_default_rules_are_the_defaults_of_the_config_file() {
+    let rules = ductkit_agent::Rules::default();
+    let file = read_rules("").unwrap().rules;
+    assert!(rules.databases.is_empty());
+    assert_eq!(rules.max_sessions, file.max_sessions);
+    assert_eq!(rules.parameters, file.parameters);
+    assert_eq!(rules.allowed_parameters, file.allowed_parameters);
+}

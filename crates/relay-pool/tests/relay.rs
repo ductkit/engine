@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Behaviour, FakeRelay, key};
-use ductkit_relay_pool::{ConnectError, Relay, RelayError, RelayExt, RelaySession};
+use ductkit_relay_pool::{ConnectError, Relay, RelayError, RelayExt, RelaySession, SessionConfig};
 use ductkit_relay_proto::AgentId;
 use tokio_postgres::SimpleQueryMessage;
 use tokio_postgres::error::SqlState;
@@ -23,10 +23,8 @@ fn serve(process_id: i32) -> Behaviour {
     }
 }
 
-fn pg_config() -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname("app");
-    config
+fn pg_config() -> SessionConfig {
+    SessionConfig::new("app").unwrap()
 }
 
 /// Fails the test if `future` does not finish in 30 seconds.
@@ -447,38 +445,6 @@ async fn the_cancel_reaches_the_agent_of_the_session_with_its_key_data() {
     assert!(other.cancels.borrow().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_config_that_requires_channel_binding_still_connects() {
-    // Channel binding belongs to TLS. The secure channel replaces TLS, so `connect` turns it off.
-    let relay = FakeRelay::new(key(1));
-    relay.add_agent(key(1), serve(6));
-    let mut config = pg_config();
-    config.channel_binding(tokio_postgres::config::ChannelBinding::Require);
-
-    let session = within(relay.connect(&config)).await.unwrap();
-    assert_eq!(select_one_spawned(session).await, "1");
-}
-
-#[tokio::test]
-async fn a_config_that_requires_tls_still_connects_and_cancels() {
-    // The secure channel already encrypts the stream, so `connect` must not ask for TLS.
-    let relay = FakeRelay::new(key(1));
-    let (_agent, log) = relay.add_agent(key(1), serve(5));
-    let mut config = pg_config();
-    config.ssl_mode(tokio_postgres::config::SslMode::Require);
-
-    let session = within(relay.connect(&config)).await.unwrap();
-    let token = session.client.cancel_token();
-    let (_client, agent) = spawn_connection(session);
-    within(relay.cancel(&agent, token)).await.unwrap();
-
-    let mut cancels = log.cancels.subscribe();
-    within(cancels.wait_for(|cancels| !cancels.is_empty()))
-        .await
-        .unwrap();
-    assert_eq!(*log.cancels.borrow(), [(5, 5 * 1000 + 7)]);
-}
-
 #[tokio::test]
 async fn a_cancel_stops_after_10_seconds() {
     let relay = FakeRelay::new(key(1));
@@ -568,19 +534,41 @@ async fn connect_works_through_an_arc_dyn_relay() {
 }
 
 #[tokio::test]
-async fn the_login_uses_a_fixed_user_when_the_config_has_none() {
+async fn the_login_sends_the_database_and_a_fixed_user() {
     let relay = FakeRelay::new(key(1));
     let (_, log) = relay.add_agent(key(1), serve(1));
 
     within(relay.connect(&pg_config())).await.unwrap();
-    let mut config = pg_config();
-    config.user("sync_user");
-    within(relay.connect(&config)).await.unwrap();
 
     let startups = log.startups.lock().unwrap();
     assert_eq!(startups[0]["user"], "ductkit");
     assert_eq!(startups[0]["database"], "app");
-    assert_eq!(startups[1]["user"], "sync_user");
+    assert!(!startups[0].contains_key("application_name"));
+    assert!(!startups[0].contains_key("options"));
+}
+
+#[tokio::test]
+async fn the_login_sends_the_application_name_and_the_parameters() {
+    let relay = FakeRelay::new(key(1));
+    let (_, log) = relay.add_agent(key(1), serve(1));
+    let config = pg_config()
+        .with_application_name("ductkit sync")
+        .unwrap()
+        .with_parameter("statement_timeout", "5s")
+        .unwrap()
+        // Postgres splits `options` at each space, and a backslash keeps the next character.
+        .with_parameter("search_path", "\"a b\", c\\d,\te")
+        .unwrap();
+
+    within(relay.connect(&config)).await.unwrap();
+
+    let startups = log.startups.lock().unwrap();
+    assert_eq!(startups[0]["database"], "app");
+    assert_eq!(startups[0]["application_name"], "ductkit sync");
+    assert_eq!(
+        startups[0]["options"],
+        "-c search_path=\"a\\ b\",\\ c\\\\d,\\\te -c statement_timeout=5s"
+    );
 }
 
 /// `connect` starts the next agent when an agent gives no answer in 500 ms. So an agent

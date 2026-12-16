@@ -12,7 +12,7 @@ use common::{Behaviour, FakeRelay, Recorder, emitter, key, slow_emitter};
 use ductkit_observer::Emitter;
 use ductkit_relay_pool::{
     ConnectError, PoolConfig, PoolError, PoolStatus, PooledSession, Relay, RelayEvent, RelayExt,
-    RelayPool,
+    RelayPool, SessionConfig,
 };
 use tokio::sync::watch;
 use tokio_postgres::SimpleQueryMessage;
@@ -25,10 +25,8 @@ fn serve(process_id: i32) -> Behaviour {
     }
 }
 
-fn pg_config(database: &str) -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname(database);
-    config
+fn pg_config(database: &str) -> SessionConfig {
+    SessionConfig::new(database).unwrap()
 }
 
 /// Fails the test if `future` does not finish in 30 seconds.
@@ -38,11 +36,11 @@ async fn within<F: Future>(future: F) -> F::Output {
         .expect("the test did not finish in time")
 }
 
-/// A pool on `relay`, the recorder of its events, and the sender of its Postgres config.
+/// A pool on `relay`, the recorder of its events, and the sender of its session config.
 struct Fixture {
     pool: RelayPool,
     recorder: Recorder,
-    config: watch::Sender<tokio_postgres::Config>,
+    config: watch::Sender<SessionConfig>,
 }
 
 /// The settings of a pool that a test changes. The default values are the values of
@@ -1208,7 +1206,7 @@ async fn make_pool_works_through_an_arc_dyn_relay() {
 /// A larger config, as the engine has: the pool follows only its `postgres` part.
 #[derive(Clone)]
 struct Larger {
-    postgres: tokio_postgres::Config,
+    postgres: SessionConfig,
     other: u32,
 }
 

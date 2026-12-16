@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ductkit_observer::Observer;
-use ductkit_relay_pool::{PoolError, RelayEvent};
+use ductkit_relay_pool::{PoolError, RelayEvent, SessionConfig};
 use ductkit_stripe_client::ratelimit::AcquireError;
 use ductkit_stripe_client::{
     ClientConfig, ClientError, ClientEvent, Resource, Scope, StripeApi, StripeRequest,
@@ -40,10 +40,8 @@ fn stripe_config() -> ClientConfig {
     toml::from_str(include_str!("../../stripe-client/config.example.toml")).unwrap()
 }
 
-fn pg_config(database: &str) -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname(database);
-    config
+fn pg_config(database: &str) -> SessionConfig {
+    SessionConfig::new(database).unwrap()
 }
 
 fn config() -> Config {

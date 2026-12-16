@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::relay::AGENT_TIME_LIMIT;
-use crate::{ConnectError, RelayEvent, RelayExt, RelaySession};
+use crate::{ConnectError, RelayEvent, RelayExt, RelaySession, SessionConfig};
 
 /// The reset of a session that a consumer returns.
 ///
@@ -71,14 +71,14 @@ const AGENTS_RETRY: Duration = Duration::from_millis(100);
 /// The wait before `get` tries again to open a session, after a connect that a fault broke.
 const CONNECT_RETRY: Duration = Duration::from_millis(100);
 
-/// The config of a [`RelayPool`]: the Postgres config, the emitter of the events, and the
+/// The config of a [`RelayPool`]: the [`SessionConfig`], the emitter of the events, and the
 /// settings of the pool. [`PoolConfig::new`] gives the default settings.
 #[derive(Clone)]
 pub struct PoolConfig {
-    /// The Postgres config of the sessions, and each change to it. The pool uses each new
+    /// The session config of the sessions, and each change to it. The pool uses each new
     /// value for its new sessions, and closes the sessions with an old value.
     /// [`PoolConfig::new`] and [`PoolConfig::follow`] set it.
-    postgres: PostgresWatch,
+    session: SessionWatch,
     /// The emitter of [`RelayEvent::SessionOpened`], [`RelayEvent::SessionClosed`] and
     /// [`RelayEvent::ConnectFailed`]. The pool sends each event with
     /// `Emitter::send_and_wait`, so it waits until the observer has the event.
@@ -104,19 +104,16 @@ pub struct PoolConfig {
 impl PoolConfig {
     /// Makes a config with the default settings: `max_size` 8, `warm` 0, an
     /// `agent_wait` of 10 seconds, and 3 for `connect_attempts`.
-    pub fn new(
-        postgres: watch::Receiver<tokio_postgres::Config>,
-        events: Emitter<RelayEvent>,
-    ) -> Self {
-        Self::follow(postgres, |config| config, events)
+    pub fn new(session: watch::Receiver<SessionConfig>, events: Emitter<RelayEvent>) -> Self {
+        Self::follow(session, |config| config, events)
     }
 
     /// Makes a config that follows a watch channel, with the default settings of
-    /// [`PoolConfig::new`]. `select` takes the Postgres config out of a larger value, for
+    /// [`PoolConfig::new`]. `select` takes the session config out of a larger value, for
     /// example the engine's `Config`.
     ///
     /// The pool reads the channel in its own task, so this needs no task to copy the values.
-    /// When the value changes, the pool closes the idle sessions whose Postgres config is
+    /// When the value changes, the pool closes the idle sessions whose session config is
     /// different from the new one. A change of another part of the value has no effect.
     ///
     /// `select` gives a reference into the value, so the pool makes no copy to compare a
@@ -124,11 +121,11 @@ impl PoolConfig {
     /// channel, so `select` must not use the same channel.
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
-        select: impl Fn(&T) -> &tokio_postgres::Config + Send + Sync + 'static,
+        select: impl Fn(&T) -> &SessionConfig + Send + Sync + 'static,
         events: Emitter<RelayEvent>,
     ) -> Self {
         PoolConfig {
-            postgres: PostgresWatch(Box::new(Selected {
+            session: SessionWatch(Box::new(Selected {
                 config,
                 select: Arc::new(select),
             })),
@@ -141,23 +138,23 @@ impl PoolConfig {
     }
 }
 
-/// The Postgres config of the sessions, read from a watch channel through a selector.
-struct PostgresWatch(Box<dyn Source>);
+/// The session config of the sessions, read from a watch channel through a selector.
+struct SessionWatch(Box<dyn Source>);
 
-impl Clone for PostgresWatch {
+impl Clone for SessionWatch {
     fn clone(&self) -> Self {
-        PostgresWatch(self.0.clone_box())
+        SessionWatch(self.0.clone_box())
     }
 }
 
-impl PostgresWatch {
-    /// The Postgres config now.
-    fn current(&self) -> tokio_postgres::Config {
+impl SessionWatch {
+    /// The session config now.
+    fn current(&self) -> SessionConfig {
         self.0.current()
     }
 
-    /// Returns true if `config` is the Postgres config now. It makes no copy.
-    fn matches(&self, config: &tokio_postgres::Config) -> bool {
+    /// Returns true if `config` is the session config now. It makes no copy.
+    fn matches(&self, config: &SessionConfig) -> bool {
         self.0.matches(config)
     }
 
@@ -174,8 +171,8 @@ impl PostgresWatch {
 
 /// A watch channel of any type, with its selector.
 trait Source: Send + Sync {
-    fn current(&self) -> tokio_postgres::Config;
-    fn matches(&self, config: &tokio_postgres::Config) -> bool;
+    fn current(&self) -> SessionConfig;
+    fn matches(&self, config: &SessionConfig) -> bool;
     fn mark_seen(&mut self);
     fn changed(
         &mut self,
@@ -191,13 +188,13 @@ struct Selected<T, F> {
 impl<T, F> Source for Selected<T, F>
 where
     T: Send + Sync + 'static,
-    F: Fn(&T) -> &tokio_postgres::Config + Send + Sync + 'static,
+    F: Fn(&T) -> &SessionConfig + Send + Sync + 'static,
 {
-    fn current(&self) -> tokio_postgres::Config {
+    fn current(&self) -> SessionConfig {
         (self.select)(&self.config.borrow()).clone()
     }
 
-    fn matches(&self, config: &tokio_postgres::Config) -> bool {
+    fn matches(&self, config: &SessionConfig) -> bool {
         (self.select)(&self.config.borrow()) == config
     }
 
@@ -250,7 +247,7 @@ pub struct PoolStatus {
 ///
 /// [`RelayPool::get`] gives a session. The session goes back to the pool when the consumer
 /// drops it. The pool does not give an idle session that is closed or that has an old
-/// Postgres config, so the consumer gets a session that works, or a clear error.
+/// session config, so the consumer gets a session that works, or a clear error.
 ///
 /// A clone is a second handle to the same pool. The pool closes when the last handle
 /// drops, or when a handle calls [`RelayPool::close`] or [`RelayPool::close_and_wait`].
@@ -279,7 +276,7 @@ impl Drop for Shared {
 impl RelayPool {
     pub(crate) fn new(relay: Arc<dyn Relay>, config: PoolConfig) -> Self {
         let PoolConfig {
-            postgres: config,
+            session: config,
             events,
             max_size,
             warm,
@@ -398,7 +395,7 @@ impl RelayPool {
 /// the next consumer. The reset removes the session state, as `DISCARD ALL` does, but it
 /// keeps the prepared statements. The pool closes the session instead if the reset fails
 /// (also for a transaction that is still open) or does not finish in 5 seconds, if the
-/// session is closed, or if the Postgres config changed.
+/// session is closed, or if the session config changed.
 pub struct PooledSession {
     /// Always `Some` until the drop.
     object: Option<Object<Manager>>,
@@ -478,8 +475,8 @@ async fn give_back(object: Object<Manager>) {
 struct Session {
     client: tokio_postgres::Client,
     agent: AgentId,
-    /// The Postgres config of the session.
-    config: Arc<tokio_postgres::Config>,
+    /// The session config of the session.
+    config: Arc<SessionConfig>,
     /// Tells the task of the connection that the pool dropped the session.
     dropped: CancellationToken,
 }
@@ -496,7 +493,7 @@ struct Manager {
     events: Emitter<RelayEvent>,
     /// The tasks of the pool. Each session task is one of them.
     tasks: TaskTracker,
-    config: PostgresWatch,
+    config: SessionWatch,
     agent_wait: Duration,
     connect_attempts: usize,
     /// The task of the pool waits on this. Each session that closes wakes it, and each
@@ -510,10 +507,10 @@ impl Manager {
         !session.client.is_closed() && self.config.matches(&session.config)
     }
 
-    /// Opens a session, and returns it with its Postgres config. If no agent is connected,
+    /// Opens a session, and returns it with its session config. If no agent is connected,
     /// waits for an agent for `agent_wait`. If a fault breaks the connect, tries again, up
     /// to `connect_attempts` times.
-    async fn connect(&self) -> Result<(RelaySession, Arc<tokio_postgres::Config>), ConnectError> {
+    async fn connect(&self) -> Result<(RelaySession, Arc<SessionConfig>), ConnectError> {
         let mut wait_left = self.agent_wait;
         let mut failures = 0;
         loop {
@@ -667,7 +664,7 @@ impl managed::Manager for Manager {
 /// `warm` sessions open. It runs until `stop` is cancelled.
 async fn maintain(
     pool: managed::Pool<Manager>,
-    mut config: PostgresWatch,
+    mut config: SessionWatch,
     warm: usize,
     closed: Arc<Notify>,
     stop: CancellationToken,

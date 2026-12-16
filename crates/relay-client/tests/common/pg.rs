@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use ductkit_agent::{Agent, AgentConfig, PostgresConfig, Rules, SslMode};
+use ductkit_relay_pool::SessionConfig;
 use ductkit_relay_proto::{Token, Transport};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -88,6 +89,7 @@ pub fn agent_config(token: &Token, pg: Pg, max_sessions: usize) -> AgentConfig {
         rules: Rules {
             databases: vec!["postgres".to_string()],
             max_sessions,
+            ..Default::default()
         },
     }
 }
@@ -108,14 +110,17 @@ pub fn start_agent<T: Transport>(config: AgentConfig, transport: T) -> RunningAg
     }))
 }
 
-/// The engine-side Postgres config: the database `postgres` and an application name.
-pub fn engine_config(application_name: &str) -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config
-        .user("engine")
-        .dbname("postgres")
-        .application_name(application_name);
-    config
+/// The engine-side session config: the database `postgres` and an application name.
+pub fn engine_config(application_name: &str) -> SessionConfig {
+    engine_config_for("postgres", application_name)
+}
+
+/// The engine-side session config for a database, with an application name.
+pub fn engine_config_for(database: &str, application_name: &str) -> SessionConfig {
+    SessionConfig::new(database)
+        .unwrap()
+        .with_application_name(application_name)
+        .unwrap()
 }
 
 /// Returns the SQLSTATE of a Postgres error, or a description of the error.

@@ -18,7 +18,7 @@ use tokio_postgres::config::{ChannelBinding, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::NoTlsStream;
 
-use crate::{PoolConfig, RelayPool};
+use crate::{PoolConfig, RelayPool, SessionConfig};
 
 /// A Postgres session through the relay.
 pub struct RelaySession {
@@ -60,7 +60,7 @@ pub enum ConnectError {
 #[async_trait]
 pub trait RelayExt: Relay {
     /// Picks an agent, opens a stream, does the secure channel, and logs in to Postgres.
-    async fn connect(&self, config: &tokio_postgres::Config) -> Result<RelaySession, ConnectError>;
+    async fn connect(&self, config: &SessionConfig) -> Result<RelaySession, ConnectError>;
 
     /// Cancels the query that runs on a session.
     async fn cancel(
@@ -71,9 +71,9 @@ pub trait RelayExt: Relay {
 
     /// Makes a pool of Postgres sessions through this relay.
     ///
-    /// `config` holds the Postgres config, the emitter of the events and the settings of the
+    /// `config` holds the session config, the emitter of the events and the settings of the
     /// pool. The pool calls [`RelayExt::connect`] for each new session. It opens a new
-    /// session when an agent or the relay stops, and when the Postgres config changes.
+    /// session when an agent or the relay stops, and when the session config changes.
     ///
     /// The engine makes a new pool at each start of its child `stack`, and closes it with
     /// [`RelayPool::close_and_wait`]. Call this function in a Tokio runtime, because the pool
@@ -102,7 +102,7 @@ impl<R: Relay + ?Sized> Relay for Shared<R> {
 
 #[async_trait]
 impl<R: Relay + ?Sized> RelayExt for R {
-    async fn connect(&self, config: &tokio_postgres::Config) -> Result<RelaySession, ConnectError> {
+    async fn connect(&self, config: &SessionConfig) -> Result<RelaySession, ConnectError> {
         let key = self.channel_key();
         let mut agents = self.agents().await.borrow().clone();
         if agents.is_empty() {
@@ -238,7 +238,8 @@ const AGENT_START_INTERVAL: Duration = Duration::from_millis(500);
 /// The time limit for one agent: to open the stream, do the handshake and log in.
 pub(crate) const AGENT_TIME_LIMIT: Duration = Duration::from_secs(10);
 
-/// The user name that the engine sends when the config has none. The agent ignores it.
+/// The user name that the engine sends, because `tokio-postgres` needs one. The agent
+/// ignores it and logs in with its own user.
 const DEFAULT_USER: &str = "ductkit";
 
 /// Why one agent did not give a session.
@@ -331,19 +332,25 @@ fn another_agent_can_help(error: &tokio_postgres::Error) -> bool {
         || std::error::Error::source(error).is_some_and(|source| source.is::<std::io::Error>())
 }
 
-/// Returns the config for the login through the secure channel.
+/// Returns the `tokio-postgres` config for the login through the secure channel.
 ///
-/// The stream is already encrypted, so the copy does not ask for TLS. If the config has no
-/// user, the copy has a fixed user, because `tokio-postgres` needs one.
-fn login_config(config: &tokio_postgres::Config) -> tokio_postgres::Config {
-    let mut config = config.clone();
-    config.ssl_mode(SslMode::Disable);
-    // Channel binding needs TLS. The agent does the login, so the engine turns it off.
-    config.channel_binding(ChannelBinding::Disable);
-    if config.get_user().is_none() {
-        config.user(DEFAULT_USER);
+/// The agent does the real login, with its own user and password, so the config has a
+/// fixed user, because `tokio-postgres` needs one. The stream is already encrypted, so the
+/// config does not ask for TLS.
+fn login_config(config: &SessionConfig) -> tokio_postgres::Config {
+    let mut login = tokio_postgres::Config::new();
+    login.dbname(config.database());
+    if let Some(name) = config.application_name() {
+        login.application_name(name);
     }
-    config
+    if let Some(options) = config.options() {
+        login.options(&options);
+    }
+    login.user(DEFAULT_USER);
+    login.ssl_mode(SslMode::Disable);
+    // Channel binding needs TLS. The agent does the login, so the engine turns it off.
+    login.channel_binding(ChannelBinding::Disable);
+    login
 }
 
 fn timed_out() -> RelayError {
@@ -351,4 +358,21 @@ fn timed_out() -> RelayError {
         std::io::ErrorKind::TimedOut,
         "the agent did not answer in 10 seconds",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The secure channel replaces TLS, and the agent does the real login. So the login asks
+    /// for no TLS and no channel binding, and has the fixed user.
+    #[test]
+    fn the_login_config_asks_for_no_tls_and_has_the_fixed_user() {
+        let config = SessionConfig::new("app").unwrap();
+        let login = login_config(&config);
+        assert_eq!(login.get_ssl_mode(), SslMode::Disable);
+        assert_eq!(login.get_channel_binding(), ChannelBinding::Disable);
+        assert_eq!(login.get_user(), Some(DEFAULT_USER));
+        assert_eq!(login.get_dbname(), Some("app"));
+    }
 }

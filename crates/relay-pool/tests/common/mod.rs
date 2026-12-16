@@ -19,7 +19,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use ductkit_observer::{Emitter, Observer};
-use ductkit_relay_pool::{PoolConfig, Relay, RelayError, RelayEvent, RelayExt, RelayPool};
+use ductkit_relay_pool::{
+    PoolConfig, Relay, RelayError, RelayEvent, RelayExt, RelayPool, SessionConfig,
+};
 use ductkit_relay_proto::{AgentId, ChannelKey, Duplex, SecureStream, SessionStats};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -569,11 +571,9 @@ impl Observer<RelayEvent> for Gate {
     }
 }
 
-/// Returns a Postgres config for `database`.
-pub fn pg_config(database: &str) -> tokio_postgres::Config {
-    let mut config = tokio_postgres::Config::new();
-    config.dbname(database);
-    config
+/// Returns a session config for `database`.
+pub fn pg_config(database: &str) -> SessionConfig {
+    SessionConfig::new(database).unwrap()
 }
 
 /// Returns a behaviour that logs in and answers `SELECT 1`, with key data made from
@@ -593,12 +593,12 @@ pub async fn within<F: Future>(future: F) -> F::Output {
 }
 
 /// Makes a pool on `relay` that sends its events to `events`, with `warm` warm sessions.
-/// Returns the pool and the sender of its Postgres config.
+/// Returns the pool and the sender of its session config.
 pub fn make_pool(
     relay: &Arc<FakeRelay>,
     events: Emitter<RelayEvent>,
     warm: usize,
-) -> (RelayPool, watch::Sender<tokio_postgres::Config>) {
+) -> (RelayPool, watch::Sender<SessionConfig>) {
     let config = watch::Sender::new(pg_config("app"));
     let mut pool_config = PoolConfig::new(config.subscribe(), events);
     pool_config.warm = warm;

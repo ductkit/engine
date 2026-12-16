@@ -1,3 +1,4 @@
+use ductkit_relay_pool::SessionConfig;
 use ductkit_stripe_client::ClientConfig;
 use tokio::sync::watch;
 
@@ -12,14 +13,16 @@ use tokio::sync::watch;
 pub struct Config {
     /// The configuration of the Stripe client.
     pub stripe: ClientConfig,
-    /// The Postgres config of the sessions through the relay. The relay or its agent adds
-    /// the credentials.
-    pub postgres: tokio_postgres::Config,
+    /// The Postgres settings of the sessions through the relay: the database, the
+    /// application name and the run-time parameters. The agent adds the host, the port, the
+    /// user, the password and the TLS settings, and its rules decide which run-time
+    /// parameters the engine can set.
+    pub postgres: SessionConfig,
 }
 
 impl Config {
     /// Makes a configuration.
-    pub fn new(stripe: ClientConfig, postgres: tokio_postgres::Config) -> Self {
+    pub fn new(stripe: ClientConfig, postgres: SessionConfig) -> Self {
         Config { stripe, postgres }
     }
 }

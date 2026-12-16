@@ -601,3 +601,346 @@ async fn bytes_that_the_engine_sends_during_the_login_reach_the_server() {
         .expect("the engine gets the answer of the login");
     assert_eq!(kind, b'R');
 }
+
+// The run-time parameters of the engine and the rules of the agent (section 8.3).
+
+/// Starts an agent on a fake login server with `rules`, and returns the relay and the
+/// receiver of the startup messages that reach the server.
+async fn agent_with_rules(
+    set: &[(&str, &str)],
+    allowed: &[&str],
+) -> (
+    RunningAgent,
+    TestRelay,
+    tokio::sync::mpsc::UnboundedReceiver<Startup>,
+) {
+    let token = Token::generate();
+    let (port, _cancels, startups) = recording_login_server().await;
+    let (transport, mut listener) = memory::pair();
+    let mut config = config(&token, "127.0.0.1", port);
+    config.rules.parameters = set
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    config.rules.allowed_parameters = allowed.iter().map(|name| name.to_string()).collect();
+    let agent = start_agent(config, transport);
+    let relay = accept_agent(&mut listener, &token).await;
+    (agent, relay, startups)
+}
+
+/// Returns the parameters of a startup message as a sorted list, for a comparison.
+fn sorted(startup: Startup) -> Vec<(String, String)> {
+    let mut startup = startup;
+    startup.sort();
+    startup
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut list: Vec<_> = list
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    list.sort();
+    list
+}
+
+#[tokio::test]
+async fn a_parameter_that_the_rules_do_not_allow_gets_42501() {
+    let (_agent, relay, mut startups) = agent_with_rules(&[], &["search_path"]).await;
+    for params in [
+        vec![
+            ("user", "u"),
+            ("database", "app"),
+            ("options", "-c statement_timeout=0"),
+        ],
+        vec![
+            ("user", "u"),
+            ("database", "app"),
+            ("options", "--statement_timeout=0"),
+        ],
+        vec![
+            ("user", "u"),
+            ("database", "app"),
+            ("statement_timeout", "0"),
+        ],
+        // Postgres reads `-` in a name as `_`, and the names are not case sensitive.
+        vec![
+            ("user", "u"),
+            ("database", "app"),
+            ("options", "-c Statement-Timeout=0"),
+        ],
+        vec![
+            ("user", "u"),
+            ("database", "app"),
+            (
+                "options",
+                "-c search_path=x -c default_transaction_read_only=off",
+            ),
+        ],
+        vec![("user", "u"), ("database", "app"), ("_pq_.anything", "1")],
+    ] {
+        assert_eq!(login_result(&relay, &params).await, "42501", "{params:?}");
+    }
+    // The agent refuses before it connects to Postgres.
+    assert!(startups.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn options_with_another_switch_get_42501_and_bad_options_get_22023() {
+    let (_agent, relay, mut startups) = agent_with_rules(&[], &["search_path"]).await;
+    for (options, code) in [
+        ("-e", "42501"),
+        ("-B 100", "42501"),
+        ("search_path=x", "42501"),
+        ("-c", "22023"),
+        ("-c search_path", "22023"),
+        ("--search_path", "22023"),
+        ("-c =x", "22023"),
+    ] {
+        let params = [("user", "u"), ("database", "app"), ("options", options)];
+        assert_eq!(login_result(&relay, &params).await, code, "{options:?}");
+    }
+    assert!(startups.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn allowed_parameters_reach_postgres_as_separate_parameters() {
+    let (_agent, relay, mut startups) =
+        agent_with_rules(&[], &["search_path", "statement_timeout"]).await;
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("client_encoding", "UTF8"),
+        ("application_name", "ductkit sync"),
+        (
+            "options",
+            "  -c statement_timeout=5s   -csearch_path=\"a\\ b\",\\\\c,\\\te ",
+        ),
+    ];
+    assert_eq!(login_result(&relay, &params).await, "ok");
+    let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+    // The configured user comes first, then the database.
+    assert_eq!(startup[0], ("user".to_string(), "scram_user".to_string()));
+    assert_eq!(startup[1], ("database".to_string(), "app".to_string()));
+    assert_eq!(
+        sorted(startup),
+        pairs(&[
+            ("user", "scram_user"),
+            ("database", "app"),
+            ("client_encoding", "UTF8"),
+            ("application_name", "ductkit sync"),
+            ("statement_timeout", "5s"),
+            ("search_path", "\"a b\",\\c,\te"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_rules_override_each_value_of_the_engine() {
+    let (_agent, relay, mut startups) = agent_with_rules(
+        &[
+            ("statement_timeout", "30s"),
+            ("default_transaction_read_only", "on"),
+            ("application_name", "set by the agent"),
+        ],
+        &["search_path"],
+    )
+    .await;
+    // The engine sets each parameter of the rules, in each form. A backslash at the end of
+    // `options` does not hide a value of the agent.
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("application_name", "ductkit"),
+        ("statement_timeout", "0"),
+        (
+            "options",
+            "-c STATEMENT-timeout=0 --default_transaction_read_only=off -c search_path=x\\",
+        ),
+        ("Default_Transaction_Read_Only", "off"),
+    ];
+    assert_eq!(login_result(&relay, &params).await, "ok");
+    let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        sorted(startup),
+        pairs(&[
+            ("user", "scram_user"),
+            ("database", "app"),
+            ("application_name", "set by the agent"),
+            ("statement_timeout", "30s"),
+            ("default_transaction_read_only", "on"),
+            ("search_path", "x"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_rules_set_their_parameters_when_the_engine_sends_none() {
+    let (_agent, relay, mut startups) =
+        agent_with_rules(&[("lock_timeout", "5s"), ("ductkit.mode", "a b")], &[]).await;
+    assert_eq!(
+        login_result(&relay, &[("user", "u"), ("database", "app")]).await,
+        "ok"
+    );
+    let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        sorted(startup),
+        pairs(&[
+            ("user", "scram_user"),
+            ("database", "app"),
+            ("lock_timeout", "5s"),
+            ("ductkit.mode", "a b"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_names_of_the_login_in_another_case_are_parameters_that_need_permission() {
+    let (_agent, relay, mut startups) = agent_with_rules(&[], &["search_path"]).await;
+    for (name, value) in [
+        ("Options", "-c search_path=x"),
+        ("USER", "x"),
+        ("Database", "app"),
+        ("Replication", "true"),
+    ] {
+        let params = [("user", "u"), ("database", "app"), (name, value)];
+        assert_eq!(login_result(&relay, &params).await, "42501", "{name}");
+    }
+    assert!(startups.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn two_options_parameters_get_22023() {
+    let (_agent, relay, mut startups) = agent_with_rules(&[], &["search_path"]).await;
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("options", "-c search_path=x"),
+        ("options", "-c search_path=y"),
+    ];
+    assert_eq!(login_result(&relay, &params).await, "22023");
+    assert!(startups.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_show_a_value_or_a_name_that_is_not_valid() {
+    let (_agent, relay, _startups) = agent_with_rules(&[], &[]).await;
+    let long = format!("{}=1", "a".repeat(65));
+    for options in [
+        "-c search_path secret",
+        "-c bad\\\nname=secret",
+        "-c search_path=secret",
+        long.as_str(),
+    ] {
+        let params = [("user", "u"), ("database", "app"), ("options", options)];
+        let (code, text) = login_answer(&relay, &params).await;
+        assert_ne!(code, "ok", "{options:?}");
+        assert!(!text.contains("secret"), "{options:?}: {text}");
+        assert!(!text.contains('\n'), "{options:?}: {text}");
+        assert!(!text.contains(&"a".repeat(65)), "{options:?}: {text}");
+    }
+    // A valid name is shown, so the operator knows which parameter to permit.
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("options", "-c search_path=x"),
+    ];
+    let (code, text) = login_answer(&relay, &params).await;
+    assert_eq!(code, "42501");
+    assert!(
+        text.contains("the agent does not permit the parameter \"search_path\""),
+        "{text}"
+    );
+}
+
+/// The engine can use another name for the same parameter, for example `vacuum_mem` for
+/// `maintenance_work_mem`. Postgres applies the parameters in their order, so the values
+/// of the rules come last.
+#[tokio::test]
+async fn the_values_of_the_rules_come_last() {
+    let (_agent, relay, mut startups) = agent_with_rules(
+        &[("maintenance_work_mem", "64MB")],
+        &["vacuum_mem", "a_first"],
+    )
+    .await;
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("vacuum_mem", "1GB"),
+        ("a_first", "1"),
+    ];
+    assert_eq!(login_result(&relay, &params).await, "ok");
+    let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        startup.last().unwrap(),
+        &("maintenance_work_mem".to_string(), "64MB".to_string())
+    );
+    assert_eq!(startup.len(), 5);
+}
+
+/// A host can give the rules in code, with no check of `from_toml`. The agent reads their
+/// names with no case.
+#[tokio::test]
+async fn the_rules_of_a_host_are_not_case_sensitive() {
+    let (_agent, relay, mut startups) =
+        agent_with_rules(&[("Statement_Timeout", "30s")], &["Search_Path"]).await;
+    let params = [
+        ("user", "u"),
+        ("database", "app"),
+        ("options", "-c statement_timeout=0 -c search_path=x"),
+    ];
+    assert_eq!(login_result(&relay, &params).await, "ok");
+    let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        sorted(startup),
+        pairs(&[
+            ("user", "scram_user"),
+            ("database", "app"),
+            ("search_path", "x"),
+            ("statement_timeout", "30s"),
+        ])
+    );
+}
+
+/// The agent refuses each login if the rules of a host are not valid.
+#[tokio::test]
+async fn rules_of_a_host_that_are_not_valid_refuse_each_login_with_f0000() {
+    for (set, allowed) in [
+        (vec![("options", "-e")], vec![]),
+        (vec![("a", "1"), ("A", "2")], vec![]),
+        (vec![], vec!["_pq_.x"]),
+    ] {
+        let (_agent, relay, mut startups) = agent_with_rules(&set, &allowed).await;
+        let params = [("user", "u"), ("database", "app")];
+        let (code, text) = login_answer(&relay, &params).await;
+        assert_eq!(code, "F0000", "{set:?} {allowed:?}");
+        assert!(
+            text.contains("the rules of the agent are not valid"),
+            "{text}"
+        );
+        assert!(startups.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn options_are_split_as_postgres_splits_them() {
+    let (_agent, relay, mut startups) = agent_with_rules(&[], &["search_path"]).await;
+    for (options, value) in [
+        ("\x0B-c\x0Csearch_path=a\\\x0Bb\r", "a\x0Bb"),
+        ("-c search_path=a\\ ", "a "),
+        ("-c search_path=a\\", "a"),
+        ("-c search_path=", ""),
+        ("-csearch_path=a=b", "a=b"),
+    ] {
+        let params = [("user", "u"), ("database", "app"), ("options", options)];
+        assert_eq!(login_result(&relay, &params).await, "ok", "{options:?}");
+        let startup = timeout(STEP, startups.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            startup.last().unwrap(),
+            &("search_path".to_string(), value.to_string()),
+            "{options:?}"
+        );
+    }
+    let params = [("user", "u"), ("database", "app"), ("options", "--")];
+    assert_eq!(login_result(&relay, &params).await, "22023");
+}

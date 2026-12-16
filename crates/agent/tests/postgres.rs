@@ -199,6 +199,42 @@ async fn a_session_copies_the_traffic_and_passes_the_engine_parameters(pg: Pg) {
     assert_eq!(row.get::<_, i32>(0), 2_000_000);
 }
 
+/// The parameters of the rules win over the parameters of the engine, also after `RESET ALL`.
+/// The agent refuses a parameter that the rules do not permit.
+async fn the_rules_override_the_parameters_of_the_engine(pg: Pg) {
+    let token = Token::generate();
+    let mut config = agent_config(&token, pg, "scram_user", "scram_pw");
+    config.rules.parameters = [
+        ("statement_timeout".to_string(), "1234ms".to_string()),
+        ("maintenance_work_mem".to_string(), "65MB".to_string()),
+    ]
+    .into();
+    config.rules.allowed_parameters = ["search_path".to_string(), "vacuum_mem".to_string()].into();
+    let (_agent, relay, _listener) = start(config).await;
+
+    let mut engine = engine_config("app");
+    engine.options(
+        "-c statement_timeout=0 -c vacuum_mem=1GB -c search_path=\"\u{e9}\\ b\",\\ public",
+    );
+    let client = relay.connect_pg(&engine).await.expect("the login succeeds");
+    let settings = "SELECT current_setting('statement_timeout'), current_setting('search_path'), \
+                    current_setting('maintenance_work_mem')";
+    for _ in 0..2 {
+        let row = client.query_one(settings, &[]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), "1234ms");
+        assert_eq!(row.get::<_, String>(1), "\"\u{e9} b\", public");
+        // `vacuum_mem` is an old name of `maintenance_work_mem`. The value of the rules
+        // comes last, so it wins.
+        assert_eq!(row.get::<_, String>(2), "65MB");
+        client.batch_execute("RESET ALL").await.unwrap();
+    }
+
+    let mut engine = engine_config("app");
+    engine.options("-c lock_timeout=0");
+    let error = relay.connect_pg(&engine).await.unwrap_err();
+    assert_eq!(sqlstate(&error), "42501");
+}
+
 async fn an_ssl_request_first_gets_n_and_the_login_continues(pg: Pg) {
     let token = Token::generate();
     let (_agent, relay, _listener) =
@@ -451,6 +487,9 @@ async fn run_all(version: &str) {
             "a_session_copies_the_traffic_and_passes_the_engine_parameters",
             |pg| Box::pin(a_session_copies_the_traffic_and_passes_the_engine_parameters(pg)),
         ),
+        ("the_rules_override_the_parameters_of_the_engine", |pg| {
+            Box::pin(the_rules_override_the_parameters_of_the_engine(pg))
+        }),
         (
             "an_ssl_request_first_gets_n_and_the_login_continues",
             |pg| Box::pin(an_ssl_request_first_gets_n_and_the_login_continues(pg)),
