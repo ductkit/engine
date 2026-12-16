@@ -8,7 +8,7 @@ use rand::rngs::StdRng;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::config::{LimitConfig, LimiterConfig, NodeConfig, Policy};
+use crate::config::{ConfigError, LimitConfig, LimiterConfig, NodeConfig, Policy};
 use crate::event::{BackoffIgnoredReason, LimiterEvent};
 use crate::limit::{Limit, LimitKey};
 use crate::limiter::{
@@ -69,6 +69,9 @@ pub(crate) struct State {
     pub rng: StdRng,
     /// `Limiter::close_and_wait` closed the limiter. No request can wait after this.
     closed: bool,
+    /// `Limiter::follow` got a configuration that is not valid. No request can wait after
+    /// this.
+    pub failed: Option<ConfigError>,
 }
 
 fn push_unique(keys: &mut Vec<String>, key: &str) {
@@ -100,6 +103,7 @@ impl State {
             rng: StdRng::seed_from_u64(seed),
             config,
             closed: false,
+            failed: None,
         }
     }
 
@@ -161,6 +165,9 @@ impl State {
     ) -> Result<(WaiterId, oneshot::Receiver<Reply>), AcquireError> {
         if self.closed {
             return Err(AcquireError::Closed);
+        }
+        if let Some(error) = &self.failed {
+            return Err(AcquireError::ConfigInvalid(error.clone()));
         }
         let cfgs = self
             .tree
@@ -832,6 +839,19 @@ impl State {
         for id in ids {
             self.fail(id, AcquireError::Closed, now);
         }
+    }
+
+    /// Fails the limiter, because `Limiter::follow` got a configuration that is not valid.
+    /// Each waiting request gets `AcquireError::ConfigInvalid`, and each later request too.
+    pub fn fail_config(&mut self, error: ConfigError, now: Instant) {
+        let ids: Vec<WaiterId> = self.waiters.keys().copied().collect();
+        for id in ids {
+            self.fail(id, AcquireError::ConfigInvalid(error.clone()), now);
+        }
+        self.events.push(LimiterEvent::ConfigInvalid {
+            error: error.clone(),
+        });
+        self.failed = Some(error);
     }
 
     /// Fails a waiting request with an error.

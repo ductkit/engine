@@ -426,10 +426,10 @@ async fn a_fatal_error_stops_the_engine_after_the_close_of_the_resources() {
     );
 }
 
-/// Design section 8.4: a Stripe configuration that is not valid stops the engine, with no
-/// restart.
-#[tokio::test]
-async fn a_stripe_config_that_is_not_valid_stops_the_engine() {
+/// Design section 8.4: a Stripe configuration that is not valid at the start of `stack` is
+/// an error that the root restarts. If it stays, the limit of the root stops the engine.
+#[tokio::test(start_paused = true)]
+async fn a_stripe_config_that_stays_not_valid_stops_the_engine_after_the_restarts() {
     let mut bad = config();
     bad.stripe.retry.backfill.max_attempts = 0;
     let seen = Seen::default();
@@ -438,6 +438,10 @@ async fn a_stripe_config_that_is_not_valid_stops_the_engine() {
     let escalation = finish(task).await.expect_err("start returned Ok");
     assert_eq!(escalation.path.to_string(), "engine/stack");
     assert!(
+        matches!(escalation.failure, ChildFailure::TooManyRestarts { .. }),
+        "{escalation:?}"
+    );
+    assert!(
         escalation
             .to_string()
             .contains("the Stripe configuration is not valid"),
@@ -445,10 +449,7 @@ async fn a_stripe_config_that_is_not_valid_stops_the_engine() {
     );
     assert!(seen.lock().unwrap().is_empty(), "the work started");
     let events = recorder.events();
-    assert!(
-        !events.iter().any(started("engine/stack", 1)),
-        "{events:#?}"
-    );
+    assert!(events.iter().any(started("engine/stack", 5)), "{events:#?}");
     assert!(matches!(
         events.last(),
         Some(Event::Stopped {
@@ -519,54 +520,148 @@ async fn stack_that_fails_too_often_stops_the_engine() {
     assert!(is_stopped(events.last().unwrap()));
 }
 
-/// A work child that gets a session, records the resources, then waits. It fails with an
-/// error of a resource when `fail` is notified.
-fn worker_that_fails_on(fail: Arc<tokio::sync::Notify>, seen: Seen) -> WorkFn {
-    Arc::new(move |resources: &Resources| {
-        let (resources, seen, fail) = (resources.clone(), seen.clone(), fail.clone());
-        vec![
-            ChildSpec::new("worker", Lifetime::UntilCancelled, move |ctx| {
-                let (resources, seen, fail) = (resources.clone(), seen.clone(), fail.clone());
-                async move {
-                    let _session = resources.pool.get().await?;
-                    seen.lock().unwrap().push(resources);
-                    tokio::select! {
-                        _ = ctx.cancelled() => Ok(()),
-                        _ = fail.notified() => Err(TestError::Resource),
-                    }
-                }
-            })
-            .on_failure(escalate_resource_errors),
-        ]
-    })
-}
-
-/// A Stripe config that is not valid, sent while the engine runs: the client keeps the old
-/// one, but the next start of `stack` fails, and the engine stops.
+/// A Stripe config change that is not valid, while the engine runs: the client fails, so
+/// `stack` stops the work, closes the pool and the client, and fails. The root restarts it
+/// with the current config. Here the host corrected the config, so the new start works.
 #[tokio::test]
-async fn a_stripe_config_that_is_not_valid_stops_the_engine_at_the_next_restart() {
+async fn a_stripe_config_change_that_is_not_valid_restarts_stack() {
     let seen = Seen::default();
-    let fail = Arc::new(tokio::sync::Notify::new());
-    let (recorder, config_sender, _cancel, task) = start(
-        relay(),
-        config(),
-        worker_that_fails_on(fail.clone(), seen.clone()),
-    );
+    let (recorder, config_sender, cancel, task) =
+        start(relay(), config(), worker(Then::Hold, seen.clone()));
     wait_seen(&seen, 1).await;
 
     config_sender.send_modify(|config| config.stripe.retry.backfill.max_attempts = 0);
     wait_event(&recorder, |event| {
         matches!(
             event,
-            Event::StripeClient(ClientEvent::ConfigRejected { .. })
+            Event::StripeClient(ClientEvent::ConfigInvalid { .. })
         )
     })
     .await;
-    drop(take(&seen));
-    fail.notify_one();
+    // The host corrects the config. If a restart of `stack` comes before this change, that
+    // restart fails too, and a later one works. The checks below hold in both cases.
+    config_sender.send_modify(|config| config.stripe = stripe_config());
+    wait_seen(&seen, 2).await;
 
+    let resources = take(&seen);
+    assert_closed(&resources[0]).await;
+    drop(resources);
+    cancel.cancel();
+    finish(task).await.expect("start failed");
+
+    let events = recorder.events();
+    let invalid = index(&events, "ConfigInvalid", |event| {
+        matches!(
+            event,
+            Event::StripeClient(ClientEvent::ConfigInvalid { .. })
+        )
+    });
+    let worker = index(
+        &events,
+        "the stop of the worker",
+        stopped("engine/stack/worker"),
+    );
+    let failed = index(&events, "the failure of stack", |event| {
+        matches!(event, Event::Supervisor(SupervisorEvent::ChildFailed { path, failure, .. })
+            if path.to_string() == "engine/stack"
+                && failure.message.contains("the Stripe configuration is not valid"))
+    });
+    let restart = index(&events, "the restart of stack", started("engine/stack", 1));
+    let closed = index(&events, "SessionClosed", session_closed);
+    assert!(invalid < worker, "{events:#?}");
+    assert!(worker < closed && closed < failed, "{events:#?}");
+    assert!(failed < restart, "{events:#?}");
+}
+
+/// A worker with requests in progress gets `ClientError::ConfigInvalid` and escalates it.
+/// The failure of `stack` is the error of the configuration, not the escalation of the work.
+/// (This runtime has one thread, so the test does not cause the race that the second check
+/// of `stack` handles on a multi-thread runtime. It checks the error that `stack` reports.)
+#[tokio::test]
+async fn a_worker_that_escalates_the_failure_does_not_hide_the_config_error() {
+    let seen = Seen::default();
+    let busy: WorkFn = Arc::new({
+        let seen = seen.clone();
+        move |resources: &Resources| {
+            let (resources, seen) = (resources.clone(), seen.clone());
+            vec![
+                ChildSpec::new("worker", Lifetime::UntilCancelled, move |ctx| {
+                    let (resources, seen) = (resources.clone(), seen.clone());
+                    async move {
+                        seen.lock().unwrap().push(resources.clone());
+                        let scoped = resources.client.scope(Scope::new(Work::EntityFetch));
+                        loop {
+                            tokio::select! {
+                                _ = ctx.cancelled() => return Ok::<(), TestError>(()),
+                                r = scoped.retrieve(Resource::Customer, "cus_1") => {
+                                    r?;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                })
+                .on_failure(escalate_resource_errors),
+            ]
+        }
+    });
+    let (recorder, config_sender, cancel, task) = start(relay(), config(), busy);
+    wait_seen(&seen, 1).await;
+
+    config_sender.send_modify(|config| config.stripe.retry.backfill.max_attempts = 0);
+    wait_event(&recorder, |event| {
+        matches!(event, Event::Supervisor(SupervisorEvent::ChildFailed { path, .. })
+            if path.to_string() == "engine/stack")
+    })
+    .await;
+    config_sender.send_modify(|config| config.stripe = stripe_config());
+    drop(take(&seen));
+    cancel.cancel();
+    finish(task).await.expect("start failed");
+
+    let events = recorder.events();
+    let failure = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Supervisor(SupervisorEvent::ChildFailed { path, failure, .. })
+                if path.to_string() == "engine/stack" =>
+            {
+                Some(failure.message.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        failure.contains("the Stripe configuration is not valid"),
+        "{failure}"
+    );
+}
+
+/// A Stripe config change that is not valid and stays: each restart of `stack` fails, and
+/// the limit of the root stops the engine.
+#[tokio::test(start_paused = true)]
+async fn a_stripe_config_change_that_stays_not_valid_stops_the_engine() {
+    let seen = Seen::default();
+    let (recorder, config_sender, _cancel, task) =
+        start(relay(), config(), worker(Then::Hold, seen.clone()));
+    wait_seen(&seen, 1).await;
+
+    config_sender.send_modify(|config| config.stripe.retry.backfill.max_attempts = 0);
+    wait_event(&recorder, |event| {
+        matches!(
+            event,
+            Event::StripeClient(ClientEvent::ConfigInvalid { .. })
+        )
+    })
+    .await;
+    // The drain of `start` waits for the handles of the old resources.
+    drop(take(&seen));
     let escalation = finish(task).await.expect_err("start returned Ok");
     assert_eq!(escalation.path.to_string(), "engine/stack");
+    assert!(
+        matches!(escalation.failure, ChildFailure::TooManyRestarts { .. }),
+        "{escalation:?}"
+    );
     assert!(
         escalation
             .to_string()
@@ -574,7 +669,6 @@ async fn a_stripe_config_that_is_not_valid_stops_the_engine_at_the_next_restart(
         "{escalation}"
     );
     let events = recorder.events();
-    assert!(events.iter().any(started("engine/stack", 1)), "{events:#?}");
     assert!(matches!(
         events.last(),
         Some(Event::Stopped {

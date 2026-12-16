@@ -163,7 +163,7 @@ struct Outer {
 }
 
 #[tokio::test(start_paused = true)]
-async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_not_valid() {
+async fn follow_applies_a_valid_change() {
     let api = echo();
     let events = Events::default();
     let (tx, rx) = watch::channel(Outer {
@@ -176,29 +176,6 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
     s.retrieve(Resource::Customer, "cus_1").await.unwrap();
     assert_eq!(api.sent()[0].request.version, ApiVersion::Endive);
 
-    // A change that is not valid: the old configuration stays.
-    let mut bad = config();
-    bad.api_version = ApiVersion::Acacia;
-    bad.limiter.limit_templates.remove("account:");
-    tx.send_modify(|o| o.client = bad);
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let rejected: Vec<_> = events
-        .own()
-        .await
-        .into_iter()
-        .filter_map(|e| match e {
-            ClientEvent::ConfigRejected { error } => Some(error),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(
-        rejected[0].problems[0].path,
-        "limiter.limit_templates.account:"
-    );
-    s.retrieve(Resource::Customer, "cus_1").await.unwrap();
-    assert_eq!(api.sent()[1].request.version, ApiVersion::Endive);
-
     // A valid change applies to the next request.
     let mut good = config();
     good.api_version = ApiVersion::Dahlia;
@@ -206,7 +183,7 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(events.own().await.last(), Some(&ClientEvent::ConfigApplied));
     s.retrieve(Resource::Customer, "cus_1").await.unwrap();
-    assert_eq!(api.sent()[2].request.version, ApiVersion::Dahlia);
+    assert_eq!(api.sent()[1].request.version, ApiVersion::Dahlia);
 
     // A change to another part of the value applies nothing.
     let applied = |own: Vec<ClientEvent>| {
@@ -218,6 +195,193 @@ async fn follow_applies_a_valid_change_and_keeps_the_config_after_one_that_is_no
     tx.send_modify(|o| o.other += 1);
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(applied(events.own().await), before);
+}
+
+/// A change that is not valid fails the client: it does not keep the old configuration.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_is_not_valid_fails_the_client() {
+    // An account that is not valid gets a backoff of 60 s, so the next request waits.
+    let api = Scripted::new(|r| {
+        if r.path.starts_with("/v1/customers/cus_bad") {
+            error(403, Some("account_invalid"), None)
+        } else {
+            ok(obj("customer", "cus_1"))
+        }
+    });
+    let events = Events::default();
+    let (tx, rx) = watch::channel(Outer {
+        client: config(),
+        other: 0,
+    });
+    let client =
+        StripeClient::follow(api.clone(), rx, |o| o.client.clone(), events.emitter()).unwrap();
+    let s = client.scope(fetch().on(connected("acct_1")));
+    let r = s.retrieve(Resource::Customer, "cus_bad").await;
+    assert!(matches!(r, Err(ClientError::AccountInvalid { .. })));
+    let waiting = {
+        let s = s.clone();
+        tokio::spawn(async move { s.retrieve(Resource::Customer, "cus_1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(client.snapshot().node("connect/acct_1").unwrap().waiting, 1);
+
+    let mut bad = config();
+    bad.api_version = ApiVersion::Acacia;
+    bad.limiter.limit_templates.remove("account:");
+    tx.send_modify(|o| o.client = bad);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let invalid: Vec<_> = events
+        .own()
+        .await
+        .into_iter()
+        .filter_map(|e| match e {
+            ClientEvent::ConfigInvalid { error } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(invalid.len(), 1);
+    let expected = invalid[0].clone();
+    assert_eq!(
+        expected.problems[0].path,
+        "limiter.limit_templates.account:"
+    );
+    let is_failure = |r: &Result<Fetched, ClientError>| matches!(r, Err(ClientError::ConfigInvalid(e)) if *e == expected);
+    let r = waiting.await.unwrap();
+    assert!(is_failure(&r), "{r:?}");
+    let r = client
+        .scope(fetch())
+        .retrieve(Resource::Customer, "cus_1")
+        .await;
+    assert!(is_failure(&r), "{r:?}");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), client.failed())
+            .await
+            .unwrap(),
+        expected
+    );
+    // The failed client sent no request after the failure.
+    assert_eq!(api.sent().len(), 1);
+
+    // The failure stays: a valid change does not bring the client back. The task of
+    // `follow` stopped, so the channel has no receiver.
+    assert!(tx.is_closed());
+    tx.send_replace(Outer {
+        client: config(),
+        other: 1,
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!events.own().await.contains(&ClientEvent::ConfigApplied));
+    let r = client
+        .scope(fetch())
+        .retrieve(Resource::Customer, "cus_1")
+        .await;
+    assert!(is_failure(&r), "{r:?}");
+    // The other calls that use the limiter fail too.
+    let r = client.set_sweep_deadline(&Account::Platform, Resource::Customer, None);
+    assert!(
+        matches!(&r, Err(ClientError::ConfigInvalid(e)) if *e == expected),
+        "{r:?}"
+    );
+    let r = client.forget_account(&AccountId::new("acct_1").unwrap());
+    assert!(
+        matches!(&r, Err(ClientError::ConfigInvalid(e)) if *e == expected),
+        "{r:?}"
+    );
+
+    // The owner closes the failed client. After the close, a request gets `Closed`.
+    client.close_and_wait().await;
+    let r = client
+        .scope(fetch())
+        .retrieve(Resource::Customer, "cus_1")
+        .await;
+    assert!(
+        matches!(r, Err(ClientError::Limiter(AcquireError::Closed))),
+        "{r:?}"
+    );
+}
+
+/// A request that waits for its retry when the client fails gives up with the failure.
+#[tokio::test(start_paused = true)]
+async fn a_request_with_a_retry_in_progress_gives_up_when_the_client_fails() {
+    let (tx, rx) = watch::channel(config());
+    // The first answer is a 500, and Stripe gets the change that is not valid at the same
+    // time. So the client fails while the request waits for its retry.
+    let api = Scripted::new(move |_| {
+        tx.send_modify(|c| c.retry.entity_fetch.max_attempts = 0);
+        error(500, None, None)
+    });
+    let events = Events::default();
+    let client = StripeClient::follow(api.clone(), rx, |c| c.clone(), events.emitter()).unwrap();
+    let r = client
+        .scope(fetch())
+        .retrieve(Resource::Customer, "cus_1")
+        .await;
+    assert!(
+        matches!(&r, Err(ClientError::ConfigInvalid(e)) if e.problems[0].path == "retry.entity_fetch.max_attempts"),
+        "{r:?}"
+    );
+    assert_eq!(api.sent().len(), 1);
+    // The task of `follow` and the request run at the same time, so `ConfigInvalid` and
+    // `Retry` can come in either order. `GaveUp` comes last.
+    let own = events.own().await;
+    assert!(
+        matches!(
+            own.as_slice(),
+            [
+                ClientEvent::ConfigInvalid { .. },
+                ClientEvent::Retry { .. },
+                ClientEvent::GaveUp { .. }
+            ] | [
+                ClientEvent::Retry { .. },
+                ClientEvent::ConfigInvalid { .. },
+                ClientEvent::GaveUp { .. }
+            ]
+        ),
+        "{own:?}"
+    );
+}
+
+/// A change that only the limiter's own checks refuse fails the client too, with the path in
+/// the client's configuration.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_the_limiter_refuses_fails_the_client() {
+    let (tx, rx) = watch::channel(config());
+    let client =
+        StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().emitter()).unwrap();
+    let mut bad = config();
+    bad.limiter
+        .limit_templates
+        .get_mut("account:")
+        .unwrap()
+        .rate
+        .as_mut()
+        .unwrap()
+        .rate = 0.0;
+    tx.send(bad).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), client.failed())
+        .await
+        .unwrap();
+    assert!(
+        error.problems[0]
+            .path
+            .starts_with("limiter.limit_templates.account:"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_waits_while_the_client_works() {
+    let (tx, rx) = watch::channel(config());
+    let client =
+        StripeClient::follow(echo(), rx, |c| c.clone(), Events::default().emitter()).unwrap();
+    let mut good = config();
+    good.api_version = ApiVersion::Dahlia;
+    tx.send(good).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), client.failed())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]

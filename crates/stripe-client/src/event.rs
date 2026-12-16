@@ -41,6 +41,7 @@ pub enum ClientEvent {
     UnknownRateLimitReason { reason: String },
     /// The client applied a new configuration.
     ConfigApplied,
-    /// The client kept the old configuration, because the new one is not valid.
-    ConfigRejected { error: ConfigError },
+    /// [`StripeClient::follow`](crate::StripeClient::follow) got a configuration that is not
+    /// valid, so the client failed (design section 9.3).
+    ConfigInvalid { error: ConfigError },
 }

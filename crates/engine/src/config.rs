@@ -6,8 +6,10 @@ use tokio::sync::watch;
 ///
 /// The engine follows each change. The relay pool uses `postgres` for its new sessions, and
 /// closes its idle sessions with an old value. The Stripe client applies a new `stripe` if it
-/// is valid, and keeps the old one if not (`ClientEvent::ConfigRejected`). A `stripe` that is
-/// not valid at a start of the child `stack`, also at a restart, stops the engine.
+/// is valid. If it is not valid, the client fails (`ClientEvent::ConfigInvalid`): it does not
+/// keep the old one. Then the child `stack` stops the work and closes its resources, and the
+/// supervisor restarts it with the current `Config`. A `stripe` that stays not valid fails
+/// each restart, and the restart limit stops the engine.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Config {

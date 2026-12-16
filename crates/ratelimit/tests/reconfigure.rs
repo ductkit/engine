@@ -625,17 +625,88 @@ async fn follow_applies_each_change_of_the_channel() {
     .unwrap();
     settle().await;
     assert!(take(&events).await.is_empty());
+}
 
-    // A configuration that is not valid: the old one stays.
+/// A change that is not valid fails the limiter: it does not keep the old configuration.
+#[tokio::test(start_paused = true)]
+async fn follow_fails_the_limiter_when_a_change_is_not_valid() {
+    let (tx, rx) = watch::channel(host(10.0));
+    let (sink, events) = recorder();
+    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), sink).unwrap();
+    // Use the whole burst, so that the next request waits.
+    let mut permits = Vec::new();
+    for _ in 0..10 {
+        permits.push(l.acquire(Request::new("a")).await.unwrap());
+    }
+    let waiting = tokio::spawn({
+        let l = l.clone();
+        async move { l.acquire(Request::new("a")).await.map(drop) }
+    });
+    settle().await;
+    assert!(!waiting.is_finished());
+
     let mut bad = host(30.0);
     bad.limiter.root.children[0].weight = 0;
+    let expected = bad.limiter.validate().unwrap_err();
     tx.send(bad).unwrap();
     settle().await;
-    assert_eq!(rate_of(&l, "account"), 20.0);
-    assert!(matches!(
-        take(&events).await.as_slice(),
-        [LimiterEvent::ConfigRejected { .. }]
-    ));
+    assert_eq!(
+        take(&events).await,
+        [LimiterEvent::ConfigInvalid {
+            error: expected.clone()
+        }]
+    );
+    assert_eq!(
+        waiting.await.unwrap(),
+        Err(AcquireError::ConfigInvalid(expected.clone()))
+    );
+    assert_eq!(
+        l.acquire(Request::new("a")).await.map(drop),
+        Err(AcquireError::ConfigInvalid(expected.clone()))
+    );
+    assert_eq!(timeout(secs(1), l.failed()).await.unwrap(), expected);
+
+    // The failure stays: a valid change does not bring the limiter back. The task of
+    // `follow` stopped, so the channel has no receiver.
+    assert!(tx.is_closed());
+    tx.send_replace(host(20.0));
+    settle().await;
+    assert!(take(&events).await.is_empty());
+    assert_eq!(
+        l.acquire(Request::new("a")).await.map(drop),
+        Err(AcquireError::ConfigInvalid(expected.clone()))
+    );
+    assert_eq!(l.reconfigure(host(20.0).limiter), Err(expected.clone()));
+    // Also a configuration that is not valid gets the error of the failure.
+    let mut other_bad = host(20.0).limiter;
+    other_bad.root.children[0].weight = 0;
+    other_bad.limits.clear();
+    assert_eq!(l.reconfigure(other_bad), Err(expected.clone()));
+
+    // A permit in flight stays valid.
+    permits.pop().unwrap().finish(Outcome::success());
+    drop(permits);
+    settle().await;
+    assert!(take(&events).await.is_empty());
+
+    // The owner closes the failed limiter. After the close, `acquire` returns `Closed`.
+    l.close_and_wait().await;
+    assert_eq!(
+        l.acquire(Request::new("a")).await.map(drop),
+        Err(AcquireError::Closed)
+    );
+    assert_eq!(timeout(secs(1), l.failed()).await.unwrap(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_waits_while_the_limiter_works() {
+    let (tx, rx) = watch::channel(host(10.0));
+    let l = Limiter::follow(rx, |h: &HostConfig| h.limiter.clone(), quiet()).unwrap();
+    tx.send(host(20.0)).unwrap();
+    assert!(timeout(secs(60), l.failed()).await.is_err());
+    // A limiter with no `follow` does not fail either.
+    let fixed = limiter(host(10.0).limiter);
+    assert!(timeout(secs(60), fixed.failed()).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]

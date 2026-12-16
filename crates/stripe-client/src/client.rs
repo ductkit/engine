@@ -29,7 +29,8 @@ use crate::scope::{Account, AccountId, Scope, Work};
 use crate::types::{ClientError, Cursor, Fetched, ListParams, Object, Page};
 
 /// The Stripe client. It is cheap to clone. The task of [`StripeClient::follow`] stops when
-/// the last clone is dropped, or when [`StripeClient::close_and_wait`] closes the client.
+/// the last clone is dropped, when the client fails, or when [`StripeClient::close_and_wait`]
+/// closes the client.
 #[derive(Clone)]
 pub struct StripeClient {
     inner: Arc<Inner>,
@@ -49,9 +50,13 @@ struct Inner {
     tasks: TaskTracker,
     /// `close_and_wait` cancels it. Then the task of `follow` stops.
     cancel: CancellationToken,
-    /// The task of `follow` holds it while it checks `cancel` and applies a configuration.
-    /// `close_and_wait` holds it while it cancels `cancel` and closes the limiter. So the
-    /// task never applies a configuration to a closed limiter. Nobody holds it across an
+    /// Holds the error when `follow` fails the client (design section 9.3).
+    /// [`StripeClient::failed`] waits on it.
+    failure: watch::Sender<Option<ConfigError>>,
+    /// The task of `follow` holds it while it checks `cancel` and applies a configuration or
+    /// fails the client (`Inner::fail`). `close_and_wait` holds it while it cancels `cancel`
+    /// and closes the limiter. So the task never applies a configuration to a closed limiter,
+    /// and never fails a client that `close_and_wait` closed. Nobody holds it across an
     /// `.await`.
     close_lock: Mutex<()>,
     /// The unknown routes that the client sent an event for, at most `MAX_SEEN`.
@@ -133,24 +138,54 @@ impl Inner {
         }
     }
 
-    /// Applies a new configuration if it is different from the last one and valid (design
-    /// section 9.3).
-    fn apply(&self, next: ClientConfig) {
+    /// Applies a new configuration if it is different from the last one (design section 9.3).
+    /// If it is not valid, fails the client and returns false.
+    fn apply(&self, next: ClientConfig) -> bool {
         if *self.config() == next {
-            return;
+            return true;
         }
-        if let Err(error) = next.validate() {
-            self.emit(ClientEvent::ConfigRejected { error });
-            return;
-        }
-        if let Err(e) = self.limiter.reconfigure(next.limiter.clone()) {
-            self.emit(ClientEvent::ConfigRejected {
-                error: limiter_problems(e),
-            });
-            return;
+        let checked = next.validate().and_then(|()| {
+            self.limiter
+                .reconfigure(next.limiter.clone())
+                .map_err(limiter_problems)
+        });
+        if let Err(error) = checked {
+            self.fail(error);
+            return false;
         }
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         self.emit(ClientEvent::ConfigApplied);
+        true
+    }
+
+    /// Fails the client: sends `ConfigInvalid`, keeps the error for the requests and for
+    /// `failed`, then closes the limiter. So each waiting request and each later request
+    /// gets `ClientError::ConfigInvalid`. The caller holds `close_lock`.
+    fn fail(&self, error: ConfigError) {
+        self.emit(ClientEvent::ConfigInvalid {
+            error: error.clone(),
+        });
+        // Set the error before the close, so that a request that the close wakes sees it.
+        self.failure.send_replace(Some(error));
+        // `close_and_wait` of the client waits for the tasks of the limiter.
+        drop(self.limiter.close_and_wait());
+    }
+
+    /// The failure, if the client failed and `close_and_wait` did not close it.
+    fn failure(&self) -> Option<ConfigError> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        self.failure.borrow().clone()
+    }
+
+    /// `ClientError::ConfigInvalid` if the limiter refused with `Closed` because the client
+    /// failed (not because `close_and_wait` closed it).
+    fn failed_error(&self, e: &AcquireError) -> Option<ClientError> {
+        match e {
+            AcquireError::Closed => self.failure().map(ClientError::ConfigInvalid),
+            _ => None,
+        }
     }
 }
 
@@ -177,6 +212,7 @@ impl StripeClient {
                 alive,
                 tasks: TaskTracker::new(),
                 cancel: CancellationToken::new(),
+                failure: watch::Sender::new(None),
                 close_lock: Mutex::new(()),
                 unknown_routes: Mutex::new(HashSet::new()),
                 unknown_reasons: Mutex::new(HashSet::new()),
@@ -188,11 +224,17 @@ impl StripeClient {
     /// out of a larger value, for example the engine's `Config`.
     ///
     /// When the value changes, the client applies the new configuration if it is different
-    /// from the configuration that it applied last. If the new configuration is not valid, the
-    /// client keeps the old one and sends [`ClientEvent::ConfigRejected`]. A request in
-    /// progress keeps its settings. Returns an error only if the first configuration is not
-    /// valid. The task stops when the channel closes, when the last clone of the client is
-    /// dropped, or when `close_and_wait` closes the client.
+    /// from the configuration that it applied last. A request in progress keeps its settings.
+    /// Returns an error only if the first configuration is not valid. The task stops when the
+    /// channel closes, when the last clone of the client is dropped, when the client fails, or
+    /// when `close_and_wait` closes the client.
+    ///
+    /// If a later configuration is not valid, the client fails: it does not keep the old
+    /// configuration. It sends [`ClientEvent::ConfigInvalid`] and closes its limiter. Each
+    /// waiting and each later request, `set_sweep_deadline` and `forget_account` return
+    /// [`ClientError::ConfigInvalid`], and [`StripeClient::failed`] completes. The failure
+    /// stays. The owner closes the client and makes a new one, for example after a restart by
+    /// its supervisor.
     pub fn follow<T: Send + Sync + 'static>(
         api: Arc<dyn StripeApi>,
         config: watch::Receiver<T>,
@@ -233,10 +275,9 @@ impl StripeClient {
                     .close_lock
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if inner.cancel.is_cancelled() {
+                if inner.cancel.is_cancelled() || !inner.apply(next) {
                     break;
                 }
-                inner.apply(next);
             }
         });
         Ok(client)
@@ -250,13 +291,17 @@ impl StripeClient {
         }
     }
 
-    /// Sets or clears the deadline of a sweep (rate limiter design, section 4.4).
+    /// Sets or clears the deadline of a sweep (rate limiter design, section 4.4). After a
+    /// failure of the client, returns `ClientError::ConfigInvalid` and changes nothing.
     pub fn set_sweep_deadline(
         &self,
         account: &Account,
         resource: Resource,
         deadline: Option<Instant>,
     ) -> Result<(), ClientError> {
+        if let Some(error) = self.inner.failure() {
+            return Err(ClientError::ConfigInvalid(error));
+        }
         let path = Scope::new(Work::Sweep(resource)).on(account.clone()).path();
         self.inner
             .limiter
@@ -268,11 +313,35 @@ impl StripeClient {
     /// account disconnects. Its waiting requests fail with
     /// `ClientError::Limiter(AcquireError::NodeRemoved)`. The next request of the account makes
     /// the nodes again. An account with no nodes has nothing to remove: this returns `Ok`.
+    /// After a failure of the client, returns `ClientError::ConfigInvalid` and changes
+    /// nothing.
     pub fn forget_account(&self, account: &AccountId) -> Result<(), ClientError> {
+        if let Some(error) = self.inner.failure() {
+            return Err(ClientError::ConfigInvalid(error));
+        }
         let node = Account::Connected(account.clone()).node();
         match self.inner.limiter.remove(&node) {
             Ok(()) | Err(AcquireError::UnknownNode(_)) => Ok(()),
             Err(e) => Err(ClientError::Limiter(e)),
+        }
+    }
+
+    /// Completes with the error when the client fails, because [`StripeClient::follow`] got a
+    /// configuration that is not valid. While the client works, it waits. It never completes
+    /// for a client that does not fail, also after a close.
+    pub fn failed(&self) -> impl Future<Output = ConfigError> + Send + use<> {
+        let mut failure = self.inner.failure.subscribe();
+        async move {
+            // Clone the value first: the guard of the channel must not live across a wait.
+            let error = failure
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|error| error.clone());
+            match error {
+                Some(error) => error,
+                None => std::future::pending().await,
+            }
         }
     }
 
@@ -814,9 +883,11 @@ impl ScopedClient {
             let permit = match inner.limiter.acquire(req).await {
                 Ok(p) => p,
                 Err(e) => {
+                    // Find the error now: a close during the event below must not change it.
+                    let failed = inner.failed_error(&e);
                     // A failure after a `Retry` event: the client did not send the retry.
                     let Some(last) = last.take() else {
-                        return Err(ClientError::Limiter(e));
+                        return Err(failed.unwrap_or(ClientError::Limiter(e)));
                     };
                     inner
                         .emit_and_wait(ClientEvent::GaveUp {
@@ -826,6 +897,9 @@ impl ScopedClient {
                             error: last.to_string(),
                         })
                         .await;
+                    if let Some(failed) = failed {
+                        return Err(failed);
+                    }
                     return Err(match e {
                         AcquireError::RetryBudgetExhausted(node) => {
                             ClientError::RetryBudgetExhausted {

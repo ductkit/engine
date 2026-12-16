@@ -142,6 +142,9 @@ pub enum AcquireError {
     NodeRemoved(NodePath),
     #[error("the limiter is closed")]
     Closed,
+    /// The limiter failed, because `Limiter::follow` got a configuration that is not valid.
+    #[error("the limiter failed: {0}")]
+    ConfigInvalid(ConfigError),
 }
 
 /// A grant. It holds the concurrency slots of the request (design section 6.2).
@@ -251,6 +254,8 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     notify: Notify,
     events: Emitter<LimiterEvent>,
+    /// Holds the error when `follow` fails the limiter. [`Limiter::failed`] waits on it.
+    failure: watch::Sender<Option<ConfigError>>,
 }
 
 impl Shared {
@@ -299,6 +304,7 @@ impl Limiter {
             state: Mutex::new(State::new(config, Instant::now())),
             notify: Notify::new(),
             events,
+            failure: watch::Sender::new(None),
         });
         let (alive, closed) = watch::channel(());
         let tasks = TaskTracker::new();
@@ -317,11 +323,22 @@ impl Limiter {
     }
 
     /// Applies a new configuration (design section 10.2). If it is not valid, returns the
-    /// problems and changes nothing.
+    /// problems and changes nothing. After a failure of the limiter (see [`Limiter::follow`]),
+    /// it changes nothing and returns the error of the failure, also for a configuration that
+    /// is not valid.
     pub fn reconfigure(&self, config: LimiterConfig) -> Result<(), ConfigError> {
+        if let Some(error) = self.shared.with(|st| st.failed.clone()) {
+            return Err(error);
+        }
         config.validate()?;
-        self.shared
-            .with(|st| st.reconfigure(config, Instant::now()));
+        self.shared.with(|st| match &st.failed {
+            // `follow` failed the limiter during the validation.
+            Some(error) => Err(error.clone()),
+            None => {
+                st.reconfigure(config, Instant::now());
+                Ok(())
+            }
+        })?;
         self.shared.notify.notify_one();
         Ok(())
     }
@@ -329,9 +346,14 @@ impl Limiter {
     /// Makes a limiter that follows a watch channel. The `select` function takes the limiter's
     /// configuration out of a larger value. When the value changes, the limiter applies the new
     /// configuration if it is different from the configuration that it applied last, by
-    /// `follow` or by `reconfigure`. If the new configuration is not valid, it keeps the old
-    /// one and sends `LimiterEvent::ConfigRejected`. Returns an error only if the first
-    /// configuration is not valid. The task stops when the channel closes, when the last
+    /// `follow` or by `reconfigure`. Returns an error only if the first configuration is not
+    /// valid.
+    ///
+    /// If a later configuration is not valid, the limiter fails: it does not keep the old
+    /// configuration. It sends `LimiterEvent::ConfigInvalid`, each waiting and each later
+    /// `acquire` returns `AcquireError::ConfigInvalid`, and [`Limiter::failed`] completes.
+    /// The failure stays, and the task stops. The owner makes a new limiter, for example
+    /// after a restart by its supervisor. The task stops when the channel closes, when the last
     /// clone of the `Limiter` is dropped, or when `close_and_wait` closes the limiter.
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
@@ -374,7 +396,11 @@ impl Limiter {
                         shared.with(|st| st.reconfigure(next, Instant::now()));
                         shared.notify.notify_one();
                     }
-                    Err(error) => shared.events.send(LimiterEvent::ConfigRejected { error }),
+                    Err(error) => {
+                        shared.with(|st| st.fail_config(error.clone(), Instant::now()));
+                        shared.failure.send_replace(Some(error));
+                        break;
+                    }
                 }
             }
         });
@@ -444,6 +470,25 @@ impl Limiter {
         self.tasks.close();
         let tasks = self.tasks.clone();
         async move { tasks.wait().await }
+    }
+
+    /// Completes with the error when the limiter fails, because [`Limiter::follow`] got a
+    /// configuration that is not valid. While the limiter works, it waits. It never completes
+    /// for a limiter that does not fail, also after a close.
+    pub fn failed(&self) -> impl Future<Output = ConfigError> + Send + use<> {
+        let mut failure = self.shared.failure.subscribe();
+        async move {
+            // Clone the value first: the guard of the channel must not live across a wait.
+            let error = failure
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|error| error.clone());
+            match error {
+                Some(error) => error,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// The current state, for a status page.

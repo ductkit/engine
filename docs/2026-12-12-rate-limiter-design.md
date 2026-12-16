@@ -494,7 +494,7 @@ default_deadline_ms = 3600000
 
 ### 10.1 The API **[D]** for the two ways, **[C]** for the signatures
 
-`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<LimiterEvent>`, and the limiter has `close_and_wait` and `AcquireError::Closed`.
+`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<LimiterEvent>`, and the limiter has `close_and_wait` and `AcquireError::Closed`. The change of 2026-12-16 added `failed`, `AcquireError::ConfigInvalid` and the failure of `follow` for a change that is not valid.
 
 ```rust
 impl Limiter {
@@ -502,15 +502,16 @@ impl Limiter {
     /// its events to `events` with `Emitter::send`, outside its lock.
     pub fn new(config: LimiterConfig, events: Emitter<LimiterEvent>) -> Result<Limiter, ConfigError>;
 
-    /// Applies a new configuration (section 10.2).
+    /// Applies a new configuration (section 10.2). If it is not valid, it returns the
+    /// problems and changes nothing. After a failure of the limiter, it changes nothing and
+    /// returns the error of the failure, also for a configuration that is not valid.
     pub fn reconfigure(&self, config: LimiterConfig) -> Result<(), ConfigError>;
 
     /// Makes a limiter that follows a watch channel. The `select` function takes the
     /// limiter's configuration out of a larger value, for example the engine's `Config`.
     /// When the value changes, the limiter applies the new configuration if it is
     /// different from the configuration that the limiter applied last, by `follow` or by
-    /// `reconfigure`. If the new configuration is not valid, it keeps the old one and sends
-    /// `LimiterEvent::ConfigRejected`.
+    /// `reconfigure`. If the new configuration is not valid, the limiter fails (below).
     pub fn follow<T: Send + Sync + 'static>(
         config: watch::Receiver<T>,
         select: impl Fn(&T) -> LimiterConfig + Send + 'static,
@@ -527,6 +528,10 @@ impl Limiter {
     /// Removes a dynamic node (section 4.5).
     pub fn remove(&self, node: &NodePath) -> Result<(), AcquireError>;
 
+    /// Completes with the error when the limiter fails. It never completes for a limiter
+    /// that does not fail.
+    pub fn failed(&self) -> impl Future<Output = ConfigError> + Send + use<>;
+
     /// The current state, for a status page (section 12.1).
     pub fn snapshot(&self) -> Snapshot;
 
@@ -537,6 +542,8 @@ impl Limiter {
 ```
 
 `follow` returns an error only if the first configuration is not valid. Its task stops when the channel closes, when the last clone of the `Limiter` is dropped, or when `close_and_wait` closes the limiter. A `Limiter` is cheap to clone.
+
+If a later configuration from the channel is not valid, the limiter fails. It does not keep the old configuration, because a configuration that the host sends must be in effect or fail loudly. **[D]** The limiter sends `LimiterEvent::ConfigInvalid { error }`. Each waiting `acquire` and each later `acquire` returns `AcquireError::ConfigInvalid(error)`, and `failed` completes with the error. The failure stays, also after a valid value, and the task of `follow` stops. A permit in flight stays valid. After a close, `acquire` returns `Closed`, also after a failure. The owner of the limiter closes it and makes a new one: in the engine, a supervisor restarts the child that owns it. `reconfigure` does not fail the limiter, because its caller gets the error. **[D]**
 
 The limiter spawns its tasks on a `tokio_util::task::TaskTracker`, and stops them with a `CancellationToken`. `close_and_wait` closes the limiter when the caller calls it, not when the caller first polls the future. Each call waits until the tasks have stopped, also a second call or a call from another clone. After `close_and_wait`, the limiter's own tasks send no event. But a `Permit` sends events in `finish` and in its `Drop`, and `reconfigure`, `set_deadline` and `remove` can send events too. So the caller obeys these rules:
 
@@ -610,7 +617,7 @@ The engine's configuration gets a field for the limiter. The engine does not mak
 - `BreakerOpened { node, until }`, `BreakerHalfOpen { node }`, `BreakerClosed { node }`;
 - `NodeBackedOff { node, until }`;
 - `BackoffIgnored { node, reason }`, when an `Effect::Backoff` does nothing (section 7.2): the reason is `NotConfigured` (the node has no `backoff` setting) or `NoSuchNode` (no node has this path);
-- `ConfigApplied` and `ConfigRejected { error }`.
+- `ConfigApplied`, and `ConfigInvalid { error }` when `follow` gets a configuration that is not valid and the limiter fails (section 10.1).
 
 `Limiter::snapshot()` gives the current state for a status page: for each node, the waiting requests, the grants, the state of its breaker and backoff; for each limit, the current rate, the tokens and the permits in flight.
 
@@ -657,7 +664,7 @@ Each test runs with the paused Tokio time. The tests check behaviour that a call
 - Each field that is not an `Option` is required; the `Option` fields can be absent.
 - `reconfigure` keeps the `pass` values, the breaker state and the current rates of the nodes and limits that stay. A new policy sets the `pass` values and the virtual time to 0. After a higher ceiling, AIMD increases a decreased rate above the old ceiling.
 - Each row of the table in section 10.2.
-- `follow` applies a change from the channel when it is different from the configuration that the limiter applied last (by `follow` or by `reconfigure`), keeps the old configuration and sends `ConfigRejected` for a configuration that is not valid, and stops when the channel closes or when the last `Limiter` is dropped.
+- `follow` applies a change from the channel when it is different from the configuration that the limiter applied last (by `follow` or by `reconfigure`), and stops when the channel closes or when the last `Limiter` is dropped. A change that is not valid fails the limiter: it sends `ConfigInvalid`, a waiting and a later `acquire` return `ConfigInvalid`, `failed` completes, and a later valid change and `reconfigure` do not bring it back. `failed` waits while the limiter works.
 
 The engine's tests later check the mapping in section 11 against the Stripe mock, which can send 429 and 5xx responses on simulated time.
 
@@ -695,7 +702,8 @@ The engine's tests later check the mapping in section 11 against the Stripe mock
 | At a reconfiguration, a retry budget first gets its refill at the old rate. | [D] |
 | `AcquireError::NotALeaf` (a request or a reconfiguration for a node that is not a leaf), `NotDynamic` (`remove` on a static node) and `CostTooHigh`. | [C] |
 | The root and the templates have an empty name. Each limit has a rate, a concurrency limit, or both. | [D] |
-| A configuration that is not valid changes nothing. | [C] |
+| A configuration that is not valid changes nothing. (Changed on 2026-12-16 for `follow`: a change that is not valid fails the limiter, next row.) | [C] |
+| A change from `follow` that is not valid fails the limiter, with `ConfigInvalid` and `failed`. The limiter does not keep the old configuration, and the failure stays. | [D] |
 | A removed static node fails its waiting requests with `NodeRemoved`. | [D] |
 | One mutex and one driver task. | [C] |
 | Events through an `Emitter<LimiterEvent>` with `send` (it was a non-blocking callback. `docs/2026-12-13-observer-design.md` changed this row.) | [C] |

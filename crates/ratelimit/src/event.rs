@@ -41,7 +41,8 @@ pub enum LimiterEvent {
         reason: BackoffIgnoredReason,
     },
     ConfigApplied,
-    ConfigRejected {
+    /// `Limiter::follow` got a configuration that is not valid, so the limiter failed.
+    ConfigInvalid {
         error: ConfigError,
     },
 }

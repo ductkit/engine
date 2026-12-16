@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use ductkit_ratelimit::{AcquireError, NodePath};
 
 use crate::api::{ApiError, StripeTransportError};
+use crate::config::ConfigError;
 use crate::resource::Resource;
 use crate::scope::AccountId;
 
@@ -160,6 +161,10 @@ pub enum ClientError {
     /// The limiter refused the request, for example because its node was removed.
     #[error(transparent)]
     Limiter(AcquireError),
+    /// The client failed, because [`StripeClient::follow`](crate::StripeClient::follow) got a
+    /// configuration that is not valid (design section 9.3).
+    #[error("the Stripe client failed: {0}")]
+    ConfigInvalid(ConfigError),
     /// The resource is not at this version, or it is platform only.
     #[error("{resource} is not available: {reason}")]
     NotAvailable {

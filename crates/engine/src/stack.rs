@@ -42,11 +42,15 @@ pub(crate) struct Deps {
 ///
 /// At each start, it makes a new pool and a new client from the `Config` channel, and runs
 /// the nested supervisor `work` with the children of `deps.work`. When `work` returns, after
-/// a cancel or an escalation, it closes the pool and the client at the same time, and waits
-/// until each of their tasks has stopped. So a restart of `stack` gives new resources.
+/// a cancel, an escalation or a failure of the client, it closes the pool and the client at
+/// the same time, and waits until each of their tasks has stopped. So a restart of `stack`
+/// gives new resources.
 ///
-/// A Stripe configuration that is not valid is fatal: a restart gives the same
-/// configuration.
+/// A Stripe configuration that is not valid fails `stack` with `StackError::Config`: at
+/// the start, or when the client fails because a change is not valid. Then `stack` stops the
+/// work and closes the resources first. The error is recoverable, so the root restarts
+/// `stack` with the current configuration. If the configuration stays not valid, the
+/// restart limit of the root stops the engine.
 pub(crate) fn stack(deps: Deps) -> ChildSpec {
     let deps = Arc::new(deps);
     ChildSpec::new("stack", Lifetime::UntilCancelled, move |ctx| {
@@ -85,20 +89,46 @@ async fn run(ctx: ChildContext, deps: &Deps) -> Result<(), StackError> {
         Supervisor::nested(&ctx, config, deps.events.map(Event::Supervisor)),
         Supervisor::child,
     );
-    // 1. The work stops. 2. Then the resources close. The order is the same for a cancel
-    // and for an escalation.
-    let result = work.run(ctx.token()).await;
+    // 1. The work stops. 2. Then the resources close. The order is the same for a cancel,
+    // for an escalation and for a failure of the client.
+    let stop = ctx.token().child_token();
+    let run = work.run(stop.clone());
+    tokio::pin!(run);
+    let (result, invalid) = tokio::select! {
+        biased;
+        error = resources.client.failed() => {
+            stop.cancel();
+            ((&mut run).await, Some(error))
+        }
+        result = &mut run => {
+            // On a multi-thread runtime, a work child that escalates the failure of the
+            // client can end `work` between the two checks of this select. The client fails
+            // before its requests do, so this check finds the failure, and the error of the
+            // configuration is the cause.
+            let failed = tokio::select! {
+                biased;
+                error = resources.client.failed() => Some(error),
+                () = std::future::ready(()) => None,
+            };
+            (result, failed)
+        }
+    };
     tokio::join!(
         resources.pool.close_and_wait(),
         resources.client.close_and_wait()
     );
-    result.map_err(StackError::Work)
+    // During a shutdown, the cancel is the cause: the failure of the client changes nothing.
+    match invalid.filter(|_| !ctx.token().is_cancelled()) {
+        Some(error) => Err(StackError::Config(error)),
+        None => result.map_err(StackError::Work),
+    }
 }
 
 /// The error of `stack`.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StackError {
-    /// The Stripe configuration is not valid.
+    /// The Stripe configuration is not valid: at the start, or after a change (the client
+    /// failed).
     #[error("the Stripe configuration is not valid: {0}")]
     Config(ConfigError),
     /// The supervisor `work` escalated. Not `transparent`: the supervisor finds the
@@ -110,8 +140,9 @@ pub(crate) enum StackError {
 impl Classify for StackError {
     fn severity(&self) -> Severity {
         match self {
-            // A restart gives the same configuration.
-            StackError::Config(_) => Severity::Fatal,
+            // The host can correct the configuration before the restart. The restart limit of
+            // the root stops the engine if the configuration stays not valid.
+            StackError::Config(_) => Severity::Recoverable,
             // The table of design section 6.3.
             StackError::Work(escalation) => escalation.severity(),
         }

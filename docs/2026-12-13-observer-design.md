@@ -377,7 +377,7 @@ The limiter stays a generic library. `ductkit-observer` knows nothing about Stri
 | `Retry` | `send_and_wait` | Async code. The retry starts after the observer has the event. |
 | `GaveUp`, `Unauthorized`, `AccountInvalid` | `send_and_wait` | Async code. The caller gets the error after the observer has the event. |
 | `UnknownRoute`, `UnknownRateLimitReason` | `send` | They come from synchronous helpers. They are for logs. |
-| `ConfigApplied`, `ConfigRejected` | `send` | They come from `apply`, a synchronous function. |
+| `ConfigApplied`, `ConfigInvalid` | `send` | They come from `apply`, a synchronous function. |
 
 The rule is: in async code, the client uses `send_and_wait`. In synchronous code, it uses `send`. **[D]**
 
@@ -467,7 +467,7 @@ The observer does not get an event in these cases:
 | `observe_batch` panics. | The events of that batch. | In the log (section 4.4, item 5). |
 | A part sends an event after the queue is closed. | That event. | In the log (section 4.4, item 6). |
 
-Usually, the caller of `send_and_wait` waits until the observer has the event. The caller does not wait if it dropped the future (section 4.4, item 4). The caller of `send` never waits. These are the events of the limiter, `UnknownRoute`, `UnknownRateLimitReason`, `ConfigApplied` and `ConfigRejected`. They are events for logs. The relay billing events come from `send_and_wait`. So when the pool continues, the observer has finished them, except in the cases of section 4.6.
+Usually, the caller of `send_and_wait` waits until the observer has the event. The caller does not wait if it dropped the future (section 4.4, item 4). The caller of `send` never waits. These are the events of the limiter, `UnknownRoute`, `UnknownRateLimitReason`, `ConfigApplied` and `ConfigInvalid`. They are events for logs. (`ConfigInvalid` also tells of a failure, but the owner of the client or the limiter learns of the failure from `failed`, not from the event.) The relay billing events come from `send_and_wait`. So when the pool continues, the observer has finished them, except in the cases of section 4.6.
 
 ## 8. The host (an example)
 

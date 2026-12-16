@@ -907,7 +907,8 @@ What happens in each case:
 | A retry budget is exhausted, and its last error is another one, for example a 429. | `WorkError::Stripe(RetryBudgetExhausted)` | Recoverable | No | Restarts the worker. | — |
 | Postgres refuses the login (SQLSTATE class 28), or the database does not exist (3D000). | `WorkError::Pool` | Fatal | Yes (no effect: the error is fatal) | Escalates. | Escalates: the engine stops. |
 | Stripe refuses the API key. | `WorkError::Stripe(Unauthorized)` | Fatal | — | Escalates. | Escalates: the engine stops. |
-| The Stripe configuration is not valid. | `StackError::Config` | Fatal | — | — | Escalates: the engine stops. |
+| The Stripe configuration is not valid at the start of `stack`. | `StackError::Config` | Recoverable | — | — | Restarts `stack` with the current configuration. If it stays not valid, the restart limit stops the engine (the row "`stack` fails 6 times"). |
+| A change of the Stripe configuration is not valid: the client fails (Stripe client design, section 9.3). | `StackError::Config` | Recoverable | — | A request of a worker returns `ClientError::ConfigInvalid`: the worker restarts (not an error of a resource). `stack` sees `StripeClient::failed` and stops `work` first. | `stack` closes the pool and the client, and fails. Restarts `stack` with the current configuration. |
 | `stack` fails 6 times with no stable run. | `TooManyRestarts` | — | — | — | Escalates: the engine stops. |
 
 In the two rows about agents, `relay-health` sends `AgentsLost` or `AgentsBack`.
@@ -967,9 +968,22 @@ fn stack(deps: Deps) -> ChildSpec {
                 .child(toy_worker("worker-a", &pool, &client))
                 .child(toy_worker("worker-b", &pool, &client));
 
-            let result = work.run(ctx.token()).await;                       // 1. the work stops
+            // 1. The work stops: after a cancel, an escalation, or a failure of the client.
+            let stop = ctx.token().child_token();
+            let run = work.run(stop.clone());
+            tokio::pin!(run);
+            let (result, invalid) = tokio::select! {
+                biased;
+                error = client.failed() => { stop.cancel(); ((&mut run).await, Some(error)) }
+                // A worker that escalates the failure can end `work` first: check the client
+                // again, so that the error of the configuration is the cause.
+                result = &mut run => (result, now_or_never(client.failed())),
+            };
             tokio::join!(pool.close_and_wait(), client.close_and_wait());   // 2. then the resources
-            result.map_err(StackError::Work)    // the same order for a cancel and an escalation
+            match invalid {                     // the same order for each cause
+                Some(e) => Err(StackError::Config(e)),
+                None => result.map_err(StackError::Work),
+            }
         }
     })
     // Longer than the 10 s limit of the workers (in parallel), plus the close of the
@@ -990,7 +1004,10 @@ enum StackError {
 impl Classify for StackError {
     fn severity(&self) -> Severity {
         match self {
-            StackError::Config(_) => Severity::Fatal,   // a restart gives the same configuration
+            // The host can correct the configuration before the restart. The restart limit
+            // of the root stops the engine if it stays not valid. (It was Fatal before the
+            // change of 2026-12-16.)
+            StackError::Config(_) => Severity::Recoverable,
             StackError::Work(e) => e.severity(),        // the table of section 6.3
         }
     }
@@ -1116,7 +1133,7 @@ The rows `Transport` and `TimedOut` restart `stack`, but the new client uses the
 5. The engine sends `Stopped` with `send_and_wait`, drops its last handle of the queue, and waits for the drain.
 6. `start` returns `Ok(())`. The observer has each event.
 
-A fatal error takes the same path. Only the reason of `Stopped` and the result of `start` are different. `stack` closes its resources in both cases, because the close comes after `work.run`, whatever it returns.
+A fatal error takes the same path. Only the reason of `Stopped` and the result of `start` are different. `stack` closes its resources in both cases, because the close comes after `work.run`, whatever it returns. A failure of the Stripe client (a change of the configuration that is not valid) takes the same path too: `stack` cancels `work` through a child token, waits for it, closes the resources, and returns `StackError::Config`. The root then restarts `stack`.
 
 ## 9. Enforcement
 
@@ -1444,7 +1461,7 @@ The implementation (2026-12-14) made these choices where the design did not say 
 | The reasons of the `#[expect]` for the crates that are not in the tree yet: the relay and the agent run in a separate process; the Stripe mock is a test fixture; a connection or a listener of the transport owns its task; the relay client cites section 2. `clippy` 0.1.97 says nothing about a path that does not resolve, so `clippy.toml` has no `allow-invalid`. | [D] |
 | Violet asked for `relay-health` before the first work of the engine. So the root has `relay-health` as its only child until `stack` comes. Its tests (`crates/engine/tests/relay_health.rs`) check one `AgentsLost` when the list becomes empty, one `AgentsBack` when an agent comes back, `AgentsLost` at the start with no agent, and a new subscription after the sender is dropped. They also check no event while an agent is connected, a cancel during the wait of 1 second, a relay whose `agents` never returns, and an observer that is slow (the child uses `send`). The tests of `start` in `crates/engine/tests/engine.rs` read only `Started` and `Stopped`. | [D] |
 | Violet asked for `stack` before the first work of the engine, and approved three choices on 2026-12-14. (1) `Config` has `stripe: ClientConfig` and `postgres: tokio_postgres::Config`, with `Config::new`; it has no `Default`. (On 2026-12-16, Violet changed `postgres` to a `SessionConfig` of `ductkit-relay-pool`: the database, the application name and the run-time parameters only. See decision 44 of `docs/2026-12-07-relay-design.md`.) (2) `PoolConfig::follow(config, select, events)` takes a channel of a larger value and a selector that gives a reference to the Postgres config, as `StripeClient::follow` does. The pool reads the channel in its own task, so no task copies the values. The field `PoolConfig::postgres` is private (now `PoolConfig::session`). (3) `stack` takes its work children from a crate-private function of the resources of each start; `Engine::start` gives none. | [D] |
-| `stack` is as in section 8.4, with `StackError`, the shutdown time limit of 30 seconds, and `ShutdownOrder::Stages` for `work` (section 8.1). The root is `relay-health`, then `stack`. The unit tests of `stack` (`crates/engine/src/stack_tests.rs`) give it fake work children, and use the fake relay of the tests of the pool. They check: the order of the events after a cancel (the end of the work, `SessionClosed`, the end of `stack`, `Stopped`); a restart of `stack` after an error of a resource, with a new pool and a new client and the old ones closed; a fatal error; a Stripe configuration that is not valid, at the start and at a restart of `stack`; the changes of `Config`; the limit of the root; and the return of `start` after the root aborts `stack` (section 9.3). | [D] |
+| `stack` is as in section 8.4, with `StackError`, the shutdown time limit of 30 seconds, and `ShutdownOrder::Stages` for `work` (section 8.1). The root is `relay-health`, then `stack`. The unit tests of `stack` (`crates/engine/src/stack_tests.rs`) give it fake work children, and use the fake relay of the tests of the pool. They check: the order of the events after a cancel (the end of the work, `SessionClosed`, the end of `stack`, `Stopped`); a restart of `stack` after an error of a resource, with a new pool and a new client and the old ones closed; a fatal error; a Stripe configuration that is not valid at the start (the restarts, then the limit stops the engine); a change of the Stripe configuration that is not valid (the work stops, the resources close, `stack` fails and restarts with the corrected configuration; or, if it stays not valid, the limit stops the engine); the changes of `Config`; the limit of the root; and the return of `start` after the root aborts `stack` (section 9.3). | [D] |
 | A pool or a client holds a handle of the queue of the events. So `Engine::start` returns only after each pool and each client is dropped. Code that keeps a clone of a pool or a client after the end of `stack` blocks the drain. | [D] |
 
 ## 13. Changes to other documents **[D]**

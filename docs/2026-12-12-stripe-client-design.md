@@ -36,7 +36,7 @@ The client does these things in one place. The engine gives a **scope** (which w
 8. The client returns raw JSON (`serde_json::Value`), not generated types. **[D]**
 9. The client sends only `GET` requests. **[D]**
 10. A new resource needs one enum variant and one entry in a static table. A test checks each entry against the OpenAPI spec of each supported version. **[C]**
-11. The configuration can change at run time. A configuration that is not valid changes nothing. **[C]**
+11. The configuration can change at run time. A configuration that is not valid at the start makes no client. A change that is not valid fails the client: it does not keep the old configuration (section 9.3). **[C]**
 
 **Not in this design**
 
@@ -137,7 +137,7 @@ A limit for each account is in the key, not in the nodes, because the nodes of a
 
 ## 5. The API
 
-`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<ClientEvent>`, and the client has `close_and_wait`.
+`docs/2026-12-13-observer-design.md` changed this section. `new` and `follow` take an `Emitter<ClientEvent>`, and the client has `close_and_wait`. The change of 2026-12-16 added `failed` and `ClientError::ConfigInvalid` (section 9.3).
 
 ```rust
 impl StripeClient {
@@ -164,6 +164,10 @@ impl StripeClient {
     /// Removes the nodes of a connected account (section 11). An account with no nodes
     /// has nothing to remove: this returns `Ok`. [I]
     pub fn forget_account(&self, account: &AccountId) -> Result<(), ClientError>;
+
+    /// Completes with the error when the client fails (section 9.3). It never completes for
+    /// a client that does not fail.
+    pub fn failed(&self) -> impl Future<Output = ConfigError> + Send + use<>;
 
     /// The limiter's snapshot, for a status page.
     pub fn snapshot(&self) -> Snapshot;
@@ -197,7 +201,7 @@ A `StripeClient` is cheap to clone. **[C]** The `Instant` of `set_sweep_deadline
 
 The client gives `events.map(ClientEvent::Limiter)` to its limiter. So the events of the limiter go to the same queue as the events of the client, in one order.
 
-The client spawns its task of `follow` on a `tokio_util::task::TaskTracker`, and stops it with a `CancellationToken`. The task also stops when the last clone of the client is dropped or the channel closes. `close_and_wait` stops the task of `follow` and closes the limiter when the caller calls it, not when the caller first polls the future. This is the same for a client from `new` and a client from `follow`. The future waits until the task of `follow` and the limiter have stopped. Each call waits, also a second call. After `close_and_wait`, the client's own tasks send no event. The caller obeys these rules:
+The client spawns its task of `follow` on a `tokio_util::task::TaskTracker`, and stops it with a `CancellationToken`. The task also stops when the last clone of the client is dropped, when the channel closes, or when the client fails (section 9.3). `close_and_wait` stops the task of `follow` and closes the limiter when the caller calls it, not when the caller first polls the future. This is the same for a client from `new` and a client from `follow`. The future waits until the task of `follow` and the limiter have stopped. Each call waits, also a second call. After `close_and_wait`, the client's own tasks send no event. The caller obeys these rules:
 
 - Finish each request before the close. A request that starts after the close returns `ClientError::Limiter(AcquireError::Closed)` and sends no event. A request in progress returns this error at its next permit. If it sent `Retry` before, it then sends `GaveUp`, after the close.
 - Do not call `set_sweep_deadline` or `forget_account` after the close.
@@ -580,9 +584,9 @@ The documentation of the crate has a full TOML example: the limiter of the rate 
 - the limit keys of section 4.4;
 - each `RetryConfig`: `max_attempts` at least 1, `base_ms` and `lock_base_ms` at most `cap_ms`, `attempt_timeout_ms` more than 0.
 
-If a change is not valid, the client keeps the old configuration, and sends `ClientEvent::ConfigRejected` with each problem and its path. If it is valid, the client gives the limiter configuration to `Limiter::reconfigure`, and uses the new version and retry settings for each request that starts after the change. A request in progress keeps its settings. **[C]**
+If a change is not valid, the client fails. It does not keep the old configuration, because a configuration that the host sends must be in effect or fail loudly. **[D]** The client sends `ClientEvent::ConfigInvalid` with each problem and its path, and closes its limiter. Each waiting request and each later request returns `ClientError::ConfigInvalid` with the problems, and sends no request to Stripe. A request that waits for a retry sends `GaveUp` first. `set_sweep_deadline` and `forget_account` return the same error and change nothing. `StripeClient::failed` completes with the problems. The failure stays, also after a valid value, and the task of `follow` stops. The owner closes the client with `close_and_wait` and makes a new one: in the engine, the supervisor restarts the child `stack` (supervisor design, section 8.4). After `close_and_wait`, a request returns `ClientError::Limiter(AcquireError::Closed)`, also after a failure. **[D]** If it is valid, the client gives the limiter configuration to `Limiter::reconfigure`, and uses the new version and retry settings for each request that starts after the change. A request in progress keeps its settings. **[C]**
 
-The client follows the channel itself and calls `reconfigure`. It does not use `Limiter::follow`, because it must check the shape and the retry settings first. **[C]** As `Limiter::follow` does, it applies a value only if it is different from the configuration that the client applied last, so a change to another part of the engine's `Config` does nothing. Its task stops when the channel closes or when the last clone of the `StripeClient` is dropped. **[C]**
+The client follows the channel itself and calls `reconfigure`. It does not use `Limiter::follow`, because it must check the shape and the retry settings first. **[C]** As `Limiter::follow` does, it applies a value only if it is different from the configuration that the client applied last, so a change to another part of the engine's `Config` does nothing. Its task stops when the channel closes, when the last clone of the `StripeClient` is dropped, or when the client fails. **[C]**
 
 ## 10. Events
 
@@ -596,7 +600,7 @@ The client sends its events to the `Emitter<ClientEvent>` of `new` or `follow` (
 | `Retry` | `send_and_wait` | Async code. The retry starts after the observer has the event. |
 | `GaveUp`, `Unauthorized`, `AccountInvalid` | `send_and_wait` | Async code. The caller gets the error after the observer has the event. |
 | `UnknownRoute`, `UnknownRateLimitReason` | `send` | They come from synchronous helpers. They are for logs. |
-| `ConfigApplied`, `ConfigRejected` | `send` | They come from `apply`, a synchronous function. |
+| `ConfigApplied`, `ConfigInvalid` | `send` | They come from `apply`, a synchronous function. |
 
 The events:
 
@@ -607,7 +611,7 @@ The events:
 - `AccountInvalid { account }`: section 8.1;
 - `UnknownRoute { url }`: section 6.3, once for each unknown route; **[I]**
 - `UnknownRateLimitReason { reason }`: a 429 with a `Stripe-Rate-Limited-Reason` that the client does not know (section 8.1), once for each value. An empty value is no reason; **[I]**
-- `ConfigApplied` and `ConfigRejected { error }`.
+- `ConfigApplied`, and `ConfigInvalid { error }` when a change is not valid and the client fails (section 9.3).
 
 The client keeps the routes and the reasons that it sent an event for, at most 1,000 of each, because Stripe controls the values. After that number, it sends no more events of that kind. **[I]**
 
@@ -629,10 +633,10 @@ The tests check the behaviour that a caller of the client sees. They use the Str
 
 - Each scope gets its grant at its path of section 4.2, for the platform and for a connected account. A connected scope sends the `Stripe-Account` header.
 - With the example configuration and the connected accounts always waiting, the platform gets its share of the grants.
-- Each rule of section 9.3 rejects a configuration, with the path of the problem. A change that is not valid keeps the old configuration and sends `ConfigRejected`. A valid change applies to the next request.
+- Each rule of section 9.3 rejects a configuration, with the path of the problem. A valid change applies to the next request. A change that is not valid fails the client: it sends `ConfigInvalid`, a waiting and a later request return `ClientError::ConfigInvalid` and send nothing to Stripe, `failed` completes, and a later valid change does not bring the client back. After `close_and_wait`, a request returns `Closed`. `failed` waits while the client works.
 - The TOML example parses and passes the validation.
 - `AccountId` rejects a value without `acct_`, or with `/` or `:`.
-- The configuration watcher does not apply a value that is the same as the last applied configuration (no `ConfigApplied`), and its task stops when the channel closes and when the last client is dropped.
+- The configuration watcher does not apply a value that is the same as the last applied configuration (no `ConfigApplied`), and its task stops when the channel closes, when the last client is dropped, and when the client fails.
 - A configuration without `deadline` on a `sweep`, without a `backoff` on the template of `connect`, or without a limit template `account:` or `endpoint:` is rejected. A configuration with only a fixed limit `account:acct_` is rejected.
 - `forget_account` removes the nodes of the account; a request that waits there fails with `ClientError::Limiter(NodeRemoved)`, and the next request of the account makes the nodes again.
 - `set_sweep_deadline` changes the order of the grants among the sweeps: the sweep with the earlier deadline goes first.
