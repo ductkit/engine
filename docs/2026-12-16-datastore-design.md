@@ -14,7 +14,7 @@ This design adds the host trait `DataStore`, which holds this record. The host i
 
 The store also gives the engine a lease with a fencing token, so that only one engine writes at a time. It also holds a change log that the host's clients can subscribe to.
 
-> **WARNING:** Four time settings in the engine's config can cause a loss of data with no error, if a value is wrong. Three of them must not be too short: the overlap of the event poll (section 4.7), the time T (section 4.6) and the minimum age of a tombstone (section 4.12). The margin of an old watermark (section 4.7) must be shorter than the 30 days that Stripe keeps events. Nobody has measured the delays of Stripe for these settings yet. Measure them before you choose the values (section 8).
+> **WARNING:** Five time settings in the engine's config can cause a loss of data with no error, if a value is wrong. Four of them must not be too short: the overlap of the event poll (section 4.7), the stale-read time S (section 4.7), the time T (section 4.6) and the minimum age of a tombstone (section 4.12). S must also be shorter than the overlap. The margin of an old watermark (section 4.7) must be shorter than the 30 days that Stripe keeps events. Nobody has measured the delays of Stripe for these settings yet. Measure them before you choose the values (section 8).
 
 Each decision here has one of these marks:
 
@@ -392,7 +392,7 @@ The store applies all the ops of a batch or none of them. The only exceptions ar
 
 Examples of batches:
 
-- One page of events: `AddHint` and `Tombstone` for the events of the page.
+- One page of events: `AddHint` and `Tombstone` for the events that are not in the set of hinted events, and the second hints of the set (section 4.7). If a page has no event to hint, the engine commits no batch for that page.
 - The end of an event walk: `SetEventCursor` (section 4.7).
 - The end of a fetch: `MarkSynced` and `Log`, or `Defer`, or `Suspect`.
 - One page of a scan: `SetScan`, with the ops for the rows of the page.
@@ -457,10 +457,27 @@ Stripe lists events newest first. One poll is a walk over pages from the newest 
 > **WARNING:** The overlap must be longer than the longest delay before Stripe lists an event (mock design, section 10: "visibility lag" and "late tail"). If Stripe lists an event later than the overlap, the engine does not see the event, and reports no error. The example value of 5 minutes is not measured (section 8).
 
 1. Read the watermark. The lower bound is `created[gte] = watermark - overlap`. The overlap is in the engine's config, for example 5 minutes.
-2. For each page, commit `AddHint` and `Tombstone` for its events. Do not move the watermark.
+2. For each page, commit the hints of the events that are not in the set of hinted events (below), and the second hints of the set. After the commit succeeds, update the set. Do not move the watermark. If the commit of a page fails, stop the walk, and do not commit `SetEventCursor`.
 3. At the end of the walk, commit `SetEventCursor`. The new watermark is the larger of two values. The first value is the newest `created` of the walk. The second value is the Stripe time at the start of the walk, from the `Date` header of the first page. So a walk with no events also moves the watermark, and a quiet account does not start a backfill.
 
-If the engine stops during a walk, the watermark has not moved. The next walk reads the same events again. Their hints coalesce, so each event costs only one `AddHint`. The overlap also reads some events again, for the same small cost. **[C]**
+The overlap reads some events again at each poll, and a walk that stops reads its events again. A repeated `AddHint` has a cost. It gives the key a new `seq`, so a fetch in flight gets `Superseded` and the engine fetches the object again. It also makes a deferred key due now (section 4.1), so the delays of `Defer` have no effect while the event is in the overlap. **[C]**
+
+So the engine keeps a **set of hinted events** in memory, for each account. It holds the ID and the `created` of each event, and a flag that tells if the event had its second hint. **[D]**
+
+- It adds the ID of an event only after the commit of the page of that event succeeds.
+- The age of an event is the Stripe time of the page (its `Date` header) minus the `created` of the event. **[C]**
+- For an event that is not in the set, the engine commits `AddHint`, and `Tombstone` for a `*.deleted` event. The event gets the flag at once if its age is S or more, because its first fetch is already late enough. A `*.deleted` event also gets the flag at once, because its tombstone already protects the row from a stale read (section 4.6). **[C]**
+- If an event in the set has no flag and its age is S or more, the engine commits one more `AddHint`. After the commit of the page succeeds, it sets the flag. This is the **second hint**. It corrects a fetch that read a stale version of the object soon after the event. **[D]**
+- The engine skips each other event in the set. So an event gives at most two `AddHint`s while its ID is in the set, and a `*.deleted` event gives one `AddHint` and one `Tombstone`.
+- After each commit of `SetEventCursor` succeeds, it removes the events with `created` earlier than the new `watermark - overlap`. This is the lower bound of the next walk. So after a walk, the set holds the events of about one overlap. During a walk, it holds the events of that walk.
+- The walk of the `*.deleted` events for an old watermark uses the same set.
+- The set belongs to the event poll of the account. When the work of the account stops, the set goes away. When the work starts again, the set is empty. **[C]**
+
+S is the stale-read time, in the engine's config. **[D]** Set S = 0 to turn off the second hint. Then each event gives one hint. With S > 0, most events cost two fetches, because the engine sees most events soon after their `created`.
+
+> **WARNING:** S must be shorter than the overlap. Else the event leaves the walk before its second hint. S must also be longer than the longest time during which a retrieve from Stripe gives a stale version of an object. If S is too short, a stale row stays until the next event or sweep, and the engine reports no error (section 8).
+
+The set is not in the store. After a restart, or after a new lease, the set is empty. Then the first walk of each account hints the events of one overlap again. **[D]** This is safe. A repeated hint only causes one more fetch, and it makes a deferred key due now one time. **[C]**
 
 Stripe keeps events for 30 days. If the watermark is older than a margin under this retention, the engine missed events. The margin is in the engine's config, for example 29 days. An event near the edge of 30 days can leave the list during the walk, so the margin is smaller than 30 days. Then the engine starts a backfill of the account. **[D]** for the backfill, **[C]** for the margin.
 
@@ -626,6 +643,7 @@ The design of the engine's work will add these tests:
 - the suspect state: a first 404 gives `Suspect`, a second 404 after T is proof, a found object ends the state, and a new hint keeps the clock (section 4.6);
 - a deletion that changes no row, with no `Log` (section 4.6);
 - the event walk: a stop after page 1 of a backlog of three pages, then a new start, with no event missed (section 4.7);
+- the set of hinted events: a key that fails, with an event in the overlap, keeps its `Defer` delay across many polls, except one time for the second hint; an event in the set gives exactly one second `AddHint` when its age is S or more, and no more; with S = 0, an event gives one `AddHint`; an event whose age is S or more when the engine first sees it gets no second hint; a `*.deleted` event gets no second hint; the second hint corrects a stale fetch soon after an event; a page commit that fails with a second hint sets no flag, and the next walk sends the second hint; a page commit that fails stops the walk with no `SetEventCursor`; the set removes the IDs before `watermark - overlap`; after a restart, the first walk hints the overlap again; a page commit that fails adds no IDs, and the next walk hints those events; the `*.deleted` walk of an old watermark fills the set, and the first normal walk after it skips those events (section 4.7);
 - a watermark older than the margin: the walk of the `*.deleted` events, the new scans of all types, and no scan with an earlier `started_stripe` than the watermark; an account with no event cursor; and a quiet account that starts no backfill (section 4.7);
 - a backfill after `StartGeneration` that does not move the watermark forward (section 4.7);
 - a scan with an old `ScanState` that does not start before the check of the watermark, and a later poll that finds an old watermark (section 4.7);
@@ -642,8 +660,9 @@ The in-memory store and the contract tests are a later step. **[C]**
 
 - The crate of the trait, and how `Engine::new` takes the store.
 - The other events of the store for the observer, if the engine needs them.
-- The values of the overlap (section 4.7), of T (section 4.6), of the minimum age of a tombstone (section 4.12) and of the margin (section 4.7). If a value is wrong, the engine loses data with no error. Before you choose them, measure the delays of Stripe, for example with the Stripe CLI against a sandbox:
+- The values of the overlap (section 4.7), of S (section 4.7), of T (section 4.6), of the minimum age of a tombstone (section 4.12) and of the margin (section 4.7). If a value is wrong, the engine loses data with no error. Before you choose them, measure the delays of Stripe, for example with the Stripe CLI against a sandbox:
   - for the overlap: the longest time between the `created` of an event and the first time that the list of events shows it;
+  - for S: the longest time, after the `created` of the event of a change, during which a retrieve gives a version of the object from before that change. If a retrieve is never stale, set S = 0;
   - for T and for the minimum age of a tombstone: the longest time during which a fetch gives a 404 for an object that exists, for example soon after its creation, or returns an object after its deletion. The minimum age must be at least T.
 
   Measure for the platform and for a connected account. A sandbox that is not a Connect platform cannot measure a connected account. Test mode can also differ from live mode. A measured maximum is a sample, not a limit, so add a safety factor to it. The margin of an old watermark must be shorter than the 30 days that Stripe keeps events. The difference between 30 days and the margin must be longer than the longest walk of the event poll.
@@ -683,7 +702,7 @@ Decided by Violet on 2026-12-16 **[D]**:
 13. `add_hints` and `undefer` have no fence.
 14. A new hint for a deferred key makes it due now, and keeps `attempts`.
 15. `ObjectType` is a string, checked at the edge with `Resource::from_object`.
-16. `EventCursor` is a time watermark with an overlap. An old watermark starts a backfill.
+16. `EventCursor` is a time watermark with an overlap. An old watermark starts a backfill. (Decision 26 adds the set of hinted events.)
 17. Scans find deleted objects with "mark, then check with hints".
 18. A registry of the accounts in the store, which the engine keeps.
 19. The engine keeps the rows and the state of a deauthorized account, and stops its work.
@@ -693,6 +712,8 @@ Decided by Violet on 2026-12-16 **[D]**:
 23. `Account::Connected` holds an `AccountId`, checked at the edge. The datastore uses the `Account` of the Stripe client.
 24. For a deletion with no row, the engine writes nothing.
 25. The engine waits for the lease as a standby at the start, and stops with `LeaseLost` on a loss.
+26. The engine keeps a set of hinted events in memory, for each account, so that the overlap and a repeated walk do not add the same hints again. After a restart, the set is empty, and the first walk hints one overlap again.
+27. An event gets a second hint when its age is S or more, so that the second hint corrects a stale fetch soon after the event. S is in the engine's config. Set S = 0 to turn this off.
 
 Accepted by Violet on 2026-12-16 with no objection, when Claude showed the full shape **[A]**:
 
